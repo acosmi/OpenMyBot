@@ -16,11 +16,19 @@ const SOURCE_ROOT: &str = "postgresql-17.11";
 const MAX_ARCHIVE_ENTRIES: usize = 20_000;
 const MAX_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 
+#[cfg(target_os = "macos")]
+#[path = "postgres_runtime_bundle.rs"]
+mod runtime_bundle;
+
 pub(crate) fn run(root: &Path, args: &[String]) -> Result<()> {
     match args {
         [command] if command == "fetch-source" => fetch(root),
         [command] if command == "verify-source" => verify(root),
-        _ => bail!("usage: cargo xtask postgres fetch-source|verify-source"),
+        #[cfg(target_os = "macos")]
+        [command, options @ ..] if command == "bundle" => runtime_bundle::run(root, options),
+        _ => bail!(
+            "usage: cargo xtask postgres fetch-source|verify-source|bundle --source <archive> --work <new dir> --out <new dir> [--identity <name|->]"
+        ),
     }
 }
 
@@ -59,8 +67,8 @@ fn verify(root: &Path) -> Result<()> {
     verify_sha(&archive, &pin.sha256)?;
     verify_archive(&archive)?;
     println!(
-        "postgres verify-source: ok (version={}; bytes={}; sha256={})",
-        pin.version, pin.size_bytes, pin.sha256
+        "postgres verify-source: ok (version={}; bytes={}; sha256={}; release_epoch={})",
+        pin.version, pin.size_bytes, pin.sha256, pin.release_epoch
     );
     Ok(())
 }
@@ -71,6 +79,7 @@ struct SourcePin {
     url: String,
     size_bytes: u64,
     sha256: String,
+    release_epoch: u64,
 }
 
 fn source_pin(root: &Path) -> Result<SourcePin> {
@@ -122,7 +131,7 @@ fn source_pin(root: &Path) -> Result<SourcePin> {
     let runtime_epoch = epoch_pattern
         .captures(&engine_source)
         .context("runtime release epoch must remain an explicit reviewed literal")?[1]
-        .parse::<i64>()
+        .parse::<u64>()
         .context("runtime release epoch does not fit the manifest integer")?;
     let programs = bundle
         .get("required_programs")
@@ -139,6 +148,7 @@ fn source_pin(root: &Path) -> Result<SourcePin> {
         || bundle
             .get("release_epoch")
             .and_then(toml::Value::as_integer)
+            .and_then(|epoch| u64::try_from(epoch).ok())
             != Some(runtime_epoch)
         || programs != ["postgres", "initdb", "pg_ctl"]
     {
@@ -158,6 +168,7 @@ fn source_pin(root: &Path) -> Result<SourcePin> {
         url,
         size_bytes,
         sha256,
+        release_epoch: runtime_epoch,
     })
 }
 
