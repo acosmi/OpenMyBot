@@ -25,8 +25,6 @@ use crate::postgres_maintenance::{parse_options, take};
 
 const PREFIX: &str = "/wrokbot-runtime-v1";
 const COMPILER: &str = "/Library/Developer/CommandLineTools/usr/bin/clang";
-// The direct compiler does not consult xcrun, so the SDK is named explicitly (xcrun's own answer).
-const SDKROOT: &str = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk";
 // The one minimum-macOS input. Provisional until the owner declares the release minimum; 27.0 is
 // the only version this bundle has been built and run on.
 const DEPLOYMENT_TARGET: &str = "27.0";
@@ -96,6 +94,10 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<()> {
     let src = work.join(super::SOURCE_ROOT);
     let stage = work.join("stage");
     let log = File::create(work.join("build.log"))?;
+    // The direct compiler does not consult xcrun, so the SDK xcrun selects is passed explicitly.
+    let sdkroot = text(tool("/usr/bin/xcrun", &work).arg("--show-sdk-path"))?
+        .trim_end()
+        .to_owned();
     let logged = |command: &mut Command, step: &str| -> Result<()> {
         let status = command
             .stdout(log.try_clone()?)
@@ -109,13 +111,20 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<()> {
     };
     logged(
         tool("/bin/sh", &src)
+            .env("SDKROOT", &sdkroot)
             .arg("./configure")
             .args(CONFIGURE_ARGV),
         "configure",
     )?;
-    logged(tool("/usr/bin/make", &src).arg("-j3"), "make")?;
     logged(
         tool("/usr/bin/make", &src)
+            .env("SDKROOT", &sdkroot)
+            .arg("-j3"),
+        "make",
+    )?;
+    logged(
+        tool("/usr/bin/make", &src)
+            .env("SDKROOT", &sdkroot)
             .arg("install")
             .arg(format!("DESTDIR={}", stage.display())),
         "make install",
@@ -256,7 +265,7 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<()> {
         "toolchain": {
             "developer_dir": FIXED_DEVELOPER_DIR,
             "compiler": first_line(tool(COMPILER, &out).arg("--version"))?,
-            "sdkroot": SDKROOT,
+            "sdkroot": sdkroot,
             "sdk_version": first_line(tool("/usr/bin/xcrun", &out).arg("--show-sdk-version"))?,
             "make": first_line(tool("/usr/bin/make", &out).arg("--version"))?,
             "deployment_target": DEPLOYMENT_TARGET,
@@ -367,7 +376,6 @@ fn tool(program: &str, cwd: &Path) -> Command {
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("LC_ALL", "C")
         .env("CC", COMPILER)
-        .env("SDKROOT", SDKROOT)
         .env("MACOSX_DEPLOYMENT_TARGET", DEPLOYMENT_TARGET)
         .env("CFLAGS", CFLAGS)
         .env("LDFLAGS", LDFLAGS)
