@@ -347,7 +347,7 @@ xtask —— OpenBot 仓库闸门驱动器
                                       核 v5/macOS 与 v6 M0/M1/full_v6 收集集合；v6 必须绑定 --spec，
                                       full_v5 及 full_v6 聚合关闭准入明确未支持
   cargo xtask release sign-components --root-inputs <dir> [--root-inputs <dir>...] [--identity <name|->] [--verify-only]
-  cargo xtask release app --root <dir> --launcher <wrok-bot> --out <dir> --version <x.y.z> --minimum-macos <ver>
+  cargo xtask release app --root <dir> --launcher <wrok-bot> --out <dir> --minimum-macos <ver>
   cargo xtask release sign-app --app <Wrok Bot.app> [--identity <name|->] [--entitlements <plist>]
   cargo xtask release notarize --app <Wrok Bot.app> --keychain-profile <name> --out <dir> [--dry-run]
   cargo xtask release check --app <Wrok Bot.app> --out <dir> [--expect-team <TEAMID>]

@@ -78,6 +78,7 @@ struct MachORecord {
     team: Option<String>,
     designated_requirement: Option<String>,
     hardened_runtime: bool,
+    strict_verify_exit_code: Option<i32>,
     problems: Vec<String>,
 }
 
@@ -142,6 +143,17 @@ fn mach_o_record(app: &Path, path: &Path, declared_arch: &str) -> Result<MachORe
         ));
     }
     let relative = path.strip_prefix(app)?.display().to_string();
+    let strict_verify_exit_code = run_bounded(
+        Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict"])
+            .arg(path),
+        OUTPUT_LIMIT,
+    )?
+    .status
+    .code();
+    if strict_verify_exit_code != Some(0) {
+        problems.push("codesign --verify --strict failed".to_owned());
+    }
     let Some(signature) = release_sign::inspect(path)? else {
         problems.push("unsigned".to_owned());
         return Ok(MachORecord {
@@ -152,6 +164,7 @@ fn mach_o_record(app: &Path, path: &Path, declared_arch: &str) -> Result<MachORe
             team: None,
             designated_requirement: None,
             hardened_runtime: false,
+            strict_verify_exit_code,
             problems,
         });
     };
@@ -181,12 +194,14 @@ fn mach_o_record(app: &Path, path: &Path, declared_arch: &str) -> Result<MachORe
         team: signature.team,
         designated_requirement: signature.requirement,
         hardened_runtime,
+        strict_verify_exit_code,
         problems,
     })
 }
 
 /// A bundle signed only ad-hoc is a development build whatever its other results; the command
-/// records still show them. A release identity passes only when every command and Mach-O passes.
+/// records still show them. A release identity passes only against an expected Team ID given as
+/// input, and only when every command and Mach-O passes.
 fn verdict(
     commands: &[CommandRecord],
     mach_o: &mut [MachORecord],
@@ -218,7 +233,8 @@ fn verdict(
                 .push(format!("Team ID is not the expected {expected}"));
         }
     }
-    if commands.iter().all(|command| command.exit_code == Some(0))
+    if expected_team.is_some()
+        && commands.iter().all(|command| command.exit_code == Some(0))
         && mach_o.iter().all(|record| record.problems.is_empty())
     {
         Verdict::Passed
@@ -323,6 +339,10 @@ pub(crate) fn check(app: &Path, expected_team: Option<&str>, out: &Path) -> Resu
         Verdict::NotReleaseIdentity => {
             bail!("ad-hoc signature is not a release identity; the bundle is a development build")
         }
+        Verdict::Failed if expected_team.is_none() => bail!(
+            "release check cannot pass without --expect-team <TEAMID>; see {}",
+            path.display()
+        ),
         Verdict::Failed => bail!("release check failed; see {}", path.display()),
     }
 }
@@ -364,6 +384,7 @@ mod tests {
             team: team.map(str::to_owned),
             designated_requirement: None,
             hardened_runtime: true,
+            strict_verify_exit_code: Some(0),
             problems: Vec::new(),
         }
     }
@@ -440,6 +461,7 @@ mod tests {
                     "path",
                     "problems",
                     "signature",
+                    "strict_verify_exit_code",
                     "team",
                 ],
                 vec!["component", "status"],
@@ -472,6 +494,19 @@ mod tests {
         assert_eq!(
             verdict(&commands(None), &mut [mach_o("developer_id", team)], team),
             Verdict::Passed
+        );
+        assert_eq!(
+            verdict(&commands(None), &mut [mach_o("developer_id", team)], None),
+            Verdict::Failed,
+            "no release pass without an expected Team ID"
+        );
+        let mut unverified = mach_o("developer_id", team);
+        unverified
+            .problems
+            .push("codesign --verify --strict failed".to_owned());
+        assert_eq!(
+            verdict(&commands(None), &mut [unverified], team),
+            Verdict::Failed
         );
         assert_eq!(
             verdict(

@@ -31,8 +31,23 @@ impl AppInput {
         let root = release_sign::existing(&options.required("root")?)?;
         let launcher = release_sign::existing(&options.required("launcher")?)?;
         let out = PathBuf::from(options.required("out")?);
-        let version = options.required("version")?;
         let minimum_macos = options.required("minimum-macos")?;
+        if !out.is_absolute() {
+            bail!("release_absolute_path_required: --out");
+        }
+        if !launcher.is_file() {
+            bail!("release_app_inputs_invalid: --launcher must be a file");
+        }
+        // The bundle version is the release's own core version, which the launcher checks
+        // against its build; there is no separate version input.
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("wrok-bot-release.json"))?)
+                .context("parse the release root manifest")?;
+        let version = manifest
+            .get("core_version")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
         let numeric = |value: &str, parts: std::ops::RangeInclusive<usize>| {
             let fields: Vec<_> = value.split('.').collect();
             parts.contains(&fields.len())
@@ -41,18 +56,10 @@ impl AppInput {
                     .all(|field| !field.is_empty() && field.bytes().all(|b| b.is_ascii_digit()))
         };
         if !numeric(&version, 3..=3) {
-            bail!("release_version_invalid: expected MAJOR.MINOR.PATCH");
+            bail!("release_version_invalid: root manifest core_version must be MAJOR.MINOR.PATCH");
         }
         if !numeric(&minimum_macos, 1..=3) {
             bail!("release_minimum_macos_invalid");
-        }
-        if !out.is_absolute() {
-            bail!("release_absolute_path_required: --out");
-        }
-        if !root.join("wrok-bot-release.json").is_file() || !launcher.is_file() {
-            bail!(
-                "release_app_inputs_invalid: --root needs wrok-bot-release.json, --launcher a file"
-            );
         }
         Ok(Self {
             root,
@@ -246,7 +253,8 @@ mod tests {
         let dir = temp_dir("app");
         let root = dir.join("root");
         fs::create_dir_all(root.join("postgres/bin")).unwrap();
-        fs::write(root.join("wrok-bot-release.json"), b"{}").unwrap();
+        let manifest = br#"{"core_version":"0.1.0"}"#;
+        fs::write(root.join("wrok-bot-release.json"), manifest).unwrap();
         fs::write(root.join("postgres/bin/postgres"), b"x").unwrap();
         fs::set_permissions(
             root.join("postgres/bin/postgres"),
@@ -263,8 +271,6 @@ mod tests {
                 dir.join("launcher").display().to_string(),
                 "--out".to_owned(),
                 dir.join("out").display().to_string(),
-                "--version".to_owned(),
-                "0.1.0".to_owned(),
             ];
             if let Some(minimum) = minimum {
                 args.extend(["--minimum-macos".to_owned(), minimum.to_owned()]);
@@ -290,7 +296,7 @@ mod tests {
         assert_eq!(mode("Resources/postgres/bin/postgres"), 0o755);
         assert_eq!(
             fs::read(contents.join("Resources/wrok-bot-release.json")).unwrap(),
-            b"{}"
+            manifest
         );
         assert!(contents.join("Resources/wrok-bot.icns").is_file());
         assert_eq!(
