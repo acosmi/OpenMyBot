@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::Read as _;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -65,7 +65,8 @@ fn verify(root: &Path) -> Result<()> {
     let archive = archive_path(root, &pin.archive);
     verify_size(&archive, pin.size_bytes)?;
     verify_sha(&archive, &pin.sha256)?;
-    verify_archive(&archive)?;
+    let file = File::open(&archive).with_context(|| format!("open {}", archive.display()))?;
+    verify_archive(file)?;
     println!(
         "postgres verify-source: ok (version={}; bytes={}; sha256={}; release_epoch={})",
         pin.version, pin.size_bytes, pin.sha256, pin.release_epoch
@@ -172,9 +173,8 @@ fn source_pin(root: &Path) -> Result<SourcePin> {
     })
 }
 
-fn verify_archive(path: &Path) -> Result<()> {
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let decoder = GzDecoder::new(file);
+fn verify_archive(source: impl Read) -> Result<()> {
+    let decoder = GzDecoder::new(source);
     let mut archive = tar::Archive::new(decoder);
     let mut required = [
         format!("{SOURCE_ROOT}/COPYRIGHT"),

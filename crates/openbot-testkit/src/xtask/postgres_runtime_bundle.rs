@@ -9,12 +9,14 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
+use std::io::{Cursor, Read as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context, Result, bail};
 use flate2::read::GzDecoder;
+use rustix::fs::{Mode, OFlags};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -74,9 +76,28 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<()> {
         bail!("postgres bundle: --work and --out must not overlap");
     }
     let pin = super::source_pin(root)?;
-    super::verify_size(&source, pin.size_bytes)?;
-    super::verify_sha(&source, &pin.sha256)?;
-    super::verify_archive(&source)?;
+    // Verify and extract the same bounded bytes.
+    let file = rustix::fs::open(&source, OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty())
+        .with_context(|| format!("open {}", source.display()))?;
+    let file = File::from(file);
+    if !file.metadata()?.is_file() {
+        bail!("PostgreSQL source archive must be a regular file");
+    }
+    let mut archive = Vec::new();
+    file.take(pin.size_bytes + 1)
+        .read_to_end(&mut archive)
+        .with_context(|| format!("read {}", source.display()))?;
+    if archive.len() as u64 != pin.size_bytes {
+        bail!(
+            "PostgreSQL source size mismatch: expected {}, got {}",
+            pin.size_bytes,
+            archive.len()
+        );
+    }
+    if format!("{:x}", Sha256::digest(&archive)) != pin.sha256 {
+        bail!("PostgreSQL source sha256 does not match the pinned archive");
+    }
+    super::verify_archive(archive.as_slice())?;
 
     let mkdir = |path: &Path| -> Result<()> {
         fs::create_dir(path).with_context(|| format!("create new {}", path.display()))?;
@@ -86,7 +107,7 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<()> {
     mkdir(&work)?;
     mkdir(&out)?;
     let out = fs::canonicalize(&out)?;
-    tar::Archive::new(GzDecoder::new(File::open(&source)?))
+    tar::Archive::new(GzDecoder::new(Cursor::new(archive)))
         .unpack(&work)
         .context("unpack PostgreSQL source")?;
     // An in-tree build keeps every compiler-visible path relative, so the work directory's
@@ -131,9 +152,8 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<()> {
     )?;
 
     let installed = stage.join(PREFIX.trim_start_matches('/'));
-    let copy = |from: &Path, to: &Path, mode: u32| -> Result<()> {
+    let copy = |from: &Path, to: &Path| -> Result<()> {
         fs::copy(from, to).with_context(|| format!("copy {}", from.display()))?;
-        fs::set_permissions(to, fs::Permissions::from_mode(mode))?;
         Ok(())
     };
     for directory in ["bin", "lib", "lib/postgresql", "share", "share/postgresql"] {
@@ -143,14 +163,12 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<()> {
         copy(
             &installed.join("bin").join(program),
             &out.join("bin").join(program),
-            0o755,
         )?;
     }
     // initdb links libpq; the installed name is a symlink chain that fs::copy resolves.
     copy(
         &installed.join("lib/libpq.5.dylib"),
         &out.join("lib/libpq.5.dylib"),
-        0o644,
     )?;
     for entry in fs::read_dir(installed.join("lib/postgresql"))? {
         let entry = entry?;
@@ -158,7 +176,6 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<()> {
             copy(
                 &entry.path(),
                 &out.join("lib/postgresql").join(entry.file_name()),
-                0o644,
             )?;
         }
     }
@@ -175,7 +192,7 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<()> {
         if entry.file_type().is_dir() {
             mkdir(&target)?;
         } else {
-            copy(entry.path(), &target, 0o644)?;
+            copy(entry.path(), &target)?;
         }
     }
     let entitlements = work.join("adhoc.entitlements");
@@ -239,6 +256,13 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<()> {
                 "codesign": codesign,
             }));
         }
+        // Relocation can replace a Mach-O and change its permissions.
+        let mode = if relative.starts_with("bin/") {
+            0o755
+        } else {
+            0o644
+        };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
         bytes += fs::metadata(path)?.len();
         files.insert(relative, sha256(path)?);
     }
