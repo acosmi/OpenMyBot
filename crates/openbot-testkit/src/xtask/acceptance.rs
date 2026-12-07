@@ -856,15 +856,6 @@ fn check_v6_contract(
             "record.scope must exactly match trusted candidate v6Policy.scope",
         );
     }
-    if policy.spec_version != "v6" {
-        push_error(
-            diagnostics,
-            "spec_version_mismatch",
-            "candidate",
-            "v6Policy.specVersion",
-            "v6Policy.specVersion must be exactly v6",
-        );
-    }
     if policy.spec_revision < V6_MIN_SPEC_REVISION {
         push_error(
             diagnostics,
@@ -2901,6 +2892,43 @@ mod tests {
         let report = harness.evaluate();
         assert!(report.ok, "{:?}", report.diagnostics);
         assert!(report.v6_policy_verified);
+    }
+
+    #[test]
+    fn acceptance_v6_policy_version_binds_to_spec_block_version() {
+        for (policy_version, block_version, admitted) in [
+            ("v6", "v6", true),
+            ("v7", "v7", true),
+            ("v6", "v7", false),
+            ("v7", "v6", false),
+        ] {
+            let harness = V6Harness::new("macos_first_release", V6Conditions::default());
+            let spec_path = harness.opts.spec.as_ref().unwrap();
+            let spec = fs::read_to_string(spec_path).unwrap().replace(
+                "\"version\":\"v6\"",
+                &format!("\"version\":\"{block_version}\""),
+            );
+            fs::write(spec_path, spec).unwrap();
+            harness.edit_candidate(|candidate| {
+                candidate["v6Policy"]["specVersion"] = policy_version.into()
+            });
+            harness.bind_current_spec_digest();
+            let report = harness.evaluate();
+            if admitted {
+                assert!(
+                    report.ok,
+                    "{policy_version}/{block_version}: {:?}",
+                    report.diagnostics
+                );
+                assert!(report.v6_policy_verified);
+            } else {
+                assert_eq!(
+                    codes(&report),
+                    ["spec_version_mismatch"],
+                    "{policy_version}/{block_version}"
+                );
+            }
+        }
     }
 
     #[test]
