@@ -1074,7 +1074,9 @@ async fn daemon_start_refuses_roots_inside_the_crabcode_section_as_config_invali
     let mut process =
         fixture.spawn("daemon_start_refuses_roots_inside_the_crabcode_section_as_config_invalid");
     assert_eq!(process.wait().await, 4);
-    assert!(process.output().contains("config_invalid"));
+    let output = process.output();
+    assert!(output.contains("config_invalid"));
+    assert!(output.contains("Move workspace_roots to the top level of config.toml."));
     assert!(!fixture.root.join("pg/data/postmaster.pid").exists());
     assert_runtime_released(&fixture);
 }

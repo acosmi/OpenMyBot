@@ -25,7 +25,11 @@ use tokio::{
 pub async fn daemon(options: DaemonOptions) -> Result<(), DaemonError> {
     let root = &options.data_dir;
     let _lock = config::lock(root)?;
-    let config = config::load(root)?;
+    let config = config::load(root).inspect_err(|error| {
+        if *error == DaemonError::ConfigInvalid {
+            eprintln!("Move workspace_roots to the top level of config.toml.");
+        }
+    })?;
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|home| home.is_absolute())
