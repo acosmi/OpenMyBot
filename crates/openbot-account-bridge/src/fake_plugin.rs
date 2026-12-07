@@ -1,6 +1,6 @@
 //! Fake account bridge plugin for tests. [`run`] answers every request with the matching reply
-//! fixture of `fixtures/account-bridge/protocol-1/`, its `requestId` (and `connectionId`, where the
-//! reply has one) replaced by the request's:
+//! fixture of `fixtures/account-bridge/protocol-1/`, its `requestId` (and `attemptId` or
+//! `connectionId`, where the reply has one) replaced by the request's:
 //!   hello           -> hello_ok echoing the protocol, plugin version and connectors
 //!   login_start     -> login_progress (browser)
 //!   login_poll      -> login_result
@@ -15,7 +15,7 @@
 //!
 //! Egress probe: with `egress_probe = Some("host:port")`, each `models` request first opens one
 //! HTTP CONNECT tunnel to that target through `hello.egressProxy`, authorized as Basic
-//! [`EGRESS_PROXY_USER`]:credential. A `200` answer leads to the normal `models_result`; any other
+//! `username:credential` of that proxy. A `200` answer leads to the normal `models_result`; any other
 //! answer, or a failed connection, to `error{code: upstream_unavailable}` whose message carries the
 //! proxy's status line.
 
@@ -25,7 +25,6 @@ use std::net::TcpStream;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::EGRESS_PROXY_USER;
 use crate::frame::{FrameError, decode, encode, read_frame, write_frame};
 use crate::protocol::{EgressProxy, HostFrame, PluginFrame};
 
@@ -47,12 +46,13 @@ const INFER_EVENTS: [&str; 6] = [
     fixture!("infer_event-6-message_stop.json"),
 ];
 
-/// The fixture as JSON with `requestId`, and `connectionId` when given, set to the request's.
-fn reply(fixture: &str, request_id: &str, connection_id: Option<&str>) -> Vec<u8> {
+/// The fixture as JSON with `requestId`, and the `(field, value)` echo when given, set to the
+/// request's.
+fn reply(fixture: &str, request_id: &str, echo: Option<(&str, &str)>) -> Vec<u8> {
     let mut value: Value = serde_json::from_str(fixture).expect("fixture is JSON");
     value["requestId"] = Value::from(request_id);
-    if let Some(connection_id) = connection_id {
-        value["connectionId"] = Value::from(connection_id);
+    if let Some((field, echoed)) = echo {
+        value[field] = Value::from(echoed);
     }
     serde_json::to_vec(&value).expect("fixture encodes")
 }
@@ -95,16 +95,23 @@ where
                     connectors,
                 })?]
             }
-            HostFrame::LoginStart { request_id, .. } => {
-                vec![reply(
-                    fixture!("login_progress-browser.json"),
-                    &request_id,
-                    None,
-                )]
-            }
-            HostFrame::LoginPoll { request_id, .. } => {
-                vec![reply(fixture!("login_result.json"), &request_id, None)]
-            }
+            HostFrame::LoginStart {
+                request_id,
+                attempt_id,
+                ..
+            } => vec![reply(
+                fixture!("login_progress-browser.json"),
+                &request_id,
+                Some(("attemptId", &attempt_id)),
+            )],
+            HostFrame::LoginPoll {
+                request_id,
+                attempt_id,
+            } => vec![reply(
+                fixture!("login_result.json"),
+                &request_id,
+                Some(("attemptId", &attempt_id)),
+            )],
             HostFrame::Refresh {
                 request_id,
                 connection_id,
@@ -112,7 +119,7 @@ where
             } => vec![reply(
                 fixture!("refresh_result.json"),
                 &request_id,
-                Some(&connection_id),
+                Some(("connectionId", &connection_id)),
             )],
             HostFrame::Revoke {
                 request_id,
@@ -121,7 +128,7 @@ where
             } => vec![reply(
                 fixture!("revoke_result-revoked.json"),
                 &request_id,
-                Some(&connection_id),
+                Some(("connectionId", &connection_id)),
             )],
             HostFrame::Models { request_id, .. } => {
                 let refused = match (egress_probe, &proxy) {
@@ -169,7 +176,7 @@ where
 fn connect_probe(proxy: &EgressProxy, target: &str) -> Result<(), String> {
     let address = proxy.url.trim_start_matches("http://");
     let mut stream = TcpStream::connect(address).map_err(|error| error.to_string())?;
-    let authorization = base64(format!("{EGRESS_PROXY_USER}:{}", proxy.credential.0).as_bytes());
+    let authorization = base64(format!("{}:{}", proxy.username, proxy.credential.0).as_bytes());
     write!(
         stream,
         "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: Basic {authorization}\r\n\r\n"

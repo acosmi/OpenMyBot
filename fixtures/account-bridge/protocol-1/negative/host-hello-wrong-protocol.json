@@ -5,6 +5,7 @@
   "connectors": ["openai"],
   "egressProxy": {
     "url": "http://127.0.0.1:43129",
+    "username": "fixture-proxy-user",
     "credential": "fixture-proxy-password"
   }
 }

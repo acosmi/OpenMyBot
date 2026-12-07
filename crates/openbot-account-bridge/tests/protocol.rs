@@ -54,9 +54,9 @@ fn files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Decodes every fixture of `dir` as `T`, checks that encoding gives back the same JSON and returns
-/// the frame types covered.
-fn decode_all<T>(dir: &str) -> BTreeSet<String>
+/// Decodes every fixture of `dir` as `T`, checks that encoding gives back the same JSON and that
+/// `wire_name` names the fixture's `type`, and returns the frame types covered.
+fn decode_all<T>(dir: &str, wire_name: fn(&T) -> &'static str) -> BTreeSet<String>
 where
     T: serde::Serialize + serde::de::DeserializeOwned,
 {
@@ -70,17 +70,70 @@ where
             serde_json::from_slice::<Value>(&bytes).unwrap(),
             "{path:?}"
         );
-        types.insert(wire["type"].as_str().unwrap().to_owned());
+        assert_eq!(wire["type"], wire_name(&frame), "{path:?}");
+        types.insert(wire_name(&frame).to_owned());
     }
     types
 }
 
+/// Exhaustive without a wildcard: a new variant does not compile until it is named here.
+fn host_wire_name(frame: &HostFrame) -> &'static str {
+    match frame {
+        HostFrame::Hello { .. } => "hello",
+        HostFrame::LoginStart { .. } => "login_start",
+        HostFrame::LoginPoll { .. } => "login_poll",
+        HostFrame::LoginCancel { .. } => "login_cancel",
+        HostFrame::CredentialLoad { .. } => "credential_load",
+        HostFrame::Refresh { .. } => "refresh",
+        HostFrame::Models { .. } => "models",
+        HostFrame::Usage { .. } => "usage",
+        HostFrame::Infer { .. } => "infer",
+        HostFrame::InferCancel { .. } => "infer_cancel",
+        HostFrame::Revoke { .. } => "revoke",
+        HostFrame::Shutdown {} => "shutdown",
+    }
+}
+
+/// Exhaustive without a wildcard, like [`host_wire_name`].
+fn plugin_wire_name(frame: &PluginFrame) -> &'static str {
+    match frame {
+        PluginFrame::HelloOk { .. } => "hello_ok",
+        PluginFrame::LoginProgress { .. } => "login_progress",
+        PluginFrame::LoginResult { .. } => "login_result",
+        PluginFrame::RefreshResult { .. } => "refresh_result",
+        PluginFrame::RevokeResult { .. } => "revoke_result",
+        PluginFrame::CredentialRejected { .. } => "credential_rejected",
+        PluginFrame::ModelsResult { .. } => "models_result",
+        PluginFrame::UsageResult { .. } => "usage_result",
+        PluginFrame::InferEvent { .. } => "infer_event",
+        PluginFrame::InferEnd { .. } => "infer_end",
+        PluginFrame::Error { .. } => "error",
+    }
+}
+
+/// Every variant name the derived decoder knows, read from its unknown-variant message, so a variant
+/// added to the enum is seen even when no fixture exists for it.
+fn decoder_variants<T: serde::de::DeserializeOwned + std::fmt::Debug>() -> BTreeSet<String> {
+    let error = serde_json::from_str::<T>(r#"{"type":"-"}"#)
+        .unwrap_err()
+        .to_string();
+    let expected = error.split("expected one of ").nth(1).unwrap();
+    expected
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
 #[test]
 fn every_fixture_decodes_and_every_frame_type_has_one() {
-    let host = decode_all::<HostFrame>("host-to-plugin");
+    let host = decode_all::<HostFrame>("host-to-plugin", host_wire_name);
     assert_eq!(host, HOST_FRAMES.map(str::to_owned).into());
-    let plugin = decode_all::<PluginFrame>("plugin-to-host");
+    assert_eq!(decoder_variants::<HostFrame>(), host);
+    let plugin = decode_all::<PluginFrame>("plugin-to-host", plugin_wire_name);
     assert_eq!(plugin, PLUGIN_FRAMES.map(str::to_owned).into());
+    assert_eq!(decoder_variants::<PluginFrame>(), plugin);
 }
 
 #[test]

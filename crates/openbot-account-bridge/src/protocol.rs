@@ -123,12 +123,15 @@ pub enum PluginFrame {
         attempt_id: String,
         account_id: String,
         token_set: TokenSet,
+        /// Unix seconds when the host should refresh. When the vendor returns no expiry, the plugin
+        /// supplies its own refresh time.
         expires_at: u64,
     },
     RefreshResult {
         request_id: String,
         connection_id: String,
         token_set: TokenSet,
+        /// Same meaning as in `login_result`.
         expires_at: u64,
     },
     RevokeResult {
@@ -186,6 +189,8 @@ pub enum Connector {
 pub struct EgressProxy {
     /// Loopback proxy address assigned to this plugin instance.
     pub url: String,
+    /// User name and password of the proxy's HTTP Basic authorization, as the gateway assigns them.
+    pub username: String,
     pub credential: ProxyCredential,
 }
 

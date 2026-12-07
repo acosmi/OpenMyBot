@@ -13,8 +13,6 @@ use crate::FRAME_MAX;
 pub enum FrameError {
     #[error("frame_io")]
     Io(#[from] std::io::Error),
-    #[error("frame_zero_length")]
-    ZeroLength,
     #[error("frame_too_large")]
     TooLarge(usize),
     #[error("frame_utf8")]
@@ -37,9 +35,6 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     }
     reader.read_exact(&mut header[first..]).await?;
     let length = u32::from_be_bytes(header) as usize;
-    if length == 0 {
-        return Err(FrameError::ZeroLength);
-    }
     if length > FRAME_MAX {
         return Err(FrameError::TooLarge(length));
     }

@@ -21,7 +21,7 @@ async fn next<R: AsyncRead + Unpin>(stdout: &mut R) -> PluginFrame {
 }
 
 #[tokio::test]
-async fn fake_plugin_completes_hello_infer_and_shutdown() {
+async fn fake_plugin_completes_hello_login_infer_and_shutdown() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_fake-account-bridge-plugin"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -39,6 +39,7 @@ async fn fake_plugin_completes_hello_infer_and_shutdown() {
         connectors: connectors.clone(),
         egress_proxy: EgressProxy {
             url: "http://127.0.0.1:43129".to_owned(),
+            username: "fixture-proxy-user".to_owned(),
             credential: ProxyCredential("fixture-proxy-password".to_owned()),
         },
     };
@@ -67,6 +68,20 @@ async fn fake_plugin_completes_hello_infer_and_shutdown() {
     }) else {
         unreachable!()
     };
+    let login_start = HostFrame::LoginStart {
+        request_id: "req-login-1".to_owned(),
+        attempt_id: "attempt-run-9".to_owned(),
+        connector: Connector::Kimi,
+    };
+    write_frame(&mut stdin, &encode(&login_start).unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut stdout).await,
+        PluginFrame::LoginProgress { request_id, attempt_id, .. }
+            if request_id == "req-login-1" && attempt_id == "attempt-run-9"
+    ));
+
     let infer = HostFrame::Infer {
         request_id: "req-run-7".to_owned(),
         connection_id: "00000000-0000-4000-8000-00000000c001".to_owned(),
@@ -157,6 +172,7 @@ async fn models_through_proxy(url: String) -> PluginFrame {
         connectors: vec![Connector::Openai],
         egress_proxy: EgressProxy {
             url,
+            username: "fixture-proxy-user".to_owned(),
             credential: ProxyCredential("fixture-proxy-password".to_owned()),
         },
     };
@@ -183,8 +199,8 @@ async fn models_through_proxy(url: String) -> PluginFrame {
 const EXPECTED_HEAD: [&str; 3] = [
     "CONNECT vendor.example.invalid:443 HTTP/1.1",
     "Host: vendor.example.invalid:443",
-    // Basic base64("account-bridge:fixture-proxy-password")
-    "Proxy-Authorization: Basic YWNjb3VudC1icmlkZ2U6Zml4dHVyZS1wcm94eS1wYXNzd29yZA==",
+    // Basic base64("fixture-proxy-user:fixture-proxy-password")
+    "Proxy-Authorization: Basic Zml4dHVyZS1wcm94eS11c2VyOmZpeHR1cmUtcHJveHktcGFzc3dvcmQ=",
 ];
 
 #[tokio::test]

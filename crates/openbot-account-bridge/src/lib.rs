@@ -25,9 +25,7 @@ pub mod protocol;
 pub const PROTOCOL: &str = "wrokbot-account-bridge/1";
 /// Directory digest of `fixtures/account-bridge/protocol-1/`, pinned together with [`PROTOCOL`].
 pub const PROTOCOL_FIXTURE_DIGEST: &str =
-    "dc7ad9a3d8bc9283b76a58339b58e8ffe6ca22acb6b3bf318f4c0a1a89589988";
-/// User name of the proxy Basic authorization; the password is `hello.egressProxy.credential`.
-pub const EGRESS_PROXY_USER: &str = "account-bridge";
+    "0928d15b8f790c178ddcac6261936efd27623be5908089252fd669c9b2a1e65f";
 /// Largest frame payload in bytes, excluding the 4-byte length prefix.
 pub const FRAME_MAX: usize = 1 << 20;
 /// How long the host waits for `hello_ok`.
