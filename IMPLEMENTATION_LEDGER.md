@@ -291,6 +291,12 @@ Phase 8 completion point: V7-IMPL-047 (#233) is merged together with V7-COMP-026
 | FIX-046-8 | `wrok-bot-server` treats SIGTERM like SIGINT and no longer holds an unused pool connection, so a graceful stop writes its close receipt within a second | [#226](https://github.com/acosmi/OpenMyBot/pull/226) | [ad58d2bb8d](https://github.com/acosmi/OpenMyBot/commit/ad58d2bb8d21dbca61e2a4b712c4e523797f61ed) | 2026-11-12 |
 | FIX-046-9 | Every registered public-schema check accepts the validated `tool_calls_run_id_fkey`, so a migrated Server database starts | [#226](https://github.com/acosmi/OpenMyBot/pull/226) | [ad58d2bb8d](https://github.com/acosmi/OpenMyBot/commit/ad58d2bb8d21dbca61e2a4b712c4e523797f61ed) | 2026-11-12 |
 | FIX-054-2 | Every automation budget layer requires a finite `sampling_calls` rule: a definition or budgets-file scope without it is rejected, and a layer whose current policies lack it blocks reservation (spec revision R485; no migration) | [#292](https://github.com/acosmi/OpenMyBot/pull/292) | [055a31074c](https://github.com/acosmi/OpenMyBot/commit/055a31074c5373c45dbd9928eeb04e3f1af03e6b) | 2026-11-12 |
+| M0-005 | Add the macOS release feature-graph and bundle checks. Cargo deny, audit, and vet on the release candidate remain pending | [#296](https://github.com/acosmi/OpenMyBot/pull/296) | [985937faa6](https://github.com/acosmi/OpenMyBot/commit/985937faa6bf3f35729baa924fd0c2722a58a1a0) | 2026-11-12 |
+| M0-001 | Cover v2 unpriced custom-model admission and the cost-cap runtime boundary | [#297](https://github.com/acosmi/OpenMyBot/pull/297) | [8fc2b66aa4](https://github.com/acosmi/OpenMyBot/commit/8fc2b66aa43427c4b94045051649ad5afd49dcc9) | 2026-11-12 |
+| V7-IMPL-083 | Evaluate capability blockers in five ordered levels with focused Domain, Application, and PostgreSQL Server checks | [#294](https://github.com/acosmi/OpenMyBot/pull/294) | [aeda30ab9f](https://github.com/acosmi/OpenMyBot/commit/aeda30ab9fbfc33227c9a60e807cf5183b461b32) | 2026-11-21 |
+| Community license | Register eligible small commercial use under the community license terms | [#302](https://github.com/acosmi/OpenMyBot/pull/302) | [061ddd3864](https://github.com/acosmi/OpenMyBot/commit/061ddd38647af3680ea26e9f645c17919a3592db) | 2026-11-21 |
+| Brand assets | Refresh the Wrok Bot banner and desktop app icon | [#304](https://github.com/acosmi/OpenMyBot/pull/304) | [13ce817b47](https://github.com/acosmi/OpenMyBot/commit/13ce817b47c333070cdd95faa0946c97da88bafa) | 2026-11-24 |
+| FIX-M0-001-1 | Assert the precise `custom_model_unpriced` start refusal and verify the no-cap control in the v2 runtime tests | [#299](https://github.com/acosmi/OpenMyBot/pull/299) | [c1cee1f028](https://github.com/acosmi/OpenMyBot/commit/c1cee1f028c10b963e54a3c118db9b4d45941884) | 2026-12-07 |
 
 ## Open
 
@@ -298,7 +304,7 @@ Phase 8 completion point: V7-IMPL-047 (#233) is merged together with V7-COMP-026
 |---|---|---|
 | V6-PR-048 | Closed unmerged 2026-10-12; the naming unification moves to a separate compatibility migration | [#59](https://github.com/acosmi/OpenMyBot/pull/59) |
 | V6-PR-054 | Closed unmerged 2026-10-12; skip-link keyboard focus carried as a UI accessibility item | [#70](https://github.com/acosmi/OpenMyBot/pull/70) |
-| V6-PR-059 | Not approved: SDK own-login contract draft; no PR | none |
+| V6-PR-059 | Historical SDK own-login draft. Spec revision R490 assigns the remaining SDK login implementation to V7-IMPL-094 and V7-IMPL-095 | none |
 | V6-PR-062 | Diagnostic only: initdb password read path; no production fix PR under this ID (a macOS initdb input fix merged separately as #222) | none |
 
 ## Pending owner checks
