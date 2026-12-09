@@ -166,8 +166,8 @@ fn folder_matches(stored: &str, requested: &str) -> bool {
 
 #[async_trait]
 impl Mailbox for SyntheticMailbox {
-    async fn list_folders(&self) -> Vec<Folder> {
-        vec![
+    async fn list_folders(&self) -> Result<Vec<Folder>, MailError> {
+        Ok(vec![
             Folder {
                 id: "inbox".to_owned(),
                 display_name: "INBOX".to_owned(),
@@ -183,10 +183,10 @@ impl Mailbox for SyntheticMailbox {
                 display_name: "Sent".to_owned(),
                 role: FolderRole::Sent,
             },
-        ]
+        ])
     }
 
-    async fn search(&self, query: SearchQuery) -> SearchPage {
+    async fn search(&self, query: SearchQuery) -> Result<SearchPage, MailError> {
         let q_lower = query.query.as_deref().map(str::to_lowercase);
         let from_lower = query.from.as_deref().map(str::to_lowercase);
         let subject_lower = query.subject.as_deref().map(str::to_lowercase);
@@ -247,13 +247,13 @@ impl Mailbox for SyntheticMailbox {
             .next()
             .and_then(|_| messages.last().map(|message| message.reference.uid));
 
-        SearchPage {
+        Ok(SearchPage {
             account: self.account_id.clone(),
             folder: query.folder,
             uid_validity: MAILBOX_EPOCH,
             messages,
             next_before_uid,
-        }
+        })
     }
 
     async fn read(&self, reference: MailRef) -> Result<Message, MailError> {
@@ -273,10 +273,10 @@ impl Mailbox for SyntheticMailbox {
             .ok_or(MailError::NotFound)
     }
 
-    async fn create_draft(&self, outgoing: OutgoingMessage) -> MailRef {
+    async fn create_draft(&self, outgoing: OutgoingMessage) -> Result<MailRef, MailError> {
         let id = Uuid::new_v4();
         let message_id = format!("<draft-{id}@{}>", self.email.domain());
-        self.append("drafts", message_id, outgoing)
+        Ok(self.append("drafts", message_id, outgoing))
     }
 
     async fn deliver(

@@ -33,6 +33,7 @@ use config::{
 };
 use gateway::{AdminCommand, DEFAULT_TOOL_PAGE_SIZE, Gateway, MailServer};
 use local::{ADMIN_SOCKET, CERT_NAME, LEDGER, StateDir, TlsSource};
+use mail::imap_smtp::{ImapSmtpMailbox, SecretSource, TlsTrust};
 use mail::{Mailbox, SyntheticMailbox};
 use vault::{LocalVault, VaultKey};
 
@@ -259,12 +260,7 @@ async fn main() -> Result<()> {
             };
             let scope = SessionScope::new(access, allowed_accounts)?;
             let dir = local::ensure_private_dir(&state_dir)?;
-            let gateway = build_gateway(
-                &app_config,
-                &dir.join(LEDGER),
-                DEFAULT_TOOL_PAGE_SIZE,
-                false,
-            )?;
+            let gateway = build_gateway(&app_config, &dir, DEFAULT_TOOL_PAGE_SIZE, false)?;
             let server = MailServer::new(gateway, scope);
             let running = server
                 .serve(rmcp::transport::io::stdio())
@@ -314,7 +310,7 @@ async fn main() -> Result<()> {
                     Some(path) => AppConfig::load(&path)?,
                     None => AppConfig::synthetic_default(ApprovalMode::GatewayEnforced),
                 };
-                let result = doctor_direct(&state_dir, &app_config, account_id.as_ref())?;
+                let result = doctor_direct(&state_dir, &app_config, account_id.as_ref()).await?;
                 println!("{}", serde_json::to_string_pretty(&result)?);
             }
         }
@@ -434,7 +430,7 @@ fn read_bearers_from_stdin(app_config: &AppConfig) -> Result<BearerRegistry> {
     }
 }
 
-fn doctor_direct(
+async fn doctor_direct(
     state_dir: &Path,
     app_config: &AppConfig,
     account_id: Option<&AccountId>,
@@ -445,7 +441,9 @@ fn doctor_direct(
     let (vault_status, vault) = match (has_data, has_key) {
         (true, true) => (
             "ready",
-            Some(LocalVault::open(&dir).map_err(|error| anyhow!("{error}"))?),
+            Some(std::sync::Arc::new(
+                LocalVault::open(&dir).map_err(|error| anyhow!("{error}"))?,
+            )),
         ),
         (true, false) => ("key_stdin_required", None),
         (false, _) => ("ready", None),
@@ -465,13 +463,25 @@ fn doctor_direct(
             (None, "key_stdin_required") => serde_json::Value::Null,
             (None, _) => json!(false),
         };
-        selected.push(json!({
+        let mut entry = json!({
             "account_id": account.account_id,
             "provider": account.provider,
             "email": account.email,
             "approval_mode": account.approval_mode,
             "secret_configured": secret_configured,
-        }));
+        });
+        if account.provider != ProviderKind::Synthetic
+            && let Some(v) = &vault
+            && secret_configured == json!(true)
+        {
+            let mailbox = ImapSmtpMailbox::new(
+                account.clone(),
+                SecretSource::Vault(std::sync::Arc::clone(v)),
+                TlsTrust::WebPki,
+            )?;
+            entry["probe"] = mailbox.doctor_probe().await;
+        }
+        selected.push(entry);
     }
     anyhow::ensure!(!selected.is_empty(), "unknown account_id in doctor check");
     Ok(json!({
@@ -484,10 +494,22 @@ fn doctor_direct(
 
 fn build_gateway(
     app_config: &AppConfig,
-    ledger: &Path,
+    state_dir: &Path,
     tool_page_size: usize,
     recover_in_flight: bool,
 ) -> Result<std::sync::Arc<Gateway>> {
+    let needs_vault = app_config
+        .accounts
+        .iter()
+        .any(|a| a.provider != ProviderKind::Synthetic);
+    let vault = if needs_vault {
+        Some(std::sync::Arc::new(
+            LocalVault::open(state_dir).map_err(|error| anyhow!("{error}"))?,
+        ))
+    } else {
+        None
+    };
+
     let mut accounts: Vec<(config::AccountProfile, Box<dyn Mailbox>)> =
         Vec::with_capacity(app_config.accounts.len());
     for profile in &app_config.accounts {
@@ -496,15 +518,25 @@ fn build_gateway(
                 profile.account_id.clone(),
                 profile.email.clone(),
             )),
-            other => anyhow::bail!(
-                "provider {:?} for account {} is not enabled in M1.0 yet",
-                other,
-                profile.account_id
-            ),
+            _ => {
+                let v = vault
+                    .as_ref()
+                    .expect("vault initialized for non-synthetic accounts");
+                Box::new(ImapSmtpMailbox::new(
+                    profile.clone(),
+                    SecretSource::Vault(std::sync::Arc::clone(v)),
+                    TlsTrust::WebPki,
+                )?)
+            }
         };
         accounts.push((profile.clone(), mailbox));
     }
-    Gateway::open_accounts(accounts, ledger, tool_page_size, recover_in_flight)
+    Gateway::open_accounts(
+        accounts,
+        &state_dir.join(LEDGER),
+        tool_page_size,
+        recover_in_flight,
+    )
 }
 
 fn piped_input() -> Result<io::StdinLock<'static>> {
@@ -534,12 +566,7 @@ async fn serve(
     allowed_hosts: Vec<String>,
 ) -> Result<()> {
     let (state, control) = StateDir::open(&state_dir)?;
-    let gateway = build_gateway(
-        &app_config,
-        &state.path().join(LEDGER),
-        DEFAULT_TOOL_PAGE_SIZE,
-        true,
-    )?;
+    let gateway = build_gateway(&app_config, state.path(), DEFAULT_TOOL_PAGE_SIZE, true)?;
     let tls = local::tls(state.path(), &tls_source)?;
     let listener = local::bind_https(port).await?;
     let address = listener.local_addr()?;

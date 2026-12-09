@@ -4,7 +4,24 @@
 - **Streamable HTTP MCP**（`/mcp`，兼容 `2025-11-25` 与 `2026-07-28`，支持正式 WebPKI TLS 证书与 `--dev-self-signed` 本地开发模式）
 - **Stdio MCP**（`connectors mcp-stdio`，免端口、免证书直接挂载本地编码宿主）
 
-当前阶段（M1.0）已完成多账号配置、本地 `0600` AEAD 加密凭据库（`LocalVault`）、双模式发信保护（`host_delegated` / `gateway_enforced`）及升级版 5 工具邮箱契约（最新优先降序分页、结构化过滤、完整信封/附件元数据与 `reply_to` 线程头）。真实 IMAP/SMTP 连接器将在下一阶段接入。
+当前阶段（M1.1）已完成真实 IMAP/SMTP 连接器（`ImapSmtpMailbox`）、国内主流邮箱与通用邮局模板、多账号配置、`0600` AEAD 加密凭据库（`LocalVault`）、双模式发信保护（`host_delegated` / `gateway_enforced`）、升级版 5 工具邮箱契约及直连 6 步诊断探针。
+
+## 预置邮箱服务商模板
+
+配置文件（TOML）中的 `provider` 支持：
+- `aliyun_qiye`（阿里企业邮：`imap.qiye.aliyun.com:993` / `smtp.qiye.aliyun.com:465`）
+- `tencent_exmail`（腾讯企业邮/企微邮箱：`imap.exmail.qq.com:993` / `smtp.exmail.qq.com:465`）
+- `netease_163` / `netease_126` / `netease_yeah` / `netease_qiye`（网易个人邮/企业邮，登录后自动先发规范 RFC 2971 `ID` 4 元组）
+- `qq`（QQ 邮箱：`imap.qq.com:993` / `smtp.qq.com:465`）
+- `gmail_app_password`（Gmail 应用专用密码：`imap.gmail.com:993` / `smtp.gmail.com:465`）
+- `custom`（自定义 IMAP `993` 隐式 TLS / SMTP `465` 隐式 TLS 或 `587` STARTTLS，拒绝明文连接）
+- `synthetic`（进程内合成邮箱，用于离线回归与冒烟测试）
+
+IMAP 适配要点：
+- 内置 RFC 3501 §5.1.3 Modified UTF-7 目录编解码（如 `&g0l6P3ux-` ↔ `草稿箱`、`&XfJT0ZAB-` ↔ `已发送`）与 4 级角色识别（`SPECIAL-USE` → 模板提示 → 本地化名称 → 账号显式覆写）。
+- 搜索采用只读 `EXAMINE` + 最新优先降序 `before_uid` 分页（有界 200 封窗口内存解码 RFC 2047 / `GB18030`）。
+- 阅读先查 `BODYSTRUCTURE` 提取附件元信息，再仅对最佳正文节执行 `BODY.PEEK[<section>]<0.262144>`（上限 256 KiB），支持 `GB18030`/`GBK`/`GB2312`/`Big5`/`UTF-8` 解码与 HTML 隐藏文本清洗，严禁拉取大附件载荷，全程保持 `\Seen` 不变。
+- 发信强制锁定 `From` 为账号邮箱并使用与 SQLite 账本一致的 `Message-ID`；仅在 `smtp_auto_saves_to_sent = false` 时补写一次 `Sent`；`DATA` 后断链记为 `unknown` 且绝不自动重发。
 
 ## 运行
 
@@ -15,14 +32,24 @@ cargo build --locked
 python3 -B verification/cli-smoke.py target/debug/connectors
 ~~~
 
-### 1. Stdio MCP（本地宿主挂载）
+### 1. 录入授权码与直连诊断（无需先启动后台服务）
 
 ~~~sh
-# 默认合成账号（host_delegated），或传入 --config / --account / --read-only
-target/debug/connectors mcp-stdio --state-dir .state --read-only
+printf '%s\n' "$account_auth_code" |
+  target/debug/connectors account set-secret work --state-dir .state
+
+target/debug/connectors doctor work --config config.toml --state-dir .state
 ~~~
 
-### 2. HTTPS Streamable HTTP MCP
+`doctor` 按序执行 6 步脱敏探针（`dns_resolve`、`imap_tls_handshake`、`imap_auth`、`imap_id_handshake`、`imap_folders`、`smtp_tls_and_auth`），以 `QUIT` 结束，零邮件发送。
+
+### 2. Stdio MCP（本地宿主挂载）
+
+~~~sh
+target/debug/connectors mcp-stdio --config config.toml --state-dir .state --account work
+~~~
+
+### 3. HTTPS Streamable HTTP MCP
 
 生产环境使用正式 WebPKI 证书与显式域名白名单：
 
@@ -32,7 +59,7 @@ printf '%s\n%s\n' "$gateway_read_token" "$gateway_write_token" |
     --tls-cert fullchain.pem --tls-key privkey.pem --allowed-host mail-gw.example.com
 ~~~
 
-本地开发调试默认启用 `--dev-self-signed`（仅允许 `127.0.0.1` / `localhost`），通过管道依次向 stdin 提供只读和写入令牌：
+本地合成调试默认启用 `--dev-self-signed`（仅允许 `127.0.0.1` / `localhost`）：
 
 ~~~sh
 gateway_read_token=$(openssl rand -hex 32)
@@ -48,22 +75,6 @@ kill -INT "$gateway_pid"
 unset gateway_read_token gateway_write_token
 ~~~
 
-### 3. 本地加密凭据库（`LocalVault`）
-
-TOML 配置文件仅存放非敏感账号与作用域配置，严禁包含密码或令牌（未声明字段会被直接拒绝）。账号凭据通过管道写入 `0700` 状态目录下的 `0600` AEAD 密文库（`vault.key` + `vault.enc`，支持 `--key-stdin` 由 stdin 注入 32 字节主密钥而不落盘密钥文件，不触碰系统 Keychain）：
-
-~~~sh
-printf '%s\n' "$account_secret" |
-  target/debug/connectors account set-secret work --state-dir .state
-~~~
-
-## 审批模式与幂等账本
-
-SQLite 发信账本 `receipts.sqlite3` 仅记录 `(id, account_id, idempotency_key, payload_sha256, message_id, status)`，不落盘正文或凭据：
-
-- **`host_delegated`**：单步 `send_email`，由宿主原生审批展示完整内容；按 `(account_id, idempotency_key)` 严格幂等防重并核对摘要，冲突返回 `idempotency_key_conflict`。
-- **`gateway_enforced`**：保留 `prepare` → 本机 `connectors approvals preview/approve/deny` → `execute`；严格按 `account_id` 隔离操作。`denied` 与 `expired` 返回 `is_error = false` 且 `delivered = false`；仅回执丢失（`unknown`）返回 `is_error = true`。
-
 ## 复验
 
 ~~~sh
@@ -73,4 +84,4 @@ cargo test --locked --all-targets --all-features
 bash verification/run-wrokbot.sh ..
 ~~~
 
-M0 实测记录见 [M0 验收记录](verification/M0.md)。
+验收记录见 [M0 验收记录](verification/M0.md) 与 [M1.1 验收记录](verification/M1.md)。
