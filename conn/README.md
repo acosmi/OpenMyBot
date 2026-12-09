@@ -4,9 +4,11 @@
 - **Streamable HTTP MCP**（`/mcp`，兼容 `2025-11-25` 与 `2026-07-28`，支持正式 WebPKI TLS 证书与 `--dev-self-signed` 本地开发模式）
 - **Stdio MCP**（`connectors mcp-stdio`，免端口、免证书直接挂载本地编码宿主）
 
-当前阶段（M2.3）已支持：
-- 国内/通用 IMAP+SMTP（`ImapSmtpMailbox`）、Gmail REST API v1（`gmail_api`）与 Microsoft Graph Mail v1.0（`microsoft_graph`）共用同一套 5 工具邮箱契约，配备多账号配置、`0600` AEAD 加密凭据库（`LocalVault`，含 OAuth2 令牌自动刷新与原子轮转）、双模式发信保护（`host_delegated` / `gateway_enforced`）及直连诊断探针。
-- **`SafeOutbound` 防 SSRF 出站底座**与按配置启用的只读连接器：`fetch_url`（公开 HTTPS 网页/JSON 抓取与 HTML 隐藏文本清洗）、飞书文档/多维表格（`feishu_read_doc`、`feishu_list_bitable_records`）、Notion（`notion_read_page`、`notion_query_database`）以及阿里云只读运维（`aliyun_ecs_list_instances`、`aliyun_cms_get_metric`，自包含 `ACS3-HMAC-SHA256` 签名、强制 Region/Namespace 白名单与 RAM/STS 凭据隔离），均采用非敏感 TOML + `LocalVault` 凭据存储，输出严格限制在 `<= 20,000` Unicode 标量并附不可信数据标记。
+当前阶段（M2.4）已将 `conn/` 扩展为双成员独立嵌套 Cargo 工作区：
+- **MCP 连接器网关（`connectors`）**：
+  - 国内/通用 IMAP+SMTP（`ImapSmtpMailbox`）、Gmail REST API v1（`gmail_api`）与 Microsoft Graph Mail v1.0（`microsoft_graph`）共用同一套 5 工具邮箱契约，配备多账号配置、`0600` AEAD 加密凭据库（`LocalVault`，含 OAuth2 令牌自动刷新与原子轮转）、双模式发信保护（`host_delegated` / `gateway_enforced`）及直连诊断探针。
+  - **`SafeOutbound` 防 SSRF 出站底座**与按配置启用的只读连接器：`fetch_url`（公开 HTTPS 网页/JSON 抓取与 HTML 隐藏文本清洗）、飞书文档/多维表格（`feishu_read_doc`、`feishu_list_bitable_records`）、Notion（`notion_read_page`、`notion_query_database`）以及阿里云只读运维（`aliyun_ecs_list_instances`、`aliyun_cms_get_metric`，自包含 `ACS3-HMAC-SHA256` 签名、强制 Region/Namespace 白名单与 RAM/STS 凭据隔离），均采用非敏感 TOML + `LocalVault` 凭据存储，输出严格限制在 `<= 20,000` Unicode 标量并附不可信数据标记。
+- **钉钉 Stream 进程外渠道插件（`openmybot-channel-dingtalk`）**：位于 `conn/dingtalk-channel/`，提供符合 Agent Plugins 1.0.0 的 `plugin.json` 与纯出站（零监听端口）`openmybot-channel/1` 4 字节大端 stdio 帧插件二进制，严格遵守先提交 `accepted` 再回执平台与无审批语义边界。
 
 ## 预置邮箱服务商模板
 
@@ -79,13 +81,25 @@ kill -INT "$gateway_pid"
 unset gateway_read_token gateway_write_token
 ~~~
 
+### 4. 构建与打包钉钉 Stream 渠道插件（OpenMyBot）
+
+~~~sh
+cargo build --workspace --locked --release
+mkdir -p /tmp/dingtalk-plugin/bin
+cp dingtalk-channel/plugin.json /tmp/dingtalk-plugin/
+cp target/release/openmybot-channel-dingtalk /tmp/dingtalk-plugin/bin/
+# 在本地 OpenMyBot 中安装该插件目录：
+# openmybot plugins add /tmp/dingtalk-plugin
+~~~
+
 ## 复验
 
 ~~~sh
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-targets --all-features
+cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+cargo test --workspace --locked --all-targets --all-features
+cargo build --workspace --locked
 bash verification/run-wrokbot.sh ..
 ~~~
 
-验收记录见 [M0 验收记录](verification/M0.md)、[M1.1 验收记录](verification/M1.md)、[M2.1 验收记录](verification/M2_1.md)、[M2.2 验收记录](verification/M2_2.md) 与 [M2.3 验收记录](verification/M2_3.md)。
+验收记录见 [M0 验收记录](verification/M0.md)、[M1.1 验收记录](verification/M1.md)、[M2.1 验收记录](verification/M2_1.md)、[M2.2 验收记录](verification/M2_2.md)、[M2.3 验收记录](verification/M2_3.md) 与 [M2.4 验收记录](verification/M2_4.md)。

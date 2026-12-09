@@ -1,4 +1,6 @@
 [workspace]
+members = [".", "dingtalk-channel"]
+resolver = "3"
 
 [package]
 name = "connectors-gateway"
