@@ -193,7 +193,77 @@ pub(crate) enum ProviderKind {
     NeteaseQiye,
     Qq,
     GmailAppPassword,
+    GmailApi,
+    MicrosoftGraph,
     Custom,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OAuthProviderConfig {
+    pub client_id: String,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub token_url: Option<String>,
+    #[serde(default)]
+    pub api_base_url: Option<String>,
+}
+
+fn validate_https_endpoint(raw: &str) -> Result<()> {
+    let url = reqwest::Url::parse(raw).context("invalid OAuth endpoint URL")?;
+    anyhow::ensure!(
+        url.scheme() == "https"
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "OAuth endpoint must be a clean https:// URL without credentials or query"
+    );
+    Ok(())
+}
+
+impl OAuthProviderConfig {
+    fn validate(&self, account_id: &AccountId) -> Result<()> {
+        anyhow::ensure!(
+            !self.client_id.is_empty()
+                && self.client_id.len() <= 256
+                && self.client_id.bytes().all(|b| b.is_ascii_graphic()),
+            "invalid oauth.client_id for account {account_id}"
+        );
+        if let Some(tenant) = &self.tenant_id {
+            anyhow::ensure!(
+                !tenant.is_empty()
+                    && tenant.len() <= 128
+                    && tenant
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')),
+                "invalid oauth.tenant_id for account {account_id}"
+            );
+        }
+        anyhow::ensure!(
+            self.scopes.len() <= 32,
+            "too many oauth.scopes for account {account_id}"
+        );
+        for scope in &self.scopes {
+            anyhow::ensure!(
+                !scope.is_empty()
+                    && scope.len() <= 256
+                    && scope.bytes().all(|b| b.is_ascii_graphic()),
+                "invalid oauth scope for account {account_id}"
+            );
+        }
+        if let Some(url) = &self.token_url {
+            validate_https_endpoint(url)?;
+        }
+        if let Some(url) = &self.api_base_url {
+            validate_https_endpoint(url)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -238,6 +308,8 @@ pub(crate) struct AccountProfile {
     #[serde(default)]
     pub smtp: Option<EndpointConfig>,
     #[serde(default)]
+    pub oauth: Option<OAuthProviderConfig>,
+    #[serde(default)]
     pub send_imap_id: Option<bool>,
     #[serde(default)]
     pub smtp_auto_saves_to_sent: Option<bool>,
@@ -262,6 +334,7 @@ impl AccountProfile {
             display_name: None,
             imap: None,
             smtp: None,
+            oauth: None,
             send_imap_id: None,
             smtp_auto_saves_to_sent: Some(true),
             approval_mode,
@@ -290,6 +363,25 @@ impl AccountProfile {
             anyhow::ensure!(
                 self.imap.is_some() && self.smtp.is_some(),
                 "custom provider account {} requires imap and smtp endpoints",
+                self.account_id
+            );
+        }
+        let is_oauth_provider = matches!(
+            self.provider,
+            ProviderKind::GmailApi | ProviderKind::MicrosoftGraph
+        );
+        if is_oauth_provider {
+            let oauth = self.oauth.as_ref().ok_or_else(|| {
+                anyhow!(
+                    "OAuth provider account {} requires [accounts.oauth] configuration",
+                    self.account_id
+                )
+            })?;
+            oauth.validate(&self.account_id)?;
+        } else {
+            anyhow::ensure!(
+                self.oauth.is_none(),
+                "non-OAuth provider account {} must not specify oauth configuration",
                 self.account_id
             );
         }

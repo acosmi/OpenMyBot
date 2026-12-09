@@ -4,6 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -124,6 +125,7 @@ struct VaultEnvelope {
 pub(crate) struct LocalVault {
     data_path: PathBuf,
     key: VaultKey,
+    io_lock: Mutex<()>,
 }
 
 impl fmt::Debug for LocalVault {
@@ -142,6 +144,7 @@ impl LocalVault {
         Ok(Self {
             data_path: dir.join(VAULT_DATA_NAME),
             key,
+            io_lock: Mutex::new(()),
         })
     }
 
@@ -150,6 +153,7 @@ impl LocalVault {
         Ok(Self {
             data_path: dir.join(VAULT_DATA_NAME),
             key,
+            io_lock: Mutex::new(()),
         })
     }
 
@@ -164,12 +168,14 @@ impl LocalVault {
         {
             return Err(VaultError::InvalidSecret);
         }
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut entries = self.read_all()?;
         entries.insert(name.to_owned(), secret);
         self.write_all(&entries)
     }
 
     pub fn get_secret(&self, name: &str) -> Result<Zeroizing<String>, VaultError> {
+        let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut entries = self.read_all()?;
         entries.remove(name).ok_or(VaultError::NotFound)
     }

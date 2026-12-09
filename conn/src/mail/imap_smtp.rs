@@ -556,6 +556,7 @@ impl ImapSmtpMailbox {
                 uid_validity,
                 messages: Vec::new(),
                 next_before_uid: None,
+                next_page_token: None,
             });
         }
 
@@ -651,6 +652,7 @@ impl ImapSmtpMailbox {
             uid_validity,
             messages,
             next_before_uid,
+            next_page_token: None,
         })
     }
 
@@ -779,6 +781,7 @@ impl ImapSmtpMailbox {
             folder: drafts_wire,
             uid_validity,
             uid,
+            remote_id: None,
         })
     }
 
@@ -1021,6 +1024,7 @@ fn envelope_from_fetch(
             folder: folder.to_owned(),
             uid_validity,
             uid,
+            remote_id: None,
         },
         date,
         from,

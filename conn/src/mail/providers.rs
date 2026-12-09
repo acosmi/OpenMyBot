@@ -37,7 +37,10 @@ const GMAIL_SENT: &[&str] = &["[Gmail]/Sent Mail", "Sent"];
 
 fn template_for(provider: ProviderKind) -> Option<ProviderTemplate> {
     match provider {
-        ProviderKind::Synthetic | ProviderKind::Custom => None,
+        ProviderKind::Synthetic
+        | ProviderKind::Custom
+        | ProviderKind::GmailApi
+        | ProviderKind::MicrosoftGraph => None,
         ProviderKind::AliyunQiye => Some(ProviderTemplate {
             imap_host: "imap.qiye.aliyun.com",
             imap_port: 993,
@@ -122,10 +125,14 @@ fn template_for(provider: ProviderKind) -> Option<ProviderTemplate> {
 }
 
 pub(crate) fn resolve_endpoints(profile: &AccountProfile) -> Result<ResolvedMailEndpoints> {
-    if profile.provider == ProviderKind::Synthetic {
+    if matches!(
+        profile.provider,
+        ProviderKind::Synthetic | ProviderKind::GmailApi | ProviderKind::MicrosoftGraph
+    ) {
         return Err(anyhow!(
-            "synthetic account {} has no IMAP/SMTP endpoints",
-            profile.account_id
+            "account {} ({:?}) does not use IMAP/SMTP endpoints",
+            profile.account_id,
+            profile.provider
         ));
     }
     if let Some(tpl) = template_for(profile.provider) {

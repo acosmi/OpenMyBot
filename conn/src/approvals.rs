@@ -163,7 +163,7 @@ pub(crate) enum Claim {
     Dispatch {
         operation_id: Uuid,
         message_id: String,
-        outgoing: OutgoingMessage,
+        outgoing: Box<OutgoingMessage>,
     },
     Receipt(Receipt),
 }
@@ -295,7 +295,7 @@ impl Approvals {
         Ok(Claim::Dispatch {
             operation_id: id,
             message_id,
-            outgoing: content,
+            outgoing: Box::new(content),
         })
     }
 
@@ -403,7 +403,7 @@ impl Approvals {
         Ok(Claim::Dispatch {
             operation_id: id,
             message_id: receipt.message_id,
-            outgoing: pending.content,
+            outgoing: Box::new(pending.content),
         })
     }
 

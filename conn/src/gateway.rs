@@ -228,7 +228,7 @@ impl Gateway {
             let delivery = match gateway.accounts.get(&account_id) {
                 Some(rt) => {
                     rt.mailbox
-                        .deliver(operation_id, &message_id, outgoing)
+                        .deliver(operation_id, &message_id, *outgoing)
                         .await
                 }
                 None => Delivery::Unknown,
@@ -436,11 +436,12 @@ async fn handle_send(
         match req {
             GatewayEnforcedSend::Prepare { account, message } => {
                 let account_id = scope.resolve(account.as_ref())?;
-                let profile = &gateway.account(&account_id)?.profile;
-                if profile.approval_mode != ApprovalMode::GatewayEnforced {
+                let rt = gateway.account(&account_id)?;
+                if rt.profile.approval_mode != ApprovalMode::GatewayEnforced {
                     return Err(ToolFailure::ApprovalModeMismatch);
                 }
-                let domain = profile.email.domain().to_owned();
+                rt.mailbox.check_send_permission().await?;
+                let domain = rt.profile.email.domain().to_owned();
                 let mut outgoing = OutgoingMessage::parse(message, &account_id)?;
                 let thread = gateway
                     .resolve_thread_headers(&account_id, outgoing.reply_to.as_ref())
@@ -455,11 +456,11 @@ async fn handle_send(
                 operation_id,
             } => {
                 let account_id = scope.resolve(account.as_ref())?;
-                if gateway.account(&account_id)?.profile.approval_mode
-                    != ApprovalMode::GatewayEnforced
-                {
+                let rt = gateway.account(&account_id)?;
+                if rt.profile.approval_mode != ApprovalMode::GatewayEnforced {
                     return Err(ToolFailure::ApprovalModeMismatch);
                 }
+                rt.mailbox.check_send_permission().await?;
                 gateway
                     .send_enforced_execute(&account_id, operation_id)
                     .await
@@ -468,9 +469,11 @@ async fn handle_send(
     } else {
         let req: HostDelegatedSend = decode(arguments)?;
         let account_id = scope.resolve(req.account.as_ref())?;
-        if gateway.account(&account_id)?.profile.approval_mode != ApprovalMode::HostDelegated {
+        let rt = gateway.account(&account_id)?;
+        if rt.profile.approval_mode != ApprovalMode::HostDelegated {
             return Err(ToolFailure::ApprovalModeMismatch);
         }
+        rt.mailbox.check_send_permission().await?;
         let idempotency_key = req.idempotency_key.clone();
         let mut outgoing = OutgoingMessage::parse(req.into_outgoing_input(), &account_id)?;
         let thread = gateway

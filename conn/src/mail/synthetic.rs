@@ -46,6 +46,7 @@ impl SyntheticMailbox {
                         folder: "inbox".to_owned(),
                         uid_validity: MAILBOX_EPOCH,
                         uid: 1,
+                        remote_id: None,
                     },
                     date: "2026-12-01T09:00:00Z".to_owned(),
                     from: "alice@synthetic.invalid".to_owned(),
@@ -69,6 +70,7 @@ impl SyntheticMailbox {
                         folder: "inbox".to_owned(),
                         uid_validity: MAILBOX_EPOCH,
                         uid: 2,
+                        remote_id: None,
                     },
                     date: "2026-12-03T14:30:00Z".to_owned(),
                     from: email.as_str().to_owned(),
@@ -96,6 +98,7 @@ impl SyntheticMailbox {
                         folder: "inbox".to_owned(),
                         uid_validity: MAILBOX_EPOCH,
                         uid: 3,
+                        remote_id: None,
                     },
                     date: "2026-12-05T18:15:00Z".to_owned(),
                     from: "bob@synthetic.invalid".to_owned(),
@@ -132,6 +135,7 @@ impl SyntheticMailbox {
             folder: folder.to_owned(),
             uid_validity: MAILBOX_EPOCH,
             uid: u32::try_from(messages.len() + 1).expect("synthetic mailbox UID"),
+            remote_id: None,
         };
         let size_bytes = outgoing.body.len() as u64;
         messages.push(Message {
@@ -253,6 +257,7 @@ impl Mailbox for SyntheticMailbox {
             uid_validity: MAILBOX_EPOCH,
             messages,
             next_before_uid,
+            next_page_token: None,
         })
     }
 

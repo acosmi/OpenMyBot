@@ -33,7 +33,9 @@ use config::{
 };
 use gateway::{AdminCommand, DEFAULT_TOOL_PAGE_SIZE, Gateway, MailServer};
 use local::{ADMIN_SOCKET, CERT_NAME, LEDGER, StateDir, TlsSource};
+use mail::gmail::GmailRestMailbox;
 use mail::imap_smtp::{ImapSmtpMailbox, SecretSource, TlsTrust};
+use mail::ms_graph::MsGraphMailbox;
 use mail::{Mailbox, SyntheticMailbox};
 use vault::{LocalVault, VaultKey};
 
@@ -474,12 +476,32 @@ async fn doctor_direct(
             && let Some(v) = &vault
             && secret_configured == json!(true)
         {
-            let mailbox = ImapSmtpMailbox::new(
-                account.clone(),
-                SecretSource::Vault(std::sync::Arc::clone(v)),
-                TlsTrust::WebPki,
-            )?;
-            entry["probe"] = mailbox.doctor_probe().await;
+            entry["probe"] = match account.provider {
+                ProviderKind::GmailApi => {
+                    let mailbox = GmailRestMailbox::new(
+                        account.clone(),
+                        std::sync::Arc::clone(v),
+                        TlsTrust::WebPki,
+                    )?;
+                    mailbox.doctor_probe().await
+                }
+                ProviderKind::MicrosoftGraph => {
+                    let mailbox = MsGraphMailbox::new(
+                        account.clone(),
+                        std::sync::Arc::clone(v),
+                        TlsTrust::WebPki,
+                    )?;
+                    mailbox.doctor_probe().await
+                }
+                _ => {
+                    let mailbox = ImapSmtpMailbox::new(
+                        account.clone(),
+                        SecretSource::Vault(std::sync::Arc::clone(v)),
+                        TlsTrust::WebPki,
+                    )?;
+                    mailbox.doctor_probe().await
+                }
+            };
         }
         selected.push(entry);
     }
@@ -518,6 +540,26 @@ fn build_gateway(
                 profile.account_id.clone(),
                 profile.email.clone(),
             )),
+            ProviderKind::GmailApi => {
+                let v = vault
+                    .as_ref()
+                    .expect("vault initialized for non-synthetic accounts");
+                Box::new(GmailRestMailbox::new(
+                    profile.clone(),
+                    std::sync::Arc::clone(v),
+                    TlsTrust::WebPki,
+                )?)
+            }
+            ProviderKind::MicrosoftGraph => {
+                let v = vault
+                    .as_ref()
+                    .expect("vault initialized for non-synthetic accounts");
+                Box::new(MsGraphMailbox::new(
+                    profile.clone(),
+                    std::sync::Arc::clone(v),
+                    TlsTrust::WebPki,
+                )?)
+            }
             _ => {
                 let v = vault
                     .as_ref()
