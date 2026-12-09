@@ -35,6 +35,9 @@ use crate::config::{
     Access, AccountId, AccountProfile, ApprovalMode, BearerRegistry, ScopeError, SessionScope,
 };
 use crate::connectors::ConnectorError;
+use crate::connectors::aliyun::{
+    AliyunCmsGetMetricInput, AliyunConnector, AliyunEcsListInstancesInput,
+};
 use crate::connectors::feishu::{FeishuConnector, FeishuListBitableInput, FeishuReadDocInput};
 use crate::connectors::fetch::{FetchConnector, FetchUrlInput};
 use crate::connectors::notion::{NotionConnector, NotionQueryDatabaseInput, NotionReadPageInput};
@@ -82,6 +85,7 @@ pub(crate) struct Gateway {
     fetch: Option<FetchConnector>,
     feishu: BTreeMap<AccountId, FeishuConnector>,
     notion: BTreeMap<AccountId, NotionConnector>,
+    aliyun: BTreeMap<AccountId, AliyunConnector>,
     approvals: Mutex<Approvals>,
     tool_page_size: usize,
 }
@@ -99,23 +103,30 @@ impl Gateway {
             None,
             BTreeMap::new(),
             BTreeMap::new(),
+            BTreeMap::new(),
             ledger,
             tool_page_size,
             recover_in_flight,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn open_with_connectors(
         accounts: Vec<(AccountProfile, Box<dyn Mailbox>)>,
         fetch: Option<FetchConnector>,
         feishu: BTreeMap<AccountId, FeishuConnector>,
         notion: BTreeMap<AccountId, NotionConnector>,
+        aliyun: BTreeMap<AccountId, AliyunConnector>,
         ledger: &Path,
         tool_page_size: usize,
         recover_in_flight: bool,
     ) -> anyhow::Result<Arc<Self>> {
         anyhow::ensure!(
-            !accounts.is_empty() || fetch.is_some() || !feishu.is_empty() || !notion.is_empty(),
+            !accounts.is_empty()
+                || fetch.is_some()
+                || !feishu.is_empty()
+                || !notion.is_empty()
+                || !aliyun.is_empty(),
             "gateway requires at least one account or enabled connector"
         );
         anyhow::ensure!(tool_page_size >= 1, "tool_page_size must be at least 1");
@@ -123,7 +134,7 @@ impl Gateway {
         for (profile, mailbox) in accounts {
             let id = profile.account_id.clone();
             anyhow::ensure!(
-                !feishu.contains_key(&id) && !notion.contains_key(&id),
+                !feishu.contains_key(&id) && !notion.contains_key(&id) && !aliyun.contains_key(&id),
                 "duplicate account_id across connectors: {id}"
             );
             anyhow::ensure!(
@@ -134,7 +145,13 @@ impl Gateway {
         }
         for id in feishu.keys() {
             anyhow::ensure!(
-                !notion.contains_key(id),
+                !notion.contains_key(id) && !aliyun.contains_key(id),
+                "duplicate account_id across connectors: {id}"
+            );
+        }
+        for id in notion.keys() {
+            anyhow::ensure!(
+                !aliyun.contains_key(id),
                 "duplicate account_id across connectors: {id}"
             );
         }
@@ -143,6 +160,7 @@ impl Gateway {
             fetch,
             feishu,
             notion,
+            aliyun,
             approvals: Mutex::new(Approvals::open(ledger, recover_in_flight)?),
             tool_page_size,
         }))
@@ -381,6 +399,22 @@ impl Gateway {
                 ),
             );
         }
+        if scope
+            .allowed_accounts
+            .iter()
+            .any(|id| self.aliyun.contains_key(id))
+        {
+            tools.push(
+                GatewayTool::AliyunEcsListInstances.describe::<AliyunEcsListInstancesInput>(
+                    "List Aliyun ECS instances in an allowlisted region (read-only).",
+                ),
+            );
+            tools.push(
+                GatewayTool::AliyunCmsGetMetric.describe::<AliyunCmsGetMetricInput>(
+                    "Query Aliyun CloudMonitor metrics for an allowlisted region and namespace (read-only).",
+                ),
+            );
+        }
         tools
     }
 }
@@ -397,6 +431,8 @@ enum GatewayTool {
     FeishuListBitable,
     NotionReadPage,
     NotionQueryDatabase,
+    AliyunEcsListInstances,
+    AliyunCmsGetMetric,
 }
 
 impl GatewayTool {
@@ -412,6 +448,8 @@ impl GatewayTool {
             Self::FeishuListBitable => "feishu_list_bitable_records",
             Self::NotionReadPage => "notion_read_page",
             Self::NotionQueryDatabase => "notion_query_database",
+            Self::AliyunEcsListInstances => "aliyun_ecs_list_instances",
+            Self::AliyunCmsGetMetric => "aliyun_cms_get_metric",
         }
     }
 
@@ -424,7 +462,9 @@ impl GatewayTool {
             | Self::FeishuReadDoc
             | Self::FeishuListBitable
             | Self::NotionReadPage
-            | Self::NotionQueryDatabase => Access::Read,
+            | Self::NotionQueryDatabase
+            | Self::AliyunEcsListInstances
+            | Self::AliyunCmsGetMetric => Access::Read,
             Self::Draft | Self::Send => Access::Write,
         }
     }
@@ -437,6 +477,7 @@ impl GatewayTool {
             Self::FetchUrl => gateway.fetch.is_some(),
             Self::FeishuReadDoc | Self::FeishuListBitable => !gateway.feishu.is_empty(),
             Self::NotionReadPage | Self::NotionQueryDatabase => !gateway.notion.is_empty(),
+            Self::AliyunEcsListInstances | Self::AliyunCmsGetMetric => !gateway.aliyun.is_empty(),
         }
     }
 
@@ -574,6 +615,26 @@ impl GatewayTool {
                     .get(&account_id)
                     .ok_or(ToolFailure::Scope(ScopeError::Unauthorized))?;
                 let text = connector.query_database(req).await?;
+                CallToolResult::success(vec![ContentBlock::text(text)])
+            }
+            Self::AliyunEcsListInstances => {
+                let req: AliyunEcsListInstancesInput = decode(arguments)?;
+                let account_id = scope.resolve_in(req.account.as_ref(), &gateway.aliyun)?;
+                let connector = gateway
+                    .aliyun
+                    .get(&account_id)
+                    .ok_or(ToolFailure::Scope(ScopeError::Unauthorized))?;
+                let text = connector.ecs_list_instances(req).await?;
+                CallToolResult::success(vec![ContentBlock::text(text)])
+            }
+            Self::AliyunCmsGetMetric => {
+                let req: AliyunCmsGetMetricInput = decode(arguments)?;
+                let account_id = scope.resolve_in(req.account.as_ref(), &gateway.aliyun)?;
+                let connector = gateway
+                    .aliyun
+                    .get(&account_id)
+                    .ok_or(ToolFailure::Scope(ScopeError::Unauthorized))?;
+                let text = connector.cms_get_metric(req).await?;
                 CallToolResult::success(vec![ContentBlock::text(text)])
             }
         })
@@ -866,6 +927,8 @@ impl ServerHandler for MailServer {
             "feishu_list_bitable_records" => GatewayTool::FeishuListBitable,
             "notion_read_page" => GatewayTool::NotionReadPage,
             "notion_query_database" => GatewayTool::NotionQueryDatabase,
+            "aliyun_ecs_list_instances" => GatewayTool::AliyunEcsListInstances,
+            "aliyun_cms_get_metric" => GatewayTool::AliyunCmsGetMetric,
             _ => return Err(ErrorData::invalid_params("unknown_tool", None)),
         };
         if !kind.enabled_on(&self.gateway) {

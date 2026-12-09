@@ -858,6 +858,7 @@ async fn mcp_read_only_fetch_feishu_and_notion_connectors_end_to_end() -> Result
         Some(fetch),
         feishu,
         notion,
+        BTreeMap::new(),
         &state_dir.join(LEDGER),
         DEFAULT_TOOL_PAGE_SIZE,
         true,

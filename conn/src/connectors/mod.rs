@@ -1,7 +1,10 @@
+pub(crate) mod aliyun;
 pub(crate) mod feishu;
 pub(crate) mod fetch;
 pub(crate) mod notion;
 
+#[cfg(test)]
+mod aliyun_tests;
 #[cfg(test)]
 mod connector_tests;
 
@@ -22,6 +25,12 @@ pub(crate) enum ConnectorError {
     DocumentNotSharedOrForbidden,
     #[error("page_not_shared_or_not_found")]
     PageNotSharedOrNotFound,
+    #[error("region_not_allowed")]
+    RegionNotAllowed,
+    #[error("namespace_not_allowed")]
+    NamespaceNotAllowed,
+    #[error("aliyun_forbidden")]
+    AliyunForbidden,
     #[error("resource_not_found")]
     NotFound,
     #[error("upstream_forbidden")]
