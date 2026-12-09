@@ -12,15 +12,18 @@ name = "connectors"
 path = "src/main.rs"
 
 [dependencies]
+aes-gcm = "0.10"
 anyhow = "1.0"
 async-trait = "0.1"
 axum = "0.8"
+base64 = "0.23"
 clap = { version = "4.6", features = ["derive"] }
+getrandom = "0.2"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "stream"] }
-rmcp = { version = "=3.1.4", default-features = false, features = ["client", "server", "transport-streamable-http-client-reqwest", "transport-streamable-http-server"] }
+rmcp = { version = "=3.1.4", default-features = false, features = ["client", "server", "transport-io", "transport-streamable-http-client-reqwest", "transport-streamable-http-server"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 schemars = { version = "1.2", features = ["uuid1"] }
@@ -29,10 +32,10 @@ serde_json = "1"
 sha2 = "0.10"
 subtle = "2.6"
 thiserror = "2"
-tokio = { version = "1.53", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.53", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+toml = "0.8"
 tower = { version = "0.5", features = ["util"] }
-
 uuid = { version = "1", features = ["serde", "v4"] }
 zeroize = "1.9"
 
