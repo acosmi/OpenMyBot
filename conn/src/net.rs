@@ -556,32 +556,36 @@ fn server_name_for_url(url: &Url) -> Result<ServerName<'static>, OutboundError> 
     }
 }
 
-fn host_header_for_url(url: &Url) -> Result<HeaderValue, OutboundError> {
+pub(crate) fn host_authority(url: &Url) -> Result<String, OutboundError> {
     let port = url.port_or_known_default().unwrap_or(443);
-    let raw = match url.host() {
+    match url.host() {
         Some(Host::Domain(domain)) => {
             if port == 443 {
-                domain.to_owned()
+                Ok(domain.to_owned())
             } else {
-                format!("{domain}:{port}")
+                Ok(format!("{domain}:{port}"))
             }
         }
         Some(Host::Ipv4(v4)) => {
             if port == 443 {
-                v4.to_string()
+                Ok(v4.to_string())
             } else {
-                format!("{v4}:{port}")
+                Ok(format!("{v4}:{port}"))
             }
         }
         Some(Host::Ipv6(v6)) => {
             if port == 443 {
-                format!("[{v6}]")
+                Ok(format!("[{v6}]"))
             } else {
-                format!("[{v6}]:{port}")
+                Ok(format!("[{v6}]:{port}"))
             }
         }
-        None => return Err(OutboundError::InvalidUrl),
-    };
+        None => Err(OutboundError::InvalidUrl),
+    }
+}
+
+fn host_header_for_url(url: &Url) -> Result<HeaderValue, OutboundError> {
+    let raw = host_authority(url)?;
     HeaderValue::from_str(&raw).map_err(|_| OutboundError::InvalidUrl)
 }
 

@@ -4,9 +4,9 @@
 - **Streamable HTTP MCP**（`/mcp`，兼容 `2025-11-25` 与 `2026-07-28`，支持正式 WebPKI TLS 证书与 `--dev-self-signed` 本地开发模式）
 - **Stdio MCP**（`connectors mcp-stdio`，免端口、免证书直接挂载本地编码宿主）
 
-当前阶段（M2.2）已支持：
+当前阶段（M2.3）已支持：
 - 国内/通用 IMAP+SMTP（`ImapSmtpMailbox`）、Gmail REST API v1（`gmail_api`）与 Microsoft Graph Mail v1.0（`microsoft_graph`）共用同一套 5 工具邮箱契约，配备多账号配置、`0600` AEAD 加密凭据库（`LocalVault`，含 OAuth2 令牌自动刷新与原子轮转）、双模式发信保护（`host_delegated` / `gateway_enforced`）及直连诊断探针。
-- **`SafeOutbound` 防 SSRF 出站底座**与按配置启用的只读连接器：`fetch_url`（公开 HTTPS 网页/JSON 抓取与 HTML 隐藏文本清洗）、飞书文档/多维表格（`feishu_read_doc`、`feishu_list_bitable_records`）以及 Notion（`notion_read_page`、`notion_query_database`），均采用非敏感 TOML + `LocalVault` 凭据存储，输出严格限制在 `<= 20,000` Unicode 标量并附不可信数据标记。
+- **`SafeOutbound` 防 SSRF 出站底座**与按配置启用的只读连接器：`fetch_url`（公开 HTTPS 网页/JSON 抓取与 HTML 隐藏文本清洗）、飞书文档/多维表格（`feishu_read_doc`、`feishu_list_bitable_records`）、Notion（`notion_read_page`、`notion_query_database`）以及阿里云只读运维（`aliyun_ecs_list_instances`、`aliyun_cms_get_metric`，自包含 `ACS3-HMAC-SHA256` 签名、强制 Region/Namespace 白名单与 RAM/STS 凭据隔离），均采用非敏感 TOML + `LocalVault` 凭据存储，输出严格限制在 `<= 20,000` Unicode 标量并附不可信数据标记。
 
 ## 预置邮箱服务商模板
 
@@ -88,4 +88,4 @@ cargo test --locked --all-targets --all-features
 bash verification/run-wrokbot.sh ..
 ~~~
 
-验收记录见 [M0 验收记录](verification/M0.md)、[M1.1 验收记录](verification/M1.md)、[M2.1 验收记录](verification/M2_1.md) 与 [M2.2 验收记录](verification/M2_2.md)。
+验收记录见 [M0 验收记录](verification/M0.md)、[M1.1 验收记录](verification/M1.md)、[M2.1 验收记录](verification/M2_1.md)、[M2.2 验收记录](verification/M2_2.md) 与 [M2.3 验收记录](verification/M2_3.md)。

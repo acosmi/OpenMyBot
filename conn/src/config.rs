@@ -509,6 +509,137 @@ impl NotionAccountConfig {
     }
 }
 
+/// Validated Aliyun region identifier (e.g. `cn-hangzhou`, `cn-shanghai`).
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+pub(crate) struct RegionId(String);
+
+impl RegionId {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let bytes = raw.as_bytes();
+        let valid = (2..=32).contains(&bytes.len())
+            && bytes
+                .first()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && bytes
+                .last()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+            && !raw.contains("--");
+        anyhow::ensure!(valid, "invalid aliyun region_id");
+        Ok(Self(raw.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RegionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for RegionId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+impl JsonSchema for RegionId {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("RegionId")
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 32,
+            "description": "Aliyun region identifier such as cn-hangzhou"
+        })
+    }
+}
+
+pub(crate) fn validate_aliyun_namespace(raw: &str) -> Result<()> {
+    let valid = (2..=64).contains(&raw.len())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    anyhow::ensure!(valid, "invalid aliyun namespace");
+    Ok(())
+}
+
+fn default_aliyun_namespaces() -> Vec<String> {
+    vec![
+        "acs_ecs_dashboard".to_owned(),
+        "acs_rds_dashboard".to_owned(),
+    ]
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AliyunAccountConfig {
+    pub account_id: AccountId,
+    pub allowed_regions: Vec<RegionId>,
+    #[serde(default = "default_aliyun_namespaces")]
+    pub allowed_namespaces: Vec<String>,
+    #[serde(default)]
+    pub ecs_endpoint: Option<String>,
+    #[serde(default)]
+    pub cms_endpoint: Option<String>,
+    #[serde(default)]
+    pub allow_cidrs: Vec<Cidr>,
+}
+
+impl AliyunAccountConfig {
+    fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.allowed_regions.is_empty() && self.allowed_regions.len() <= 32,
+            "aliyun.allowed_regions must contain 1..=32 regions for account {}",
+            self.account_id
+        );
+        let mut seen_regions = HashSet::with_capacity(self.allowed_regions.len());
+        for region in &self.allowed_regions {
+            anyhow::ensure!(
+                seen_regions.insert(region),
+                "duplicate region {} for aliyun account {}",
+                region,
+                self.account_id
+            );
+        }
+        anyhow::ensure!(
+            !self.allowed_namespaces.is_empty() && self.allowed_namespaces.len() <= 32,
+            "aliyun.allowed_namespaces must contain 1..=32 namespaces for account {}",
+            self.account_id
+        );
+        let mut seen_ns = HashSet::with_capacity(self.allowed_namespaces.len());
+        for ns in &self.allowed_namespaces {
+            validate_aliyun_namespace(ns)?;
+            anyhow::ensure!(
+                seen_ns.insert(ns.as_str()),
+                "duplicate namespace {} for aliyun account {}",
+                ns,
+                self.account_id
+            );
+        }
+        if let Some(url) = &self.ecs_endpoint {
+            validate_https_endpoint(url)?;
+        }
+        if let Some(url) = &self.cms_endpoint {
+            validate_https_endpoint(url)?;
+        }
+        anyhow::ensure!(
+            self.allow_cidrs.len() <= 32,
+            "aliyun.allow_cidrs supports at most 32 entries"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BearerBindingConfig {
@@ -540,6 +671,8 @@ pub(crate) struct AppConfig {
     pub feishu: Vec<FeishuAccountConfig>,
     #[serde(default)]
     pub notion: Vec<NotionAccountConfig>,
+    #[serde(default)]
+    pub aliyun: Vec<AliyunAccountConfig>,
 }
 
 impl AppConfig {
@@ -566,6 +699,7 @@ impl AppConfig {
             fetch: None,
             feishu: Vec::new(),
             notion: Vec::new(),
+            aliyun: Vec::new(),
         }
     }
 
@@ -578,7 +712,8 @@ impl AppConfig {
             !self.accounts.is_empty()
                 || self.fetch_enabled()
                 || !self.feishu.is_empty()
-                || !self.notion.is_empty(),
+                || !self.notion.is_empty()
+                || !self.aliyun.is_empty(),
             "config must define at least one account or enabled connector"
         );
         for host in &self.server.allowed_hosts {
@@ -587,8 +722,9 @@ impl AppConfig {
         if let Some(fetch) = &self.fetch {
             fetch.validate()?;
         }
-        let mut account_ids =
-            HashSet::with_capacity(self.accounts.len() + self.feishu.len() + self.notion.len());
+        let mut account_ids = HashSet::with_capacity(
+            self.accounts.len() + self.feishu.len() + self.notion.len() + self.aliyun.len(),
+        );
         for account in &self.accounts {
             account.validate()?;
             anyhow::ensure!(
@@ -611,6 +747,14 @@ impl AppConfig {
                 account_ids.insert(notion.account_id.clone()),
                 "duplicate account_id: {}",
                 notion.account_id
+            );
+        }
+        for aliyun in &self.aliyun {
+            aliyun.validate()?;
+            anyhow::ensure!(
+                account_ids.insert(aliyun.account_id.clone()),
+                "duplicate account_id: {}",
+                aliyun.account_id
             );
         }
         let mut bearer_names = HashSet::with_capacity(self.bearers.len());
@@ -659,6 +803,7 @@ impl AppConfig {
             .map(|a| a.account_id.clone())
             .chain(self.feishu.iter().map(|f| f.account_id.clone()))
             .chain(self.notion.iter().map(|n| n.account_id.clone()))
+            .chain(self.aliyun.iter().map(|a| a.account_id.clone()))
             .collect()
     }
 }

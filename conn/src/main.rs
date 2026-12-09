@@ -34,6 +34,7 @@ use config::{
     Access, AccountId, AppConfig, ApprovalMode, BearerRegistry, BearerSecret, ProviderKind,
     SessionScope, validate_allowed_host,
 };
+use connectors::aliyun::AliyunConnector;
 use connectors::feishu::FeishuConnector;
 use connectors::fetch::FetchConnector;
 use connectors::notion::NotionConnector;
@@ -573,6 +574,28 @@ async fn doctor_direct(
             "secret_configured": secret_configured,
         }));
     }
+    for aliyun in &app_config.aliyun {
+        if let Some(target) = account_id
+            && &aliyun.account_id != target
+        {
+            continue;
+        }
+        let secret_configured = match (&vault, vault_status) {
+            (Some(v), _) => json!(
+                v.has_secret(aliyun.account_id.as_str())
+                    .map_err(|error| anyhow!("{error}"))?
+            ),
+            (None, "key_stdin_required") => serde_json::Value::Null,
+            (None, _) => json!(false),
+        };
+        selected.push(json!({
+            "account_id": aliyun.account_id,
+            "provider": "aliyun",
+            "allowed_regions": aliyun.allowed_regions,
+            "allowed_namespaces": aliyun.allowed_namespaces,
+            "secret_configured": secret_configured,
+        }));
+    }
     anyhow::ensure!(
         !selected.is_empty() || (account_id.is_none() && app_config.fetch_enabled()),
         "unknown account_id in doctor check"
@@ -597,7 +620,8 @@ fn build_gateway(
         .iter()
         .any(|a| a.provider != ProviderKind::Synthetic)
         || !app_config.feishu.is_empty()
-        || !app_config.notion.is_empty();
+        || !app_config.notion.is_empty()
+        || !app_config.aliyun.is_empty();
     let vault = if needs_vault {
         Some(std::sync::Arc::new(
             LocalVault::open(state_dir).map_err(|error| anyhow!("{error}"))?,
@@ -677,11 +701,24 @@ fn build_gateway(
         );
     }
 
+    let mut aliyun = BTreeMap::new();
+    for cfg in &app_config.aliyun {
+        let v = vault
+            .as_ref()
+            .expect("vault initialized for Aliyun connector");
+        let id = cfg.account_id.clone();
+        aliyun.insert(
+            id,
+            AliyunConnector::new(cfg.clone(), std::sync::Arc::clone(v), TlsTrust::WebPki)?,
+        );
+    }
+
     Gateway::open_with_connectors(
         accounts,
         fetch,
         feishu,
         notion,
+        aliyun,
         &state_dir.join(LEDGER),
         tool_page_size,
         recover_in_flight,
