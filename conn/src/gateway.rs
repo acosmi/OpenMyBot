@@ -84,6 +84,7 @@ impl Gateway {
         accounts: Vec<(AccountProfile, Box<dyn Mailbox>)>,
         ledger: &Path,
         tool_page_size: usize,
+        recover_in_flight: bool,
     ) -> anyhow::Result<Arc<Self>> {
         anyhow::ensure!(
             !accounts.is_empty(),
@@ -101,7 +102,7 @@ impl Gateway {
         }
         Ok(Arc::new(Self {
             accounts: map,
-            approvals: Mutex::new(Approvals::open(ledger)?),
+            approvals: Mutex::new(Approvals::open(ledger, recover_in_flight)?),
             tool_page_size,
         }))
     }
@@ -111,11 +112,13 @@ impl Gateway {
         profile: AccountProfile,
         mailbox: impl Mailbox + 'static,
         ledger: &Path,
+        recover_in_flight: bool,
     ) -> anyhow::Result<Arc<Self>> {
         Self::open_accounts(
             vec![(profile, Box::new(mailbox))],
             ledger,
             DEFAULT_TOOL_PAGE_SIZE,
+            recover_in_flight,
         )
     }
 

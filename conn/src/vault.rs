@@ -89,6 +89,9 @@ impl VaultKey {
                 Ok(Self(key))
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if fs::symlink_metadata(state_dir.join(VAULT_DATA_NAME)).is_ok() {
+                    return Err(VaultError::InvalidKey);
+                }
                 let key = Self::generate()?;
                 let mut file = OpenOptions::new()
                     .write(true)

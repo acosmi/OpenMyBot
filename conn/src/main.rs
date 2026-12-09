@@ -259,7 +259,12 @@ async fn main() -> Result<()> {
             };
             let scope = SessionScope::new(access, allowed_accounts)?;
             let dir = local::ensure_private_dir(&state_dir)?;
-            let gateway = build_gateway(&app_config, &dir.join(LEDGER), DEFAULT_TOOL_PAGE_SIZE)?;
+            let gateway = build_gateway(
+                &app_config,
+                &dir.join(LEDGER),
+                DEFAULT_TOOL_PAGE_SIZE,
+                false,
+            )?;
             let server = MailServer::new(gateway, scope);
             let running = server
                 .serve(rmcp::transport::io::stdio())
@@ -309,40 +314,7 @@ async fn main() -> Result<()> {
                     Some(path) => AppConfig::load(&path)?,
                     None => AppConfig::synthetic_default(ApprovalMode::GatewayEnforced),
                 };
-                let dir = local::ensure_private_dir(&state_dir)?;
-                let vault = if dir.join(vault::VAULT_DATA_NAME).exists() {
-                    Some(LocalVault::open(&dir).map_err(|error| anyhow!("{error}"))?)
-                } else {
-                    None
-                };
-                let mut selected = Vec::new();
-                for account in &app_config.accounts {
-                    if let Some(target) = &account_id
-                        && &account.account_id != target
-                    {
-                        continue;
-                    }
-                    let secret_configured = match &vault {
-                        Some(v) => v
-                            .has_secret(account.account_id.as_str())
-                            .map_err(|error| anyhow!("{error}"))?,
-                        None => false,
-                    };
-                    selected.push(json!({
-                        "account_id": account.account_id,
-                        "provider": account.provider,
-                        "email": account.email,
-                        "approval_mode": account.approval_mode,
-                        "secret_configured": secret_configured,
-                    }));
-                }
-                anyhow::ensure!(!selected.is_empty(), "unknown account_id in doctor check");
-                let result = json!({
-                    "mode": "direct",
-                    "accounts": selected,
-                    "protocols": ["2025-11-25", "2026-07-28"],
-                    "vault": "ready",
-                });
+                let result = doctor_direct(&state_dir, &app_config, account_id.as_ref())?;
                 println!("{}", serde_json::to_string_pretty(&result)?);
             }
         }
@@ -462,10 +434,59 @@ fn read_bearers_from_stdin(app_config: &AppConfig) -> Result<BearerRegistry> {
     }
 }
 
+fn doctor_direct(
+    state_dir: &Path,
+    app_config: &AppConfig,
+    account_id: Option<&AccountId>,
+) -> Result<serde_json::Value> {
+    let dir = local::ensure_private_dir(state_dir)?;
+    let has_data = dir.join(vault::VAULT_DATA_NAME).exists();
+    let has_key = dir.join(vault::VAULT_KEY_NAME).exists();
+    let (vault_status, vault) = match (has_data, has_key) {
+        (true, true) => (
+            "ready",
+            Some(LocalVault::open(&dir).map_err(|error| anyhow!("{error}"))?),
+        ),
+        (true, false) => ("key_stdin_required", None),
+        (false, _) => ("ready", None),
+    };
+    let mut selected = Vec::new();
+    for account in &app_config.accounts {
+        if let Some(target) = account_id
+            && &account.account_id != target
+        {
+            continue;
+        }
+        let secret_configured = match (&vault, vault_status) {
+            (Some(v), _) => json!(
+                v.has_secret(account.account_id.as_str())
+                    .map_err(|error| anyhow!("{error}"))?
+            ),
+            (None, "key_stdin_required") => serde_json::Value::Null,
+            (None, _) => json!(false),
+        };
+        selected.push(json!({
+            "account_id": account.account_id,
+            "provider": account.provider,
+            "email": account.email,
+            "approval_mode": account.approval_mode,
+            "secret_configured": secret_configured,
+        }));
+    }
+    anyhow::ensure!(!selected.is_empty(), "unknown account_id in doctor check");
+    Ok(json!({
+        "mode": "direct",
+        "accounts": selected,
+        "protocols": ["2025-11-25", "2026-07-28"],
+        "vault": vault_status,
+    }))
+}
+
 fn build_gateway(
     app_config: &AppConfig,
     ledger: &Path,
     tool_page_size: usize,
+    recover_in_flight: bool,
 ) -> Result<std::sync::Arc<Gateway>> {
     let mut accounts: Vec<(config::AccountProfile, Box<dyn Mailbox>)> =
         Vec::with_capacity(app_config.accounts.len());
@@ -483,7 +504,7 @@ fn build_gateway(
         };
         accounts.push((profile.clone(), mailbox));
     }
-    Gateway::open_accounts(accounts, ledger, tool_page_size)
+    Gateway::open_accounts(accounts, ledger, tool_page_size, recover_in_flight)
 }
 
 fn piped_input() -> Result<io::StdinLock<'static>> {
@@ -517,6 +538,7 @@ async fn serve(
         &app_config,
         &state.path().join(LEDGER),
         DEFAULT_TOOL_PAGE_SIZE,
+        true,
     )?;
     let tls = local::tls(state.path(), &tls_source)?;
     let listener = local::bind_https(port).await?;

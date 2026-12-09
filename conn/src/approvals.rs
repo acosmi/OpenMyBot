@@ -97,12 +97,8 @@ impl SendStatus {
     fn delivered(self) -> Option<bool> {
         match self {
             Self::Submitted => Some(true),
-            Self::Unknown => None,
-            Self::AwaitingApproval
-            | Self::Approved
-            | Self::Denied
-            | Self::Expired
-            | Self::Dispatching => Some(false),
+            Self::Unknown | Self::Dispatching => None,
+            Self::AwaitingApproval | Self::Approved | Self::Denied | Self::Expired => Some(false),
         }
     }
 }
@@ -188,7 +184,7 @@ fn parse_receipt_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Receipt> {
 }
 
 impl Approvals {
-    pub fn open(path: &Path) -> Result<Self, ApprovalError> {
+    pub fn open(path: &Path, recover_in_flight: bool) -> Result<Self, ApprovalError> {
         let db = Connection::open(path)?;
         db.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -201,12 +197,16 @@ impl Approvals {
                  message_id TEXT NOT NULL,
                  status TEXT NOT NULL,
                  UNIQUE(account_id, idempotency_key)
-             );
-             UPDATE send_receipts SET status = 'expired'
-             WHERE status IN ('awaiting_approval', 'approved');
-             UPDATE send_receipts SET status = 'unknown'
-             WHERE status = 'dispatching';",
+             );",
         )?;
+        if recover_in_flight {
+            db.execute_batch(
+                "UPDATE send_receipts SET status = 'expired'
+                 WHERE status IN ('awaiting_approval', 'approved');
+                 UPDATE send_receipts SET status = 'unknown'
+                 WHERE status = 'dispatching';",
+            )?;
+        }
         Ok(Self {
             db,
             pending: HashMap::new(),
@@ -444,7 +444,7 @@ mod tests {
     #[test]
     fn expired_approval_releases_the_preview_and_never_dispatches() {
         let temp = tempfile::TempDir::new().unwrap();
-        let mut approvals = Approvals::open(&temp.path().join("receipts.sqlite3")).unwrap();
+        let mut approvals = Approvals::open(&temp.path().join("receipts.sqlite3"), true).unwrap();
         let acct = AccountId::synthetic_default();
         let email = OutgoingMessage::parse(
             OutgoingInput {

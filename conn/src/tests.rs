@@ -24,7 +24,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::{Client, Endpoint, Protocol, connect, resolve_tls_and_hosts};
+use super::{Client, Endpoint, Protocol, connect, doctor_direct, resolve_tls_and_hosts};
 use crate::approvals::{Approvals, Decision};
 use crate::config::{
     Access, AccountId, AccountProfile, AppConfig, ApprovalMode, BearerRegistry, BearerSecret,
@@ -94,7 +94,8 @@ impl Fixture {
     ) -> Result<Self> {
         let dir = TempDir::with_prefix("m1-mcp-")?;
         let (state, control) = StateDir::open(&dir.path().join("state"))?;
-        let gateway = Gateway::open_accounts(accounts, &state.path().join(LEDGER), tool_page_size)?;
+        let gateway =
+            Gateway::open_accounts(accounts, &state.path().join(LEDGER), tool_page_size, true)?;
         let listener = local::bind_https(0).await?;
         let addr = listener.local_addr()?;
         let tls = local::tls(state.path(), &tls_source)?;
@@ -437,11 +438,14 @@ async fn exercise_protocol(protocol: Protocol) -> Result<()> {
     let attempts = tokio::try_join!(execute(&writer, approved), execute(&writer, approved))?;
     for attempt in [attempts.0, attempts.1] {
         assert_ne!(attempt.is_error, Some(true));
-        let status = parsed(&attempt)?["status"]
-            .as_str()
-            .context("send status")?
-            .to_owned();
-        assert!(matches!(status.as_str(), "submitted" | "dispatching"));
+        let body = parsed(&attempt)?;
+        let status = body["status"].as_str().context("send status")?;
+        assert!(matches!(status, "submitted" | "dispatching"));
+        if status == "dispatching" {
+            assert!(body.get("delivered").is_none());
+        } else {
+            assert_eq!(body["delivered"], true);
+        }
     }
     let final_receipt = parsed(&execute(&writer, approved).await?)?;
     assert_eq!(final_receipt["status"], "submitted");
@@ -562,6 +566,7 @@ async fn mcp_stdio_roundtrip_and_read_only_scoping() -> Result<()> {
         profile,
         SyntheticMailbox::for_account(acct.clone(), EmailAddress::parse("work@synthetic.invalid")?),
         &dir.path().join(LEDGER),
+        false,
     )?;
 
     // Full write stdio session (HostDelegated single-step send).
@@ -851,6 +856,20 @@ fn local_vault_roundtrip_key_modes_and_redaction() -> Result<()> {
     assert!(!mem_state.join(VAULT_KEY_NAME).exists());
     let v2 = LocalVault::open_with_key(&mem_state, hex_key)?;
     assert_eq!(v2.get_secret("oauth")?.as_str(), "refresh_token_xyz_987654");
+
+    // Opening a --key-stdin vault without the key must fail with InvalidKey and never create vault.key.
+    assert!(matches!(
+        LocalVault::open(&mem_state),
+        Err(VaultError::InvalidKey)
+    ));
+    assert!(!mem_state.join(VAULT_KEY_NAME).exists());
+
+    // Direct doctor must report key_stdin_required without crashing or creating vault.key.
+    let cfg = AppConfig::synthetic_default(ApprovalMode::GatewayEnforced);
+    let report = doctor_direct(&mem_state, &cfg, None)?;
+    assert_eq!(report["vault"], "key_stdin_required");
+    assert!(report["accounts"][0]["secret_configured"].is_null());
+    assert!(!mem_state.join(VAULT_KEY_NAME).exists());
     Ok(())
 }
 
@@ -974,8 +993,14 @@ async fn host_delegated_idempotent_send_conflict_and_unknown() -> Result<()> {
     )?;
     for resp in [&r1, &r2] {
         assert_ne!(resp.is_error, Some(true));
-        let st = parsed(resp)?["status"].as_str().unwrap().to_owned();
-        assert!(matches!(st.as_str(), "submitted" | "dispatching"));
+        let body = parsed(resp)?;
+        let st = body["status"].as_str().unwrap();
+        assert!(matches!(st, "submitted" | "dispatching"));
+        if st == "dispatching" {
+            assert!(body.get("delivered").is_none());
+        } else {
+            assert_eq!(body["delivered"], true);
+        }
     }
     let r3 = invoke(&writer, "send_email", send_args).await?;
     assert_ne!(r3.is_error, Some(true));
@@ -1196,6 +1221,7 @@ async fn multi_account_routing_and_cross_account_approval_isolation() -> Result<
         ),
         SyntheticMailbox::for_account(acct_a.clone(), EmailAddress::parse("alpha@acct-a.invalid")?),
         &ledger_path,
+        true,
     )?;
     let (c_io, s_io) = tokio::io::duplex(64 * 1024);
     let srv = MailServer::new(
@@ -1383,7 +1409,7 @@ fn claimed_write_receipt_becomes_unknown_after_restart() -> Result<()> {
     let pending: OutgoingInput =
         serde_json::from_value(outgoing("to@synthetic.invalid", SEND_BODY))?;
     let msg = OutgoingMessage::parse(pending, &acct)?;
-    let mut ledger = Approvals::open(&path)?;
+    let mut ledger = Approvals::open(&path, true)?;
     let id = ledger
         .prepare(&acct, "synthetic.invalid", msg)?
         .operation_id;
@@ -1393,7 +1419,7 @@ fn claimed_write_receipt_becomes_unknown_after_restart() -> Result<()> {
         crate::approvals::Claim::Dispatch { .. }
     ));
     drop(ledger);
-    let mut reopened = Approvals::open(&path)?;
+    let mut reopened = Approvals::open(&path, true)?;
     assert!(matches!(
         reopened.claim(&acct, id)?,
         crate::approvals::Claim::Receipt(_)
@@ -1401,6 +1427,68 @@ fn claimed_write_receipt_becomes_unknown_after_restart() -> Result<()> {
     assert_eq!(
         json!(reopened.receipt(Some(&acct), id)?)["status"],
         "unknown"
+    );
+    Ok(())
+}
+
+#[test]
+fn non_recovering_open_preserves_live_ledger_rows_and_dispatching_omits_delivered() -> Result<()> {
+    let temp = TempDir::new()?;
+    let path = temp.path().join(LEDGER);
+    let acct = AccountId::synthetic_default();
+    let make_msg = || -> Result<OutgoingMessage> {
+        let raw: OutgoingInput =
+            serde_json::from_value(outgoing("to@synthetic.invalid", SEND_BODY))?;
+        Ok(OutgoingMessage::parse(raw, &acct)?)
+    };
+
+    let mut primary = Approvals::open(&path, true)?;
+    let op_await = primary
+        .prepare(&acct, "synthetic.invalid", make_msg()?)?
+        .operation_id;
+    let op_approved = primary
+        .prepare(&acct, "synthetic.invalid", make_msg()?)?
+        .operation_id;
+    primary.decide(Some(&acct), op_approved, Decision::Approve)?;
+    let op_dispatch = primary
+        .prepare(&acct, "synthetic.invalid", make_msg()?)?
+        .operation_id;
+    primary.decide(Some(&acct), op_dispatch, Decision::Approve)?;
+    assert!(matches!(
+        primary.claim(&acct, op_dispatch)?,
+        crate::approvals::Claim::Dispatch { .. }
+    ));
+
+    // Sibling mcp-stdio open (recover_in_flight = false) must NOT clobber live rows.
+    let sibling = Approvals::open(&path, false)?;
+    assert_eq!(
+        sibling.receipt(Some(&acct), op_await)?.status,
+        crate::approvals::SendStatus::AwaitingApproval
+    );
+    assert_eq!(
+        sibling.receipt(Some(&acct), op_approved)?.status,
+        crate::approvals::SendStatus::Approved
+    );
+    let disp = sibling.receipt(Some(&acct), op_dispatch)?;
+    assert_eq!(disp.status, crate::approvals::SendStatus::Dispatching);
+    assert_eq!(disp.delivered, None);
+    assert!(json!(disp).get("delivered").is_none());
+    drop(sibling);
+    drop(primary);
+
+    // Restart recovery under serve.lock (recover_in_flight = true) expires pending and marks dispatching unknown.
+    let recovered = Approvals::open(&path, true)?;
+    assert_eq!(
+        recovered.receipt(Some(&acct), op_await)?.status,
+        crate::approvals::SendStatus::Expired
+    );
+    assert_eq!(
+        recovered.receipt(Some(&acct), op_approved)?.status,
+        crate::approvals::SendStatus::Expired
+    );
+    assert_eq!(
+        recovered.receipt(Some(&acct), op_dispatch)?.status,
+        crate::approvals::SendStatus::Unknown
     );
     Ok(())
 }
