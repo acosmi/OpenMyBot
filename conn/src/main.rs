@@ -1,7 +1,9 @@
 mod approvals;
+mod config;
 mod gateway;
 mod local;
 mod mail;
+mod vault;
 
 #[cfg(test)]
 mod tests;
@@ -19,20 +21,28 @@ use rmcp::model::{
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::common::client_side_sse::NeverRetry;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::{ClientLifecycleMode, ClientServiceExt as _, RoleClient};
+use rmcp::{ClientLifecycleMode, ClientServiceExt as _, RoleClient, ServiceExt as _};
 use serde_json::json;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use approvals::Decision;
-use gateway::{AdminCommand, Bearers, Gateway};
-use local::{CERT_NAME, LEDGER, StateDir};
-use mail::SyntheticMailbox;
+use config::{
+    Access, AccountId, AppConfig, ApprovalMode, BearerRegistry, BearerSecret, ProviderKind,
+    SessionScope, validate_allowed_host,
+};
+use gateway::{AdminCommand, DEFAULT_TOOL_PAGE_SIZE, Gateway, MailServer};
+use local::{ADMIN_SOCKET, CERT_NAME, LEDGER, StateDir, TlsSource};
+use mail::{Mailbox, SyntheticMailbox};
+use vault::{LocalVault, VaultKey};
 
 type Client = rmcp::service::RunningService<RoleClient, ClientInfo>;
 
 #[derive(Parser)]
-#[command(version, about = "Local MCP gateway with a synthetic mailbox")]
+#[command(
+    version,
+    about = "Standalone MCP connector gateway (Streamable HTTP + stdio)"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -40,17 +50,48 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Read the read and write bearer tokens from two lines on stdin.
+    /// Serve Streamable HTTP MCP over HTTPS. Reads bearer tokens from piped stdin.
     Serve {
-        #[arg(long, default_value = ".m0")]
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value = ".state")]
         state_dir: PathBuf,
         #[arg(long, default_value_t = 0)]
         port: u16,
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+        #[arg(long = "allowed-host")]
+        allowed_hosts: Vec<String>,
+        #[arg(long)]
+        dev_self_signed: bool,
     },
-    /// Check the local synthetic gateway and receipt store.
-    Doctor {
-        #[arg(long, default_value = ".m0")]
+    /// Serve MCP over stdio using the same ServerHandler (no listening ports or TLS).
+    McpStdio {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value = ".state")]
         state_dir: PathBuf,
+        #[arg(long = "account")]
+        accounts: Vec<AccountId>,
+        #[arg(long)]
+        read_only: bool,
+        #[arg(long, value_enum)]
+        approval_mode: Option<ApprovalMode>,
+    },
+    /// Manage encrypted account credentials in LocalVault.
+    Account {
+        #[command(subcommand)]
+        command: AccountCommand,
+    },
+    /// Check local gateway state, configuration, and vault/ledger health.
+    Doctor {
+        #[arg(long, default_value = ".state")]
+        state_dir: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        account_id: Option<AccountId>,
     },
     /// Check discovery, pagination and a read call. Read the bearer from stdin.
     McpTest {
@@ -65,10 +106,25 @@ enum Command {
     },
     /// Inspect or decide a send through the private local socket.
     Approvals {
-        #[arg(long, default_value = ".m0", global = true)]
+        #[arg(long, default_value = ".state", global = true)]
         state_dir: PathBuf,
+        #[arg(long, global = true)]
+        account: Option<AccountId>,
         #[command(subcommand)]
         command: ApprovalsCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AccountCommand {
+    /// Store an account credential from piped stdin into the 0600 AEAD LocalVault.
+    SetSecret {
+        account_id: AccountId,
+        #[arg(long, default_value = ".state")]
+        state_dir: PathBuf,
+        /// Read a base64 or 64-hex 32-byte master key from stdin line 1 before the secret.
+        #[arg(long)]
+        key_stdin: bool,
     },
 }
 
@@ -108,42 +164,162 @@ enum ApprovalsCommand {
     Receipt { operation_id: Uuid },
 }
 
-impl From<ApprovalsCommand> for AdminCommand {
-    fn from(command: ApprovalsCommand) -> Self {
-        match command {
-            ApprovalsCommand::List => Self::List,
-            ApprovalsCommand::Preview { operation_id } => Self::Preview { operation_id },
-            ApprovalsCommand::Approve { operation_id } => Self::Decide {
-                operation_id,
-                decision: Decision::Approve,
-            },
-            ApprovalsCommand::Deny { operation_id } => Self::Decide {
-                operation_id,
-                decision: Decision::Deny,
-            },
-            ApprovalsCommand::Receipt { operation_id } => Self::Receipt { operation_id },
-        }
+fn approvals_to_admin(command: ApprovalsCommand, account: Option<AccountId>) -> AdminCommand {
+    match command {
+        ApprovalsCommand::List => AdminCommand::List { account },
+        ApprovalsCommand::Preview { operation_id } => AdminCommand::Preview {
+            operation_id,
+            account,
+        },
+        ApprovalsCommand::Approve { operation_id } => AdminCommand::Decide {
+            operation_id,
+            decision: Decision::Approve,
+            account,
+        },
+        ApprovalsCommand::Deny { operation_id } => AdminCommand::Decide {
+            operation_id,
+            decision: Decision::Deny,
+            account,
+        },
+        ApprovalsCommand::Receipt { operation_id } => AdminCommand::Receipt {
+            operation_id,
+            account,
+        },
     }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Serve { state_dir, port } => {
-            let bearers = {
-                let mut input = piped_input()?;
-                let read = token(&mut input)?;
-                let write = token(&mut input)?;
-                Bearers::new(&read, &write)?
+        Command::Serve {
+            config,
+            state_dir,
+            port,
+            tls_cert,
+            tls_key,
+            allowed_hosts,
+            dev_self_signed,
+        } => {
+            let app_config = match config {
+                Some(path) => AppConfig::load(&path)?,
+                None => AppConfig::synthetic_default(ApprovalMode::GatewayEnforced),
             };
-            serve(state_dir, port, bearers).await?;
+            let (tls_source, effective_hosts) = resolve_tls_and_hosts(
+                tls_cert,
+                tls_key,
+                dev_self_signed,
+                &allowed_hosts,
+                &app_config,
+            )?;
+            let bearers = read_bearers_from_stdin(&app_config)?;
+            serve(
+                state_dir,
+                port,
+                app_config,
+                bearers,
+                tls_source,
+                effective_hosts,
+            )
+            .await?;
         }
-        Command::Doctor { state_dir } => {
-            let result = local::admin_request(&state_dir, AdminCommand::Doctor).await?;
-            println!("{}", serde_json::to_string_pretty(&result)?);
+        Command::McpStdio {
+            config,
+            state_dir,
+            accounts,
+            read_only,
+            approval_mode,
+        } => {
+            let app_config = match config {
+                Some(path) => {
+                    anyhow::ensure!(
+                        approval_mode.is_none(),
+                        "--approval-mode cannot be combined with --config; set approval_mode per account in config"
+                    );
+                    AppConfig::load(&path)?
+                }
+                None => AppConfig::synthetic_default(
+                    approval_mode.unwrap_or(ApprovalMode::HostDelegated),
+                ),
+            };
+            let allowed_accounts = if accounts.is_empty() {
+                app_config.account_ids()
+            } else {
+                for id in &accounts {
+                    anyhow::ensure!(
+                        app_config.accounts.iter().any(|a| &a.account_id == id),
+                        "unknown account_id: {id}"
+                    );
+                }
+                accounts
+            };
+            let access = if read_only {
+                Access::Read
+            } else {
+                Access::Write
+            };
+            let scope = SessionScope::new(access, allowed_accounts)?;
+            let dir = local::ensure_private_dir(&state_dir)?;
+            let gateway = build_gateway(
+                &app_config,
+                &dir.join(LEDGER),
+                DEFAULT_TOOL_PAGE_SIZE,
+                false,
+            )?;
+            let server = MailServer::new(gateway, scope);
+            let running = server
+                .serve(rmcp::transport::io::stdio())
+                .await
+                .map_err(|error| anyhow!("stdio MCP handshake failed: {error}"))?;
+            running
+                .waiting()
+                .await
+                .map_err(|error| anyhow!("stdio MCP task failed: {error}"))?;
+        }
+        Command::Account { command } => match command {
+            AccountCommand::SetSecret {
+                account_id,
+                state_dir,
+                key_stdin,
+            } => {
+                let mut input = piped_input()?;
+                let vault = if key_stdin {
+                    let key_line = read_secret_line(&mut input, 256)?;
+                    let key =
+                        VaultKey::from_encoded(key_line).map_err(|error| anyhow!("{error}"))?;
+                    LocalVault::open_with_key(&state_dir, key)
+                        .map_err(|error| anyhow!("{error}"))?
+                } else {
+                    LocalVault::open(&state_dir).map_err(|error| anyhow!("{error}"))?
+                };
+                let secret = read_secret_line(&mut input, 4098)?;
+                vault
+                    .set_secret(account_id.as_str(), secret)
+                    .map_err(|error| anyhow!("{error}"))?;
+                println!(
+                    "{}",
+                    json!({"account_id": account_id, "status": "secret_stored"})
+                );
+            }
+        },
+        Command::Doctor {
+            state_dir,
+            config,
+            account_id,
+        } => {
+            if config.is_none() && account_id.is_none() && state_dir.join(ADMIN_SOCKET).exists() {
+                let result = local::admin_request(&state_dir, AdminCommand::Doctor).await?;
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                let app_config = match config {
+                    Some(path) => AppConfig::load(&path)?,
+                    None => AppConfig::synthetic_default(ApprovalMode::GatewayEnforced),
+                };
+                let result = doctor_direct(&state_dir, &app_config, account_id.as_ref())?;
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            }
         }
         Command::McpTest { endpoint } => {
-            let bearer = token(&mut piped_input()?)?;
+            let bearer = BearerSecret::read_line(&mut piped_input()?)?;
             let mut client = connect(&endpoint, &bearer).await?;
             let count = client
                 .list_all_tools()
@@ -164,7 +340,7 @@ async fn main() -> Result<()> {
         Command::Call { endpoint, tool } => {
             let (bearer, arguments) = {
                 let mut input = piped_input()?;
-                let bearer = token(&mut input)?;
+                let bearer = BearerSecret::read_line(&mut input)?;
                 let mut body = Zeroizing::new(Vec::new());
                 input.take(256 * 1024 + 1).read_to_end(&mut body)?;
                 anyhow::ensure!(body.len() <= 256 * 1024, "arguments exceed 256 KiB");
@@ -184,12 +360,151 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&result)?);
             anyhow::ensure!(result.is_error != Some(true), "tool returned an error");
         }
-        Command::Approvals { state_dir, command } => {
-            let result = local::admin_request(&state_dir, command.into()).await?;
+        Command::Approvals {
+            state_dir,
+            account,
+            command,
+        } => {
+            let result =
+                local::admin_request(&state_dir, approvals_to_admin(command, account)).await?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
     }
     Ok(())
+}
+
+fn resolve_tls_and_hosts(
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    dev_self_signed: bool,
+    cli_hosts: &[String],
+    app_config: &AppConfig,
+) -> Result<(TlsSource, Vec<String>)> {
+    let mut hosts: Vec<String> = app_config.server.allowed_hosts.clone();
+    for host in cli_hosts {
+        let validated = validate_allowed_host(host)?;
+        if !hosts.contains(&validated) {
+            hosts.push(validated);
+        }
+    }
+    match (tls_cert, tls_key) {
+        (Some(cert_path), Some(key_path)) => {
+            anyhow::ensure!(
+                !dev_self_signed,
+                "--dev-self-signed cannot be combined with --tls-cert/--tls-key"
+            );
+            anyhow::ensure!(
+                !hosts.is_empty(),
+                "external TLS requires at least one --allowed-host (or server.allowed_hosts in config)"
+            );
+            Ok((
+                TlsSource::External {
+                    cert_path,
+                    key_path,
+                },
+                hosts,
+            ))
+        }
+        (None, None) => {
+            for default_host in ["127.0.0.1", "localhost"] {
+                if !hosts.iter().any(|h| h == default_host) {
+                    hosts.push(default_host.to_owned());
+                }
+            }
+            Ok((TlsSource::DevSelfSigned, hosts))
+        }
+        _ => anyhow::bail!("--tls-cert and --tls-key must be provided together"),
+    }
+}
+
+fn read_bearers_from_stdin(app_config: &AppConfig) -> Result<BearerRegistry> {
+    let mut input = piped_input()?;
+    if app_config.bearers.is_empty() {
+        let read = BearerSecret::read_line(&mut input)?;
+        let write = BearerSecret::read_line(&mut input)?;
+        BearerRegistry::read_write_pair(read, write, app_config.account_ids())
+    } else {
+        let mut pairs = Vec::with_capacity(app_config.bearers.len());
+        for binding in &app_config.bearers {
+            let secret = BearerSecret::read_line(&mut input)?;
+            let scope = SessionScope::new(binding.access, binding.allowed_accounts.clone())?;
+            pairs.push((secret, scope));
+        }
+        BearerRegistry::from_pairs(pairs)
+    }
+}
+
+fn doctor_direct(
+    state_dir: &Path,
+    app_config: &AppConfig,
+    account_id: Option<&AccountId>,
+) -> Result<serde_json::Value> {
+    let dir = local::ensure_private_dir(state_dir)?;
+    let has_data = dir.join(vault::VAULT_DATA_NAME).exists();
+    let has_key = dir.join(vault::VAULT_KEY_NAME).exists();
+    let (vault_status, vault) = match (has_data, has_key) {
+        (true, true) => (
+            "ready",
+            Some(LocalVault::open(&dir).map_err(|error| anyhow!("{error}"))?),
+        ),
+        (true, false) => ("key_stdin_required", None),
+        (false, _) => ("ready", None),
+    };
+    let mut selected = Vec::new();
+    for account in &app_config.accounts {
+        if let Some(target) = account_id
+            && &account.account_id != target
+        {
+            continue;
+        }
+        let secret_configured = match (&vault, vault_status) {
+            (Some(v), _) => json!(
+                v.has_secret(account.account_id.as_str())
+                    .map_err(|error| anyhow!("{error}"))?
+            ),
+            (None, "key_stdin_required") => serde_json::Value::Null,
+            (None, _) => json!(false),
+        };
+        selected.push(json!({
+            "account_id": account.account_id,
+            "provider": account.provider,
+            "email": account.email,
+            "approval_mode": account.approval_mode,
+            "secret_configured": secret_configured,
+        }));
+    }
+    anyhow::ensure!(!selected.is_empty(), "unknown account_id in doctor check");
+    Ok(json!({
+        "mode": "direct",
+        "accounts": selected,
+        "protocols": ["2025-11-25", "2026-07-28"],
+        "vault": vault_status,
+    }))
+}
+
+fn build_gateway(
+    app_config: &AppConfig,
+    ledger: &Path,
+    tool_page_size: usize,
+    recover_in_flight: bool,
+) -> Result<std::sync::Arc<Gateway>> {
+    let mut accounts: Vec<(config::AccountProfile, Box<dyn Mailbox>)> =
+        Vec::with_capacity(app_config.accounts.len());
+    for profile in &app_config.accounts {
+        let mailbox: Box<dyn Mailbox> = match profile.provider {
+            ProviderKind::Synthetic => Box::new(SyntheticMailbox::for_account(
+                profile.account_id.clone(),
+                profile.email.clone(),
+            )),
+            other => anyhow::bail!(
+                "provider {:?} for account {} is not enabled in M1.0 yet",
+                other,
+                profile.account_id
+            ),
+        };
+        accounts.push((profile.clone(), mailbox));
+    }
+    Gateway::open_accounts(accounts, ledger, tool_page_size, recover_in_flight)
 }
 
 fn piped_input() -> Result<io::StdinLock<'static>> {
@@ -201,37 +516,55 @@ fn piped_input() -> Result<io::StdinLock<'static>> {
     Ok(stdin.lock())
 }
 
-fn token(input: &mut impl io::BufRead) -> Result<Zeroizing<String>> {
-    let mut data = Zeroizing::new(String::new());
-    input.take(515).read_line(&mut data)?;
-    let last = data.trim_end_matches(['\n', '\r']).len();
-    data.truncate(last);
-    anyhow::ensure!(
-        !data.is_empty() && data.len() <= 512,
-        "missing or invalid bearer token"
-    );
-    Ok(data)
+fn read_secret_line(input: &mut impl io::BufRead, max_bytes: u64) -> Result<Zeroizing<String>> {
+    let mut line = Zeroizing::new(String::new());
+    io::Read::take(input, max_bytes).read_line(&mut line)?;
+    let last = line.trim_end_matches(['\n', '\r']).len();
+    line.truncate(last);
+    anyhow::ensure!(!line.is_empty(), "secret input is empty");
+    Ok(line)
 }
 
-async fn serve(state_dir: PathBuf, port: u16, bearers: Bearers) -> Result<()> {
+async fn serve(
+    state_dir: PathBuf,
+    port: u16,
+    app_config: AppConfig,
+    bearers: BearerRegistry,
+    tls_source: TlsSource,
+    allowed_hosts: Vec<String>,
+) -> Result<()> {
     let (state, control) = StateDir::open(&state_dir)?;
-    let gateway = Gateway::open(SyntheticMailbox::new(), &state.path().join(LEDGER))?;
-    let tls = local::tls(state.path())?;
+    let gateway = build_gateway(
+        &app_config,
+        &state.path().join(LEDGER),
+        DEFAULT_TOOL_PAGE_SIZE,
+        true,
+    )?;
+    let tls = local::tls(state.path(), &tls_source)?;
     let listener = local::bind_https(port).await?;
     let address = listener.local_addr()?;
     let mut admin = local::spawn_admin(control, gateway.clone());
-    println!(
-        "{}",
-        json!({
-            "url":format!("https://{address}/mcp"),
-            "ca":state.path().join(CERT_NAME),
-            "mode":"synthetic"
-        })
-    );
+
+    let ready = match &tls_source {
+        TlsSource::DevSelfSigned => json!({
+            "url": format!("https://{address}/mcp"),
+            "ca": state.path().join(CERT_NAME),
+            "tls": "dev_self_signed",
+            "allowed_hosts": allowed_hosts,
+            "mode": "synthetic"
+        }),
+        TlsSource::External { .. } => json!({
+            "url": format!("https://{address}/mcp"),
+            "tls": "external",
+            "allowed_hosts": allowed_hosts,
+            "mode": "synthetic"
+        }),
+    };
+    println!("{ready}");
     io::stdout().flush()?;
 
     let finished = tokio::select! {
-        result = local::https(listener, tls, gateway::router(gateway, bearers)) => result.map_err(Into::into),
+        result = local::https(listener, tls, gateway::router(gateway, bearers, allowed_hosts)) => result.map_err(Into::into),
         result = &mut admin => result?,
         result = tokio::signal::ctrl_c() => result.map_err(Into::into),
     };
@@ -239,21 +572,21 @@ async fn serve(state_dir: PathBuf, port: u16, bearers: Bearers) -> Result<()> {
     finished
 }
 
-async fn connect(endpoint: &Endpoint, bearer: &str) -> Result<Client> {
+async fn connect(endpoint: &Endpoint, bearer: &BearerSecret) -> Result<Client> {
     let url = reqwest::Url::parse(&endpoint.url).context("invalid MCP URL")?;
     anyhow::ensure!(
         url.scheme() == "https"
-            && url.host_str() == Some("127.0.0.1")
+            && url.host_str().is_some()
             && url.path() == "/mcp"
             && url.username().is_empty()
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none(),
-        "local MCP URL must be https://127.0.0.1:<port>/mcp"
+        "MCP URL must be https://<host>[:<port>]/mcp"
     );
     let http = http_client(&endpoint.ca)?;
-    let mut config =
-        StreamableHttpClientTransportConfig::with_uri(url.as_str().to_owned()).auth_header(bearer);
+    let mut config = StreamableHttpClientTransportConfig::with_uri(url.as_str().to_owned())
+        .auth_header(bearer.as_str());
     config.retry_config = std::sync::Arc::new(NeverRetry::default());
     config.reinit_on_expired_session = false;
     let transport = StreamableHttpClientTransport::with_client(http, config);
@@ -281,7 +614,9 @@ fn http_client(ca: &Path) -> Result<reqwest::Client> {
     use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 
     let mut roots = rustls::RootCertStore::empty();
-    roots.add(CertificateDer::from_pem_file(ca)?)?;
+    for cert in CertificateDer::pem_file_iter(ca)? {
+        roots.add(cert?)?;
+    }
     let tls = rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_no_client_auth();

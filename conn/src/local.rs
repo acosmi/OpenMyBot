@@ -13,7 +13,8 @@ use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use rcgen::CertifiedKey;
 use rustls::ServerConfig;
-use rustls::pki_types::PrivatePkcs8KeyDer;
+use rustls::pki_types::pem::PemObject as _;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
@@ -27,6 +28,20 @@ pub(crate) const CERT_DER_NAME: &str = "ca.der";
 pub(crate) const ADMIN_SOCKET: &str = "approvals.sock";
 pub(crate) const LEDGER: &str = "receipts.sqlite3";
 
+pub(crate) fn ensure_private_dir(path: &Path) -> Result<PathBuf> {
+    match DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error).context("create private state directory"),
+    }
+    let metadata = std::fs::symlink_metadata(path)?;
+    anyhow::ensure!(
+        metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
+        "state directory must be a private directory with mode 0700"
+    );
+    Ok(path.canonicalize()?)
+}
+
 pub(crate) struct StateDir {
     directory: PathBuf,
     _lock: File,
@@ -34,17 +49,7 @@ pub(crate) struct StateDir {
 
 impl StateDir {
     pub fn open(path: &Path) -> Result<(Self, UnixListener)> {
-        match DirBuilder::new().mode(0o700).create(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error).context("create private state directory"),
-        }
-        let metadata = std::fs::symlink_metadata(path)?;
-        anyhow::ensure!(
-            metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
-            "state directory must be a private directory with mode 0700"
-        );
-        let directory = path.canonicalize()?;
+        let directory = ensure_private_dir(path)?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -81,18 +86,49 @@ impl Drop for StateDir {
     }
 }
 
-pub(crate) fn tls(path: &Path) -> Result<TlsAcceptor> {
-    let CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])?;
-    let config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.der().clone()],
-            PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
-        )?;
-    std::fs::write(path.join(CERT_NAME), cert.pem())?;
-    std::fs::write(path.join(CERT_DER_NAME), cert.der().as_ref())?;
-    Ok(TlsAcceptor::from(Arc::new(config)))
+pub(crate) enum TlsSource {
+    DevSelfSigned,
+    External {
+        cert_path: PathBuf,
+        key_path: PathBuf,
+    },
+}
+
+pub(crate) fn tls(state_dir: &Path, source: &TlsSource) -> Result<TlsAcceptor> {
+    match source {
+        TlsSource::DevSelfSigned => {
+            let CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(vec![
+                "127.0.0.1".to_owned(),
+                "localhost".to_owned(),
+            ])?;
+            let config = ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.der().clone()],
+                    PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+                )?;
+            std::fs::write(state_dir.join(CERT_NAME), cert.pem())?;
+            std::fs::write(state_dir.join(CERT_DER_NAME), cert.der().as_ref())?;
+            Ok(TlsAcceptor::from(Arc::new(config)))
+        }
+        TlsSource::External {
+            cert_path,
+            key_path,
+        } => {
+            let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+                .context("read TLS certificate PEM file")?
+                .collect::<Result<_, _>>()
+                .context("parse TLS certificate chain")?;
+            anyhow::ensure!(!certs.is_empty(), "TLS certificate PEM file is empty");
+            let key =
+                PrivateKeyDer::from_pem_file(key_path).context("read TLS private key PEM file")?;
+            let config = ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .context("configure external TLS certificate and key")?;
+            Ok(TlsAcceptor::from(Arc::new(config)))
+        }
+    }
 }
 
 pub(crate) async fn bind_https(port: u16) -> io::Result<TcpListener> {

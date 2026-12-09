@@ -1,12 +1,13 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::extract::{Request, State};
+use axum::http::StatusCode;
 use axum::http::header::{AUTHORIZATION, ORIGIN, WWW_AUTHENTICATE};
-use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use rmcp::ErrorData;
@@ -24,134 +25,164 @@ use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq as _;
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
-use crate::approvals::{ApprovalError, Approvals, Claim, Decision, Receipt, SendStatus};
-use crate::mail::{Delivery, MailError, MailRef, Mailbox, Outgoing, Search};
+use crate::approvals::{
+    ApprovalError, Approvals, Claim, Decision, IdempotencyKey, Receipt, SendStatus,
+};
+use crate::config::{
+    Access, AccountId, AccountProfile, ApprovalMode, BearerRegistry, ScopeError, SessionScope,
+};
+use crate::mail::{
+    Delivery, MailError, MailRef, Mailbox, OutgoingInput, OutgoingMessage, SearchInput,
+    SearchQuery, ThreadHeaders, build_thread_headers,
+};
 
-const PAGE_SIZE: usize = 2;
+pub(crate) const DEFAULT_TOOL_PAGE_SIZE: usize = 50;
 const MCP_BODY_LIMIT: usize = 256 * 1024;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Access {
-    Read,
-    Write,
-}
-
-pub(crate) struct Bearers {
-    read: [u8; 32],
-    write: [u8; 32],
-}
-
-impl Bearers {
-    pub fn new(read: &str, write: &str) -> anyhow::Result<Self> {
-        for token in [read, write] {
-            anyhow::ensure!(
-                (24..=512).contains(&token.len())
-                    && token
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric()
-                            || matches!(byte, b'-' | b'_' | b'.')),
-                "provide two opaque bearer tokens of 24–512 URL-safe characters via stdin"
-            );
-        }
-        anyhow::ensure!(read != write, "read and write bearer tokens must differ");
-        Ok(Self {
-            read: Sha256::digest(read.as_bytes()).into(),
-            write: Sha256::digest(write.as_bytes()).into(),
-        })
-    }
-
-    fn check(&self, headers: &HeaderMap) -> Option<Access> {
-        let mut values = headers.get_all(AUTHORIZATION).iter();
-        let (scheme, token) = values.next()?.to_str().ok()?.split_once(' ')?;
-        if values.next().is_some() || !scheme.eq_ignore_ascii_case("Bearer") {
-            return None;
-        }
-        let actual = Sha256::digest(token.as_bytes());
-        if bool::from(actual.as_slice().ct_eq(&self.write)) {
-            Some(Access::Write)
-        } else if bool::from(actual.as_slice().ct_eq(&self.read)) {
-            Some(Access::Read)
-        } else {
-            None
-        }
-    }
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum AdminCommand {
     Doctor,
-    List,
+    List {
+        #[serde(default)]
+        account: Option<AccountId>,
+    },
     Preview {
         operation_id: Uuid,
+        #[serde(default)]
+        account: Option<AccountId>,
     },
     Decide {
         operation_id: Uuid,
         decision: Decision,
+        #[serde(default)]
+        account: Option<AccountId>,
     },
     Receipt {
         operation_id: Uuid,
+        #[serde(default)]
+        account: Option<AccountId>,
     },
 }
 
-pub(crate) struct Gateway {
+struct AccountRuntime {
+    profile: AccountProfile,
     mailbox: Box<dyn Mailbox>,
+}
+
+pub(crate) struct Gateway {
+    accounts: BTreeMap<AccountId, AccountRuntime>,
     approvals: Mutex<Approvals>,
-    tools: Vec<(MailTool, Tool)>,
+    tool_page_size: usize,
 }
 
 impl Gateway {
-    pub fn open(
+    pub fn open_accounts(
+        accounts: Vec<(AccountProfile, Box<dyn Mailbox>)>,
+        ledger: &Path,
+        tool_page_size: usize,
+        recover_in_flight: bool,
+    ) -> anyhow::Result<Arc<Self>> {
+        anyhow::ensure!(
+            !accounts.is_empty(),
+            "gateway requires at least one account"
+        );
+        anyhow::ensure!(tool_page_size >= 1, "tool_page_size must be at least 1");
+        let mut map = BTreeMap::new();
+        for (profile, mailbox) in accounts {
+            let id = profile.account_id.clone();
+            anyhow::ensure!(
+                map.insert(id.clone(), AccountRuntime { profile, mailbox })
+                    .is_none(),
+                "duplicate account_id: {id}"
+            );
+        }
+        Ok(Arc::new(Self {
+            accounts: map,
+            approvals: Mutex::new(Approvals::open(ledger, recover_in_flight)?),
+            tool_page_size,
+        }))
+    }
+
+    #[cfg(test)]
+    pub fn open_single(
+        profile: AccountProfile,
         mailbox: impl Mailbox + 'static,
         ledger: &Path,
-    ) -> Result<Arc<Self>, ApprovalError> {
-        Ok(Arc::new(Self {
-            mailbox: Box::new(mailbox),
-            approvals: Mutex::new(Approvals::open(ledger)?),
-            tools: vec![
-                MailTool::Search.describe::<Search>("Search synthetic mailbox metadata."),
-                MailTool::List.describe::<Empty>("List synthetic mailbox folders."),
-                MailTool::Read.describe::<MailRef>("Read bounded email text without marking it seen."),
-                MailTool::Draft.describe::<Outgoing>("Save a synthetic draft without sending."),
-                MailTool::Send.describe::<Send>(
-                    "Prepare or execute a synthetic send. Every send requires separate human approval.",
-                ),
-            ],
-        }))
+        recover_in_flight: bool,
+    ) -> anyhow::Result<Arc<Self>> {
+        Self::open_accounts(
+            vec![(profile, Box::new(mailbox))],
+            ledger,
+            DEFAULT_TOOL_PAGE_SIZE,
+            recover_in_flight,
+        )
     }
 
     fn approvals(&self) -> std::sync::MutexGuard<'_, Approvals> {
         self.approvals.lock().expect("approval state lock")
     }
 
+    fn account(&self, account_id: &AccountId) -> Result<&AccountRuntime, ToolFailure> {
+        self.accounts
+            .get(account_id)
+            .ok_or(ToolFailure::Scope(ScopeError::Unauthorized))
+    }
+
     pub fn admin(&self, command: AdminCommand) -> Result<Value, ApprovalError> {
         let mut approvals = self.approvals();
         approvals.expire()?;
         let result = match command {
-            AdminCommand::Doctor => json!({
-                "mode": "synthetic",
-                "mailbox": "synthetic@synthetic.invalid",
-                "protocols": ["2025-11-25", "2026-07-28"],
-                "approval_store": "ready"
-            }),
-            AdminCommand::List => json!(approvals.recent()?),
-            AdminCommand::Preview { operation_id } => json!({
-                "from": "sender@synthetic.invalid",
-                "operation_id": operation_id,
-                "message": approvals.preview(operation_id)?
-            }),
+            AdminCommand::Doctor => {
+                let accounts: Vec<_> = self
+                    .accounts
+                    .values()
+                    .map(|rt| {
+                        json!({
+                            "account_id": rt.profile.account_id,
+                            "provider": rt.profile.provider,
+                            "email": rt.profile.email,
+                            "approval_mode": rt.profile.approval_mode,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "mode": "synthetic",
+                    "accounts": accounts,
+                    "protocols": ["2025-11-25", "2026-07-28"],
+                    "approval_store": "ready"
+                })
+            }
+            AdminCommand::List { account } => json!(approvals.recent(account.as_ref())?),
+            AdminCommand::Preview {
+                operation_id,
+                account,
+            } => {
+                let (acct_id, message) = approvals.preview(account.as_ref(), operation_id)?;
+                let from = self
+                    .accounts
+                    .get(acct_id)
+                    .map(|rt| rt.profile.email.as_str())
+                    .unwrap_or("unknown@invalid");
+                json!({
+                    "account_id": acct_id,
+                    "from": from,
+                    "operation_id": operation_id,
+                    "message": message
+                })
+            }
             AdminCommand::Decide {
                 operation_id,
                 decision,
-            } => {
-                json!(approvals.decide(operation_id, decision)?)
-            }
-            AdminCommand::Receipt { operation_id } => json!(approvals.receipt(operation_id)?),
+                account,
+            } => json!(approvals.decide(account.as_ref(), operation_id, decision)?),
+            AdminCommand::Receipt {
+                operation_id,
+                account,
+            } => json!(approvals.receipt(account.as_ref(), operation_id)?),
         };
         Ok(result)
     }
@@ -160,17 +191,49 @@ impl Gateway {
         self.approvals().expire()
     }
 
-    async fn send(self: &Arc<Self>, operation_id: Uuid) -> Result<Receipt, ToolFailure> {
-        let outgoing = match self.approvals().claim(operation_id)? {
-            Claim::Dispatch(outgoing) => outgoing,
+    async fn resolve_thread_headers(
+        &self,
+        account_id: &AccountId,
+        reply_to: Option<&MailRef>,
+    ) -> Result<ThreadHeaders, ToolFailure> {
+        let Some(target) = reply_to else {
+            return Ok(ThreadHeaders::default());
+        };
+        let original = self
+            .account(account_id)?
+            .mailbox
+            .read(target.clone())
+            .await?;
+        Ok(build_thread_headers(&original.envelope))
+    }
+
+    async fn dispatch_claim(
+        self: &Arc<Self>,
+        account_id: AccountId,
+        claim: Claim,
+    ) -> Result<Receipt, ToolFailure> {
+        let (operation_id, message_id, outgoing) = match claim {
+            Claim::Dispatch {
+                operation_id,
+                message_id,
+                outgoing,
+            } => (operation_id, message_id, outgoing),
             Claim::Receipt(receipt) => return Ok(receipt),
         };
 
-        // The receipt was claimed before dispatch. A disconnected MCP caller must not
-        // stop the dispatch worker or free the same approval for another submission.
+        // The receipt was persisted as dispatching before delivery. A disconnected MCP caller
+        // must not cancel the delivery worker or free the operation for a duplicate send.
         let gateway = Arc::clone(self);
         tokio::spawn(async move {
-            let status = match gateway.mailbox.deliver(operation_id, outgoing).await {
+            let delivery = match gateway.accounts.get(&account_id) {
+                Some(rt) => {
+                    rt.mailbox
+                        .deliver(operation_id, &message_id, outgoing)
+                        .await
+                }
+                None => Delivery::Unknown,
+            };
+            let status = match delivery {
                 Delivery::Submitted => SendStatus::Submitted,
                 Delivery::Unknown => SendStatus::Unknown,
             };
@@ -179,6 +242,68 @@ impl Gateway {
         .await
         .map_err(|_| ToolFailure::OutcomeUnknown)?
         .map_err(|_| ToolFailure::OutcomeUnknown)
+    }
+
+    async fn send_enforced_execute(
+        self: &Arc<Self>,
+        account_id: &AccountId,
+        operation_id: Uuid,
+    ) -> Result<Receipt, ToolFailure> {
+        let claim = self.approvals().claim(account_id, operation_id)?;
+        self.dispatch_claim(account_id.clone(), claim).await
+    }
+
+    async fn send_delegated(
+        self: &Arc<Self>,
+        account_id: &AccountId,
+        idempotency_key: Option<&IdempotencyKey>,
+        outgoing: OutgoingMessage,
+    ) -> Result<Receipt, ToolFailure> {
+        let domain = self.account(account_id)?.profile.email.domain().to_owned();
+        let claim =
+            self.approvals()
+                .claim_delegated(account_id, idempotency_key, &domain, outgoing)?;
+        self.dispatch_claim(account_id.clone(), claim).await
+    }
+
+    fn tools_for_scope(&self, scope: &SessionScope) -> Vec<(MailTool, Tool)> {
+        let mut has_delegated = false;
+        let mut has_enforced = false;
+        for id in &scope.allowed_accounts {
+            if let Some(rt) = self.accounts.get(id) {
+                match rt.profile.approval_mode {
+                    ApprovalMode::HostDelegated => has_delegated = true,
+                    ApprovalMode::GatewayEnforced => has_enforced = true,
+                }
+            }
+        }
+        let mut tools = vec![
+            MailTool::Search.describe::<SearchInput>(
+                "Search mailbox metadata newest-first with structured filters.",
+            ),
+            MailTool::List.describe::<AccountOnly>("List mailbox folders and roles."),
+            MailTool::Read.describe::<MailRef>(
+                "Read bounded email text and attachment metadata without marking it seen.",
+            ),
+        ];
+        if scope.access == Access::Write {
+            tools.push(MailTool::Draft.describe::<CreateDraftInput>(
+                "Save a draft email (with optional thread reply headers) without sending.",
+            ));
+            let send_tool = match (has_delegated, has_enforced) {
+                (true, false) => MailTool::Send.describe::<HostDelegatedSend>(
+                    "Send an email directly with idempotency_key deduplication (host handles approval).",
+                ),
+                (false, _) => MailTool::Send.describe::<GatewayEnforcedSend>(
+                    "Prepare or execute a send. Every send requires separate human approval.",
+                ),
+                (true, true) => MailTool::Send.describe::<MixedSend>(
+                    "Send an email (single-step for host_delegated accounts; prepare/execute for gateway_enforced accounts).",
+                ),
+            };
+            tools.push(send_tool);
+        }
+        tools
     }
 }
 
@@ -211,7 +336,7 @@ impl MailTool {
 
     fn describe<T: JsonSchema>(self, description: &str) -> (Self, Tool) {
         let mut schema = schemars::schema_for!(T).to_value();
-        // A tagged union has oneOf at the top. MCP still requires an object root.
+        // A union schema has oneOf/anyOf at top level; MCP requires an object root.
         schema["type"] = json!("object");
         let input = schema.as_object().expect("tool input object").clone();
         let read_only = self.access() == Access::Read;
@@ -228,43 +353,69 @@ impl MailTool {
     async fn call(
         self,
         gateway: &Arc<Gateway>,
+        scope: &SessionScope,
         arguments: Option<JsonObject>,
     ) -> Result<CallToolResult, ToolFailure> {
         let arguments = Value::Object(arguments.unwrap_or_default());
         Ok(match self {
             Self::List => {
-                let Empty {} = decode(arguments)?;
-                json_result(json!({"folders": gateway.mailbox.list_folders().await}))
+                let req: AccountOnly = decode(arguments)?;
+                let account_id = scope.resolve(req.account.as_ref())?;
+                let folders = gateway.account(&account_id)?.mailbox.list_folders().await;
+                json_result(json!({"account": account_id, "folders": folders}))
             }
             Self::Search => {
-                let search: Search = decode(arguments)?;
-                if !(1..=25).contains(&search.limit) || search.query.chars().count() > 200 {
-                    return Err(ToolFailure::Arguments);
-                }
-                json_result(json!(gateway.mailbox.search(search).await))
+                let input: SearchInput = decode(arguments)?;
+                let (requested_account, query) = SearchQuery::parse(input)?;
+                let account_id = scope.resolve(requested_account.as_ref())?;
+                let page = gateway.account(&account_id)?.mailbox.search(query).await;
+                json_result(json!(page))
             }
             Self::Read => {
                 let reference: MailRef = decode(arguments)?;
-                let message = gateway.mailbox.read(reference).await?;
-                CallToolResult::success(vec![ContentBlock::text(message.project())])
+                reference.validate()?;
+                let account_id = scope.resolve(reference.account.as_ref())?;
+                let message = gateway
+                    .account(&account_id)?
+                    .mailbox
+                    .read(reference)
+                    .await?;
+                CallToolResult::success(vec![ContentBlock::text(message.project(&account_id))])
             }
             Self::Draft => {
-                let outgoing: Outgoing = decode(arguments)?;
-                outgoing.validate()?;
-                let reference = gateway.mailbox.create_draft(outgoing).await;
-                json_result(json!({"status":"draft_created","reference":reference}))
+                let req: CreateDraftInput = decode(arguments)?;
+                let account_id = scope.resolve(req.account.as_ref())?;
+                let mut outgoing = OutgoingMessage::parse(req.into_outgoing_input(), &account_id)?;
+                let thread = gateway
+                    .resolve_thread_headers(&account_id, outgoing.reply_to.as_ref())
+                    .await?;
+                outgoing = outgoing.with_thread_headers(thread.clone());
+                let reference = gateway
+                    .account(&account_id)?
+                    .mailbox
+                    .create_draft(outgoing)
+                    .await;
+                let mut body = json!({
+                    "status": "draft_created",
+                    "account": account_id,
+                    "folder": reference.folder,
+                    "reference": reference,
+                });
+                if let Some(in_reply_to) = thread.in_reply_to {
+                    body["in_reply_to"] = json!(in_reply_to);
+                }
+                if !thread.references.is_empty() {
+                    body["references"] = json!(thread.references);
+                }
+                json_result(body)
             }
             Self::Send => {
-                let receipt = match decode(arguments)? {
-                    Send::Prepare { message } => {
-                        message.validate()?;
-                        gateway.approvals().prepare(message)?
-                    }
-                    Send::Execute { operation_id } => gateway.send(operation_id).await?,
-                };
+                let receipt = handle_send(gateway, scope, arguments).await?;
                 let result = json!(receipt);
+                // Only Unknown sets is_error = true so hosts do not misclassify deterministic
+                // non-delivery (Denied / Expired) as CommitState::Unknown.
                 match receipt.status {
-                    SendStatus::Unknown | SendStatus::Denied | SendStatus::Expired => {
+                    SendStatus::Unknown => {
                         CallToolResult::error(vec![ContentBlock::text(result.to_string())])
                     }
                     _ => json_result(result),
@@ -274,27 +425,189 @@ impl MailTool {
     }
 }
 
+async fn handle_send(
+    gateway: &Arc<Gateway>,
+    scope: &SessionScope,
+    arguments: Value,
+) -> Result<Receipt, ToolFailure> {
+    let is_enforced_shape = arguments.get("mode").is_some();
+    if is_enforced_shape {
+        let req: GatewayEnforcedSend = decode(arguments)?;
+        match req {
+            GatewayEnforcedSend::Prepare { account, message } => {
+                let account_id = scope.resolve(account.as_ref())?;
+                let profile = &gateway.account(&account_id)?.profile;
+                if profile.approval_mode != ApprovalMode::GatewayEnforced {
+                    return Err(ToolFailure::ApprovalModeMismatch);
+                }
+                let domain = profile.email.domain().to_owned();
+                let mut outgoing = OutgoingMessage::parse(message, &account_id)?;
+                let thread = gateway
+                    .resolve_thread_headers(&account_id, outgoing.reply_to.as_ref())
+                    .await?;
+                outgoing = outgoing.with_thread_headers(thread);
+                Ok(gateway
+                    .approvals()
+                    .prepare(&account_id, &domain, outgoing)?)
+            }
+            GatewayEnforcedSend::Execute {
+                account,
+                operation_id,
+            } => {
+                let account_id = scope.resolve(account.as_ref())?;
+                if gateway.account(&account_id)?.profile.approval_mode
+                    != ApprovalMode::GatewayEnforced
+                {
+                    return Err(ToolFailure::ApprovalModeMismatch);
+                }
+                gateway
+                    .send_enforced_execute(&account_id, operation_id)
+                    .await
+            }
+        }
+    } else {
+        let req: HostDelegatedSend = decode(arguments)?;
+        let account_id = scope.resolve(req.account.as_ref())?;
+        if gateway.account(&account_id)?.profile.approval_mode != ApprovalMode::HostDelegated {
+            return Err(ToolFailure::ApprovalModeMismatch);
+        }
+        let idempotency_key = req.idempotency_key.clone();
+        let mut outgoing = OutgoingMessage::parse(req.into_outgoing_input(), &account_id)?;
+        let thread = gateway
+            .resolve_thread_headers(&account_id, outgoing.reply_to.as_ref())
+            .await?;
+        outgoing = outgoing.with_thread_headers(thread);
+        gateway
+            .send_delegated(&account_id, idempotency_key.as_ref(), outgoing)
+            .await
+    }
+}
+
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+struct AccountOnly {
+    account: Option<AccountId>,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Empty {}
+struct CreateDraftInput {
+    #[serde(default)]
+    account: Option<AccountId>,
+    #[schemars(length(min = 1, max = 20))]
+    to: Vec<String>,
+    #[serde(default)]
+    #[schemars(length(max = 20))]
+    cc: Vec<String>,
+    #[serde(default)]
+    #[schemars(length(max = 20))]
+    bcc: Vec<String>,
+    #[schemars(length(max = 200))]
+    subject: String,
+    #[schemars(length(max = 16_384))]
+    body: String,
+    #[serde(default)]
+    reply_to: Option<MailRef>,
+}
+
+impl CreateDraftInput {
+    fn into_outgoing_input(self) -> OutgoingInput {
+        OutgoingInput {
+            to: self.to,
+            cc: self.cc,
+            bcc: self.bcc,
+            subject: self.subject,
+            body: self.body,
+            reply_to: self.reply_to,
+        }
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct HostDelegatedSend {
+    #[serde(default)]
+    account: Option<AccountId>,
+    #[schemars(length(min = 1, max = 20))]
+    to: Vec<String>,
+    #[serde(default)]
+    #[schemars(length(max = 20))]
+    cc: Vec<String>,
+    #[serde(default)]
+    #[schemars(length(max = 20))]
+    bcc: Vec<String>,
+    #[schemars(length(max = 200))]
+    subject: String,
+    #[schemars(length(max = 16_384))]
+    body: String,
+    #[serde(default)]
+    reply_to: Option<MailRef>,
+    #[serde(default)]
+    idempotency_key: Option<IdempotencyKey>,
+}
+
+impl HostDelegatedSend {
+    fn into_outgoing_input(self) -> OutgoingInput {
+        OutgoingInput {
+            to: self.to,
+            cc: self.cc,
+            bcc: self.bcc,
+            subject: self.subject,
+            body: self.body,
+            reply_to: self.reply_to,
+        }
+    }
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-enum Send {
-    Prepare { message: Outgoing },
-    Execute { operation_id: Uuid },
+enum GatewayEnforcedSend {
+    Prepare {
+        #[serde(default)]
+        account: Option<AccountId>,
+        message: OutgoingInput,
+    },
+    Execute {
+        #[serde(default)]
+        account: Option<AccountId>,
+        operation_id: Uuid,
+    },
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged)]
+enum MixedSend {
+    Enforced(GatewayEnforcedSend),
+    Delegated(HostDelegatedSend),
 }
 
 #[derive(Debug, thiserror::Error)]
 enum ToolFailure {
     #[error("invalid_arguments")]
     Arguments,
+    #[error("approval_mode_mismatch")]
+    ApprovalModeMismatch,
+    #[error(transparent)]
+    Scope(#[from] ScopeError),
     #[error(transparent)]
     Mail(#[from] MailError),
     #[error(transparent)]
     Approval(#[from] ApprovalError),
     #[error("send_outcome_unknown")]
     OutcomeUnknown,
+}
+
+impl ToolFailure {
+    fn to_json(&self) -> Value {
+        match self {
+            Self::Scope(ScopeError::Ambiguous { allowed }) => json!({
+                "error": "account_required",
+                "allowed_accounts": allowed
+            }),
+            other => json!({"error": other.to_string()}),
+        }
+    }
 }
 
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T, ToolFailure> {
@@ -305,10 +618,34 @@ fn json_result(value: Value) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(value.to_string())])
 }
 
+fn parse_offset_cursor(raw: &str, total: usize) -> Result<usize, ErrorData> {
+    let invalid = || ErrorData::invalid_params("invalid_cursor", None);
+    if raw.is_empty() || raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let offset: usize = raw.parse().map_err(|_| invalid())?;
+    if offset == 0 || offset >= total {
+        return Err(invalid());
+    }
+    Ok(offset)
+}
+
 #[derive(Clone)]
-struct MailServer {
+pub(crate) struct MailServer {
     gateway: Arc<Gateway>,
-    access: Access,
+    scope: SessionScope,
+    tools: Arc<Vec<(MailTool, Tool)>>,
+}
+
+impl MailServer {
+    pub fn new(gateway: Arc<Gateway>, scope: SessionScope) -> Self {
+        let tools = Arc::new(gateway.tools_for_scope(&scope));
+        Self {
+            gateway,
+            scope,
+            tools,
+        }
+    }
 }
 
 impl ServerHandler for MailServer {
@@ -333,25 +670,19 @@ impl ServerHandler for MailServer {
         request: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        let total = self.tools.len();
         let offset = match request.as_ref().and_then(|page| page.cursor.as_deref()) {
             None => 0,
-            Some("2") => 2,
-            Some("4") if self.access == Access::Write => 4,
-            Some(_) => return Err(ErrorData::invalid_params("invalid_cursor", None)),
+            Some(raw) => parse_offset_cursor(raw, total)?,
         };
-
-        let mut remaining = self
-            .gateway
-            .tools
+        let end = offset
+            .saturating_add(self.gateway.tool_page_size)
+            .min(total);
+        let tools = self.tools[offset..end]
             .iter()
-            .filter(|(kind, _)| self.access == Access::Write || kind.access() == Access::Read)
-            .skip(offset);
-        let tools = remaining
-            .by_ref()
-            .take(PAGE_SIZE)
             .map(|(_, tool)| tool.clone())
             .collect();
-        let next_cursor = remaining.next().map(|_| (offset + PAGE_SIZE).to_string());
+        let next_cursor = (end < total).then(|| end.to_string());
         Ok(ListToolsResult {
             next_cursor,
             tools,
@@ -364,14 +695,15 @@ impl ServerHandler for MailServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let kind = self
-            .gateway
-            .tools
-            .iter()
-            .map(|(kind, _)| *kind)
-            .find(|kind| kind.name() == request.name.as_ref())
-            .ok_or_else(|| ErrorData::invalid_params("unknown_tool", None))?;
-        if self.access == Access::Read && kind.access() == Access::Write {
+        let kind = match request.name.as_ref() {
+            "search_emails" => MailTool::Search,
+            "list_folders" => MailTool::List,
+            "read_email" => MailTool::Read,
+            "create_draft" => MailTool::Draft,
+            "send_email" => MailTool::Send,
+            _ => return Err(ErrorData::invalid_params("unknown_tool", None)),
+        };
+        if self.scope.access == Access::Read && kind.access() == Access::Write {
             return Ok(CallToolResult::error(vec![ContentBlock::text(
                 r#"{"error":"write_scope_required"}"#,
             )])
@@ -381,13 +713,13 @@ impl ServerHandler for MailServer {
         let result = tokio::select! {
             biased;
             _ = context.ct.cancelled() => return Err(ErrorData::internal_error("cancelled", None)),
-            result = kind.call(&self.gateway, request.arguments) => result,
+            result = kind.call(&self.gateway, &self.scope, request.arguments) => result,
         };
         Ok(match result {
             Ok(result) => result,
-            Err(error) => CallToolResult::error(vec![ContentBlock::text(
-                json!({"error":error.to_string()}).to_string(),
-            )]),
+            Err(error) => {
+                CallToolResult::error(vec![ContentBlock::text(error.to_json().to_string())])
+            }
         }
         .into())
     }
@@ -397,57 +729,53 @@ type HttpMcp = StreamableHttpService<MailServer, LocalSessionManager>;
 
 #[derive(Clone)]
 struct McpRoutes {
-    bearers: Arc<Bearers>,
-    read: HttpMcp,
-    write: HttpMcp,
+    bearers: Arc<BearerRegistry>,
+    services: Arc<Vec<HttpMcp>>,
 }
 
-pub(crate) fn router(gateway: Arc<Gateway>, bearers: Bearers) -> Router {
-    let service = |access| {
-        let config = StreamableHttpServerConfig::default()
-            .with_allowed_hosts(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])
-            .with_json_response(true)
-            .with_max_request_body_bytes(MCP_BODY_LIMIT)
-            .with_stateless_protocol_metadata_required(true);
-        let gateway = Arc::clone(&gateway);
-        StreamableHttpService::new(
-            move || {
-                Ok(MailServer {
-                    gateway: Arc::clone(&gateway),
-                    access,
-                })
-            },
-            Arc::new(LocalSessionManager::default()),
-            config,
-        )
-    };
-    let read = service(Access::Read);
-    let write = service(Access::Write);
+pub(crate) fn router(
+    gateway: Arc<Gateway>,
+    bearers: BearerRegistry,
+    allowed_hosts: Vec<String>,
+) -> Router {
+    let services: Vec<HttpMcp> = bearers
+        .entries()
+        .iter()
+        .map(|entry| {
+            let config = StreamableHttpServerConfig::default()
+                .with_allowed_hosts(allowed_hosts.clone())
+                .with_json_response(true)
+                .with_max_request_body_bytes(MCP_BODY_LIMIT)
+                .with_stateless_protocol_metadata_required(true);
+            let server = MailServer::new(Arc::clone(&gateway), entry.scope.clone());
+            StreamableHttpService::new(
+                move || Ok(server.clone()),
+                Arc::new(LocalSessionManager::default()),
+                config,
+            )
+        })
+        .collect();
     Router::new()
         .route("/mcp", any(mcp_request))
         .with_state(McpRoutes {
             bearers: Arc::new(bearers),
-            read,
-            write,
+            services: Arc::new(services),
         })
 }
 
 async fn mcp_request(State(routes): State<McpRoutes>, mut request: Request) -> Response {
-    let service = match routes.bearers.check(request.headers()) {
-        Some(Access::Read) => routes.read,
-        Some(Access::Write) => routes.write,
-        None => {
-            return (
-                StatusCode::UNAUTHORIZED,
-                [(WWW_AUTHENTICATE, r#"Bearer realm="connectors-gateway""#)],
-            )
-                .into_response();
-        }
+    let Some(index) = routes.bearers.authenticate(request.headers()) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(WWW_AUTHENTICATE, r#"Bearer realm="connectors-gateway""#)],
+        )
+            .into_response();
     };
     if request.headers().contains_key(ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
     request.headers_mut().remove(AUTHORIZATION);
+    let service = routes.services[index].clone();
     match service.oneshot(request).await {
         Ok(response) => response.into_response(),
         Err(error) => {
