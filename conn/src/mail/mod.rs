@@ -1,5 +1,8 @@
+pub(crate) mod gmail;
 pub(crate) mod imap_smtp;
 pub(crate) mod mime;
+pub(crate) mod ms_graph;
+pub(crate) mod oauth;
 pub(crate) mod providers;
 pub(crate) mod synthetic;
 
@@ -102,8 +105,12 @@ pub(crate) struct MailRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<AccountId>,
     pub folder: String,
+    #[serde(default)]
     pub uid_validity: u32,
+    #[serde(default)]
     pub uid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_id: Option<String>,
 }
 
 impl MailRef {
@@ -111,9 +118,21 @@ impl MailRef {
         if self.folder.is_empty()
             || self.folder.len() > 256
             || self.folder.chars().any(char::is_control)
-            || self.uid_validity == 0
-            || self.uid == 0
         {
+            return Err(MailError::Invalid);
+        }
+        if let Some(remote_id) = &self.remote_id {
+            if remote_id.is_empty()
+                || remote_id.len() > 256
+                || !remote_id.bytes().all(|b| b.is_ascii_graphic())
+                || remote_id
+                    .bytes()
+                    .any(|b| matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%'))
+                || remote_id.contains("..")
+            {
+                return Err(MailError::Invalid);
+            }
+        } else if self.uid_validity == 0 || self.uid == 0 {
             return Err(MailError::Invalid);
         }
         Ok(())
@@ -135,6 +154,8 @@ pub(crate) struct SearchInput {
     pub before_date: Option<IsoDate>,
     pub unseen_only: bool,
     pub before_uid: Option<u32>,
+    #[schemars(length(max = 512))]
+    pub page_token: Option<String>,
     #[schemars(range(min = 1, max = 25))]
     pub limit: u32,
 }
@@ -151,6 +172,7 @@ impl Default for SearchInput {
             before_date: None,
             unseen_only: false,
             before_uid: None,
+            page_token: None,
             limit: 10,
         }
     }
@@ -167,6 +189,7 @@ pub(crate) struct SearchQuery {
     pub before_date: Option<IsoDate>,
     pub unseen_only: bool,
     pub before_uid: Option<u32>,
+    pub page_token: Option<String>,
     pub limit: usize,
 }
 
@@ -201,6 +224,20 @@ impl SearchQuery {
                 }
             }
         };
+        let page_token = match input.page_token {
+            None => None,
+            Some(token) => {
+                if token.len() > 512 || token.chars().any(char::is_control) {
+                    return Err(MailError::Invalid);
+                }
+                let trimmed = token.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
+        };
         Ok((
             input.account,
             Self {
@@ -212,6 +249,7 @@ impl SearchQuery {
                 before_date: input.before_date,
                 unseen_only: input.unseen_only,
                 before_uid: input.before_uid,
+                page_token,
                 limit: input.limit as usize,
             },
         ))
@@ -372,6 +410,8 @@ pub(crate) struct SearchPage {
     pub uid_validity: u32,
     pub messages: Vec<Envelope>,
     pub next_before_uid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_page_token: Option<String>,
 }
 
 #[derive(Clone)]
@@ -520,6 +560,8 @@ pub(crate) enum MailError {
     StaleReference,
     #[error("mailbox_auth_failed")]
     AuthFailed,
+    #[error("insufficient_scope")]
+    InsufficientScope,
     #[error("mailbox_timeout")]
     Timeout,
     #[error("mailbox_unavailable")]
@@ -538,6 +580,9 @@ pub(crate) trait Mailbox: Send + Sync {
     async fn search(&self, query: SearchQuery) -> Result<SearchPage, MailError>;
     async fn read(&self, reference: MailRef) -> Result<Message, MailError>;
     async fn create_draft(&self, outgoing: OutgoingMessage) -> Result<MailRef, MailError>;
+    async fn check_send_permission(&self) -> Result<(), MailError> {
+        Ok(())
+    }
     async fn deliver(
         &self,
         operation_id: Uuid,

@@ -686,6 +686,7 @@ fn netease_profile(
             port: smtp_port,
             tls: smtp_tls,
         }),
+        oauth: None,
         send_imap_id,
         smtp_auto_saves_to_sent,
         approval_mode: ApprovalMode::HostDelegated,
@@ -798,6 +799,7 @@ async fn netease_id_enforcement_doctor_mutf7_gbk_bounded_read_and_descending_sea
             folder: "INBOX".to_owned(),
             uid_validity: 42,
             uid: 10,
+            remote_id: None,
         })
         .await?;
     assert_eq!(msg.envelope.subject, "季度财务报表");
@@ -842,6 +844,7 @@ async fn netease_id_enforcement_doctor_mutf7_gbk_bounded_read_and_descending_sea
                 folder: "INBOX".to_owned(),
                 uid_validity: 999,
                 uid: 10,
+                remote_id: None,
             })
             .await,
         Err(MailError::StaleReference)

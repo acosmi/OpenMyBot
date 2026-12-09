@@ -4,7 +4,7 @@
 - **Streamable HTTP MCP**（`/mcp`，兼容 `2025-11-25` 与 `2026-07-28`，支持正式 WebPKI TLS 证书与 `--dev-self-signed` 本地开发模式）
 - **Stdio MCP**（`connectors mcp-stdio`，免端口、免证书直接挂载本地编码宿主）
 
-当前阶段（M1.1）已完成真实 IMAP/SMTP 连接器（`ImapSmtpMailbox`）、国内主流邮箱与通用邮局模板、多账号配置、`0600` AEAD 加密凭据库（`LocalVault`）、双模式发信保护（`host_delegated` / `gateway_enforced`）、升级版 5 工具邮箱契约及直连 6 步诊断探针。
+当前阶段（M2.1）已支持国内/通用 IMAP+SMTP（`ImapSmtpMailbox`）、Gmail REST API v1（`gmail_api`）与 Microsoft Graph Mail v1.0（`microsoft_graph`）共用同一套 5 工具邮箱契约，配备多账号配置、`0600` AEAD 加密凭据库（`LocalVault`，含 OAuth2 令牌自动刷新与原子轮转）、双模式发信保护（`host_delegated` / `gateway_enforced`）及直连诊断探针。
 
 ## 预置邮箱服务商模板
 
@@ -14,6 +14,8 @@
 - `netease_163` / `netease_126` / `netease_yeah` / `netease_qiye`（网易个人邮/企业邮，登录后自动先发规范 RFC 2971 `ID` 4 元组）
 - `qq`（QQ 邮箱：`imap.qq.com:993` / `smtp.qq.com:465`）
 - `gmail_app_password`（Gmail 应用专用密码：`imap.gmail.com:993` / `smtp.gmail.com:465`）
+- `gmail_api`（Gmail REST API v1 + OAuth2 刷新轮转；最小权限按 `gmail.readonly` / `gmail.compose` / `gmail.send` 逐级放行）
+- `microsoft_graph`（Microsoft Graph Mail v1.0 + Entra OAuth2 刷新轮转；按 `Mail.Read` / `Mail.ReadWrite` / `Mail.Send` 逐级放行）
 - `custom`（自定义 IMAP `993` 隐式 TLS / SMTP `465` 隐式 TLS 或 `587` STARTTLS，拒绝明文连接）
 - `synthetic`（进程内合成邮箱，用于离线回归与冒烟测试）
 
@@ -84,4 +86,4 @@ cargo test --locked --all-targets --all-features
 bash verification/run-wrokbot.sh ..
 ~~~
 
-验收记录见 [M0 验收记录](verification/M0.md) 与 [M1.1 验收记录](verification/M1.md)。
+验收记录见 [M0 验收记录](verification/M0.md)、[M1.1 验收记录](verification/M1.md) 与 [M2.1 验收记录](verification/M2_1.md)。
