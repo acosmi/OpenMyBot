@@ -436,7 +436,18 @@ fn build_graph_filter(query: &SearchQuery) -> String {
 }
 
 fn validate_graph_cursor(cursor: &str) -> Result<&str, MailError> {
-    if !cursor.starts_with("/v1.0/me/")
+    let path = cursor.split('?').next().unwrap_or("");
+    let rest = path
+        .strip_prefix("/v1.0/me/mailFolders")
+        .and_then(|s| s.strip_suffix("/messages"));
+    let valid_folder_segment = match rest {
+        Some(seg) if seg.starts_with('/') => seg.len() > 1 && !seg[1..].contains('/'),
+        Some(seg) if seg.starts_with('(') && seg.ends_with(')') => {
+            seg.len() > 2 && !seg.contains('/')
+        }
+        _ => false,
+    };
+    if !valid_folder_segment
         || cursor.len() > 512
         || !cursor.bytes().all(|b| b.is_ascii_graphic())
         || cursor.contains("..")
@@ -685,5 +696,33 @@ fn graph_envelope(
         seen: msg.is_read,
         size_bytes,
         attachments,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_graph_cursor;
+    use crate::mail::MailError;
+
+    #[test]
+    fn validate_graph_cursor_restricts_to_mail_folder_messages() {
+        assert!(validate_graph_cursor("/v1.0/me/mailFolders/inbox/messages?$skip=1").is_ok());
+        assert!(
+            validate_graph_cursor("/v1.0/me/mailFolders('inbox')/messages?$skiptoken=abc").is_ok()
+        );
+        for bad in [
+            "https://169.254.169.254/latest/meta-data",
+            "/v1.0/me/messages/mmsg-2/attachments",
+            "/v1.0/me/drive/root/children",
+            "/v1.0/me/mailFolders/messages",
+            "/v1.0/me/mailFolders/inbox/messages/mmsg-2/attachments",
+            "/v1.0/me/mailFoldersEvil/inbox/messages",
+            "/v1.0/me/mailFolders/inbox/childFolders/x/messages",
+        ] {
+            assert!(
+                matches!(validate_graph_cursor(bad), Err(MailError::Invalid)),
+                "cursor should be rejected: {bad}"
+            );
+        }
     }
 }

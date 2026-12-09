@@ -747,15 +747,21 @@ async fn gmail_and_graph_readonly_scopes_401_rotation_revocation_and_ssrf_guard(
         Some("mmsg-1")
     );
 
-    // SSRF attempt via forged absolute URL page_token must be rejected!
-    let (_, bad_q) = SearchQuery::parse(SearchInput {
-        page_token: Some("https://169.254.169.254/latest/meta-data".to_owned()),
-        ..Default::default()
-    })?;
-    assert!(matches!(
-        ms_box.search(bad_q).await,
-        Err(MailError::Invalid)
-    ));
+    // SSRF & arbitrary-endpoint attempts via forged page_token must be rejected!
+    for bad_cursor in [
+        "https://169.254.169.254/latest/meta-data",
+        "/v1.0/me/messages/mmsg-2/attachments",
+        "/v1.0/me/drive/root/children",
+    ] {
+        let (_, bad_q) = SearchQuery::parse(SearchInput {
+            page_token: Some(bad_cursor.to_owned()),
+            ..Default::default()
+        })?;
+        assert!(
+            matches!(ms_box.search(bad_q).await, Err(MailError::Invalid)),
+            "forged cursor should be rejected: {bad_cursor}"
+        );
+    }
 
     // Read Graph message: hidden HTML stripped, attachments metadata only (0 contentBytes), isRead untouched.
     let mmsg = ms_box
@@ -1069,5 +1075,112 @@ async fn multi_account_gmail_and_graph_write_send_unknown_replay_and_doctor() ->
     ms_cli.close_with_timeout(Duration::from_secs(2)).await?;
     gm_task.await??;
     ms_task.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_vault_concurrent_oauth_rotations_preserve_all_accounts() -> Result<()> {
+    let dir = TempDir::with_prefix("m2-vault-race-")?;
+    let state_dir = dir.path().join("state");
+    let vault = Arc::new(LocalVault::open(&state_dir)?);
+
+    // 1) Multi-threaded concurrent set_secret stress on shared Arc<LocalVault>.
+    std::thread::scope(|scope| {
+        for idx in 0..4usize {
+            let v = Arc::clone(&vault);
+            scope.spawn(move || {
+                for round in 0..16usize {
+                    let key = format!("acct-{idx}");
+                    let val = format!("val-{idx}-{round}");
+                    v.set_secret(&key, Zeroizing::new(val))
+                        .expect("concurrent set_secret must succeed");
+                }
+            });
+        }
+    });
+    let reopened = LocalVault::open(&state_dir)?;
+    for idx in 0..4usize {
+        assert_eq!(
+            reopened.get_secret(&format!("acct-{idx}"))?.as_str(),
+            format!("val-{idx}-15")
+        );
+    }
+
+    // 2) Concurrent OAuth token rotation for Gmail and Graph on the same Arc<LocalVault>.
+    let gm_server = MockHttpsServer::start(MockOAuthMailState {
+        expected_access_token: "stale-gm".to_owned(),
+        expected_refresh_token: "gm-rt-1".to_owned(),
+        next_access_token: "gm-at-2".to_owned(),
+        next_refresh_token: "gm-rt-2".to_owned(),
+        ..Default::default()
+    })
+    .await?;
+    let ms_server = MockHttpsServer::start(MockOAuthMailState {
+        expected_access_token: "stale-ms".to_owned(),
+        expected_refresh_token: "ms-rt-1".to_owned(),
+        next_access_token: "ms-at-2".to_owned(),
+        next_refresh_token: "ms-rt-2".to_owned(),
+        ..Default::default()
+    })
+    .await?;
+
+    store_bundle(
+        &vault,
+        "gm",
+        &VaultOAuthBundle {
+            client_secret: None,
+            access_token: "gm-at-1".to_owned(),
+            refresh_token: "gm-rt-1".to_owned(),
+            expires_at_epoch_secs: future_epoch(),
+            granted_scopes: vec!["https://www.googleapis.com/auth/gmail.readonly".to_owned()],
+        },
+    )?;
+    store_bundle(
+        &vault,
+        "m365",
+        &VaultOAuthBundle {
+            client_secret: None,
+            access_token: "ms-at-1".to_owned(),
+            refresh_token: "ms-rt-1".to_owned(),
+            expires_at_epoch_secs: future_epoch(),
+            granted_scopes: vec!["Mail.Read".to_owned()],
+        },
+    )?;
+
+    let gm_box = GmailRestMailbox::new(
+        oauth_profile(
+            "gm",
+            ProviderKind::GmailApi,
+            "me@gmail.invalid",
+            &gm_server.base_url,
+            vec!["https://www.googleapis.com/auth/gmail.readonly"],
+        ),
+        Arc::clone(&vault),
+        TlsTrust::CustomRoots(vec![gm_server.ca_der.clone()]),
+    )?;
+    let ms_box = MsGraphMailbox::new(
+        oauth_profile(
+            "m365",
+            ProviderKind::MicrosoftGraph,
+            "me@graph.invalid",
+            &ms_server.base_url,
+            vec!["Mail.Read"],
+        ),
+        Arc::clone(&vault),
+        TlsTrust::CustomRoots(vec![ms_server.ca_der.clone()]),
+    )?;
+
+    let (gm_folders, ms_folders) = tokio::try_join!(gm_box.list_folders(), ms_box.list_folders())?;
+    assert_eq!(gm_folders.len(), 5);
+    assert_eq!(ms_folders.len(), 6);
+
+    // Reload from disk and verify BOTH accounts' rotated refresh tokens survived.
+    let disk_vault = LocalVault::open(&state_dir)?;
+    let gm_saved: VaultOAuthBundle = serde_json::from_str(disk_vault.get_secret("gm")?.as_str())?;
+    let ms_saved: VaultOAuthBundle = serde_json::from_str(disk_vault.get_secret("m365")?.as_str())?;
+    assert_eq!(gm_saved.access_token, "gm-at-2");
+    assert_eq!(gm_saved.refresh_token, "gm-rt-2");
+    assert_eq!(ms_saved.access_token, "ms-at-2");
+    assert_eq!(ms_saved.refresh_token, "ms-rt-2");
     Ok(())
 }
