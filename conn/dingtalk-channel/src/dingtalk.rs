@@ -17,12 +17,13 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
 use crate::protocol::{
-    EventFrame, EventKind, FailureClass, FromPlugin, GapReason, SendErrorCode, SkipCounter,
-    SuspendReason, VerifyFailure,
+    EventFrame, EventKind, FRAME_MAX, FailureClass, FromPlugin, GapReason, SendErrorCode,
+    SkipCounter, SuspendReason, VerifyFailure,
 };
 
 pub const PLUGIN_NAME: &str = "openmybot-channel-dingtalk";
@@ -32,7 +33,9 @@ pub const DEFAULT_DINGTALK_API_BASE: &str = "https://api.dingtalk.com";
 const DINGTALK_BOT_TOPIC: &str = "/v1.0/im/bot/messages/get";
 const TOKEN_REFRESH_MARGIN_SECS: u64 = 120;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
+const DAEMON_KEY_MAX: usize = 128;
 
 #[derive(Clone)]
 pub enum TlsTrust {
@@ -270,8 +273,10 @@ impl DingTalkPlugin {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(true);
         }
-        if let Some(task) = self.receiver_task.take() {
-            let _ = timeout(Duration::from_secs(2), task).await;
+        if let Some(mut task) = self.receiver_task.take()
+            && timeout(Duration::from_secs(2), &mut task).await.is_err()
+        {
+            task.abort();
         }
     }
 
@@ -282,6 +287,13 @@ impl DingTalkPlugin {
         _idempotency_key: String,
         send_timeout: Duration,
     ) -> SendOutcome {
+        let Some(creds) = self.creds.clone() else {
+            return SendOutcome::Failed {
+                class: FailureClass::Final,
+                code: SendErrorCode::ReceiverInactive,
+                retry_after_ms: None,
+            };
+        };
         let Some(target) = chat_key.strip_prefix("dingtalk:") else {
             return SendOutcome::Failed {
                 class: FailureClass::Final,
@@ -296,13 +308,6 @@ impl DingTalkPlugin {
                 retry_after_ms: None,
             };
         }
-        let Some(creds) = self.creds.clone() else {
-            return SendOutcome::Failed {
-                class: FailureClass::Final,
-                code: SendErrorCode::ClientError,
-                retry_after_ms: None,
-            };
-        };
 
         let deadline = Instant::now() + send_timeout;
         for attempt in 0..2 {
@@ -400,6 +405,7 @@ impl DingTalkPlugin {
                         v.get("processQueryKey")
                             .or_else(|| v.get("messageId"))
                             .and_then(Value::as_str)
+                            .filter(|s| is_valid_daemon_key(s))
                             .map(str::to_owned)
                     });
                 return SendOutcome::Sent {
@@ -448,6 +454,7 @@ impl DingTalkPlugin {
             return Ok(cached.token.clone());
         }
 
+        let deadline = Instant::now() + remaining;
         let url = format!("{}/v1.0/oauth2/accessToken", self.api_base);
         let payload = json!({
             "appKey": creds.client_id,
@@ -495,8 +502,14 @@ impl DingTalkPlugin {
             expire_in: u64,
         }
 
-        let bytes = read_bounded_body(resp)
+        let body_remaining = deadline.saturating_duration_since(Instant::now());
+        let bytes = timeout(body_remaining, read_bounded_body(resp))
             .await
+            .map_err(|_| SendOutcome::Failed {
+                class: FailureClass::Retryable,
+                code: SendErrorCode::Unreachable,
+                retry_after_ms: None,
+            })?
             .map_err(|_| SendOutcome::Failed {
                 class: FailureClass::Retryable,
                 code: SendErrorCode::Unreachable,
@@ -551,14 +564,17 @@ async fn open_stream_connection(
         "ua": format!("{PLUGIN_NAME}/{PLUGIN_VERSION}"),
     });
 
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
     let resp = timeout(CONNECT_TIMEOUT, http.post(&url).json(&body).send())
         .await
         .map_err(|_| VerifyFailure::Unreachable)?
         .map_err(|_| VerifyFailure::Unreachable)?;
 
     let status = resp.status();
-    let bytes = read_bounded_body(resp)
+    let body_remaining = deadline.saturating_duration_since(Instant::now());
+    let bytes = timeout(body_remaining, read_bounded_body(resp))
         .await
+        .map_err(|_| VerifyFailure::Unreachable)?
         .map_err(|_| VerifyFailure::Unreachable)?;
 
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
@@ -635,9 +651,12 @@ async fn connect_stream_ws(
         .await
         .map_err(|_| ())?
         .map_err(|_| ())?;
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(FRAME_MAX))
+        .max_frame_size(Some(FRAME_MAX));
     let (ws, _) = timeout(
         CONNECT_TIMEOUT,
-        tokio_tungstenite::client_async(ws_url.as_str(), tls_stream),
+        tokio_tungstenite::client_async_with_config(ws_url.as_str(), tls_stream, Some(ws_config)),
     )
     .await
     .map_err(|_| ())?
@@ -716,7 +735,7 @@ async fn run_stream_loop(
             let next = tokio::select! {
                 biased;
                 _ = stop_rx.changed() => {
-                    let _ = ws.close(None).await;
+                    let _ = timeout(WS_WRITE_TIMEOUT, ws.close(None)).await;
                     return;
                 }
                 item = ws.next() => item,
@@ -728,22 +747,39 @@ async fn run_stream_loop(
 
             match msg {
                 WsMessage::Text(text) => {
-                    let action = handle_stream_text(text.as_str(), &outbox).await;
+                    let action = tokio::select! {
+                        biased;
+                        _ = stop_rx.changed() => {
+                            let _ = timeout(WS_WRITE_TIMEOUT, ws.close(None)).await;
+                            return;
+                        }
+                        act = handle_stream_text(text.as_str(), &outbox) => act,
+                    };
                     match action {
                         StreamAction::Reply(reply_json) => {
-                            if ws.send(WsMessage::Text(reply_json.into())).await.is_err() {
+                            if !matches!(
+                                timeout(
+                                    WS_WRITE_TIMEOUT,
+                                    ws.send(WsMessage::Text(reply_json.into()))
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            ) {
                                 break;
                             }
                         }
                         StreamAction::NoAck => {}
                         StreamAction::Disconnect => {
-                            let _ = ws.close(None).await;
+                            let _ = timeout(WS_WRITE_TIMEOUT, ws.close(None)).await;
                             break;
                         }
                     }
                 }
                 WsMessage::Ping(payload) => {
-                    if ws.send(WsMessage::Pong(payload)).await.is_err() {
+                    if !matches!(
+                        timeout(WS_WRITE_TIMEOUT, ws.send(WsMessage::Pong(payload))).await,
+                        Ok(Ok(()))
+                    ) {
                         break;
                     }
                 }
@@ -878,7 +914,7 @@ async fn handle_stream_text(raw: &str, outbox: &Outbox) -> StreamAction {
 
 pub fn parse_bot_callback(raw_data: &str) -> Option<EventFrame> {
     let parsed: DingTalkBotCallback = serde_json::from_str(raw_data).ok()?;
-    if parsed.msg_id.is_empty() || parsed.conversation_id.is_empty() {
+    if !is_valid_daemon_key(&parsed.msg_id) || parsed.conversation_id.is_empty() {
         return None;
     }
     let sender = parsed
@@ -887,6 +923,12 @@ pub fn parse_bot_callback(raw_data: &str) -> Option<EventFrame> {
         .filter(|s| !s.is_empty())
         .or_else(|| parsed.sender_id.as_deref().filter(|s| !s.is_empty()))
         .map(str::to_owned);
+    let private = parsed.conversation_type == "1";
+    let chat_key = if private {
+        sender.as_ref().map(|s| format!("dingtalk:{s}"))
+    } else {
+        Some(format!("dingtalk:{}", parsed.conversation_id))
+    };
     let text = parsed.text.map(|t| t.content).unwrap_or_default();
     let kind = if parsed.msgtype == "text" {
         EventKind::Text
@@ -906,13 +948,17 @@ pub fn parse_bot_callback(raw_data: &str) -> Option<EventFrame> {
         event_key: parsed.msg_id,
         event_type: "dingtalk.im.bot.message".to_owned(),
         occurred_at,
-        private: parsed.conversation_type == "1",
+        private,
         sender_key: sender.map(|s| format!("dingtalk:{s}")),
-        chat_key: Some(format!("dingtalk:{}", parsed.conversation_id)),
+        chat_key,
         kind,
         text,
         data,
     })
+}
+
+fn is_valid_daemon_key(raw: &str) -> bool {
+    (1..=DAEMON_KEY_MAX).contains(&raw.len()) && raw.bytes().all(|b| (b' '..=b'~').contains(&b))
 }
 
 pub fn format_rfc3339_utc_ms(epoch_ms: i64) -> Option<String> {

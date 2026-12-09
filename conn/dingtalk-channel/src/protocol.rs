@@ -204,6 +204,5 @@ pub enum SendErrorCode {
     RateLimited,
     ServerError,
     ClientError,
-    #[allow(dead_code)]
     ReceiverInactive,
 }

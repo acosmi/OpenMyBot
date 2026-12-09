@@ -309,15 +309,42 @@ async fn frame_and_protocol_conformance_and_static_s3_invariant() -> Result<()> 
     assert_eq!(cb.event_key, "m1");
     assert!(cb.private);
     assert_eq!(cb.sender_key.as_deref(), Some("dingtalk:staff1"));
-    assert_eq!(cb.chat_key.as_deref(), Some("dingtalk:cid1"));
+    assert_eq!(cb.chat_key.as_deref(), Some("dingtalk:staff1"));
+    assert_eq!(
+        cb.data.get("conversationId").map(String::as_str),
+        Some("cid1")
+    );
     assert_eq!(cb.kind, EventKind::Text);
     assert_eq!(cb.occurred_at.as_deref(), Some("2024-02-29T00:00:00.123Z"));
+
+    // Reject oversized (>128) or NUL-containing msgId to guard daemon KEY_MAX invariant.
+    let too_long_id = "x".repeat(129);
+    assert!(
+        parse_bot_callback(
+            &json!({
+                "msgId": too_long_id,
+                "conversationType": "1",
+                "conversationId": "cid1",
+                "senderStaffId": "staff1",
+                "msgtype": "text"
+            })
+            .to_string()
+        )
+        .is_none()
+    );
+    assert!(
+        parse_bot_callback(
+            r#"{"msgId":"bad\u0000id","conversationType":"1","conversationId":"cid1","senderStaffId":"staff1","msgtype":"text"}"#
+        )
+        .is_none()
+    );
     Ok(())
 }
 
 #[derive(Clone, Copy)]
 enum SendMode {
     Ok,
+    OkOversizedId,
     RateLimit429,
     Server500,
     Client400,
@@ -414,6 +441,11 @@ impl MockHttpsApi {
                         SendMode::Ok => (
                             StatusCode::OK,
                             Json(json!({"processQueryKey": "pqk-msg-001"})),
+                        )
+                            .into_response(),
+                        SendMode::OkOversizedId => (
+                            StatusCode::OK,
+                            Json(json!({"processQueryKey": "z".repeat(129)})),
                         )
                             .into_response(),
                         SendMode::RateLimit429 => (
@@ -652,6 +684,27 @@ async fn e2e_dingtalk_stream_and_outbound_delivery_over_real_tls() -> Result<()>
         }
     );
 
+    // Send before `start` returns Final/ReceiverInactive (matching omb-channels parity).
+    send_daemon_frame(
+        &mut daemon_tx,
+        &ToPlugin::Send {
+            delivery_id: "del-inactive".to_owned(),
+            chat_key: "dingtalk:staff-alice".to_owned(),
+            body: "too early".to_owned(),
+            idempotency_key: "idem-0".to_owned(),
+        },
+    )
+    .await?;
+    assert_eq!(
+        recv_plugin_frame(&mut daemon_rx, &mut raw_stdout_bytes).await?,
+        FromPlugin::SendFailed {
+            delivery_id: "del-inactive".to_owned(),
+            class: FailureClass::Final,
+            code: SendErrorCode::ReceiverInactive,
+            retry_after_ms: None,
+        }
+    );
+
     // 2) start -> WSS connects -> SYSTEM/ping pong -> private CALLBACK held strictly until daemon sends `accepted`.
     send_daemon_frame(
         &mut daemon_tx,
@@ -706,13 +759,17 @@ async fn e2e_dingtalk_stream_and_outbound_delivery_over_real_tls() -> Result<()>
     ws_tx1.send(WsMessage::Text(cb1.into()))?;
 
     let ev1 = recv_plugin_frame(&mut daemon_rx, &mut raw_stdout_bytes).await?;
-    match ev1 {
+    let private_chat_key = match ev1 {
         FromPlugin::Event(ev) => {
             assert_eq!(ev.event_key, "dt-msg-1");
             assert_eq!(ev.event_type, "dingtalk.im.bot.message");
             assert!(ev.private);
             assert_eq!(ev.sender_key.as_deref(), Some("dingtalk:staff-alice"));
-            assert_eq!(ev.chat_key.as_deref(), Some("dingtalk:conv-priv-1"));
+            assert_eq!(ev.chat_key.as_deref(), Some("dingtalk:staff-alice"));
+            assert_eq!(
+                ev.data.get("conversationId").map(String::as_str),
+                Some("conv-priv-1")
+            );
             assert_eq!(ev.kind, EventKind::Text);
             assert_eq!(ev.text, "你好钉钉");
             assert_eq!(ev.data.get("msgId").map(String::as_str), Some("dt-msg-1"));
@@ -721,9 +778,10 @@ async fn e2e_dingtalk_stream_and_outbound_delivery_over_real_tls() -> Result<()>
                     .as_deref()
                     .is_some_and(|s| s.ends_with(".500Z"))
             );
+            ev.chat_key.expect("private event chat_key")
         }
         other => panic!("expected Event, got {other:?}"),
-    }
+    };
 
     // Confirm NO platform ACK arrived BEFORE `accepted`!
     assert!(
@@ -797,7 +855,11 @@ async fn e2e_dingtalk_stream_and_outbound_delivery_over_real_tls() -> Result<()>
     let ev_grp = recv_plugin_frame(&mut daemon_rx, &mut raw_stdout_bytes).await?;
     assert!(matches!(
         ev_grp,
-        FromPlugin::Event(ref e) if e.event_key == "dt-msg-grp" && !e.private && e.kind == EventKind::Other
+        FromPlugin::Event(ref e)
+            if e.event_key == "dt-msg-grp"
+                && !e.private
+                && e.chat_key.as_deref() == Some("dingtalk:conv-grp-1")
+                && e.kind == EventKind::Other
     ));
     send_daemon_frame(
         &mut daemon_tx,
@@ -883,12 +945,12 @@ async fn e2e_dingtalk_stream_and_outbound_delivery_over_real_tls() -> Result<()>
         FromPlugin::GapClosed {}
     );
 
-    // 6) Outbound `send`: sent, 429 retryable (Retry-After), 500 retryable, 400 final, post-send drop unknown!
+    // 6) Outbound `send`: feed exact `ev.chat_key` from step 2b into ToPlugin::Send!
     send_daemon_frame(
         &mut daemon_tx,
         &ToPlugin::Send {
             delivery_id: "del-ok".to_owned(),
-            chat_key: "dingtalk:staff-alice".to_owned(),
+            chat_key: private_chat_key.clone(),
             body: "回复测试".to_owned(),
             idempotency_key: "idem-1".to_owned(),
         },
@@ -908,12 +970,32 @@ async fn e2e_dingtalk_stream_and_outbound_delivery_over_real_tls() -> Result<()>
         assert_eq!(sent_body["userIds"], json!(["staff-alice"]));
     }
 
+    // Oversized platform_message_id (>128 bytes) falls back cleanly to None (KEY_MAX guard).
+    api_state.lock().unwrap().send_mode = SendMode::OkOversizedId;
+    send_daemon_frame(
+        &mut daemon_tx,
+        &ToPlugin::Send {
+            delivery_id: "del-long-id".to_owned(),
+            chat_key: private_chat_key.clone(),
+            body: "oversized id test".to_owned(),
+            idempotency_key: "idem-1b".to_owned(),
+        },
+    )
+    .await?;
+    assert_eq!(
+        recv_plugin_frame(&mut daemon_rx, &mut raw_stdout_bytes).await?,
+        FromPlugin::Sent {
+            delivery_id: "del-long-id".to_owned(),
+            platform_message_id: None,
+        }
+    );
+
     api_state.lock().unwrap().send_mode = SendMode::RateLimit429;
     send_daemon_frame(
         &mut daemon_tx,
         &ToPlugin::Send {
             delivery_id: "del-429".to_owned(),
-            chat_key: "dingtalk:staff-alice".to_owned(),
+            chat_key: private_chat_key.clone(),
             body: "rate limited".to_owned(),
             idempotency_key: "idem-2".to_owned(),
         },
