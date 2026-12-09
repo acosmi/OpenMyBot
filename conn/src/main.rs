@@ -1,13 +1,16 @@
 mod approvals;
 mod config;
+mod connectors;
 mod gateway;
 mod local;
 mod mail;
+mod net;
 mod vault;
 
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::io::{self, BufRead as _, IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -31,6 +34,9 @@ use config::{
     Access, AccountId, AppConfig, ApprovalMode, BearerRegistry, BearerSecret, ProviderKind,
     SessionScope, validate_allowed_host,
 };
+use connectors::feishu::FeishuConnector;
+use connectors::fetch::FetchConnector;
+use connectors::notion::NotionConnector;
 use gateway::{AdminCommand, DEFAULT_TOOL_PAGE_SIZE, Gateway, MailServer};
 use local::{ADMIN_SOCKET, CERT_NAME, LEDGER, StateDir, TlsSource};
 use mail::gmail::GmailRestMailbox;
@@ -244,14 +250,12 @@ async fn main() -> Result<()> {
                     approval_mode.unwrap_or(ApprovalMode::HostDelegated),
                 ),
             };
+            let all_ids = app_config.account_ids();
             let allowed_accounts = if accounts.is_empty() {
-                app_config.account_ids()
+                all_ids
             } else {
                 for id in &accounts {
-                    anyhow::ensure!(
-                        app_config.accounts.iter().any(|a| &a.account_id == id),
-                        "unknown account_id: {id}"
-                    );
+                    anyhow::ensure!(all_ids.contains(id), "unknown account_id: {id}");
                 }
                 accounts
             };
@@ -260,7 +264,11 @@ async fn main() -> Result<()> {
             } else {
                 Access::Write
             };
-            let scope = SessionScope::new(access, allowed_accounts)?;
+            let scope = if app_config.fetch_enabled() {
+                SessionScope::new_allowing_empty(access, allowed_accounts)?
+            } else {
+                SessionScope::new(access, allowed_accounts)?
+            };
             let dir = local::ensure_private_dir(&state_dir)?;
             let gateway = build_gateway(&app_config, &dir, DEFAULT_TOOL_PAGE_SIZE, false)?;
             let server = MailServer::new(gateway, scope);
@@ -417,15 +425,34 @@ fn resolve_tls_and_hosts(
 
 fn read_bearers_from_stdin(app_config: &AppConfig) -> Result<BearerRegistry> {
     let mut input = piped_input()?;
+    let allow_empty = app_config.fetch_enabled();
     if app_config.bearers.is_empty() {
         let read = BearerSecret::read_line(&mut input)?;
         let write = BearerSecret::read_line(&mut input)?;
-        BearerRegistry::read_write_pair(read, write, app_config.account_ids())
+        let allowed = app_config.account_ids();
+        if allow_empty {
+            BearerRegistry::from_pairs(vec![
+                (
+                    read,
+                    SessionScope::new_allowing_empty(Access::Read, allowed.clone())?,
+                ),
+                (
+                    write,
+                    SessionScope::new_allowing_empty(Access::Write, allowed)?,
+                ),
+            ])
+        } else {
+            BearerRegistry::read_write_pair(read, write, allowed)
+        }
     } else {
         let mut pairs = Vec::with_capacity(app_config.bearers.len());
         for binding in &app_config.bearers {
             let secret = BearerSecret::read_line(&mut input)?;
-            let scope = SessionScope::new(binding.access, binding.allowed_accounts.clone())?;
+            let scope = if allow_empty {
+                SessionScope::new_allowing_empty(binding.access, binding.allowed_accounts.clone())?
+            } else {
+                SessionScope::new(binding.access, binding.allowed_accounts.clone())?
+            };
             pairs.push((secret, scope));
         }
         BearerRegistry::from_pairs(pairs)
@@ -505,10 +532,55 @@ async fn doctor_direct(
         }
         selected.push(entry);
     }
-    anyhow::ensure!(!selected.is_empty(), "unknown account_id in doctor check");
+    for feishu in &app_config.feishu {
+        if let Some(target) = account_id
+            && &feishu.account_id != target
+        {
+            continue;
+        }
+        let secret_configured = match (&vault, vault_status) {
+            (Some(v), _) => json!(
+                v.has_secret(feishu.account_id.as_str())
+                    .map_err(|error| anyhow!("{error}"))?
+            ),
+            (None, "key_stdin_required") => serde_json::Value::Null,
+            (None, _) => json!(false),
+        };
+        selected.push(json!({
+            "account_id": feishu.account_id,
+            "provider": "feishu",
+            "app_id": feishu.app_id,
+            "secret_configured": secret_configured,
+        }));
+    }
+    for notion in &app_config.notion {
+        if let Some(target) = account_id
+            && &notion.account_id != target
+        {
+            continue;
+        }
+        let secret_configured = match (&vault, vault_status) {
+            (Some(v), _) => json!(
+                v.has_secret(notion.account_id.as_str())
+                    .map_err(|error| anyhow!("{error}"))?
+            ),
+            (None, "key_stdin_required") => serde_json::Value::Null,
+            (None, _) => json!(false),
+        };
+        selected.push(json!({
+            "account_id": notion.account_id,
+            "provider": "notion",
+            "secret_configured": secret_configured,
+        }));
+    }
+    anyhow::ensure!(
+        !selected.is_empty() || (account_id.is_none() && app_config.fetch_enabled()),
+        "unknown account_id in doctor check"
+    );
     Ok(json!({
         "mode": "direct",
         "accounts": selected,
+        "fetch_enabled": app_config.fetch_enabled(),
         "protocols": ["2025-11-25", "2026-07-28"],
         "vault": vault_status,
     }))
@@ -523,7 +595,9 @@ fn build_gateway(
     let needs_vault = app_config
         .accounts
         .iter()
-        .any(|a| a.provider != ProviderKind::Synthetic);
+        .any(|a| a.provider != ProviderKind::Synthetic)
+        || !app_config.feishu.is_empty()
+        || !app_config.notion.is_empty();
     let vault = if needs_vault {
         Some(std::sync::Arc::new(
             LocalVault::open(state_dir).map_err(|error| anyhow!("{error}"))?,
@@ -573,8 +647,41 @@ fn build_gateway(
         };
         accounts.push((profile.clone(), mailbox));
     }
-    Gateway::open_accounts(
+
+    let fetch = match &app_config.fetch {
+        Some(cfg) if cfg.enabled => Some(FetchConnector::new(cfg, TlsTrust::WebPki)?),
+        _ => None,
+    };
+
+    let mut feishu = BTreeMap::new();
+    for cfg in &app_config.feishu {
+        let v = vault
+            .as_ref()
+            .expect("vault initialized for Feishu connector");
+        let id = cfg.account_id.clone();
+        feishu.insert(
+            id,
+            FeishuConnector::new(cfg.clone(), std::sync::Arc::clone(v), TlsTrust::WebPki)?,
+        );
+    }
+
+    let mut notion = BTreeMap::new();
+    for cfg in &app_config.notion {
+        let v = vault
+            .as_ref()
+            .expect("vault initialized for Notion connector");
+        let id = cfg.account_id.clone();
+        notion.insert(
+            id,
+            NotionConnector::new(cfg.clone(), std::sync::Arc::clone(v), TlsTrust::WebPki)?,
+        );
+    }
+
+    Gateway::open_with_connectors(
         accounts,
+        fetch,
+        feishu,
+        notion,
         &state_dir.join(LEDGER),
         tool_page_size,
         recover_in_flight,
