@@ -272,10 +272,12 @@ pub(crate) fn sanitize_html_to_text(html: &str) -> String {
 
     while i < bytes.len() {
         if let Some(skip_tag) = raw_skip_tag {
+            let tag_end = i + 2 + skip_tag.len();
             if bytes[i] == b'<'
-                && i + 2 + skip_tag.len() <= bytes.len()
+                && tag_end < bytes.len()
                 && bytes[i + 1] == b'/'
-                && html[i + 2..i + 2 + skip_tag.len()].eq_ignore_ascii_case(skip_tag)
+                && bytes[i + 2..tag_end].eq_ignore_ascii_case(skip_tag.as_bytes())
+                && (bytes[tag_end].is_ascii_whitespace() || matches!(bytes[tag_end], b'>' | b'/'))
                 && let Some(rel_end) = html[i..].find('>')
             {
                 i += rel_end + 1;
@@ -461,8 +463,11 @@ fn attrs_indicate_hidden(attrs: &str) -> bool {
     let bytes = attrs.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
             i += 1;
+        }
+        if i >= bytes.len() {
+            break;
         }
         let name_start = i;
         while i < bytes.len()
@@ -665,5 +670,17 @@ mod tests {
         assert!(!text.contains("alert("));
         assert!(!text.contains("hidden comment"));
         assert!(!text.contains("Secret"));
+    }
+
+    #[test]
+    fn html_sanitizer_handles_slash_in_attrs_and_multibyte_utf8_inside_raw_skip_tags() {
+        let with_slash = r#"<div / style="display:none">hidden</div><p /x>ok</p>"#;
+        let out_slash = sanitize_html_to_text(with_slash);
+        assert_eq!(out_slash, "ok");
+
+        let with_utf8_raw =
+            "<style></中文</style><script></a中文</scripture>still_script</script><p>ok</p>";
+        let out_utf8 = sanitize_html_to_text(with_utf8_raw);
+        assert_eq!(out_utf8, "ok");
     }
 }
