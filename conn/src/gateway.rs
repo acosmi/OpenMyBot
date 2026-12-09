@@ -34,6 +34,10 @@ use crate::approvals::{
 use crate::config::{
     Access, AccountId, AccountProfile, ApprovalMode, BearerRegistry, ScopeError, SessionScope,
 };
+use crate::connectors::ConnectorError;
+use crate::connectors::feishu::{FeishuConnector, FeishuListBitableInput, FeishuReadDocInput};
+use crate::connectors::fetch::{FetchConnector, FetchUrlInput};
+use crate::connectors::notion::{NotionConnector, NotionQueryDatabaseInput, NotionReadPageInput};
 use crate::mail::{
     Delivery, MailError, MailRef, Mailbox, OutgoingInput, OutgoingMessage, SearchInput,
     SearchQuery, ThreadHeaders, build_thread_headers,
@@ -75,33 +79,70 @@ struct AccountRuntime {
 
 pub(crate) struct Gateway {
     accounts: BTreeMap<AccountId, AccountRuntime>,
+    fetch: Option<FetchConnector>,
+    feishu: BTreeMap<AccountId, FeishuConnector>,
+    notion: BTreeMap<AccountId, NotionConnector>,
     approvals: Mutex<Approvals>,
     tool_page_size: usize,
 }
 
 impl Gateway {
+    #[cfg(test)]
     pub fn open_accounts(
         accounts: Vec<(AccountProfile, Box<dyn Mailbox>)>,
         ledger: &Path,
         tool_page_size: usize,
         recover_in_flight: bool,
     ) -> anyhow::Result<Arc<Self>> {
+        Self::open_with_connectors(
+            accounts,
+            None,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            ledger,
+            tool_page_size,
+            recover_in_flight,
+        )
+    }
+
+    pub fn open_with_connectors(
+        accounts: Vec<(AccountProfile, Box<dyn Mailbox>)>,
+        fetch: Option<FetchConnector>,
+        feishu: BTreeMap<AccountId, FeishuConnector>,
+        notion: BTreeMap<AccountId, NotionConnector>,
+        ledger: &Path,
+        tool_page_size: usize,
+        recover_in_flight: bool,
+    ) -> anyhow::Result<Arc<Self>> {
         anyhow::ensure!(
-            !accounts.is_empty(),
-            "gateway requires at least one account"
+            !accounts.is_empty() || fetch.is_some() || !feishu.is_empty() || !notion.is_empty(),
+            "gateway requires at least one account or enabled connector"
         );
         anyhow::ensure!(tool_page_size >= 1, "tool_page_size must be at least 1");
         let mut map = BTreeMap::new();
         for (profile, mailbox) in accounts {
             let id = profile.account_id.clone();
             anyhow::ensure!(
+                !feishu.contains_key(&id) && !notion.contains_key(&id),
+                "duplicate account_id across connectors: {id}"
+            );
+            anyhow::ensure!(
                 map.insert(id.clone(), AccountRuntime { profile, mailbox })
                     .is_none(),
                 "duplicate account_id: {id}"
             );
         }
+        for id in feishu.keys() {
+            anyhow::ensure!(
+                !notion.contains_key(id),
+                "duplicate account_id across connectors: {id}"
+            );
+        }
         Ok(Arc::new(Self {
             accounts: map,
+            fetch,
+            feishu,
+            notion,
             approvals: Mutex::new(Approvals::open(ledger, recover_in_flight)?),
             tool_page_size,
         }))
@@ -266,57 +307,99 @@ impl Gateway {
         self.dispatch_claim(account_id.clone(), claim).await
     }
 
-    fn tools_for_scope(&self, scope: &SessionScope) -> Vec<(MailTool, Tool)> {
+    fn tools_for_scope(&self, scope: &SessionScope) -> Vec<(GatewayTool, Tool)> {
+        let mut has_mail = false;
         let mut has_delegated = false;
         let mut has_enforced = false;
         for id in &scope.allowed_accounts {
             if let Some(rt) = self.accounts.get(id) {
+                has_mail = true;
                 match rt.profile.approval_mode {
                     ApprovalMode::HostDelegated => has_delegated = true,
                     ApprovalMode::GatewayEnforced => has_enforced = true,
                 }
             }
         }
-        let mut tools = vec![
-            MailTool::Search.describe::<SearchInput>(
+        let mut tools = Vec::new();
+        if has_mail {
+            tools.push(GatewayTool::Search.describe::<SearchInput>(
                 "Search mailbox metadata newest-first with structured filters.",
-            ),
-            MailTool::List.describe::<AccountOnly>("List mailbox folders and roles."),
-            MailTool::Read.describe::<MailRef>(
-                "Read bounded email text and attachment metadata without marking it seen.",
-            ),
-        ];
-        if scope.access == Access::Write {
-            tools.push(MailTool::Draft.describe::<CreateDraftInput>(
-                "Save a draft email (with optional thread reply headers) without sending.",
             ));
-            let send_tool = match (has_delegated, has_enforced) {
-                (true, false) => MailTool::Send.describe::<HostDelegatedSend>(
-                    "Send an email directly with idempotency_key deduplication (host handles approval).",
+            tools
+                .push(GatewayTool::List.describe::<AccountOnly>("List mailbox folders and roles."));
+            tools.push(GatewayTool::Read.describe::<MailRef>(
+                "Read bounded email text and attachment metadata without marking it seen.",
+            ));
+            if scope.access == Access::Write {
+                tools.push(GatewayTool::Draft.describe::<CreateDraftInput>(
+                    "Save a draft email (with optional thread reply headers) without sending.",
+                ));
+                let send_tool = match (has_delegated, has_enforced) {
+                    (true, false) => GatewayTool::Send.describe::<HostDelegatedSend>(
+                        "Send an email directly with idempotency_key deduplication (host handles approval).",
+                    ),
+                    (false, _) => GatewayTool::Send.describe::<GatewayEnforcedSend>(
+                        "Prepare or execute a send. Every send requires separate human approval.",
+                    ),
+                    (true, true) => GatewayTool::Send.describe::<MixedSend>(
+                        "Send an email (single-step for host_delegated accounts; prepare/execute for gateway_enforced accounts).",
+                    ),
+                };
+                tools.push(send_tool);
+            }
+        }
+        if self.fetch.is_some() {
+            tools.push(GatewayTool::FetchUrl.describe::<FetchUrlInput>(
+                "Fetch a public HTTPS web page or text/JSON document with SSRF protection and bounded sanitization.",
+            ));
+        }
+        if scope
+            .allowed_accounts
+            .iter()
+            .any(|id| self.feishu.contains_key(id))
+        {
+            tools.push(GatewayTool::FeishuReadDoc.describe::<FeishuReadDocInput>(
+                "Read a shared Feishu docx document as bounded untrusted text.",
+            ));
+            tools.push(
+                GatewayTool::FeishuListBitable.describe::<FeishuListBitableInput>(
+                    "List bounded records from a shared Feishu bitable table.",
                 ),
-                (false, _) => MailTool::Send.describe::<GatewayEnforcedSend>(
-                    "Prepare or execute a send. Every send requires separate human approval.",
+            );
+        }
+        if scope
+            .allowed_accounts
+            .iter()
+            .any(|id| self.notion.contains_key(id))
+        {
+            tools.push(GatewayTool::NotionReadPage.describe::<NotionReadPageInput>(
+                "Read a shared Notion page and its blocks as bounded untrusted text.",
+            ));
+            tools.push(
+                GatewayTool::NotionQueryDatabase.describe::<NotionQueryDatabaseInput>(
+                    "Query bounded rows from a shared Notion database.",
                 ),
-                (true, true) => MailTool::Send.describe::<MixedSend>(
-                    "Send an email (single-step for host_delegated accounts; prepare/execute for gateway_enforced accounts).",
-                ),
-            };
-            tools.push(send_tool);
+            );
         }
         tools
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum MailTool {
+enum GatewayTool {
     Search,
     List,
     Read,
     Draft,
     Send,
+    FetchUrl,
+    FeishuReadDoc,
+    FeishuListBitable,
+    NotionReadPage,
+    NotionQueryDatabase,
 }
 
-impl MailTool {
+impl GatewayTool {
     fn name(self) -> &'static str {
         match self {
             Self::Search => "search_emails",
@@ -324,13 +407,36 @@ impl MailTool {
             Self::Read => "read_email",
             Self::Draft => "create_draft",
             Self::Send => "send_email",
+            Self::FetchUrl => "fetch_url",
+            Self::FeishuReadDoc => "feishu_read_doc",
+            Self::FeishuListBitable => "feishu_list_bitable_records",
+            Self::NotionReadPage => "notion_read_page",
+            Self::NotionQueryDatabase => "notion_query_database",
         }
     }
 
     fn access(self) -> Access {
         match self {
-            Self::Search | Self::List | Self::Read => Access::Read,
+            Self::Search
+            | Self::List
+            | Self::Read
+            | Self::FetchUrl
+            | Self::FeishuReadDoc
+            | Self::FeishuListBitable
+            | Self::NotionReadPage
+            | Self::NotionQueryDatabase => Access::Read,
             Self::Draft | Self::Send => Access::Write,
+        }
+    }
+
+    fn enabled_on(self, gateway: &Gateway) -> bool {
+        match self {
+            Self::Search | Self::List | Self::Read | Self::Draft | Self::Send => {
+                !gateway.accounts.is_empty()
+            }
+            Self::FetchUrl => gateway.fetch.is_some(),
+            Self::FeishuReadDoc | Self::FeishuListBitable => !gateway.feishu.is_empty(),
+            Self::NotionReadPage | Self::NotionQueryDatabase => !gateway.notion.is_empty(),
         }
     }
 
@@ -360,21 +466,21 @@ impl MailTool {
         Ok(match self {
             Self::List => {
                 let req: AccountOnly = decode(arguments)?;
-                let account_id = scope.resolve(req.account.as_ref())?;
+                let account_id = scope.resolve_in(req.account.as_ref(), &gateway.accounts)?;
                 let folders = gateway.account(&account_id)?.mailbox.list_folders().await?;
                 json_result(json!({"account": account_id, "folders": folders}))
             }
             Self::Search => {
                 let input: SearchInput = decode(arguments)?;
                 let (requested_account, query) = SearchQuery::parse(input)?;
-                let account_id = scope.resolve(requested_account.as_ref())?;
+                let account_id = scope.resolve_in(requested_account.as_ref(), &gateway.accounts)?;
                 let page = gateway.account(&account_id)?.mailbox.search(query).await?;
                 json_result(json!(page))
             }
             Self::Read => {
                 let reference: MailRef = decode(arguments)?;
                 reference.validate()?;
-                let account_id = scope.resolve(reference.account.as_ref())?;
+                let account_id = scope.resolve_in(reference.account.as_ref(), &gateway.accounts)?;
                 let message = gateway
                     .account(&account_id)?
                     .mailbox
@@ -384,7 +490,7 @@ impl MailTool {
             }
             Self::Draft => {
                 let req: CreateDraftInput = decode(arguments)?;
-                let account_id = scope.resolve(req.account.as_ref())?;
+                let account_id = scope.resolve_in(req.account.as_ref(), &gateway.accounts)?;
                 let mut outgoing = OutgoingMessage::parse(req.into_outgoing_input(), &account_id)?;
                 let thread = gateway
                     .resolve_thread_headers(&account_id, outgoing.reply_to.as_ref())
@@ -421,6 +527,55 @@ impl MailTool {
                     _ => json_result(result),
                 }
             }
+            Self::FetchUrl => {
+                let req: FetchUrlInput = decode(arguments)?;
+                let fetch = gateway
+                    .fetch
+                    .as_ref()
+                    .ok_or(ToolFailure::Scope(ScopeError::Unauthorized))?;
+                let text = fetch.fetch_url(req).await?;
+                CallToolResult::success(vec![ContentBlock::text(text)])
+            }
+            Self::FeishuReadDoc => {
+                let req: FeishuReadDocInput = decode(arguments)?;
+                let account_id = scope.resolve_in(req.account.as_ref(), &gateway.feishu)?;
+                let connector = gateway
+                    .feishu
+                    .get(&account_id)
+                    .ok_or(ToolFailure::Scope(ScopeError::Unauthorized))?;
+                let text = connector.read_doc(req).await?;
+                CallToolResult::success(vec![ContentBlock::text(text)])
+            }
+            Self::FeishuListBitable => {
+                let req: FeishuListBitableInput = decode(arguments)?;
+                let account_id = scope.resolve_in(req.account.as_ref(), &gateway.feishu)?;
+                let connector = gateway
+                    .feishu
+                    .get(&account_id)
+                    .ok_or(ToolFailure::Scope(ScopeError::Unauthorized))?;
+                let text = connector.list_bitable_records(req).await?;
+                CallToolResult::success(vec![ContentBlock::text(text)])
+            }
+            Self::NotionReadPage => {
+                let req: NotionReadPageInput = decode(arguments)?;
+                let account_id = scope.resolve_in(req.account.as_ref(), &gateway.notion)?;
+                let connector = gateway
+                    .notion
+                    .get(&account_id)
+                    .ok_or(ToolFailure::Scope(ScopeError::Unauthorized))?;
+                let text = connector.read_page(req).await?;
+                CallToolResult::success(vec![ContentBlock::text(text)])
+            }
+            Self::NotionQueryDatabase => {
+                let req: NotionQueryDatabaseInput = decode(arguments)?;
+                let account_id = scope.resolve_in(req.account.as_ref(), &gateway.notion)?;
+                let connector = gateway
+                    .notion
+                    .get(&account_id)
+                    .ok_or(ToolFailure::Scope(ScopeError::Unauthorized))?;
+                let text = connector.query_database(req).await?;
+                CallToolResult::success(vec![ContentBlock::text(text)])
+            }
         })
     }
 }
@@ -435,7 +590,7 @@ async fn handle_send(
         let req: GatewayEnforcedSend = decode(arguments)?;
         match req {
             GatewayEnforcedSend::Prepare { account, message } => {
-                let account_id = scope.resolve(account.as_ref())?;
+                let account_id = scope.resolve_in(account.as_ref(), &gateway.accounts)?;
                 let rt = gateway.account(&account_id)?;
                 if rt.profile.approval_mode != ApprovalMode::GatewayEnforced {
                     return Err(ToolFailure::ApprovalModeMismatch);
@@ -455,7 +610,7 @@ async fn handle_send(
                 account,
                 operation_id,
             } => {
-                let account_id = scope.resolve(account.as_ref())?;
+                let account_id = scope.resolve_in(account.as_ref(), &gateway.accounts)?;
                 let rt = gateway.account(&account_id)?;
                 if rt.profile.approval_mode != ApprovalMode::GatewayEnforced {
                     return Err(ToolFailure::ApprovalModeMismatch);
@@ -468,7 +623,7 @@ async fn handle_send(
         }
     } else {
         let req: HostDelegatedSend = decode(arguments)?;
-        let account_id = scope.resolve(req.account.as_ref())?;
+        let account_id = scope.resolve_in(req.account.as_ref(), &gateway.accounts)?;
         let rt = gateway.account(&account_id)?;
         if rt.profile.approval_mode != ApprovalMode::HostDelegated {
             return Err(ToolFailure::ApprovalModeMismatch);
@@ -596,6 +751,8 @@ enum ToolFailure {
     #[error(transparent)]
     Mail(#[from] MailError),
     #[error(transparent)]
+    Connector(#[from] ConnectorError),
+    #[error(transparent)]
     Approval(#[from] ApprovalError),
     #[error("send_outcome_unknown")]
     OutcomeUnknown,
@@ -637,7 +794,7 @@ fn parse_offset_cursor(raw: &str, total: usize) -> Result<usize, ErrorData> {
 pub(crate) struct MailServer {
     gateway: Arc<Gateway>,
     scope: SessionScope,
-    tools: Arc<Vec<(MailTool, Tool)>>,
+    tools: Arc<Vec<(GatewayTool, Tool)>>,
 }
 
 impl MailServer {
@@ -699,13 +856,21 @@ impl ServerHandler for MailServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let kind = match request.name.as_ref() {
-            "search_emails" => MailTool::Search,
-            "list_folders" => MailTool::List,
-            "read_email" => MailTool::Read,
-            "create_draft" => MailTool::Draft,
-            "send_email" => MailTool::Send,
+            "search_emails" => GatewayTool::Search,
+            "list_folders" => GatewayTool::List,
+            "read_email" => GatewayTool::Read,
+            "create_draft" => GatewayTool::Draft,
+            "send_email" => GatewayTool::Send,
+            "fetch_url" => GatewayTool::FetchUrl,
+            "feishu_read_doc" => GatewayTool::FeishuReadDoc,
+            "feishu_list_bitable_records" => GatewayTool::FeishuListBitable,
+            "notion_read_page" => GatewayTool::NotionReadPage,
+            "notion_query_database" => GatewayTool::NotionQueryDatabase,
             _ => return Err(ErrorData::invalid_params("unknown_tool", None)),
         };
+        if !kind.enabled_on(&self.gateway) {
+            return Err(ErrorData::invalid_params("unknown_tool", None));
+        }
         if self.scope.access == Access::Read && kind.access() == Access::Write {
             return Ok(CallToolResult::error(vec![ContentBlock::text(
                 r#"{"error":"write_scope_required"}"#,

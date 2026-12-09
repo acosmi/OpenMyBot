@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io::{self, BufRead as _};
 use std::path::Path;
@@ -13,6 +13,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
+
+use crate::net::Cidr;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) struct AccountId(String);
@@ -213,7 +215,7 @@ pub(crate) struct OAuthProviderConfig {
 }
 
 fn validate_https_endpoint(raw: &str) -> Result<()> {
-    let url = reqwest::Url::parse(raw).context("invalid OAuth endpoint URL")?;
+    let url = url::Url::parse(raw).context("invalid HTTPS endpoint URL")?;
     anyhow::ensure!(
         url.scheme() == "https"
             && url.host_str().is_some()
@@ -221,7 +223,7 @@ fn validate_https_endpoint(raw: &str) -> Result<()> {
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none(),
-        "OAuth endpoint must be a clean https:// URL without credentials or query"
+        "endpoint must be a clean https:// URL without credentials or query"
     );
     Ok(())
 }
@@ -399,11 +401,120 @@ impl AccountProfile {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_fetch_max_bytes() -> usize {
+    512 * 1024
+}
+
+fn default_fetch_timeout_secs() -> u64 {
+    20
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FetchConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_fetch_max_bytes")]
+    pub max_bytes: usize,
+    #[serde(default = "default_fetch_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub allow_cidrs: Vec<Cidr>,
+}
+
+impl Default for FetchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_bytes: default_fetch_max_bytes(),
+            timeout_secs: default_fetch_timeout_secs(),
+            allow_cidrs: Vec::new(),
+        }
+    }
+}
+
+impl FetchConfig {
+    fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            (1024..=2 * 1024 * 1024).contains(&self.max_bytes),
+            "fetch.max_bytes must be between 1024 and 2097152"
+        );
+        anyhow::ensure!(
+            (1..=60).contains(&self.timeout_secs),
+            "fetch.timeout_secs must be between 1 and 60"
+        );
+        anyhow::ensure!(
+            self.allow_cidrs.len() <= 32,
+            "fetch.allow_cidrs supports at most 32 entries"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FeishuAccountConfig {
+    pub account_id: AccountId,
+    pub app_id: String,
+    #[serde(default)]
+    pub api_base_url: Option<String>,
+    #[serde(default)]
+    pub allow_cidrs: Vec<Cidr>,
+}
+
+impl FeishuAccountConfig {
+    fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.app_id.is_empty()
+                && self.app_id.len() <= 128
+                && self.app_id.bytes().all(|b| b.is_ascii_graphic()),
+            "invalid feishu.app_id for account {}",
+            self.account_id
+        );
+        if let Some(url) = &self.api_base_url {
+            validate_https_endpoint(url)?;
+        }
+        anyhow::ensure!(
+            self.allow_cidrs.len() <= 32,
+            "feishu.allow_cidrs supports at most 32 entries"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NotionAccountConfig {
+    pub account_id: AccountId,
+    #[serde(default)]
+    pub api_base_url: Option<String>,
+    #[serde(default)]
+    pub allow_cidrs: Vec<Cidr>,
+}
+
+impl NotionAccountConfig {
+    fn validate(&self) -> Result<()> {
+        if let Some(url) = &self.api_base_url {
+            validate_https_endpoint(url)?;
+        }
+        anyhow::ensure!(
+            self.allow_cidrs.len() <= 32,
+            "notion.allow_cidrs supports at most 32 entries"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BearerBindingConfig {
     pub name: String,
     pub access: Access,
+    #[serde(default)]
     pub allowed_accounts: Vec<AccountId>,
 }
 
@@ -419,9 +530,16 @@ pub(crate) struct ServerConfig {
 pub(crate) struct AppConfig {
     #[serde(default)]
     pub server: ServerConfig,
+    #[serde(default)]
     pub accounts: Vec<AccountProfile>,
     #[serde(default)]
     pub bearers: Vec<BearerBindingConfig>,
+    #[serde(default)]
+    pub fetch: Option<FetchConfig>,
+    #[serde(default)]
+    pub feishu: Vec<FeishuAccountConfig>,
+    #[serde(default)]
+    pub notion: Vec<NotionAccountConfig>,
 }
 
 impl AppConfig {
@@ -445,24 +563,54 @@ impl AppConfig {
                 approval_mode,
             )],
             bearers: Vec::new(),
+            fetch: None,
+            feishu: Vec::new(),
+            notion: Vec::new(),
         }
+    }
+
+    pub fn fetch_enabled(&self) -> bool {
+        self.fetch.as_ref().is_some_and(|cfg| cfg.enabled)
     }
 
     pub fn validate(&self) -> Result<()> {
         anyhow::ensure!(
-            !self.accounts.is_empty(),
-            "config must define at least one account"
+            !self.accounts.is_empty()
+                || self.fetch_enabled()
+                || !self.feishu.is_empty()
+                || !self.notion.is_empty(),
+            "config must define at least one account or enabled connector"
         );
         for host in &self.server.allowed_hosts {
             validate_allowed_host(host)?;
         }
-        let mut account_ids = HashSet::with_capacity(self.accounts.len());
+        if let Some(fetch) = &self.fetch {
+            fetch.validate()?;
+        }
+        let mut account_ids =
+            HashSet::with_capacity(self.accounts.len() + self.feishu.len() + self.notion.len());
         for account in &self.accounts {
             account.validate()?;
             anyhow::ensure!(
                 account_ids.insert(account.account_id.clone()),
                 "duplicate account_id: {}",
                 account.account_id
+            );
+        }
+        for feishu in &self.feishu {
+            feishu.validate()?;
+            anyhow::ensure!(
+                account_ids.insert(feishu.account_id.clone()),
+                "duplicate account_id: {}",
+                feishu.account_id
+            );
+        }
+        for notion in &self.notion {
+            notion.validate()?;
+            anyhow::ensure!(
+                account_ids.insert(notion.account_id.clone()),
+                "duplicate account_id: {}",
+                notion.account_id
             );
         }
         let mut bearer_names = HashSet::with_capacity(self.bearers.len());
@@ -482,7 +630,7 @@ impl AppConfig {
                 bearer.name
             );
             anyhow::ensure!(
-                !bearer.allowed_accounts.is_empty(),
+                !bearer.allowed_accounts.is_empty() || self.fetch_enabled(),
                 "bearer binding {} must allow at least one account",
                 bearer.name
             );
@@ -506,7 +654,12 @@ impl AppConfig {
     }
 
     pub fn account_ids(&self) -> Vec<AccountId> {
-        self.accounts.iter().map(|a| a.account_id.clone()).collect()
+        self.accounts
+            .iter()
+            .map(|a| a.account_id.clone())
+            .chain(self.feishu.iter().map(|f| f.account_id.clone()))
+            .chain(self.notion.iter().map(|n| n.account_id.clone()))
+            .collect()
     }
 }
 
@@ -539,6 +692,10 @@ impl SessionScope {
             !allowed_accounts.is_empty(),
             "session scope requires at least one account"
         );
+        Self::new_allowing_empty(access, allowed_accounts)
+    }
+
+    pub fn new_allowing_empty(access: Access, allowed_accounts: Vec<AccountId>) -> Result<Self> {
         let mut seen = HashSet::with_capacity(allowed_accounts.len());
         for account in &allowed_accounts {
             anyhow::ensure!(
@@ -552,21 +709,34 @@ impl SessionScope {
         })
     }
 
-    pub fn resolve(&self, requested: Option<&AccountId>) -> Result<AccountId, ScopeError> {
+    pub fn resolve_in<V>(
+        &self,
+        requested: Option<&AccountId>,
+        available: &BTreeMap<AccountId, V>,
+    ) -> Result<AccountId, ScopeError> {
         match requested {
             Some(account) => {
-                if self.allowed_accounts.contains(account) {
+                if self.allowed_accounts.contains(account) && available.contains_key(account) {
                     Ok(account.clone())
                 } else {
                     Err(ScopeError::Unauthorized)
                 }
             }
-            None => match self.allowed_accounts.as_slice() {
-                [only] => Ok(only.clone()),
-                _ => Err(ScopeError::Ambiguous {
-                    allowed: self.allowed_accounts.clone(),
-                }),
-            },
+            None => {
+                let authorized: Vec<AccountId> = self
+                    .allowed_accounts
+                    .iter()
+                    .filter(|id| available.contains_key(*id))
+                    .cloned()
+                    .collect();
+                match authorized.as_slice() {
+                    [only] => Ok(only.clone()),
+                    [] => Err(ScopeError::Unauthorized),
+                    _ => Err(ScopeError::Ambiguous {
+                        allowed: authorized,
+                    }),
+                }
+            }
         }
     }
 }
