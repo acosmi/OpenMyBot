@@ -785,8 +785,8 @@ async fn external_tls_cert_and_allowed_host_enforcement() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn local_vault_roundtrip_key_modes_and_redaction() -> Result<()> {
+#[tokio::test]
+async fn local_vault_roundtrip_key_modes_and_redaction() -> Result<()> {
     let dir = TempDir::with_prefix("m1-vault-")?;
     let state = dir.path().join("state");
     let canary_a = "auth-code-canary-alpha-9f8e7d6c";
@@ -866,7 +866,7 @@ fn local_vault_roundtrip_key_modes_and_redaction() -> Result<()> {
 
     // Direct doctor must report key_stdin_required without crashing or creating vault.key.
     let cfg = AppConfig::synthetic_default(ApprovalMode::GatewayEnforced);
-    let report = doctor_direct(&mem_state, &cfg, None)?;
+    let report = doctor_direct(&mem_state, &cfg, None).await?;
     assert_eq!(report["vault"], "key_stdin_required");
     assert!(report["accounts"][0]["secret_configured"].is_null());
     assert!(!mem_state.join(VAULT_KEY_NAME).exists());
@@ -1302,10 +1302,10 @@ impl Drop for ReadWatch<'_> {
 
 #[async_trait]
 impl Mailbox for BlockingMailbox {
-    async fn list_folders(&self) -> Vec<Folder> {
+    async fn list_folders(&self) -> Result<Vec<Folder>, MailError> {
         self.fixture.list_folders().await
     }
-    async fn search(&self, query: SearchQuery) -> SearchPage {
+    async fn search(&self, query: SearchQuery) -> Result<SearchPage, MailError> {
         self.fixture.search(query).await
     }
     async fn read(&self, _: MailRef) -> Result<Message, MailError> {
@@ -1313,7 +1313,7 @@ impl Mailbox for BlockingMailbox {
         self.started.notify_one();
         pending().await
     }
-    async fn create_draft(&self, message: OutgoingMessage) -> MailRef {
+    async fn create_draft(&self, message: OutgoingMessage) -> Result<MailRef, MailError> {
         self.fixture.create_draft(message).await
     }
     async fn deliver(&self, id: Uuid, message_id: &str, outgoing: OutgoingMessage) -> Delivery {

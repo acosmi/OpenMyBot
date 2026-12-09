@@ -1,3 +1,6 @@
+pub(crate) mod imap_smtp;
+pub(crate) mod mime;
+pub(crate) mod providers;
 pub(crate) mod synthetic;
 
 use async_trait::async_trait;
@@ -13,7 +16,6 @@ pub(crate) use synthetic::SyntheticMailbox;
 pub(crate) const RESULT_CHARS: usize = 20_000;
 const HEADER_CHAR_BUDGET: usize = 4_000;
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FolderRole {
@@ -512,8 +514,16 @@ pub(crate) enum MailError {
     Invalid,
     #[error("message_not_found")]
     NotFound,
+    #[error("folder_not_found")]
+    FolderNotFound,
     #[error("mailbox_uid_validity_changed")]
     StaleReference,
+    #[error("mailbox_auth_failed")]
+    AuthFailed,
+    #[error("mailbox_timeout")]
+    Timeout,
+    #[error("mailbox_unavailable")]
+    Unavailable,
 }
 
 #[derive(Clone, Copy)]
@@ -524,10 +534,10 @@ pub(crate) enum Delivery {
 
 #[async_trait]
 pub(crate) trait Mailbox: Send + Sync {
-    async fn list_folders(&self) -> Vec<Folder>;
-    async fn search(&self, query: SearchQuery) -> SearchPage;
+    async fn list_folders(&self) -> Result<Vec<Folder>, MailError>;
+    async fn search(&self, query: SearchQuery) -> Result<SearchPage, MailError>;
     async fn read(&self, reference: MailRef) -> Result<Message, MailError>;
-    async fn create_draft(&self, outgoing: OutgoingMessage) -> MailRef;
+    async fn create_draft(&self, outgoing: OutgoingMessage) -> Result<MailRef, MailError>;
     async fn deliver(
         &self,
         operation_id: Uuid,

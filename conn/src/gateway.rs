@@ -361,14 +361,14 @@ impl MailTool {
             Self::List => {
                 let req: AccountOnly = decode(arguments)?;
                 let account_id = scope.resolve(req.account.as_ref())?;
-                let folders = gateway.account(&account_id)?.mailbox.list_folders().await;
+                let folders = gateway.account(&account_id)?.mailbox.list_folders().await?;
                 json_result(json!({"account": account_id, "folders": folders}))
             }
             Self::Search => {
                 let input: SearchInput = decode(arguments)?;
                 let (requested_account, query) = SearchQuery::parse(input)?;
                 let account_id = scope.resolve(requested_account.as_ref())?;
-                let page = gateway.account(&account_id)?.mailbox.search(query).await;
+                let page = gateway.account(&account_id)?.mailbox.search(query).await?;
                 json_result(json!(page))
             }
             Self::Read => {
@@ -394,7 +394,7 @@ impl MailTool {
                     .account(&account_id)?
                     .mailbox
                     .create_draft(outgoing)
-                    .await;
+                    .await?;
                 let mut body = json!({
                     "status": "draft_created",
                     "account": account_id,
