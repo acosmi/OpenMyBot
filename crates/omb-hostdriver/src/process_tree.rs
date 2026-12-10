@@ -181,6 +181,18 @@ mod tests {
             expected_process_image(HostKind::Crabcode, &cli),
             Some(real_cli.clone())
         );
+        assert_eq!(
+            expected_process_image(HostKind::Agy, &cli),
+            Some(real_cli.clone())
+        );
+        let agy_bin = root.join("agy");
+        std::fs::write(&agy_bin, b"macho").unwrap();
+        let agy_link = root.join("agy-link");
+        std::os::unix::fs::symlink(&agy_bin, &agy_link).unwrap();
+        assert_eq!(
+            expected_process_image(HostKind::Agy, &agy_link),
+            Some(std::fs::canonicalize(&agy_bin).unwrap())
+        );
         // When `Contents/MacOS/DeepSeek Harness` is absent, dsh falls back to canonicalized binary.
         std::fs::remove_file(&macos).unwrap();
         assert_eq!(expected_process_image(HostKind::Dsh, &cli), Some(real_cli));

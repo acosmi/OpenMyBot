@@ -424,9 +424,10 @@ mod tests {
             })
         );
         for (name, host) in [
-            ("claude", HostKind::Claude),
             ("crabcode", HostKind::Crabcode),
             ("dsh", HostKind::Dsh),
+            ("agy", HostKind::Agy),
+            ("antigravity", HostKind::Agy),
             ("wrok", HostKind::Crabcode),
             ("wrokcode", HostKind::Crabcode),
         ] {
@@ -440,7 +441,7 @@ mod tests {
                 })
             );
         }
-        for name in ["pi", "Claude", "DSH", ""] {
+        for name in ["claude", "pi", "Agy", "AGY", "Antigravity", "DSH", ""] {
             assert_eq!(
                 command(&["pair", "telegram", "--workspace", "/ws", "--host", name]),
                 Err(UsageError),
@@ -552,17 +553,25 @@ mod tests {
                 },
             ),
             (
-                vec!["bindings", "host", "claude", "--workspace", "/ws"],
+                vec!["bindings", "host", "dsh", "--workspace", "/ws"],
                 Command::BindingsHost {
-                    host: HostKind::Claude,
+                    host: HostKind::Dsh,
                     workspace: "/ws".into(),
                     run_deadline: None,
                 },
             ),
             (
-                vec!["bindings", "host", "dsh", "--workspace", "/ws"],
+                vec!["bindings", "host", "agy", "--workspace", "/ws"],
                 Command::BindingsHost {
-                    host: HostKind::Dsh,
+                    host: HostKind::Agy,
+                    workspace: "/ws".into(),
+                    run_deadline: None,
+                },
+            ),
+            (
+                vec!["bindings", "host", "antigravity", "--workspace", "/ws"],
+                Command::BindingsHost {
+                    host: HostKind::Agy,
                     workspace: "/ws".into(),
                     run_deadline: None,
                 },
@@ -591,17 +600,18 @@ mod tests {
             vec!["bindings", "receiver"],
             vec!["bindings", "receiver", ""],
             vec!["bindings", "receiver", "feishu", "--app-id", "cli_a"],
+            vec!["bindings", "host", "claude", "--workspace", "/ws"],
             vec!["bindings", "host", "pi", "--workspace", "/ws"],
             vec!["bindings", "host", "codex", "--workspace", "/ws"],
             vec!["bindings", "host", "crabcode"],
             vec![
                 "bindings",
                 "host",
-                "claude",
+                "agy",
                 "--workspace",
                 "/ws",
                 "--host",
-                "claude",
+                "agy",
             ],
             vec!["bindings", "list", "extra"],
             vec!["bindings", "revoke"],
@@ -724,9 +734,10 @@ mod tests {
         };
         assert_eq!(command(&["mcp"]), Ok(crabcode));
         for (name, host) in [
-            ("claude", HostKind::Claude),
             ("crabcode", HostKind::Crabcode),
             ("dsh", HostKind::Dsh),
+            ("agy", HostKind::Agy),
+            ("antigravity", HostKind::Agy),
             ("wrok", HostKind::Crabcode),
             ("wrokcode", HostKind::Crabcode),
         ] {
@@ -751,9 +762,10 @@ mod tests {
             vec!["--json", "mcp", "run", "begin"],
             vec!["mcp", "--data-dir", "relative"],
             vec!["mcp", "--host"],
+            vec!["mcp", "--host", "claude"],
             vec!["mcp", "--host", "pi"],
-            vec!["mcp", "--host", "claude", "--host", "claude"],
-            vec!["--host", "claude", "mcp"],
+            vec!["mcp", "--host", "agy", "--host", "agy"],
+            vec!["--host", "agy", "mcp"],
         ] {
             assert_eq!(command(&values), Err(UsageError), "{values:?}");
         }
@@ -777,14 +789,26 @@ mod tests {
                 json!({"channel": "telegram", "host": "crabcode", "workspace": "/ws"}),
             ),
             (
-                vec!["pair", "telegram", "--workspace", "/ws", "--host", "claude"],
-                "pair_start",
-                json!({"channel": "telegram", "host": "claude", "workspace": "/ws"}),
-            ),
-            (
                 vec!["pair", "telegram", "--workspace", "/ws", "--host", "dsh"],
                 "pair_start",
                 json!({"channel": "telegram", "host": "dsh", "workspace": "/ws"}),
+            ),
+            (
+                vec!["pair", "telegram", "--workspace", "/ws", "--host", "agy"],
+                "pair_start",
+                json!({"channel": "telegram", "host": "agy", "workspace": "/ws"}),
+            ),
+            (
+                vec![
+                    "pair",
+                    "telegram",
+                    "--workspace",
+                    "/ws",
+                    "--host",
+                    "antigravity",
+                ],
+                "pair_start",
+                json!({"channel": "telegram", "host": "agy", "workspace": "/ws"}),
             ),
             (
                 vec![
@@ -825,9 +849,14 @@ mod tests {
                 json!({"host": "crabcode", "workspace": "/ws"}),
             ),
             (
-                vec!["bindings", "host", "claude", "--workspace", "/ws"],
+                vec!["bindings", "host", "agy", "--workspace", "/ws"],
                 "bindings_host",
-                json!({"host": "claude", "workspace": "/ws"}),
+                json!({"host": "agy", "workspace": "/ws"}),
+            ),
+            (
+                vec!["bindings", "host", "antigravity", "--workspace", "/ws"],
+                "bindings_host",
+                json!({"host": "agy", "workspace": "/ws"}),
             ),
             (
                 vec![

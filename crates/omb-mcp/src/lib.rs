@@ -314,11 +314,17 @@ mod tests {
             [ProtocolVersion::V_2026_07_28, ProtocolVersion::V_2025_11_25]
         );
         let dsh_bridge = Bridge {
-            data_dir: dir,
+            data_dir: dir.clone(),
             host: HostKind::Dsh,
             nested: false,
         };
         assert_eq!(dsh_bridge.host, HostKind::Dsh);
+        let agy_bridge = Bridge {
+            data_dir: dir,
+            host: HostKind::Agy,
+            nested: false,
+        };
+        assert_eq!(agy_bridge.host, HostKind::Agy);
     }
 
     #[test]

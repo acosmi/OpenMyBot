@@ -1,4 +1,4 @@
-//! Translation of ACP JSON-RPC 2.0 frames (DeepSeek Harness) into engine provider events and
+//! Translation of ACP JSON-RPC 2.0 frames (`dsh`, `agy`) into engine provider events and
 //! session row updates.
 use super::{Mapped, PermissionRequest};
 use crate::{
@@ -66,7 +66,7 @@ pub(crate) struct Mapper {
     anonymous_index: Option<u32>,
     text_seen: bool,
     accumulated_text: String,
-    tool_calls: HashMap<String, (String, Value)>,
+    tool_calls: HashMap<String, (Option<String>, Value)>,
 }
 impl Mapper {
     pub(crate) fn new(resuming: Option<String>) -> Self {
@@ -211,7 +211,8 @@ impl Mapper {
                                 self.tool_uses += 1;
                                 self.tool_names.push(title.clone());
                                 self.anonymous_index = None;
-                                self.tool_calls.insert(tool_call_id, (title, raw_input));
+                                self.tool_calls
+                                    .insert(tool_call_id, (Some(title), raw_input));
                                 Mapped::Events(Vec::new())
                             }
                             AcpUpdate::ToolCallUpdate {
@@ -220,15 +221,15 @@ impl Mapper {
                                 raw_input,
                                 completed,
                             } => {
-                                if let Some((cached_title, cached_input)) =
-                                    self.tool_calls.get_mut(&tool_call_id)
-                                {
-                                    if let Some(title) = title {
-                                        *cached_title = title;
-                                    }
-                                    if let Some(raw_input) = raw_input {
-                                        *cached_input = raw_input;
-                                    }
+                                let (cached_title, cached_input) =
+                                    self.tool_calls.entry(tool_call_id).or_insert_with(|| {
+                                        (None, Value::Object(serde_json::Map::new()))
+                                    });
+                                if let Some(title) = title {
+                                    *cached_title = Some(title);
+                                }
+                                if let Some(raw_input) = raw_input {
+                                    *cached_input = raw_input;
                                 }
                                 if completed {
                                     self.tool_results += 1;
@@ -246,6 +247,8 @@ impl Mapper {
                         native_request_id,
                         session_id: req_sid,
                         tool_call_id,
+                        title,
+                        raw_input,
                         options,
                     } => {
                         if req_sid
@@ -254,10 +257,17 @@ impl Mapper {
                         {
                             return Mapped::Violation;
                         }
-                        let Some((tool_name, input)) = self.tool_calls.get(&tool_call_id).cloned()
-                        else {
+                        let existing = self.tool_calls.get(&tool_call_id);
+                        let resolved_title =
+                            title.or_else(|| existing.and_then(|(cached, _)| cached.clone()));
+                        let Some(tool_name) = resolved_title else {
                             return Mapped::Violation;
                         };
+                        let input = raw_input
+                            .or_else(|| existing.map(|(_, cached)| cached.clone()))
+                            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+                        self.tool_calls
+                            .insert(tool_call_id, (Some(tool_name.clone()), input.clone()));
                         let allow_option_id = select_allow_once(&options);
                         let reject_option_id = select_reject_once(&options);
                         Mapped::Permission(PermissionRequest {
@@ -492,6 +502,70 @@ mod tests {
                 tool_name: "Write".into(),
                 input: json!({"file_path": "a.txt", "content": "x"}),
             })
+        );
+    }
+
+    #[test]
+    fn permission_tool_call_fields_supplement_or_update_cache_and_still_require_non_empty_title() {
+        let mut mapper = Mapper::new(None);
+        feed(&mut mapper, INIT_OK);
+        feed(&mut mapper, NEW_OK);
+        // Inline non-empty title + rawInput without prior tool_call succeeds and populates cache.
+        assert_eq!(
+            feed(
+                &mut mapper,
+                r#"{"jsonrpc":"2.0","id":20,"method":"session/request_permission","params":{"sessionId":"s-1","toolCall":{"toolCallId":"tc-inline","title":"write_file","rawInput":{"file_path":"inline.txt"}},"options":[{"optionId":"allow-once","kind":"allow_once"},{"optionId":"reject-once","kind":"reject_once"}]}}"#
+            ),
+            Mapped::Permission(PermissionRequest {
+                native_request_id: "20".into(),
+                reply_target: PermissionReplyTarget::Acp {
+                    rpc_id: json!(20),
+                    allow_option_id: Some("allow-once".into()),
+                    reject_option_id: Some("reject-once".into()),
+                },
+                tool_name: "write_file".into(),
+                input: json!({"file_path": "inline.txt"}),
+            })
+        );
+        // Updating a cached tool_call via request_permission's params.toolCall updates both fields.
+        feed(
+            &mut mapper,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"tool_call","toolCallId":"tc-upd","title":"initial","rawInput":{"a":1}}}}"#,
+        );
+        assert_eq!(
+            feed(
+                &mut mapper,
+                r#"{"jsonrpc":"2.0","id":21,"method":"session/request_permission","params":{"sessionId":"s-1","toolCall":{"toolCallId":"tc-upd","title":"command","rawInput":{"cmd":"ls"}},"options":[{"optionId":"allow-once","kind":"allow_once"}]}}"#
+            ),
+            Mapped::Permission(PermissionRequest {
+                native_request_id: "21".into(),
+                reply_target: PermissionReplyTarget::Acp {
+                    rpc_id: json!(21),
+                    allow_option_id: Some("allow-once".into()),
+                    reject_option_id: None,
+                },
+                tool_name: "command".into(),
+                input: json!({"cmd": "ls"}),
+            })
+        );
+        // Empty title or rawInput-only without any cached non-empty title is still a protocol violation.
+        assert_eq!(
+            feed(
+                &mut mapper,
+                r#"{"jsonrpc":"2.0","id":22,"method":"session/request_permission","params":{"sessionId":"s-1","toolCall":{"toolCallId":"tc-empty","title":"","rawInput":{"a":1}},"options":[{"optionId":"allow-once","kind":"allow_once"}]}}"#
+            ),
+            Mapped::Violation
+        );
+        feed(
+            &mut mapper,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-raw-only","rawInput":{"file_path":"x"}}}}"#,
+        );
+        assert_eq!(
+            feed(
+                &mut mapper,
+                r#"{"jsonrpc":"2.0","id":23,"method":"session/request_permission","params":{"sessionId":"s-1","toolCall":{"toolCallId":"tc-raw-only"},"options":[{"optionId":"allow-once","kind":"allow_once"}]}}"#
+            ),
+            Mapped::Violation
         );
     }
 

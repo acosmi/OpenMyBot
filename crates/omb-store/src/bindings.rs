@@ -37,26 +37,28 @@ impl RunDeadline {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum HostKind {
     Crabcode,
-    Claude,
     Dsh,
+    Agy,
 }
 impl HostKind {
-    pub const ALL: [HostKind; 3] = [Self::Crabcode, Self::Claude, Self::Dsh];
+    pub const ALL: [HostKind; 3] = [Self::Crabcode, Self::Dsh, Self::Agy];
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Crabcode => "crabcode",
-            Self::Claude => "claude",
             Self::Dsh => "dsh",
+            Self::Agy => "agy",
         }
     }
     /// A stored or wire value: stable identifiers only.
     pub fn parse(text: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.as_str() == text)
     }
-    /// A host name the owner types: `wrok` and `wrokcode` also name CrabCode.
+    /// A host name the owner types: `wrok` and `wrokcode` also name CrabCode; `antigravity`
+    /// also names Google Antigravity (`agy`).
     pub fn parse_name(text: &str) -> Option<Self> {
         match text {
             "wrok" | "wrokcode" => Some(Self::Crabcode),
+            "antigravity" => Some(Self::Agy),
             _ => Self::parse(text),
         }
     }
@@ -423,17 +425,37 @@ mod tests {
         assert!(IdentityKey::parse("telegram:\n1").is_none());
     }
     #[test]
-    fn host_kind_round_trips_stable_identifiers_and_names_take_the_wrok_aliases() {
+    fn host_kind_round_trips_stable_identifiers_and_names_take_aliases() {
         for kind in HostKind::ALL {
             assert_eq!(HostKind::parse(kind.as_str()), Some(kind));
             assert_eq!(HostKind::parse_name(kind.as_str()), Some(kind));
         }
         assert_eq!(HostKind::parse_name("wrok"), Some(HostKind::Crabcode));
         assert_eq!(HostKind::parse_name("wrokcode"), Some(HostKind::Crabcode));
-        for stored in ["wrok", "wrokcode", "pi", "codex", "Claude", "DSH", ""] {
+        assert_eq!(HostKind::parse_name("antigravity"), Some(HostKind::Agy));
+        for stored in [
+            "wrok",
+            "wrokcode",
+            "antigravity",
+            "claude",
+            "pi",
+            "codex",
+            "Agy",
+            "DSH",
+            "",
+        ] {
             assert_eq!(HostKind::parse(stored), None, "{stored}");
         }
-        for name in ["pi", "codex", "CRABCODE", "DSH", "wrok-code"] {
+        for name in [
+            "claude",
+            "pi",
+            "codex",
+            "CRABCODE",
+            "DSH",
+            "AGY",
+            "Antigravity",
+            "wrok-code",
+        ] {
             assert_eq!(HostKind::parse_name(name), None, "{name}");
         }
     }

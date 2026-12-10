@@ -7,10 +7,10 @@ async fn bootstrap_and_initial_migration_create_exact_version_record() {
     let mut fixture = Fixture::new().await;
     let mut session = fixture.connect().await;
     let result = migrate(&mut session.client, deadline()).await.unwrap();
-    assert_eq!(result.applied_count, 3);
-    assert_eq!(result.current_version, 3);
+    assert_eq!(result.applied_count, 4);
+    assert_eq!(result.current_version, 4);
     let rows=session.client.query("SELECT version,name,sha256,applied_at<=statement_timestamp() FROM openmybot.omb_migrations ORDER BY version",&[]).await.unwrap();
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 4);
     for (row, (version, name, sql)) in rows.iter().zip([
         (
             1,
@@ -26,6 +26,11 @@ async fn bootstrap_and_initial_migration_create_exact_version_record() {
             3,
             "omb_0003_hosts.sql",
             &include_bytes!("../migrations/omb_0003_hosts.sql")[..],
+        ),
+        (
+            4,
+            "omb_0004_hosts_r7.sql",
+            &include_bytes!("../migrations/omb_0004_hosts_r7.sql")[..],
         ),
     ]) {
         assert_eq!(row.get::<_, i32>(0), version);
@@ -114,7 +119,7 @@ async fn unknown_database_version_is_rejected_without_mutation() {
     let mut fixture = Fixture::new().await;
     let mut session = fixture.connect().await;
     migrate(&mut session.client, deadline()).await.unwrap();
-    session.client.batch_execute("INSERT INTO openmybot.omb_migrations VALUES(4,'fixture-newer',decode(repeat('11',32),'hex'),statement_timestamp())").await.unwrap();
+    session.client.batch_execute("INSERT INTO openmybot.omb_migrations VALUES(5,'fixture-newer',decode(repeat('11',32),'hex'),statement_timestamp())").await.unwrap();
     assert_eq!(
         migrate(&mut session.client, deadline()).await.unwrap_err(),
         StoreError::SchemaNewer
@@ -126,7 +131,7 @@ async fn unknown_database_version_is_rejected_without_mutation() {
             .await
             .unwrap()
             .get::<_, i64>(0),
-        4
+        5
     );
     session.close().await;
     fixture.stop().await;
@@ -178,7 +183,7 @@ async fn failed_migration_rolls_back_ddl_and_version_record() {
             .await
             .unwrap()
             .applied_count,
-        3
+        4
     );
     session.close().await;
     fixture.stop().await;
@@ -218,7 +223,7 @@ async fn concurrent_migrators_apply_once_under_transaction_lock() {
             .await
             .unwrap()
             .applied_count,
-        3
+        4
     );
     candidate.close().await;
     holder.close().await;
@@ -232,14 +237,14 @@ async fn concurrent_migrators_apply_once_under_transaction_lock() {
             migrate(&mut a.client, deadline()),
             migrate(&mut b.client, deadline())
         );
-        assert_eq!(x.unwrap().applied_count + y.unwrap().applied_count, 3);
+        assert_eq!(x.unwrap().applied_count + y.unwrap().applied_count, 4);
         assert_eq!(
             a.client
                 .query_one("SELECT count(*)::bigint FROM openmybot.omb_migrations", &[])
                 .await
                 .unwrap()
                 .get::<_, i64>(0),
-            3
+            4
         );
         a.close().await;
         b.close().await;
@@ -281,8 +286,8 @@ async fn upgrade_from_version_two_applies_the_third_and_fills_host_kind() {
     // One binding of each kind as version 2 holds them.
     session.client.batch_execute("INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,credential_envelope,status,created_at) VALUES('00000000-0000-0000-0000-000000000001','receiver','telegram','1','envelope','active',statement_timestamp()); INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,sender_key,workspace_dir,granted_generation,status,created_at) VALUES('00000000-0000-0000-0000-000000000002','host','host','crabcode','host:crabcode','/workspace',1,'active',statement_timestamp()); INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,pairing_code_hash,pairing_expires_at,workspace_dir,thread_id,granted_generation,status,created_at) VALUES('00000000-0000-0000-0000-000000000003','sender','telegram','1',decode(repeat('aa',32),'hex'),statement_timestamp(),'/workspace','thread',1,'pending',statement_timestamp())").await.unwrap();
     let result = migrate(&mut session.client, deadline()).await.unwrap();
-    assert_eq!(result.applied_count, 1);
-    assert_eq!(result.current_version, 3);
+    assert_eq!(result.applied_count, 2);
+    assert_eq!(result.current_version, 4);
     let kinds: Vec<(String, Option<String>)> = session
         .client
         .query(
@@ -302,6 +307,166 @@ async fn upgrade_from_version_two_applies_the_third_and_fills_host_kind() {
             ("sender".to_owned(), Some("crabcode".to_owned())),
         ]
     );
+    session.close().await;
+    fixture.stop().await;
+}
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn upgrade_from_version_three_settles_live_claude_and_pi_and_preserves_terminal_rows() {
+    let mut fixture = Fixture::new().await;
+    let mut session = fixture.connect().await;
+    session.client.batch_execute("CREATE SCHEMA openmybot; CREATE TABLE openmybot.omb_migrations(version integer PRIMARY KEY,name text NOT NULL,sha256 bytea NOT NULL CHECK(octet_length(sha256)=32),applied_at timestamptz NOT NULL)").await.unwrap();
+    for (version, name, sql) in [
+        (
+            1,
+            "omb_0001_initial.sql",
+            &include_bytes!("../migrations/omb_0001_initial.sql")[..],
+        ),
+        (
+            2,
+            "omb_0002_open_channel_kind.sql",
+            &include_bytes!("../migrations/omb_0002_open_channel_kind.sql")[..],
+        ),
+        (
+            3,
+            "omb_0003_hosts.sql",
+            &include_bytes!("../migrations/omb_0003_hosts.sql")[..],
+        ),
+    ] {
+        session
+            .client
+            .batch_execute(std::str::from_utf8(sql).unwrap())
+            .await
+            .unwrap();
+        session
+            .client
+            .execute(
+                "INSERT INTO openmybot.omb_migrations VALUES($1,$2,$3,statement_timestamp())",
+                &[&version, &name, &Sha256::digest(sql).to_vec()],
+            )
+            .await
+            .unwrap();
+    }
+    // Seed live claude/pi bindings, historical terminal claude/pi bindings, and active crabcode/dsh bindings.
+    session.client.batch_execute(
+        "INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,sender_key,host_kind,workspace_dir,granted_generation,revision,status,created_at,activated_at) VALUES
+         ('00000000-0000-0000-0000-000000000001','host','host','claude','host:claude','claude','/ws/c',1,2,'active',statement_timestamp(),statement_timestamp()),
+         ('00000000-0000-0000-0000-000000000002','host','host','pi','host:pi','pi','/ws/p',1,3,'suspended',statement_timestamp(),statement_timestamp()),
+         ('00000000-0000-0000-0000-000000000003','host','host','crabcode','host:crabcode','crabcode','/ws/k',1,1,'active',statement_timestamp(),statement_timestamp()),
+         ('00000000-0000-0000-0000-000000000004','host','host','dsh','host:dsh','dsh','/ws/d',1,1,'active',statement_timestamp(),statement_timestamp());
+         INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,host_kind,pairing_code_hash,pairing_expires_at,workspace_dir,thread_id,granted_generation,revision,status,created_at) VALUES
+         ('00000000-0000-0000-0000-000000000005','sender','telegram','1','claude',decode(repeat('aa',32),'hex'),statement_timestamp()+interval '10 minutes','/ws/s','t-c',1,0,'pending',statement_timestamp());
+         INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,sender_key,chat_key,host_kind,workspace_dir,thread_id,granted_generation,revision,status,created_at,activated_at) VALUES
+         ('00000000-0000-0000-0000-000000000006','sender','feishu','1','feishu:1','feishu:1','pi','/ws/s2','t-p',1,4,'active',statement_timestamp(),statement_timestamp());
+         INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,sender_key,host_kind,workspace_dir,granted_generation,revision,status,status_reason,created_at,ended_at) VALUES
+         ('00000000-0000-0000-0000-000000000007','host','host','claude','host:claude','claude','/ws/hist-c',1,5,'revoked','owner_revoked',statement_timestamp()-interval '1 day',statement_timestamp()-interval '1 hour'),
+         ('00000000-0000-0000-0000-000000000008','host','host','pi','host:pi','pi','/ws/hist-p',1,2,'revoked','owner_revoked',statement_timestamp()-interval '1 day',statement_timestamp()-interval '1 hour');
+         INSERT INTO openmybot.channel_events(record_id,record_kind,channel_kind,source_key,event_key,accepted_at,binding_id,disposition,text,text_sha256,run_id,thread_id,dispatch_status) VALUES
+         ('00000000-0000-0000-0000-000000000101','event','host','claude','op:c1',statement_timestamp(),'00000000-0000-0000-0000-000000000001','accepted_message','hi',decode(repeat('11',32),'hex'),'run-c1','t-c1','pending'),
+         ('00000000-0000-0000-0000-000000000102','event','feishu','1','ev:p1',statement_timestamp(),'00000000-0000-0000-0000-000000000006','accepted_message','hi',decode(repeat('11',32),'hex'),'run-p1','t-p','pending'),
+         ('00000000-0000-0000-0000-000000000103','event','host','crabcode','op:k1',statement_timestamp(),'00000000-0000-0000-0000-000000000003','accepted_message','hi',decode(repeat('11',32),'hex'),'run-k1','t-k1','pending');
+         INSERT INTO openmybot.host_driver_sessions(record_id,record_kind,run_id,binding_id,host_kind,workspace_dir,started_at,resumable) VALUES
+         ('00000000-0000-0000-0000-000000000201','session','run-c-open','00000000-0000-0000-0000-000000000001','claude','/ws/c',statement_timestamp(),true),
+         ('00000000-0000-0000-0000-000000000202','session','run-p-orphan','00000000-0000-0000-0000-000000000008','pi','/ws/hist-p',statement_timestamp(),true),
+         ('00000000-0000-0000-0000-000000000203','session','run-k-open','00000000-0000-0000-0000-000000000003','crabcode','/ws/k',statement_timestamp(),true);
+         INSERT INTO openmybot.host_driver_sessions(record_id,record_kind,run_id,binding_id,host_kind,workspace_dir,started_at,ended_at,end_reason,resumable) VALUES
+         ('00000000-0000-0000-0000-000000000204','session','run-c-hist','00000000-0000-0000-0000-000000000007','claude','/ws/hist-c',statement_timestamp()-interval '2 hours',statement_timestamp()-interval '1 hour','result_success',true);
+         INSERT INTO openmybot.host_driver_sessions(record_id,record_kind,run_id,binding_id,permission_id,tool_name,requested_at,expires_at) VALUES
+         ('00000000-0000-0000-0000-000000000301','permission','run-c-open','00000000-0000-0000-0000-000000000001','hp0000000001','Write',statement_timestamp(),statement_timestamp()+interval '10 minutes'),
+         ('00000000-0000-0000-0000-000000000302','permission','run-k-open','00000000-0000-0000-0000-000000000003','hp0000000002','Write',statement_timestamp(),statement_timestamp()+interval '10 minutes');",
+    ).await.unwrap();
+
+    let result = migrate(&mut session.client, deadline()).await.unwrap();
+    assert_eq!(result.applied_count, 1);
+    assert_eq!(result.current_version, 4);
+
+    // Every formerly live claude/pi binding is now revoked/owner_revoked with secrets cleared and revision incremented.
+    for (id, expected_rev) in [
+        ("00000000-0000-0000-0000-000000000001", 3_i64),
+        ("00000000-0000-0000-0000-000000000002", 4_i64),
+        ("00000000-0000-0000-0000-000000000005", 1_i64),
+        ("00000000-0000-0000-0000-000000000006", 5_i64),
+    ] {
+        let row = session.client.query_one("SELECT status,status_reason,pairing_code_hash IS NULL,pairing_expires_at IS NULL,credential_envelope IS NULL,revision,ended_at IS NOT NULL FROM openmybot.channel_bindings WHERE binding_id=$1::text::uuid", &[&id]).await.unwrap();
+        assert_eq!(row.get::<_, String>(0), "revoked", "{id}");
+        assert_eq!(row.get::<_, String>(1), "owner_revoked", "{id}");
+        assert!(row.get::<_, bool>(2), "{id}");
+        assert!(row.get::<_, bool>(3), "{id}");
+        assert!(row.get::<_, bool>(4), "{id}");
+        assert_eq!(row.get::<_, i64>(5), expected_rev, "{id}");
+        assert!(row.get::<_, bool>(6), "{id}");
+    }
+    // Historical revoked claude binding keeps its original revision and row.
+    let hist = session.client.query_one("SELECT status,revision FROM openmybot.channel_bindings WHERE binding_id='00000000-0000-0000-0000-000000000007'", &[]).await.unwrap();
+    assert_eq!(hist.get::<_, String>(0), "revoked");
+    assert_eq!(hist.get::<_, i64>(1), 5);
+    // Active crabcode and dsh bindings stay active.
+    for id in [
+        "00000000-0000-0000-0000-000000000003",
+        "00000000-0000-0000-0000-000000000004",
+    ] {
+        let status: String = session
+            .client
+            .query_one(
+                "SELECT status FROM openmybot.channel_bindings WHERE binding_id=$1::text::uuid",
+                &[&id],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(status, "active", "{id}");
+    }
+    // Pending events of live claude/pi bindings are cancelled; crabcode pending event stays pending.
+    for (id, expected) in [
+        ("00000000-0000-0000-0000-000000000101", "cancelled"),
+        ("00000000-0000-0000-0000-000000000102", "cancelled"),
+        ("00000000-0000-0000-0000-000000000103", "pending"),
+    ] {
+        let status: String = session.client.query_one("SELECT dispatch_status FROM openmybot.channel_events WHERE record_id=$1::text::uuid", &[&id]).await.unwrap().get(0);
+        assert_eq!(status, expected, "{id}");
+    }
+    // Unended claude/pi sessions are closed with stop_requested and resumable=false; historical ended claude session and live crabcode session stay intact.
+    for id in [
+        "00000000-0000-0000-0000-000000000201",
+        "00000000-0000-0000-0000-000000000202",
+    ] {
+        let row = session.client.query_one("SELECT ended_at IS NOT NULL,end_reason,resumable FROM openmybot.host_driver_sessions WHERE record_id=$1::text::uuid", &[&id]).await.unwrap();
+        assert!(row.get::<_, bool>(0), "{id}");
+        assert_eq!(row.get::<_, String>(1), "stop_requested", "{id}");
+        assert!(!row.get::<_, bool>(2), "{id}");
+    }
+    let hist_session = session.client.query_one("SELECT end_reason,resumable FROM openmybot.host_driver_sessions WHERE record_id='00000000-0000-0000-0000-000000000204'", &[]).await.unwrap();
+    assert_eq!(hist_session.get::<_, String>(0), "result_success");
+    assert!(hist_session.get::<_, bool>(1));
+    let live_crab = session.client.query_one("SELECT ended_at IS NULL FROM openmybot.host_driver_sessions WHERE record_id='00000000-0000-0000-0000-000000000203'", &[]).await.unwrap();
+    assert!(live_crab.get::<_, bool>(0));
+    // Undecided claude permission is denied as run_stopped; crabcode permission remains undecided.
+    let c_perm = session.client.query_one("SELECT decision,decided_via,decided_at IS NOT NULL FROM openmybot.host_driver_sessions WHERE record_id='00000000-0000-0000-0000-000000000301'", &[]).await.unwrap();
+    assert_eq!(c_perm.get::<_, String>(0), "deny");
+    assert_eq!(c_perm.get::<_, String>(1), "run_stopped");
+    assert!(c_perm.get::<_, bool>(2));
+    let k_perm = session.client.query_one("SELECT decision IS NULL FROM openmybot.host_driver_sessions WHERE record_id='00000000-0000-0000-0000-000000000302'", &[]).await.unwrap();
+    assert!(k_perm.get::<_, bool>(0));
+
+    // New live claude/pi rows are rejected, while new live agy rows succeed.
+    for rejected_sql in [
+        "INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,sender_key,host_kind,workspace_dir,granted_generation,status,created_at) VALUES('00000000-0000-0000-0000-000000000401','host','host','claude','host:claude','claude','/ws/new',1,'active',statement_timestamp())",
+        "INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,sender_key,host_kind,workspace_dir,granted_generation,status,created_at) VALUES('00000000-0000-0000-0000-000000000402','host','host','pi','host:pi','pi','/ws/new',1,'active',statement_timestamp())",
+        "INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,host_kind,pairing_code_hash,pairing_expires_at,workspace_dir,thread_id,granted_generation,status,created_at) VALUES('00000000-0000-0000-0000-000000000403','sender','telegram','1','claude',decode(repeat('bb',32),'hex'),statement_timestamp(),'/ws/new','t-new',1,'pending',statement_timestamp())",
+        "INSERT INTO openmybot.host_driver_sessions(record_id,record_kind,run_id,binding_id,host_kind,workspace_dir,started_at) VALUES('00000000-0000-0000-0000-000000000404','session','run-new-claude','00000000-0000-0000-0000-000000000001','claude','/ws/c',statement_timestamp())",
+        "INSERT INTO openmybot.host_driver_sessions(record_id,record_kind,run_id,binding_id,host_kind,workspace_dir,started_at) VALUES('00000000-0000-0000-0000-000000000405','session','run-new-pi','00000000-0000-0000-0000-000000000002','pi','/ws/p',statement_timestamp())",
+    ] {
+        let err = session
+            .client
+            .batch_execute(rejected_sql)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code().unwrap().code(), "23514", "{rejected_sql}");
+    }
+    session.client.batch_execute(
+        "INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,sender_key,host_kind,workspace_dir,granted_generation,status,created_at) VALUES('00000000-0000-0000-0000-000000000406','host','host','agy','host:agy','agy','/ws/agy',1,'active',statement_timestamp());
+         INSERT INTO openmybot.host_driver_sessions(record_id,record_kind,run_id,binding_id,host_kind,workspace_dir,started_at) VALUES('00000000-0000-0000-0000-000000000407','session','run-new-agy','00000000-0000-0000-0000-000000000406','agy','/ws/agy',statement_timestamp());",
+    ).await.unwrap();
     session.close().await;
     fixture.stop().await;
 }

@@ -29,7 +29,7 @@ const EXPECTED_CHECKS: &[(&str, &[&str])] = &[
             "run_deadline_seconds BETWEEN 1 AND 86400",
             "binding_kind <> 'receiver' OR (channel_kind ~ '^[a-z][a-z0-9_]{0,31}$' AND channel_kind <> 'host' AND credential_envelope IS NOT NULL AND sender_key IS NULL AND chat_key IS NULL AND workspace_dir IS NULL AND thread_id IS NULL AND status <> 'pending')",
             "binding_kind <> 'sender' OR (channel_kind ~ '^[a-z][a-z0-9_]{0,31}$' AND channel_kind <> 'host' AND (status <> 'pending' OR (pairing_code_hash IS NOT NULL AND pairing_expires_at IS NOT NULL AND workspace_dir IS NOT NULL AND thread_id IS NOT NULL AND granted_generation IS NOT NULL AND sender_key IS NULL)) AND (status NOT IN ('active','suspended') OR (sender_key IS NOT NULL AND chat_key IS NOT NULL AND workspace_dir IS NOT NULL AND thread_id IS NOT NULL AND granted_generation IS NOT NULL AND pairing_code_hash IS NULL)))",
-            "binding_kind <> 'host' OR (channel_kind='host' AND source_key IN ('crabcode','claude','dsh','pi') AND sender_key IS NOT NULL AND sender_key='host:' || source_key AND workspace_dir IS NOT NULL AND granted_generation IS NOT NULL AND status <> 'pending')",
+            "binding_kind <> 'host' OR (channel_kind='host' AND (source_key IN ('crabcode','dsh','agy') OR (source_key IN ('claude','pi') AND status IN ('revoked','expired'))) AND sender_key IS NOT NULL AND sender_key='host:' || source_key AND workspace_dir IS NOT NULL AND granted_generation IS NOT NULL AND status <> 'pending')",
             "octet_length(source_key)<=128",
             "octet_length(sender_key)<=128",
             "octet_length(chat_key)<=128",
@@ -39,7 +39,7 @@ const EXPECTED_CHECKS: &[(&str, &[&str])] = &[
             "channel_kind ~ '^[a-z][a-z0-9_]{0,31}$'",
             "status IN ('pending','active','suspended','revoked','expired')",
             "status_reason IN ('superseded','pairing_expired','owner_revoked','receiver_replaced','restore_detected','credential_rejected','webhook_conflict','grant_stale')",
-            "host_kind IN ('crabcode','claude','dsh','pi')",
+            "host_kind IN ('crabcode','dsh','agy') OR (host_kind IN ('claude','pi') AND status IN ('revoked','expired'))",
             "(binding_kind = 'receiver') = (host_kind IS NULL) AND (binding_kind <> 'host' OR host_kind = source_key)",
         ],
     ),
@@ -82,7 +82,7 @@ const EXPECTED_CHECKS: &[(&str, &[&str])] = &[
             "octet_length(native_request_id)<=128",
             "octet_length(input_sha256)=32",
             "record_kind IN ('session','permission')",
-            "host_kind IN ('crabcode','claude','dsh','pi')",
+            "host_kind IN ('crabcode','dsh','agy') OR (host_kind IN ('claude','pi') AND ended_at IS NOT NULL)",
             "end_reason IN ('result_success','result_error','stop_requested','output_limit','line_limit','stalled','protocol_error','child_exited','spawn_failed','version_rejected','init_timeout','resume_failed')",
             "stop_outcome IN ('confirmed','unknown')",
             "decision IN ('allow','deny')",
@@ -1049,9 +1049,11 @@ async fn binding_i1_i2_i3_accept_and_reject_each_shape() {
         "channel_kind='telegram'",
         "source_key='crabcode-other'",
         "source_key='codex',sender_key='host:codex',host_kind='codex'",
-        "source_key='claude'",
-        "source_key='claude',sender_key='host:claude'",
-        "host_kind='claude'",
+        "source_key='claude',sender_key='host:claude',host_kind='claude'",
+        "source_key='pi',sender_key='host:pi',host_kind='pi'",
+        "source_key='agy'",
+        "source_key='agy',sender_key='host:agy'",
+        "host_kind='agy'",
         "host_kind=NULL",
         "sender_key=NULL",
         "sender_key='other'",
@@ -1065,11 +1067,19 @@ async fn binding_i1_i2_i3_accept_and_reject_each_shape() {
         )
         .await;
     }
-    // Each first-batch host is a valid host row.
-    for host in ["claude", "dsh", "pi", "crabcode"] {
+    // Each active first-batch host is a valid live host row; claude/pi are terminal-only.
+    for host in ["dsh", "agy", "crabcode"] {
         session.client.batch_execute(&format!("UPDATE openmybot.channel_bindings SET source_key='{host}',sender_key='host:{host}',host_kind='{host}' WHERE binding_kind='host'")).await.unwrap();
     }
-    session.client.batch_execute("INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,host_kind,pairing_code_hash,pairing_expires_at,workspace_dir,thread_id,granted_generation,status,created_at) VALUES('00000000-0000-0000-0000-000000000003','sender','telegram','1','claude',decode(repeat('aa',32),'hex'),statement_timestamp(),'/workspace','thread',1,'pending',statement_timestamp())").await.unwrap();
+    for legacy in ["claude", "pi"] {
+        session.client.batch_execute(&format!("INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,sender_key,host_kind,workspace_dir,granted_generation,status,created_at,ended_at) VALUES(gen_random_uuid(),'host','host','{legacy}','host:{legacy}','{legacy}','/workspace',1,'revoked',statement_timestamp(),statement_timestamp())")).await.unwrap();
+        rejected(
+            &session.client,
+            &format!("UPDATE openmybot.channel_bindings SET status='active' WHERE binding_kind='host' AND host_kind='{legacy}'"),
+        )
+        .await;
+    }
+    session.client.batch_execute("INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,host_kind,pairing_code_hash,pairing_expires_at,workspace_dir,thread_id,granted_generation,status,created_at) VALUES('00000000-0000-0000-0000-000000000003','sender','telegram','1','agy',decode(repeat('aa',32),'hex'),statement_timestamp(),'/workspace','thread',1,'pending',statement_timestamp())").await.unwrap();
     for change in [
         "pairing_code_hash=NULL",
         "pairing_expires_at=NULL",
@@ -1080,6 +1090,8 @@ async fn binding_i1_i2_i3_accept_and_reject_each_shape() {
         "channel_kind='host'",
         "host_kind=NULL",
         "host_kind='codex'",
+        "host_kind='claude'",
+        "host_kind='pi'",
     ] {
         rejected(
             &session.client,
@@ -1440,7 +1452,7 @@ async fn partial_uniques_hold_for_live_bindings_sessions_permissions_and_runs() 
         .await
         .unwrap();
     session.client.batch_execute(HOST).await.unwrap();
-    // One live host binding per host: a second CrabCode row is refused, a Claude Code row is not.
+    // One live host binding per host: a second CrabCode row is refused, an Antigravity row is not.
     rejected(
         &session.client,
         &HOST.replace("000000000002", "000000000021"),
@@ -1450,8 +1462,26 @@ async fn partial_uniques_hold_for_live_bindings_sessions_permissions_and_runs() 
         .client
         .batch_execute(&HOST.replace("000000000002", "000000000022").replace(
             "'crabcode','host:crabcode','crabcode'",
-            "'claude','host:claude','claude'",
+            "'agy','host:agy','agy'",
         ))
+        .await
+        .unwrap();
+    // Unended claude/pi sessions are refused; ended historical claude/pi sessions and unended agy sessions are accepted.
+    for legacy in ["claude", "pi"] {
+        rejected(
+            &session.client,
+            &format!("INSERT INTO openmybot.host_driver_sessions(record_id,record_kind,run_id,binding_id,host_kind,workspace_dir,started_at) VALUES(gen_random_uuid(),'session','open-{legacy}','00000000-0000-0000-0000-000000000002','{legacy}','/workspace',statement_timestamp())"),
+        )
+        .await;
+        session
+            .client
+            .batch_execute(&format!("INSERT INTO openmybot.host_driver_sessions(record_id,record_kind,run_id,binding_id,host_kind,workspace_dir,started_at,ended_at) VALUES(gen_random_uuid(),'session','ended-{legacy}','00000000-0000-0000-0000-000000000002','{legacy}','/workspace',statement_timestamp(),statement_timestamp())"))
+            .await
+            .unwrap();
+    }
+    session
+        .client
+        .batch_execute("INSERT INTO openmybot.host_driver_sessions(record_id,record_kind,run_id,binding_id,host_kind,workspace_dir,started_at) VALUES(gen_random_uuid(),'session','open-agy','00000000-0000-0000-0000-000000000022','agy','/workspace',statement_timestamp())")
         .await
         .unwrap();
     let base = "INSERT INTO openmybot.host_driver_sessions(record_id,record_kind,run_id,binding_id,host_kind,workspace_dir,started_at) VALUES('00000000-0000-0000-0000-000000000010','session','run','00000000-0000-0000-0000-000000000002','crabcode','/workspace',statement_timestamp())";

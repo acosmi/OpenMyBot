@@ -10,7 +10,7 @@ use crate::{
     channels::{Channels, Outbound, utc_millis},
     config,
     control::{self, ControlState, ENGINE_PIN},
-    delegation::fixture::{Fixture, idle_claude, idle_dsh},
+    delegation::fixture::{Fixture, idle_agy, idle_dsh},
     ops::{BindingRunCanceller, CancelQueue, McpOp, Op, Ops, ReceiverCommand, ThreadMinter},
     plugins::{
         Plugins,
@@ -229,10 +229,10 @@ impl Rig {
     /// Everything up to the channel tasks, in the daemon's order.
     async fn prepare(
         host: fn(&Path) -> HostDriverConfig,
-        claude: fn(&Path) -> HostDriverConfig,
         dsh: fn(&Path) -> HostDriverConfig,
+        agy: fn(&Path) -> HostDriverConfig,
     ) -> Rig {
-        let mut fixture = Fixture::start_with_all_hosts(host, claude, dsh).await;
+        let mut fixture = Fixture::start_with_all_hosts(host, dsh, agy).await;
         let token = control_token(&mut fixture).await;
         let runtime = AgentRuntime::start(fixture.engine(), fixture.pg.database_config()).unwrap();
         let control = fixture
@@ -263,10 +263,16 @@ impl Rig {
             roots: WorkspaceRoots::parse(&home, &[home.join("ws")]).unwrap(),
             binaries: std::collections::BTreeMap::from([
                 (omb_store::HostKind::Crabcode, agent::fake()),
-                (omb_store::HostKind::Claude, agent::fake()),
                 (
                     omb_store::HostKind::Dsh,
                     std::env::var_os("OMB_TEST_FAKE_DSH")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(agent::fake),
+                ),
+                (
+                    omb_store::HostKind::Agy,
+                    std::env::var_os("OMB_TEST_FAKE_AGY")
+                        .or_else(|| std::env::var_os("OMB_TEST_FAKE_DSH"))
                         .map(PathBuf::from)
                         .unwrap_or_else(agent::fake),
                 ),
@@ -353,24 +359,24 @@ impl Rig {
         self.channels = Some(channels);
     }
     async fn start(host: fn(&Path) -> HostDriverConfig, timings: Timings) -> Rig {
-        Rig::start_hosts(host, idle_claude, timings).await
+        Rig::start_hosts(host, idle_dsh, timings).await
     }
-    /// Like `start`, with the Claude Code driver configured by `claude`.
+    /// Like `start`, with the DeepSeek Harness driver configured by `dsh`.
     async fn start_hosts(
         host: fn(&Path) -> HostDriverConfig,
-        claude: fn(&Path) -> HostDriverConfig,
-        timings: Timings,
-    ) -> Rig {
-        Rig::start_all_hosts(host, claude, idle_dsh, timings).await
-    }
-    /// Like `start_hosts`, with the DeepSeek Harness driver configured by `dsh`.
-    async fn start_all_hosts(
-        host: fn(&Path) -> HostDriverConfig,
-        claude: fn(&Path) -> HostDriverConfig,
         dsh: fn(&Path) -> HostDriverConfig,
         timings: Timings,
     ) -> Rig {
-        let mut rig = Rig::prepare(host, claude, dsh).await;
+        Rig::start_all_hosts(host, dsh, idle_agy, timings).await
+    }
+    /// Like `start_hosts`, with the Google Antigravity driver configured by `agy`.
+    async fn start_all_hosts(
+        host: fn(&Path) -> HostDriverConfig,
+        dsh: fn(&Path) -> HostDriverConfig,
+        agy: fn(&Path) -> HostDriverConfig,
+        timings: Timings,
+    ) -> Rig {
+        let mut rig = Rig::prepare(host, dsh, agy).await;
         let terminals = rig.fixture.take_terminals();
         rig.start_channels(timings, terminals).await;
         rig
@@ -592,7 +598,7 @@ impl Rig {
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn injected_pending_host_events_dispatch_in_order_on_a_fingerprint_minted_thread() {
-    let mut rig = Rig::prepare(agent::happy, idle_claude, idle_dsh).await;
+    let mut rig = Rig::prepare(agent::happy, idle_dsh, idle_agy).await;
     let engine = rig.fixture.engine();
     let mut entropy = [0; 16];
     getrandom::fill(&mut entropy).unwrap();
@@ -1657,7 +1663,7 @@ fn install_first_party(plugins: &Plugins, kind: &str, base: &str) {
 }
 /// The assembly with the first-party plugin of `kind` against a fresh fake platform.
 async fn first_party(kind: &str) -> (Rig, Platform) {
-    let mut rig = Rig::prepare(agent::happy, idle_claude, idle_dsh).await;
+    let mut rig = Rig::prepare(agent::happy, idle_dsh, idle_agy).await;
     let platform = Platform::start().await;
     let base = match kind {
         "telegram" => &platform.telegram,
@@ -2014,11 +2020,11 @@ async fn e2e_feishu_redelivered_event_adds_no_run() {
     rig.stop().await;
 }
 
-/// T12 setup: a Telegram sender paired to Claude Code and a host binding of CrabCode, side by
-/// side; returns the run of one Telegram message and the run of one host begin.
-async fn runs_on_both_hosts(rig: &mut Rig) -> (String, String) {
+/// T12 setup: a Telegram sender paired to `channel_host` and a host binding of CrabCode, side by
+/// side; returns the run of one Telegram message and the run of one CrabCode host begin.
+async fn runs_on_both_hosts(rig: &mut Rig, channel_host: &str) -> (String, String) {
     rig.bind("telegram").await;
-    let (sender, code) = rig.pair_start("telegram", "claude").await;
+    let (sender, code) = rig.pair_start("telegram", channel_host).await;
     rig.telegram
         .push(&update(1, OWNER, OWNER, &format!("/pair {code}")));
     let reply = until(LIMIT, async || rig.sent().into_iter().next()).await;
@@ -2032,7 +2038,7 @@ async fn runs_on_both_hosts(rig: &mut Rig) -> (String, String) {
         .await
         .unwrap();
     let host = Uuid::parse_str(host["binding_id"].as_str().unwrap()).unwrap();
-    assert_eq!(rig.binding(sender).await["host_kind"], "claude");
+    assert_eq!(rig.binding(sender).await["host_kind"], channel_host);
     assert_eq!(rig.binding(host).await["host_kind"], "crabcode");
     rig.telegram
         .push(&update(2, OWNER, OWNER, "please do the work"));
@@ -2054,9 +2060,10 @@ async fn runs_on_both_hosts(rig: &mut Rig) -> (String, String) {
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn each_binding_runs_only_on_its_own_host() {
-    let mut rig = Rig::start_hosts(agent::happy, agent::claude_happy, timings()).await;
-    let (channel_run, host_run) = runs_on_both_hosts(&mut rig).await;
-    for (run, host) in [(&channel_run, "claude"), (&host_run, "crabcode")] {
+    // T12 dual-host routing and attribution: dsh + crabcode.
+    let mut rig = Rig::start_hosts(agent::happy, agent::dsh_happy, timings()).await;
+    let (channel_run, host_run) = runs_on_both_hosts(&mut rig, "dsh").await;
+    for (run, host) in [(&channel_run, "dsh"), (&host_run, "crabcode")] {
         assert_eq!(rig.terminal_of(run).await, "succeeded");
         let rows = sessions(&rig, run).await;
         assert_eq!(rows.len(), 1, "{rows:?}");
@@ -2069,8 +2076,9 @@ async fn each_binding_runs_only_on_its_own_host() {
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn a_host_without_a_binary_fails_only_its_own_runs_as_spawn_failed() {
-    let mut rig = Rig::start_hosts(agent::happy, idle_claude, timings()).await;
-    let (channel_run, host_run) = runs_on_both_hosts(&mut rig).await;
+    // T12 missing-binary fault isolation: dsh without binary vs crabcode healthy.
+    let mut rig = Rig::start_hosts(agent::happy, idle_dsh, timings()).await;
+    let (channel_run, host_run) = runs_on_both_hosts(&mut rig, "dsh").await;
     assert_eq!(rig.terminal_of(&host_run).await, "succeeded");
     let rows = sessions(&rig, &host_run).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -2091,7 +2099,7 @@ async fn a_host_without_a_binary_fails_only_its_own_runs_as_spawn_failed() {
     let rows = sessions(&rig, &channel_run).await;
     assert!(!rows.is_empty());
     for row in &rows {
-        assert_eq!(row["host_kind"], "claude", "{row}");
+        assert_eq!(row["host_kind"], "dsh", "{row}");
         assert_eq!(row["end_reason"], "spawn_failed", "{row}");
     }
     rig.stop().await;
@@ -2100,13 +2108,7 @@ async fn a_host_without_a_binary_fails_only_its_own_runs_as_spawn_failed() {
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn dsh_sender_and_host_bindings_dispatch_through_omb_dsh_acp_driver() {
-    let mut rig = Rig::start_all_hosts(
-        agent::happy,
-        agent::claude_happy,
-        agent::dsh_happy,
-        timings(),
-    )
-    .await;
+    let mut rig = Rig::start_all_hosts(agent::happy, agent::dsh_happy, idle_agy, timings()).await;
     rig.bind("telegram").await;
     let (sender, code) = rig.pair_start("telegram", "dsh").await;
     rig.telegram
@@ -2147,6 +2149,84 @@ async fn dsh_sender_and_host_bindings_dispatch_through_omb_dsh_acp_driver() {
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["host_kind"], "dsh", "{rows:?}");
         assert_eq!(rows[0]["end_reason"], "result_success", "{rows:?}");
+    }
+    rig.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn agy_sender_and_host_bindings_dispatch_through_omb_agy_acp_driver() {
+    let mut rig = Rig::start_all_hosts(agent::happy, idle_dsh, agent::agy_happy, timings()).await;
+    rig.bind("telegram").await;
+    let (sender, code) = rig.pair_start("telegram", "agy").await;
+    rig.telegram
+        .push(&update(1, OWNER, OWNER, &format!("/pair {code}")));
+    let reply = until(LIMIT, async || rig.sent().into_iter().next()).await;
+    assert!(body(&reply).starts_with("绑定成功"), "{reply}");
+    let workspace = rig.fixture.root.join("home/ws");
+    let host = rig
+        .call(
+            "bindings_host",
+            json!({"host": "agy", "workspace": workspace}),
+        )
+        .await
+        .unwrap();
+    let host = Uuid::parse_str(host["binding_id"].as_str().unwrap()).unwrap();
+    assert_eq!(rig.binding(sender).await["host_kind"], "agy");
+    assert_eq!(rig.binding(host).await["host_kind"], "agy");
+
+    rig.telegram
+        .push(&update(2, OWNER, OWNER, "run through agy"));
+    let channel_run = rig.run_of(2).await;
+    let begun = rig
+        .ops
+        .as_ref()
+        .unwrap()
+        .run_mcp(
+            McpOp::RunBegin,
+            json!({"host": "agy", "operation_id": "op-agy-1", "message": "host task via agy"}),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    let host_run = begun["run_id"].as_str().unwrap().to_owned();
+
+    for run in [&channel_run, &host_run] {
+        assert_eq!(rig.terminal_of(run).await, "succeeded");
+        let rows = sessions(&rig, run).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["host_kind"], "agy", "{rows:?}");
+        assert_eq!(rows[0]["end_reason"], "result_success", "{rows:?}");
+    }
+    rig.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn agy_without_a_binary_fails_only_its_own_runs_as_spawn_failed() {
+    let mut rig = Rig::start_all_hosts(agent::happy, idle_dsh, idle_agy, timings()).await;
+    let (channel_run, host_run) = runs_on_both_hosts(&mut rig, "agy").await;
+    assert_eq!(rig.terminal_of(&host_run).await, "succeeded");
+    let rows = sessions(&rig, &host_run).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["host_kind"], "crabcode");
+    let terminal = until(Duration::from_secs(240), async || {
+        rig.client
+            .query_one(
+                "SELECT terminal_kind FROM openmybot.channel_events WHERE run_id=$1",
+                &[&channel_run],
+            )
+            .await
+            .unwrap()
+            .get::<_, Option<String>>(0)
+    })
+    .await;
+    assert_eq!(terminal, "failed");
+    let rows = sessions(&rig, &channel_run).await;
+    assert!(!rows.is_empty());
+    for row in &rows {
+        assert_eq!(row["host_kind"], "agy", "{row}");
+        assert_eq!(row["end_reason"], "spawn_failed", "{row}");
     }
     rig.stop().await;
 }

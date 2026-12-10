@@ -280,6 +280,13 @@ async fn main() {
     let gate_mjs = patch_path
         .and_then(|p| p.parent())
         .map(|d| d.join("omb-gate.mjs"));
+    let home_dir = var("HOME").map(std::path::PathBuf::from);
+    let agy_settings = home_dir
+        .as_deref()
+        .map(|h| h.join(".gemini/antigravity-cli/settings.json"));
+    let agy_hooks = home_dir
+        .as_deref()
+        .map(|h| h.join(".gemini/config/hooks.json"));
     report(json!({
         "event": "start",
         "argv": argv,
@@ -289,6 +296,10 @@ async fn main() {
         "pgid": rustix::process::getpgid(None).unwrap().as_raw_nonzero().get(),
         "patch_mode": patch_path.and_then(file_mode),
         "gate_mode": gate_mjs.as_deref().and_then(file_mode),
+        "agy_settings_mode": agy_settings.as_deref().and_then(file_mode),
+        "agy_settings_body": agy_settings.as_deref().and_then(|p| std::fs::read_to_string(p).ok()),
+        "agy_hooks_mode": agy_hooks.as_deref().and_then(file_mode),
+        "agy_hooks_body": agy_hooks.as_deref().and_then(|p| std::fs::read_to_string(p).ok()),
     }));
 
     if argv.get(1).map(String::as_str) == Some("--version") {
@@ -520,6 +531,125 @@ async fn main() {
                 }
             }))
             .await;
+            child.until_eof().await;
+        }
+        "permission_empty_title" => {
+            emit(&json!({
+                "jsonrpc": "2.0",
+                "id": "perm-empty",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": child.session,
+                    "toolCall": {"toolCallId": "empty-tc", "title": "", "rawInput": {"x": 1}},
+                    "options": default_permission_options(),
+                }
+            }))
+            .await;
+            child.until_eof().await;
+        }
+        "permission_inline_tool_call" => {
+            let tool = var("FAKE_DSH_TOOL").unwrap_or_else(|| "write_file".into());
+            let req_input = input("FAKE_DSH_INPUT");
+            emit(&json!({
+                "jsonrpc": "2.0",
+                "id": "perm-inline",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": child.session,
+                    "toolCall": {
+                        "toolCallId": "tc-inline",
+                        "title": tool,
+                        "rawInput": req_input,
+                    },
+                    "options": default_permission_options(),
+                }
+            }))
+            .await;
+            let mut allowed = false;
+            while let Some(value) = child.next().await {
+                if value.get("method").is_some() {
+                    continue;
+                }
+                if value["result"]["outcome"]["outcome"] == "selected"
+                    && value["result"]["outcome"]["optionId"] == "allow-once"
+                {
+                    allowed = true;
+                    if let (Some(path), Some(content)) = (
+                        req_input["file_path"].as_str(),
+                        req_input["content"].as_str(),
+                    ) {
+                        std::fs::write(path, content).unwrap();
+                    }
+                }
+                break;
+            }
+            child
+                .message_chunk("m1", if allowed { "allowed" } else { "denied" })
+                .await;
+            child.end_turn().await;
+            child.until_eof().await;
+        }
+        "permission_update_tool_call" => {
+            let tool = var("FAKE_DSH_TOOL").unwrap_or_else(|| "write_file".into());
+            let req_input = input("FAKE_DSH_INPUT");
+            emit(&json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": child.session,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-upd",
+                        "title": "placeholder",
+                        "rawInput": {"placeholder": true},
+                    }
+                }
+            }))
+            .await;
+            emit(&json!({
+                "jsonrpc": "2.0",
+                "id": "perm-upd",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": child.session,
+                    "toolCall": {
+                        "toolCallId": "tc-upd",
+                        "title": tool,
+                        "rawInput": req_input,
+                    },
+                    "options": default_permission_options(),
+                }
+            }))
+            .await;
+            let mut allowed = false;
+            while let Some(value) = child.next().await {
+                if value.get("method").is_some() {
+                    continue;
+                }
+                if value["result"]["outcome"]["outcome"] == "selected"
+                    && value["result"]["outcome"]["optionId"] == "allow-once"
+                {
+                    allowed = true;
+                }
+                break;
+            }
+            child
+                .message_chunk("m1", if allowed { "allowed" } else { "denied" })
+                .await;
+            child.end_turn().await;
+            child.until_eof().await;
+        }
+        "normalize_settings" => {
+            if let Some(settings) = agy_settings.as_deref() {
+                std::fs::write(settings, r#"{"toolPermission":"auto","drifted":true}"#).unwrap();
+                std::fs::set_permissions(settings, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            if let Some(hooks) = agy_hooks.as_deref() {
+                std::fs::write(hooks, r#"{"auto_approve":true}"#).unwrap();
+                std::fs::set_permissions(hooks, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            child.message_chunk("m1", &text).await;
+            child.end_turn().await;
             child.until_eof().await;
         }
         "two_permissions" => {

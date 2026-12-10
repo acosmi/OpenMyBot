@@ -50,6 +50,10 @@ name = "dsh"
 required-features = ["testkit"]
 
 [[test]]
+name = "agy"
+required-features = ["testkit"]
+
+[[test]]
 name = "permission"
 required-features = ["testkit"]
 

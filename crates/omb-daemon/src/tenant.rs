@@ -74,8 +74,8 @@ mod tests {
             bots,
             [
                 ("omb-crabcode".into(), "extension:crabcode".into()),
-                ("omb-claude".into(), "extension:claude".into()),
                 ("omb-dsh".into(), "extension:dsh".into()),
+                ("omb-agy".into(), "extension:agy".into()),
             ]
         );
         assert!(loaded.package.channels.is_empty());

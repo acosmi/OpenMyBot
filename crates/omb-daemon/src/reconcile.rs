@@ -792,6 +792,9 @@ pub(crate) mod tests {
             HostKind::Dsh,
             Some(&dsh_cli)
         ));
+        assert!(leader_matches(&line(&binary), HostKind::Agy, Some(&binary)));
+        assert!(leader_matches(&line(&link), HostKind::Agy, Some(&binary)));
+        assert!(!leader_matches(&line(&other), HostKind::Agy, Some(&binary)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

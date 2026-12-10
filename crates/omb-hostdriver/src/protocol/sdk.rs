@@ -1,4 +1,4 @@
-//! The SDK control protocol subset (CrabCode, Claude Code): bounded line parsing and the four
+//! The SDK control protocol subset (CrabCode): bounded line parsing and the four
 //! outgoing frames.
 use super::{LineError, line};
 use omb_store::KEY_MAX;
