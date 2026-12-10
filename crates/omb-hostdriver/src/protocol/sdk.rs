@@ -1,5 +1,6 @@
-//! The SDK control protocol subset (CrabCode, Claude Code): bounded line parsing and the four outgoing frames.
-//! Nothing here leaves the crate; `mapping` alone turns these frames into engine events and rows.
+//! The SDK control protocol subset (CrabCode, Claude Code): bounded line parsing and the four
+//! outgoing frames.
+use super::{LineError, line};
 use omb_store::KEY_MAX;
 use serde_json::{Value, json};
 
@@ -45,13 +46,8 @@ pub(crate) struct Outcome {
     pub(crate) text: Option<String>,
     pub(crate) usage: Option<(u64, u64)>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LineError {
-    LineLimit,
-    Protocol,
-}
 
-fn bounded(value: &Value) -> Result<String, LineError> {
+fn bounded_sdk(value: &Value) -> Result<String, LineError> {
     value
         .as_str()
         .filter(|text| text.len() <= KEY_MAX)
@@ -63,11 +59,11 @@ fn blocks(message: &Value) -> Result<&Vec<Value>, LineError> {
 }
 
 /// Parses one stdout line, excluding its newline.
-pub(crate) fn parse_line(line: &[u8], line_max: usize) -> Result<Frame, LineError> {
-    if line.len() > line_max {
+pub(crate) fn parse_line(line_bytes: &[u8], line_max: usize) -> Result<Frame, LineError> {
+    if line_bytes.len() > line_max {
         return Err(LineError::LineLimit);
     }
-    let value: Value = serde_json::from_slice(line).map_err(|_| LineError::Protocol)?;
+    let value: Value = serde_json::from_slice(line_bytes).map_err(|_| LineError::Protocol)?;
     let kind = value
         .as_object()
         .and_then(|object| object.get("type"))
@@ -75,7 +71,7 @@ pub(crate) fn parse_line(line: &[u8], line_max: usize) -> Result<Frame, LineErro
         .ok_or(LineError::Protocol)?;
     Ok(match kind {
         "system" if value["subtype"] == "init" => Frame::Init {
-            session_id: bounded(&value["session_id"])?,
+            session_id: bounded_sdk(&value["session_id"])?,
         },
         "system" => Frame::System,
         "assistant" => Frame::Assistant(
@@ -109,7 +105,7 @@ pub(crate) fn parse_line(line: &[u8], line_max: usize) -> Result<Frame, LineErro
                 .zip(value["usage"]["output_tokens"].as_u64()),
         }),
         "control_request" => {
-            let request_id = bounded(&value["request_id"])?;
+            let request_id = bounded_sdk(&value["request_id"])?;
             let request = &value["request"];
             match request["subtype"].as_str() {
                 Some("can_use_tool") => Frame::CanUseTool {
@@ -147,11 +143,6 @@ pub(crate) fn parse_line(line: &[u8], line_max: usize) -> Result<Frame, LineErro
     })
 }
 
-fn line(value: Value) -> Vec<u8> {
-    let mut bytes = serde_json::to_vec(&value).unwrap_or_default();
-    bytes.push(b'\n');
-    bytes
-}
 /// The session handshake; it declares neither hooks nor SDK MCP servers.
 pub(crate) fn initialize() -> Vec<u8> {
     line(

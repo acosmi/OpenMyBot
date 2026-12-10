@@ -305,7 +305,7 @@ mod tests {
             "2026-07-28"
         );
         let bridge = Bridge {
-            data_dir: dir,
+            data_dir: dir.clone(),
             host: HostKind::Crabcode,
             nested: false,
         };
@@ -313,6 +313,12 @@ mod tests {
             bridge.supported_protocol_versions().as_ref(),
             [ProtocolVersion::V_2026_07_28, ProtocolVersion::V_2025_11_25]
         );
+        let dsh_bridge = Bridge {
+            data_dir: dir,
+            host: HostKind::Dsh,
+            nested: false,
+        };
+        assert_eq!(dsh_bridge.host, HostKind::Dsh);
     }
 
     #[test]

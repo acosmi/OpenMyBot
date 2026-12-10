@@ -38,13 +38,15 @@ impl RunDeadline {
 pub enum HostKind {
     Crabcode,
     Claude,
+    Dsh,
 }
 impl HostKind {
-    pub const ALL: [HostKind; 2] = [Self::Crabcode, Self::Claude];
+    pub const ALL: [HostKind; 3] = [Self::Crabcode, Self::Claude, Self::Dsh];
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Crabcode => "crabcode",
             Self::Claude => "claude",
+            Self::Dsh => "dsh",
         }
     }
     /// A stored or wire value: stable identifiers only.
@@ -428,10 +430,10 @@ mod tests {
         }
         assert_eq!(HostKind::parse_name("wrok"), Some(HostKind::Crabcode));
         assert_eq!(HostKind::parse_name("wrokcode"), Some(HostKind::Crabcode));
-        for stored in ["wrok", "wrokcode", "dsh", "pi", "codex", "Claude", ""] {
+        for stored in ["wrok", "wrokcode", "pi", "codex", "Claude", "DSH", ""] {
             assert_eq!(HostKind::parse(stored), None, "{stored}");
         }
-        for name in ["dsh", "pi", "codex", "CRABCODE", "wrok-code"] {
+        for name in ["pi", "codex", "CRABCODE", "DSH", "wrok-code"] {
             assert_eq!(HostKind::parse_name(name), None, "{name}");
         }
     }

@@ -18,7 +18,7 @@ use openbot_contracts::{
 use openbot_server::SingleUserAuthResolver;
 use rustix::process::{Pid, Signal};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -67,7 +67,13 @@ pub(crate) async fn startup(
         let (reason, stop) = match orphan.pgid.and_then(Pid::from_raw) {
             None => (EndReason::ChildExited, None),
             Some(group) => {
-                end_of_group(group, reconciler.binaries.get(&orphan.host), reconciler).await
+                end_of_group(
+                    orphan.host,
+                    group,
+                    reconciler.binaries.get(&orphan.host),
+                    reconciler,
+                )
+                .await
             }
         };
         end_session(
@@ -210,8 +216,10 @@ fn terminal_of(kind: ThreadRunEventKind) -> Option<TerminalKind> {
 }
 
 /// The end of an orphan session whose row names `group`: a vanished group exited; a group led by
-/// the configured binary of the session's host is terminated; any other group is left untouched.
+/// the expected process image of the session's host is terminated along with its live descendant
+/// process groups; any other group is left untouched.
 async fn end_of_group(
+    host: HostKind,
     group: Pid,
     binary: Option<&PathBuf>,
     reconciler: &Reconciler,
@@ -236,16 +244,28 @@ async fn end_of_group(
         Ok(Ok(output)) if output.status.success() => String::from_utf8(output.stdout).ok(),
         _ => None,
     };
-    if !output.is_some_and(|text| leader_matches(&text, binary.map(PathBuf::as_path))) {
+    if !output.is_some_and(|text| leader_matches(&text, host, binary.map(PathBuf::as_path))) {
         return (EndReason::ChildExited, Some(StopRecord::Unknown));
     }
-    let _ = rustix::process::kill_process_group(group, Signal::TERM);
-    let mut gone = settled(group, reconciler.term_grace).await;
-    if !gone {
-        let _ = rustix::process::kill_process_group(group, Signal::KILL);
-        gone = settled(group, reconciler.kill_grace).await;
+    let mut stopped_groups = HashSet::from([group]);
+    let mut scan_ok = true;
+    if rustix::process::test_kill_process(group).is_ok() {
+        scan_ok &= omb_hostdriver::collect_descendant_pgids(group, &mut stopped_groups).await;
     }
-    let stop = if !reconciler.kill_grace.is_zero() && gone {
+    for &pgid in &stopped_groups {
+        let _ = rustix::process::kill_process_group(pgid, Signal::TERM);
+    }
+    let mut gone = settled(&stopped_groups, reconciler.term_grace).await;
+    if !gone {
+        if rustix::process::test_kill_process(group).is_ok() {
+            scan_ok &= omb_hostdriver::collect_descendant_pgids(group, &mut stopped_groups).await;
+        }
+        for &pgid in &stopped_groups {
+            let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
+        }
+        gone = settled(&stopped_groups, reconciler.kill_grace).await;
+    }
+    let stop = if !reconciler.kill_grace.is_zero() && scan_ok && gone {
         StopRecord::Confirmed {
             at: SystemTime::now().into(),
         }
@@ -254,26 +274,27 @@ async fn end_of_group(
     };
     (EndReason::StopRequested, Some(stop))
 }
-/// Whether the group is gone within `grace`; a zero grace does not probe.
-async fn settled(group: Pid, grace: Duration) -> bool {
+/// Whether every tracked process group is gone within `grace`; a zero grace does not probe.
+async fn settled(groups: &HashSet<Pid>, grace: Duration) -> bool {
     let until = Instant::now() + grace;
     while Instant::now() < until {
-        if rustix::process::test_kill_process_group(group) == Err(rustix::io::Errno::SRCH) {
+        if omb_hostdriver::all_groups_gone(groups) {
             return true;
         }
         tokio::time::sleep(PROBE).await;
     }
     false
 }
-/// The first line of the `ps` output names the same file as the configured binary.
-fn leader_matches(ps_output: &str, binary: Option<&Path>) -> bool {
+/// The first line of the `ps -o comm=` output (preserved verbatim, spaces intact) names the same
+/// executable image as the configured binary (or app-bundle executable for `dsh`).
+fn leader_matches(ps_output: &str, host: HostKind, binary: Option<&Path>) -> bool {
     let (Some(binary), Some(leader)) = (binary, ps_output.lines().next()) else {
         return false;
     };
-    match (std::fs::canonicalize(leader), std::fs::canonicalize(binary)) {
-        (Ok(leader), Ok(binary)) => leader == binary,
-        _ => false,
-    }
+    let Some(expected) = omb_hostdriver::expected_process_image(host, binary) else {
+        return false;
+    };
+    std::fs::canonicalize(leader).is_ok_and(|actual| actual == expected)
 }
 
 #[cfg(test)]
@@ -710,13 +731,67 @@ pub(crate) mod tests {
         fn line(path: &Path) -> String {
             format!("{}\n", path.display())
         }
-        assert!(leader_matches(&line(&binary), Some(&binary)));
-        assert!(leader_matches(&line(&link), Some(&binary)));
-        assert!(leader_matches(&line(&binary), Some(&link)));
-        assert!(!leader_matches(&line(&other), Some(&binary)));
-        assert!(!leader_matches(&line(&missing), Some(&binary)));
-        assert!(!leader_matches(&line(&binary), Some(&missing)));
-        assert!(!leader_matches(&line(&binary), None));
+        assert!(leader_matches(
+            &line(&binary),
+            HostKind::Crabcode,
+            Some(&binary)
+        ));
+        assert!(leader_matches(
+            &line(&link),
+            HostKind::Crabcode,
+            Some(&binary)
+        ));
+        assert!(leader_matches(
+            &line(&binary),
+            HostKind::Crabcode,
+            Some(&link)
+        ));
+        assert!(!leader_matches(
+            &line(&other),
+            HostKind::Crabcode,
+            Some(&binary)
+        ));
+        assert!(!leader_matches(
+            &line(&missing),
+            HostKind::Crabcode,
+            Some(&binary)
+        ));
+        assert!(!leader_matches(
+            &line(&binary),
+            HostKind::Crabcode,
+            Some(&missing)
+        ));
+        assert!(!leader_matches(&line(&binary), HostKind::Crabcode, None));
+
+        // DeepSeek Harness app-bundle path with spaces matches `Contents/MacOS/DeepSeek Harness`.
+        let app = dir.join("DeepSeek Harness.app");
+        let dsh_cli = app.join("Contents/Resources/runtime/cli/bin/dsh");
+        let dsh_app = app.join("Contents/MacOS/DeepSeek Harness");
+        std::fs::create_dir_all(dsh_cli.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(dsh_app.parent().unwrap()).unwrap();
+        std::fs::write(&dsh_cli, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&dsh_app, b"app-image").unwrap();
+        assert!(leader_matches(
+            &line(&dsh_app),
+            HostKind::Dsh,
+            Some(&dsh_cli)
+        ));
+        assert!(!leader_matches(
+            &line(&dsh_cli),
+            HostKind::Dsh,
+            Some(&dsh_cli)
+        ));
+        assert!(!leader_matches(
+            &line(&dsh_app),
+            HostKind::Crabcode,
+            Some(&dsh_cli)
+        ));
+        std::fs::remove_file(&dsh_app).unwrap();
+        assert!(leader_matches(
+            &line(&dsh_cli),
+            HostKind::Dsh,
+            Some(&dsh_cli)
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -862,6 +937,125 @@ pub(crate) mod tests {
             std::fs::read_to_string(&report)
                 .unwrap()
                 .contains(r#""signal":15"#)
+        );
+        drop(stdin);
+        drop(client);
+        fixture.stop().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "own PG17.11; explicit binary directory; serial"]
+    async fn startup_orphan_dsh_app_bundle_with_spaces_is_matched_and_terminated() {
+        let mut fixture = Fixture::start().await;
+        let mut client = fixture.client().await;
+        let app = fixture.root.join("DeepSeek Harness.app");
+        let dsh_cli = app.join("Contents/Resources/runtime/cli/bin/dsh");
+        let dsh_app = app.join("Contents/MacOS/DeepSeek Harness");
+        std::fs::create_dir_all(dsh_cli.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(dsh_app.parent().unwrap()).unwrap();
+        std::fs::write(&dsh_cli, b"#!/bin/sh\n").unwrap();
+        std::fs::copy(agent::fake(), &dsh_app).unwrap();
+        let report = fixture.root.join("dsh-orphan.jsonl");
+        let mut command = std::process::Command::new(&dsh_app);
+        command
+            .env("FAKE_CRABCODE_SCENARIO", "ignore_term")
+            .env("FAKE_CRABCODE_REPORT", &report)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut child = tokio::process::Command::from(command)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"{\"type\":\"user\"}\n").await.unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let init = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(init.contains("\"init\""), "{init}");
+        let pgid = i32::try_from(child.id().unwrap()).unwrap();
+        let waiter = tokio::spawn(async move { child.wait().await });
+        let host = testkit::insert_host_binding_for(&client, HostKind::Dsh, "/srv/project").await;
+        let record =
+            testkit::insert_orphan_session(&client, host, "run-dsh-orphan", Some(pgid)).await;
+        let rec = Reconciler {
+            binaries: BTreeMap::from([(HostKind::Dsh, dsh_cli)]),
+            kill_grace: Duration::from_secs(2),
+            ..reconciler(&fixture)
+        };
+        startup(&mut client, &rec).await.unwrap();
+        let row = session_row(&client, record).await;
+        assert_eq!(row["end_reason"], "stop_requested");
+        assert_eq!(row["stop_outcome"], "confirmed");
+        let status = waiter.await.unwrap().unwrap();
+        assert_eq!(status.signal(), Some(9));
+        drop(stdin);
+        drop(client);
+        fixture.stop().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "own PG17.11; explicit binary directory; serial"]
+    async fn startup_orphan_with_setsid_descendant_terminates_both_groups_and_confirms() {
+        let mut fixture = Fixture::start().await;
+        let mut client = fixture.client().await;
+        let report = fixture.root.join("orphan-setsid.jsonl");
+        let mut command = std::process::Command::new(agent::fake());
+        command
+            .env("FAKE_CRABCODE_SCENARIO", "setsid_ignore_term")
+            .env("FAKE_CRABCODE_REPORT", &report)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut child = tokio::process::Command::from(command)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"{\"type\":\"user\"}\n").await.unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let init = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(init.contains("\"init\""), "{init}");
+        let pgid = i32::try_from(child.id().unwrap()).unwrap();
+        let limit = Instant::now() + Duration::from_secs(10);
+        let desc_pgid = loop {
+            let found = std::fs::read_to_string(&report)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|entry| entry["event"] == "detached")
+                .map(|entry| Pid::from_raw(entry["pgid"].as_i64().unwrap() as i32).unwrap());
+            if let Some(found) = found {
+                break found;
+            }
+            assert!(Instant::now() < limit, "detached descendant deadline");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let waiter = tokio::spawn(async move { child.wait().await });
+        let record = orphan(&client, Some(pgid)).await;
+        startup(
+            &mut client,
+            &orphan_reconciler(&fixture, Duration::from_secs(2)),
+        )
+        .await
+        .unwrap();
+        let row = session_row(&client, record).await;
+        assert_eq!(row["end_reason"], "stop_requested");
+        assert_eq!(row["stop_outcome"], "confirmed");
+        let status = waiter.await.unwrap().unwrap();
+        assert_eq!(status.signal(), Some(15));
+        assert_eq!(
+            rustix::process::test_kill_process_group(desc_pgid),
+            Err(rustix::io::Errno::SRCH)
         );
         drop(stdin);
         drop(client);

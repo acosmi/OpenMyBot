@@ -1,6 +1,10 @@
-//! `can_use_tool` relay: permission ids, the read-only rule, notices, responses and the
-//! decision poll.
-use crate::{OMB_NOTICE_PERMISSION_V2, host::HostProfile, protocol};
+//! Tool-permission relay: permission ids, the read-only rule, notices, surface-specific responses
+//! and the decision poll.
+use crate::{
+    OMB_NOTICE_PERMISSION_V2,
+    host::HostProfile,
+    protocol::{acp, sdk},
+};
 use omb_store::{DecidedVia, Decision, StoreError};
 use serde_json::Value;
 use std::path::Path;
@@ -68,25 +72,55 @@ pub(crate) fn notice(
         .replace("{id}", permission_id)
 }
 
+/// Wire details needed to answer one child permission request on its driver surface.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PermissionReplyTarget {
+    Sdk {
+        request_id: String,
+    },
+    Acp {
+        rpc_id: Value,
+        allow_option_id: Option<String>,
+        reject_option_id: Option<String>,
+    },
+}
+
 /// The child's response for a persisted decision.
 pub(crate) fn response(
-    request_id: &str,
+    target: &PermissionReplyTarget,
     decision: Decision,
     via: DecidedVia,
     input: &Value,
 ) -> Vec<u8> {
-    match (decision, via) {
-        (Decision::Allow, _) => protocol::allow(request_id, input),
-        (Decision::Deny, DecidedVia::Timeout) => protocol::deny(request_id, "permission_timeout"),
-        (Decision::Deny, DecidedVia::RunStopped) => protocol::deny(request_id, "run_stopped"),
-        (Decision::Deny, _) => protocol::deny(request_id, "owner_denied"),
+    match target {
+        PermissionReplyTarget::Sdk { request_id } => match (decision, via) {
+            (Decision::Allow, _) => sdk::allow(request_id, input),
+            (Decision::Deny, DecidedVia::Timeout) => sdk::deny(request_id, "permission_timeout"),
+            (Decision::Deny, DecidedVia::RunStopped) => sdk::deny(request_id, "run_stopped"),
+            (Decision::Deny, _) => sdk::deny(request_id, "owner_denied"),
+        },
+        PermissionReplyTarget::Acp {
+            rpc_id,
+            allow_option_id,
+            reject_option_id,
+        } => match (decision, via) {
+            (Decision::Allow, _) => match allow_option_id.as_deref() {
+                Some(option_id) => acp::permission_selected(rpc_id, option_id),
+                None => acp::permission_cancelled(rpc_id),
+            },
+            (Decision::Deny, DecidedVia::RunStopped) => acp::permission_cancelled(rpc_id),
+            (Decision::Deny, _) => match reject_option_id.as_deref() {
+                Some(option_id) => acp::permission_selected(rpc_id, option_id),
+                None => acp::permission_cancelled(rpc_id),
+            },
+        },
     }
 }
 
 /// A request waiting for the owner.
 pub(crate) struct Pending {
     pub(crate) permission_id: String,
-    pub(crate) request_id: String,
+    pub(crate) reply_target: PermissionReplyTarget,
     pub(crate) input: Value,
     pub(crate) expires: Instant,
 }
@@ -207,6 +241,14 @@ mod tests {
             &json!({"file_path": "src/link"}),
             &workspace
         ));
+        // DeepSeek Harness lists no read-only tools: every tool waits for the owner.
+        let dsh = profile(HostKind::Dsh);
+        for tool in ["Read", "Grep", "Glob", "LS", "Write"] {
+            assert!(
+                !readonly(dsh, tool, &json!({"file_path": "src/a.rs"}), &workspace),
+                "{tool}"
+            );
+        }
         assert!(!readonly(
             crab,
             "Write",
@@ -270,11 +312,19 @@ mod tests {
     }
 
     #[test]
-    fn responses_echo_input_on_allow_and_carry_codes_on_deny() {
+    fn responses_match_sdk_and_acp_wire_shapes() {
         let input = json!({"file_path": "a.txt", "content": "z"});
         let decode = |bytes: Vec<u8>| serde_json::from_slice::<Value>(&bytes).unwrap();
+        let sdk_target = PermissionReplyTarget::Sdk {
+            request_id: "r1".into(),
+        };
         assert_eq!(
-            decode(response("r1", Decision::Allow, DecidedVia::Cli, &input))["response"]["response"],
+            decode(response(
+                &sdk_target,
+                Decision::Allow,
+                DecidedVia::Cli,
+                &input
+            ))["response"]["response"],
             json!({"behavior": "allow", "updatedInput": input})
         );
         for (via, code) in [
@@ -283,10 +333,49 @@ mod tests {
             (DecidedVia::RunStopped, "run_stopped"),
         ] {
             assert_eq!(
-                decode(response("r1", Decision::Deny, via, &input))["response"]["response"],
+                decode(response(&sdk_target, Decision::Deny, via, &input))["response"]["response"],
                 json!({"behavior": "deny", "message": code})
             );
         }
+
+        let acp_target = PermissionReplyTarget::Acp {
+            rpc_id: json!(42),
+            allow_option_id: Some("allow-once".into()),
+            reject_option_id: Some("reject-once".into()),
+        };
+        assert_eq!(
+            decode(response(
+                &acp_target,
+                Decision::Allow,
+                DecidedVia::Cli,
+                &input
+            )),
+            json!({"jsonrpc": "2.0", "id": 42, "result": {"outcome": {"outcome": "selected", "optionId": "allow-once"}}})
+        );
+        for via in [DecidedVia::Cli, DecidedVia::Timeout] {
+            assert_eq!(
+                decode(response(&acp_target, Decision::Deny, via, &input)),
+                json!({"jsonrpc": "2.0", "id": 42, "result": {"outcome": {"outcome": "selected", "optionId": "reject-once"}}})
+            );
+        }
+        assert_eq!(
+            decode(response(
+                &acp_target,
+                Decision::Deny,
+                DecidedVia::RunStopped,
+                &input
+            )),
+            json!({"jsonrpc": "2.0", "id": 42, "result": {"outcome": {"outcome": "cancelled"}}})
+        );
+        let no_once = PermissionReplyTarget::Acp {
+            rpc_id: json!(43),
+            allow_option_id: None,
+            reject_option_id: None,
+        };
+        assert_eq!(
+            decode(response(&no_once, Decision::Allow, DecidedVia::Cli, &input)),
+            json!({"jsonrpc": "2.0", "id": 43, "result": {"outcome": {"outcome": "cancelled"}}})
+        );
     }
 
     #[test]
@@ -296,14 +385,19 @@ mod tests {
             notice(crab, "3b5a3661-5a30-58d9", "Write", "hp0123456789"),
             "wrok Code run 3b5a3661 请求使用工具 Write，许可 hp0123456789，{expires} 到期。在本机执行 openmybot approve hp0123456789 放行，或 openmybot deny hp0123456789 拒绝；渠道回复不构成批准。"
         );
-        let text = notice(profile(HostKind::Claude), "r1", "Bash", "hp0000000001");
-        assert!(text.starts_with("Claude Code run r1 请求使用工具 Bash，"));
-        assert!(
-            text.contains("{expires}")
-                && !text.contains("{host}")
-                && !text.contains("{run}")
-                && !text.contains("{tool}")
-        );
-        assert!(text.ends_with("渠道回复不构成批准。"));
+        for (kind, prefix) in [
+            (HostKind::Claude, "Claude Code run r1 请求使用工具 Bash，"),
+            (HostKind::Dsh, "DeepSeek Harness run r1 请求使用工具 Bash，"),
+        ] {
+            let text = notice(profile(kind), "r1", "Bash", "hp0000000001");
+            assert!(text.starts_with(prefix), "{text}");
+            assert!(
+                text.contains("{expires}")
+                    && !text.contains("{host}")
+                    && !text.contains("{run}")
+                    && !text.contains("{tool}")
+            );
+            assert!(text.ends_with("渠道回复不构成批准。"));
+        }
     }
 }

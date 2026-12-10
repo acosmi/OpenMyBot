@@ -10,7 +10,7 @@ use crate::{
     channels::{Channels, Outbound, utc_millis},
     config,
     control::{self, ControlState, ENGINE_PIN},
-    delegation::fixture::{Fixture, idle_claude},
+    delegation::fixture::{Fixture, idle_claude, idle_dsh},
     ops::{BindingRunCanceller, CancelQueue, McpOp, Op, Ops, ReceiverCommand, ThreadMinter},
     plugins::{
         Plugins,
@@ -230,8 +230,9 @@ impl Rig {
     async fn prepare(
         host: fn(&Path) -> HostDriverConfig,
         claude: fn(&Path) -> HostDriverConfig,
+        dsh: fn(&Path) -> HostDriverConfig,
     ) -> Rig {
-        let mut fixture = Fixture::start_with_hosts(host, claude).await;
+        let mut fixture = Fixture::start_with_all_hosts(host, claude, dsh).await;
         let token = control_token(&mut fixture).await;
         let runtime = AgentRuntime::start(fixture.engine(), fixture.pg.database_config()).unwrap();
         let control = fixture
@@ -263,6 +264,12 @@ impl Rig {
             binaries: std::collections::BTreeMap::from([
                 (omb_store::HostKind::Crabcode, agent::fake()),
                 (omb_store::HostKind::Claude, agent::fake()),
+                (
+                    omb_store::HostKind::Dsh,
+                    std::env::var_os("OMB_TEST_FAKE_DSH")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(agent::fake),
+                ),
             ]),
             plugins: plugins.clone(),
             receiver,
@@ -354,7 +361,16 @@ impl Rig {
         claude: fn(&Path) -> HostDriverConfig,
         timings: Timings,
     ) -> Rig {
-        let mut rig = Rig::prepare(host, claude).await;
+        Rig::start_all_hosts(host, claude, idle_dsh, timings).await
+    }
+    /// Like `start_hosts`, with the DeepSeek Harness driver configured by `dsh`.
+    async fn start_all_hosts(
+        host: fn(&Path) -> HostDriverConfig,
+        claude: fn(&Path) -> HostDriverConfig,
+        dsh: fn(&Path) -> HostDriverConfig,
+        timings: Timings,
+    ) -> Rig {
+        let mut rig = Rig::prepare(host, claude, dsh).await;
         let terminals = rig.fixture.take_terminals();
         rig.start_channels(timings, terminals).await;
         rig
@@ -576,7 +592,7 @@ impl Rig {
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn injected_pending_host_events_dispatch_in_order_on_a_fingerprint_minted_thread() {
-    let mut rig = Rig::prepare(agent::happy, idle_claude).await;
+    let mut rig = Rig::prepare(agent::happy, idle_claude, idle_dsh).await;
     let engine = rig.fixture.engine();
     let mut entropy = [0; 16];
     getrandom::fill(&mut entropy).unwrap();
@@ -1641,7 +1657,7 @@ fn install_first_party(plugins: &Plugins, kind: &str, base: &str) {
 }
 /// The assembly with the first-party plugin of `kind` against a fresh fake platform.
 async fn first_party(kind: &str) -> (Rig, Platform) {
-    let mut rig = Rig::prepare(agent::happy, idle_claude).await;
+    let mut rig = Rig::prepare(agent::happy, idle_claude, idle_dsh).await;
     let platform = Platform::start().await;
     let base = match kind {
         "telegram" => &platform.telegram,
@@ -2077,6 +2093,60 @@ async fn a_host_without_a_binary_fails_only_its_own_runs_as_spawn_failed() {
     for row in &rows {
         assert_eq!(row["host_kind"], "claude", "{row}");
         assert_eq!(row["end_reason"], "spawn_failed", "{row}");
+    }
+    rig.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn dsh_sender_and_host_bindings_dispatch_through_omb_dsh_acp_driver() {
+    let mut rig = Rig::start_all_hosts(
+        agent::happy,
+        agent::claude_happy,
+        agent::dsh_happy,
+        timings(),
+    )
+    .await;
+    rig.bind("telegram").await;
+    let (sender, code) = rig.pair_start("telegram", "dsh").await;
+    rig.telegram
+        .push(&update(1, OWNER, OWNER, &format!("/pair {code}")));
+    let reply = until(LIMIT, async || rig.sent().into_iter().next()).await;
+    assert!(body(&reply).starts_with("绑定成功"), "{reply}");
+    let workspace = rig.fixture.root.join("home/ws");
+    let host = rig
+        .call(
+            "bindings_host",
+            json!({"host": "dsh", "workspace": workspace}),
+        )
+        .await
+        .unwrap();
+    let host = Uuid::parse_str(host["binding_id"].as_str().unwrap()).unwrap();
+    assert_eq!(rig.binding(sender).await["host_kind"], "dsh");
+    assert_eq!(rig.binding(host).await["host_kind"], "dsh");
+
+    rig.telegram
+        .push(&update(2, OWNER, OWNER, "run through dsh"));
+    let channel_run = rig.run_of(2).await;
+    let begun = rig
+        .ops
+        .as_ref()
+        .unwrap()
+        .run_mcp(
+            McpOp::RunBegin,
+            json!({"host": "dsh", "operation_id": "op-dsh-1", "message": "host task via dsh"}),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    let host_run = begun["run_id"].as_str().unwrap().to_owned();
+
+    for run in [&channel_run, &host_run] {
+        assert_eq!(rig.terminal_of(run).await, "succeeded");
+        let rows = sessions(&rig, run).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["host_kind"], "dsh", "{rows:?}");
+        assert_eq!(rows[0]["end_reason"], "result_success", "{rows:?}");
     }
     rig.stop().await;
 }

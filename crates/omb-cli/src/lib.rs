@@ -426,6 +426,7 @@ mod tests {
         for (name, host) in [
             ("claude", HostKind::Claude),
             ("crabcode", HostKind::Crabcode),
+            ("dsh", HostKind::Dsh),
             ("wrok", HostKind::Crabcode),
             ("wrokcode", HostKind::Crabcode),
         ] {
@@ -439,7 +440,7 @@ mod tests {
                 })
             );
         }
-        for name in ["dsh", "pi", "Claude", ""] {
+        for name in ["pi", "Claude", "DSH", ""] {
             assert_eq!(
                 command(&["pair", "telegram", "--workspace", "/ws", "--host", name]),
                 Err(UsageError),
@@ -559,6 +560,14 @@ mod tests {
                 },
             ),
             (
+                vec!["bindings", "host", "dsh", "--workspace", "/ws"],
+                Command::BindingsHost {
+                    host: HostKind::Dsh,
+                    workspace: "/ws".into(),
+                    run_deadline: None,
+                },
+            ),
+            (
                 vec!["bindings", "host", "wrok", "--workspace", "/ws"],
                 Command::BindingsHost {
                     host: HostKind::Crabcode,
@@ -582,7 +591,6 @@ mod tests {
             vec!["bindings", "receiver"],
             vec!["bindings", "receiver", ""],
             vec!["bindings", "receiver", "feishu", "--app-id", "cli_a"],
-            vec!["bindings", "host", "dsh", "--workspace", "/ws"],
             vec!["bindings", "host", "pi", "--workspace", "/ws"],
             vec!["bindings", "host", "codex", "--workspace", "/ws"],
             vec!["bindings", "host", "crabcode"],
@@ -718,6 +726,7 @@ mod tests {
         for (name, host) in [
             ("claude", HostKind::Claude),
             ("crabcode", HostKind::Crabcode),
+            ("dsh", HostKind::Dsh),
             ("wrok", HostKind::Crabcode),
             ("wrokcode", HostKind::Crabcode),
         ] {
@@ -742,7 +751,7 @@ mod tests {
             vec!["--json", "mcp", "run", "begin"],
             vec!["mcp", "--data-dir", "relative"],
             vec!["mcp", "--host"],
-            vec!["mcp", "--host", "dsh"],
+            vec!["mcp", "--host", "pi"],
             vec!["mcp", "--host", "claude", "--host", "claude"],
             vec!["--host", "claude", "mcp"],
         ] {
@@ -771,6 +780,11 @@ mod tests {
                 vec!["pair", "telegram", "--workspace", "/ws", "--host", "claude"],
                 "pair_start",
                 json!({"channel": "telegram", "host": "claude", "workspace": "/ws"}),
+            ),
+            (
+                vec!["pair", "telegram", "--workspace", "/ws", "--host", "dsh"],
+                "pair_start",
+                json!({"channel": "telegram", "host": "dsh", "workspace": "/ws"}),
             ),
             (
                 vec![

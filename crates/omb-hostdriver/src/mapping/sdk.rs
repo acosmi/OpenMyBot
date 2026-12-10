@@ -1,37 +1,13 @@
-//! The only translation of SDK control protocol frames into engine provider events and session row fields.
-use crate::protocol::{Block, Frame};
+//! Translation of SDK control protocol frames (CrabCode, Claude Code) into engine provider events
+//! and session row fields.
+use super::{Mapped, PermissionRequest};
+use crate::{
+    permission::PermissionReplyTarget,
+    protocol::sdk::{self, Block, Frame},
+};
 use openbot_application::{ProviderEvent, ProviderOutputKind, ProviderUsage};
-use serde_json::Value;
 
-/// What one frame asks of the session.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Mapped {
-    Events(Vec<ProviderEvent>),
-    /// The first `system/init`: the row's native session id and `ResponseStarted`.
-    Init {
-        session_id: String,
-        event: ProviderEvent,
-    },
-    Permission {
-        request_id: String,
-        tool_name: String,
-        input: Value,
-    },
-    Refuse {
-        request_id: String,
-        code: &'static str,
-    },
-    /// A successful result: events to send before `Completed`, and the row's result summary.
-    Success {
-        events: Vec<ProviderEvent>,
-        summary: Option<String>,
-    },
-    ResultError,
-    /// Duplicate init, output before init, or a success without any text.
-    Violation,
-}
-
-/// Per-run mapping state; the counters stay in this process.
+/// Per-run SDK mapping state; the counters stay in this process.
 #[derive(Default)]
 pub(crate) struct Mapper {
     /// Parsed stdout objects.
@@ -113,12 +89,13 @@ impl Mapper {
                 request_id,
                 tool_name,
                 input,
-            } => Mapped::Permission {
-                request_id,
+            } => Mapped::Permission(PermissionRequest {
+                native_request_id: request_id.clone(),
+                reply_target: PermissionReplyTarget::Sdk { request_id },
                 tool_name,
                 input,
-            },
-            Frame::Refuse { request_id, code } => Mapped::Refuse { request_id, code },
+            }),
+            Frame::Refuse { request_id, code } => Mapped::Refuse(sdk::refuse(&request_id, code)),
             Frame::System | Frame::ControlResponse | Frame::Unknown => {
                 self.ignored += 1;
                 Mapped::Events(Vec::new())
@@ -130,7 +107,7 @@ impl Mapper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::parse_line;
+    use crate::protocol::sdk::parse_line;
     use openbot_application::ProviderFailure;
 
     fn run(lines: &[&str]) -> (Mapper, Vec<Mapped>) {

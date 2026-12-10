@@ -322,6 +322,11 @@ async fn init_creates_private_independent_pg_cluster() {
         "hosts/crabcode/tmp",
         "hosts/claude",
         "hosts/claude/tmp",
+        "hosts/dsh",
+        "hosts/dsh/tmp",
+        "hosts/dsh/gate",
+        "hosts/dsh/home",
+        "hosts/dsh/agents",
         "logs",
     ] {
         assert_private(&fixture.root.join(dir), 0o700);
@@ -358,6 +363,8 @@ async fn init_creates_private_independent_pg_cluster() {
         .arg(fixture.root.join("pg/data"))
         .arg("openmybot")
         .env_clear()
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -644,6 +651,8 @@ async fn inspect_stopped(fixture: &Fixture, query: &str) -> Vec<tokio_postgres::
                 "unix_socket_directories=",
             ])
             .env_clear()
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(fs::OpenOptions::new().append(true).open(&out).unwrap())
             .stderr(fs::OpenOptions::new().append(true).open(&err).unwrap())

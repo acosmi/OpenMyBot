@@ -1,0 +1,8 @@
+# OpenMyBot gate overlay for `dsh --profile acp --patch <this file>`.
+- insert:
+    - id: omb-gate
+      name: './omb-gate.mjs'
+
+# `acp` is a required entry; it now waits for the gate's service.
+- id: acp
+  inject: [acpAppStartup, ombGate]

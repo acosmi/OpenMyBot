@@ -42,6 +42,8 @@ pub(crate) struct Hosts {
     pub(crate) crabcode: Option<HostSection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) claude: Option<HostSection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) dsh: Option<HostSection>,
 }
 /// A `hosts.<host>` section as written in `config.toml`.
 #[derive(Default, Serialize, Deserialize)]
@@ -64,6 +66,7 @@ impl HostsConfig {
         for (kind, section) in [
             (HostKind::Crabcode, &config.hosts.crabcode),
             (HostKind::Claude, &config.hosts.claude),
+            (HostKind::Dsh, &config.hosts.dsh),
         ] {
             if let Some(binary) = section.as_ref().and_then(|section| section.binary.clone()) {
                 if !binary.is_absolute() {
@@ -147,6 +150,13 @@ pub(crate) fn make_dir(path: &Path) -> Result<(), DaemonError> {
         .map_err(|_| DaemonError::InitFailed)?;
     check(path, true)
 }
+fn ensure_dir(path: &Path) -> Result<(), DaemonError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => check(path, true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => make_dir(path),
+        Err(_) => Err(DaemonError::DataDirPermissionsInvalid),
+    }
+}
 pub(crate) fn write_private(
     path: &Path,
     bytes: &[u8],
@@ -220,16 +230,10 @@ pub(crate) fn load(root: &Path) -> Result<Config, DaemonError> {
     }
     // Instances initialized before a host was added get its directories here.
     for kind in HostKind::ALL {
-        for name in [
-            format!("hosts/{}", kind.as_str()),
-            format!("hosts/{}/tmp", kind.as_str()),
-        ] {
-            let path = root.join(name);
-            if path.exists() {
-                check(&path, true)?;
-            } else {
-                make_dir(&path)?;
-            }
+        let host_path = root.join(format!("hosts/{}", kind.as_str()));
+        ensure_dir(&host_path)?;
+        for sub in omb_hostdriver::profile(kind).subdirs() {
+            ensure_dir(&host_path.join(sub))?;
         }
     }
     check_tree(&root.join("pg/data"))?;
@@ -366,17 +370,19 @@ mod tests {
     const BASE: &str = "deployment_id='omb-local-00000000000000000000000000000000'\npg_bin_dir='/pg'\nworkspace_roots=[]\n";
     #[test]
     fn rejects_unknown_config_fields_and_hosts_outside_the_table() {
-        let base = format!("{BASE}[hosts.crabcode]\n[hosts.claude]\nbinary='/opt/claude'\n");
+        let base = format!(
+            "{BASE}[hosts.crabcode]\n[hosts.claude]\nbinary='/opt/claude'\n[hosts.dsh]\nbinary='/opt/dsh'\n"
+        );
         assert!(parse_config(&base).is_ok());
         assert!(parse_config(BASE).is_ok());
         for text in [
             format!("unknown=1\n{base}"),
             format!("{base}unknown=1\n"),
             base.replace("[hosts.crabcode]", "[hosts]\nunknown=1\n[hosts.crabcode]"),
-            format!("{BASE}[hosts.dsh]\nbinary='/opt/dsh'\n"),
             format!("{BASE}[hosts.pi]\n"),
             format!("{BASE}[hosts.wrok]\n"),
             format!("{BASE}[hosts.claude]\nworkspace_roots=[]\n"),
+            format!("{BASE}[hosts.dsh]\nworkspace_roots=[]\n"),
             BASE.replace("workspace_roots=[]\n", ""),
         ] {
             assert_eq!(
@@ -396,7 +402,12 @@ mod tests {
         );
         assert_eq!(DaemonError::ConfigInvalid.code(), "config_invalid");
     }
-    fn hosts(crabcode: Option<&str>, claude: Option<&str>, roots: &[PathBuf]) -> Config {
+    fn hosts(
+        crabcode: Option<&str>,
+        claude: Option<&str>,
+        dsh: Option<&str>,
+        roots: &[PathBuf],
+    ) -> Config {
         let section = |binary: Option<&str>| {
             binary.map(|binary| HostSection {
                 binary: Some(PathBuf::from(binary)),
@@ -409,6 +420,7 @@ mod tests {
             hosts: Hosts {
                 crabcode: section(crabcode),
                 claude: section(claude),
+                dsh: section(dsh),
             },
             plugins: PluginsConfig::default(),
         }
@@ -432,11 +444,15 @@ mod tests {
             Some(fs::canonicalize(&project).unwrap())
         );
         assert_eq!(parsed.roots.resolve(&home), None);
-        let both =
-            HostsConfig::parse(&hosts(Some("/a/crabcode"), Some("/b/claude"), &[]), &home).unwrap();
-        assert_eq!(both.binaries.len(), 2);
-        assert_eq!(both.binaries[&HostKind::Claude], PathBuf::from("/b/claude"));
-        let none = HostsConfig::parse(&hosts(None, None, &[]), &home).unwrap();
+        let all = HostsConfig::parse(
+            &hosts(Some("/a/crabcode"), Some("/b/claude"), Some("/c/dsh"), &[]),
+            &home,
+        )
+        .unwrap();
+        assert_eq!(all.binaries.len(), 3);
+        assert_eq!(all.binaries[&HostKind::Claude], PathBuf::from("/b/claude"));
+        assert_eq!(all.binaries[&HostKind::Dsh], PathBuf::from("/c/dsh"));
+        let none = HostsConfig::parse(&hosts(None, None, None, &[]), &home).unwrap();
         assert!(none.binaries.is_empty());
         assert_eq!(none.roots.resolve(&project), None);
         fs::remove_dir_all(home).unwrap();
@@ -454,7 +470,7 @@ mod tests {
             PathBuf::from("relative"),
         ] {
             assert_eq!(
-                HostsConfig::parse(&hosts(None, None, &[root]), &home).err(),
+                HostsConfig::parse(&hosts(None, None, None, &[root]), &home).err(),
                 Some(DaemonError::WorkspaceRootInvalid)
             );
         }
@@ -469,8 +485,9 @@ mod tests {
     fn relative_binary_refuses_startup() {
         let home = test_dir();
         for config in [
-            hosts(Some("bin/crabcode"), None, &[]),
-            hosts(None, Some("claude"), &[]),
+            hosts(Some("bin/crabcode"), None, None, &[]),
+            hosts(None, Some("claude"), None, &[]),
+            hosts(None, None, Some("dsh"), &[]),
         ] {
             assert_eq!(
                 HostsConfig::parse(&config, &home).err(),
@@ -545,7 +562,10 @@ mod tests {
         );
         // The host directories of an instance initialized before a host was added are created.
         for kind in HostKind::ALL {
-            check(&root.join(format!("hosts/{}/tmp", kind.as_str())), true).unwrap();
+            check(&root.join(format!("hosts/{}", kind.as_str())), true).unwrap();
+            for sub in omb_hostdriver::profile(kind).subdirs() {
+                check(&root.join(format!("hosts/{}/{sub}", kind.as_str())), true).unwrap();
+            }
         }
         write_private(
             &config,

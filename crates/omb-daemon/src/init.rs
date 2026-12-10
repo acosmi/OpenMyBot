@@ -39,8 +39,11 @@ pub async fn init(options: InitOptions) -> Result<InitResult, DaemonError> {
         config::make_dir(&root.join(name))?;
     }
     for kind in omb_hostdriver::HostKind::ALL {
-        config::make_dir(&root.join(format!("hosts/{}", kind.as_str())))?;
-        config::make_dir(&root.join(format!("hosts/{}/tmp", kind.as_str())))?;
+        let host_path = root.join(format!("hosts/{}", kind.as_str()));
+        config::make_dir(&host_path)?;
+        for sub in omb_hostdriver::profile(kind).subdirs() {
+            config::make_dir(&host_path.join(sub))?;
+        }
     }
     for name in ["keys/vault-kek.key", "keys/app-master.key"] {
         let mut key = [0; 32];

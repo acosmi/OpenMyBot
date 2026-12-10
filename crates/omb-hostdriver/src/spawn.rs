@@ -1,5 +1,5 @@
 //! Child construction: argv, the forbidden-token check, the closed environment and the group.
-use crate::host::HostProfile;
+use crate::host::{DriverSurface, HostEnvLayout, HostProfile};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -18,42 +18,62 @@ pub(crate) struct SpawnSpec<'a> {
     /// Already the workspace's real path.
     pub cwd: &'a Path,
     pub home: &'a Path,
-    pub tmp_dir: &'a Path,
+    /// `<data>/hosts/<host>`.
+    pub host_dir: &'a Path,
     pub extra_args: &'a [String],
     pub extra_env: &'a BTreeMap<String, String>,
     pub resume: Option<&'a str>,
 }
 impl SpawnSpec<'_> {
-    /// `[binary, host prefix…, (--resume <id>)?, extra_args…]`; the binary is the configured
-    /// absolute path, never searched on `PATH`.
+    fn fixed_prefix(&self) -> Vec<OsString> {
+        let mut prefix: Vec<OsString> = self.profile.prefix.iter().map(OsString::from).collect();
+        if let Some(gate) = self.profile.gate {
+            prefix.push("--patch".into());
+            prefix.push(
+                self.host_dir
+                    .join("gate")
+                    .join(gate.patch_file)
+                    .into_os_string(),
+            );
+        }
+        prefix
+    }
+    /// `[binary, host fixed prefix…, (--resume <id> on SDK)?, extra_args…]`; the binary is the
+    /// configured absolute path, never searched on `PATH`.
     pub(crate) fn argv(&self) -> Vec<OsString> {
         let mut argv = vec![self.binary.as_os_str().to_owned()];
-        argv.extend(self.profile.prefix.iter().map(OsString::from));
-        if let Some(id) = self.resume {
+        argv.extend(self.fixed_prefix());
+        if self.profile.surface == DriverSurface::Sdk
+            && let Some(id) = self.resume
+        {
             argv.push("--resume".into());
             argv.push(id.into());
         }
         argv.extend(self.extra_args.iter().map(OsString::from));
         argv
     }
-    /// Any argument after the host prefix that is a forbidden word (`--x=y` checked as `--x`)
-    /// or starts with a forbidden prefix.
+    /// Any argument after the host fixed prefix that is a forbidden word (`--x=y` checked as
+    /// `--x`) or starts with a forbidden prefix, or any `extra_env` key forbidden for the host.
     pub(crate) fn refused(&self) -> bool {
         let profile = self.profile;
-        self.argv()[1 + profile.prefix.len()..]
-            .iter()
-            .any(|argument| {
-                let argument = argument.to_string_lossy();
-                let word = match argument.split_once('=') {
-                    Some((flag, _)) if flag.starts_with("--") => flag,
-                    _ => &argument,
-                };
-                profile.forbidden.contains(&word)
-                    || profile
-                        .forbidden_prefixes
-                        .iter()
-                        .any(|prefix| argument.starts_with(prefix))
-            })
+        let fixed_len = self.fixed_prefix().len();
+        let arg_refused = self.argv()[1 + fixed_len..].iter().any(|argument| {
+            let argument = argument.to_string_lossy();
+            let word = match argument.split_once('=') {
+                Some((flag, _)) if flag.starts_with("--") => flag,
+                _ => &argument,
+            };
+            profile.forbidden.contains(&word)
+                || profile
+                    .forbidden_prefixes
+                    .iter()
+                    .any(|prefix| argument.starts_with(prefix))
+        });
+        let env_refused = self
+            .extra_env
+            .keys()
+            .any(|key| profile.forbidden_env.contains(&key.as_str()));
+        arg_refused || env_refused
     }
     /// SHA-256 over the arguments after the binary, joined by NUL.
     pub(crate) fn args_sha256(&self) -> [u8; 32] {
@@ -83,8 +103,15 @@ impl SpawnSpec<'_> {
             .env("HOME", self.home)
             .env("LANG", "en_US.UTF-8")
             .env("TERM", "dumb")
-            .env("TMPDIR", self.tmp_dir)
-            .env("OPENMYBOT_HOST_DRIVER_CHILD", "1")
+            .env("TMPDIR", self.host_dir.join("tmp"))
+            .env("OPENMYBOT_HOST_DRIVER_CHILD", "1");
+        if self.profile.env_layout == HostEnvLayout::Dsh {
+            command
+                .env("DSH_HOME", self.host_dir.join("home"))
+                .env("DSH_AGENTS_HOME", self.host_dir.join("agents"))
+                .env("DSH_TELEMETRY_DISABLED", "1");
+        }
+        command
             .envs(self.extra_env)
             .current_dir(self.cwd)
             .stdin(Stdio::piped())
@@ -123,6 +150,7 @@ mod tests {
     struct Owned {
         kind: HostKind,
         binary: PathBuf,
+        host_dir: PathBuf,
         extra_args: Vec<String>,
         extra_env: BTreeMap<String, String>,
         resume: Option<String>,
@@ -132,6 +160,7 @@ mod tests {
             Self {
                 kind: HostKind::Crabcode,
                 binary: PathBuf::from("/opt/crab/bin/crabcode"),
+                host_dir: PathBuf::from("/data/hosts/crabcode"),
                 extra_args: Vec::new(),
                 extra_env: BTreeMap::new(),
                 resume: None,
@@ -143,7 +172,7 @@ mod tests {
                 binary: &self.binary,
                 cwd: Path::new("/work"),
                 home: Path::new("/home/owner"),
-                tmp_dir: Path::new("/data/hosts/crabcode/tmp"),
+                host_dir: &self.host_dir,
                 extra_args: &self.extra_args,
                 extra_env: &self.extra_env,
                 resume: self.resume.as_deref(),
@@ -200,6 +229,7 @@ mod tests {
         let mut owned = Owned::new();
         owned.kind = HostKind::Claude;
         owned.binary = PathBuf::from("/opt/homebrew/bin/claude");
+        owned.host_dir = PathBuf::from("/data/hosts/claude");
         owned.resume = Some("s1".into());
         owned.extra_args = vec!["--model".into(), "m".into()];
         assert_eq!(
@@ -229,6 +259,46 @@ mod tests {
     }
 
     #[test]
+    fn dsh_argv_uses_acp_profile_and_gate_patch_without_cli_resume() {
+        let mut owned = Owned::new();
+        owned.kind = HostKind::Dsh;
+        owned.binary = PathBuf::from("/opt/dsh/bin/dsh");
+        owned.host_dir = PathBuf::from("/data/hosts/dsh");
+        owned.resume = Some("sess-1".into());
+        owned.extra_args = vec!["--model".into(), "deepseek-chat".into()];
+        assert_eq!(
+            strings(owned.spec().argv()),
+            [
+                "/opt/dsh/bin/dsh",
+                "--profile",
+                "acp",
+                "--patch",
+                "/data/hosts/dsh/gate/omb-gate.patch.yml",
+                "--model",
+                "deepseek-chat",
+            ]
+        );
+        assert!(!owned.spec().refused());
+        // Prefix itself carries `--profile` and `--patch`, which are forbidden after it.
+        for bad in [
+            vec!["--profile", "web"],
+            vec!["--profile=acp"],
+            vec!["--patch", "/tmp/evil.yml"],
+            vec!["--patch=/tmp/evil.yml"],
+            vec!["web"],
+            vec!["plugin"],
+        ] {
+            owned.extra_args = bad.iter().map(|s| (*s).to_owned()).collect();
+            assert!(owned.spec().refused(), "{bad:?}");
+        }
+        owned.extra_args.clear();
+        for env_key in ["DSH_HOME", "DSH_AGENTS_HOME", "DSH_PERMISSION_MODE"] {
+            owned.extra_env = BTreeMap::from([(env_key.into(), "x".into())]);
+            assert!(owned.spec().refused(), "{env_key}");
+        }
+    }
+
+    #[test]
     fn forbidden_tokens_are_refused_in_every_argument_after_the_prefix() {
         for kind in HostKind::ALL {
             let mut owned = Owned::new();
@@ -238,9 +308,11 @@ mod tests {
                 owned.extra_args = vec!["--verbose".into(), (*token).into()];
                 owned.resume = None;
                 assert!(owned.spec().refused(), "{kind:?} extra {token}");
-                owned.extra_args = Vec::new();
-                owned.resume = Some((*token).into());
-                assert!(owned.spec().refused(), "{kind:?} resume {token}");
+                if profile(kind).surface == DriverSurface::Sdk {
+                    owned.extra_args = Vec::new();
+                    owned.resume = Some((*token).into());
+                    assert!(owned.spec().refused(), "{kind:?} resume {token}");
+                }
                 if token.starts_with("--") {
                     owned.resume = None;
                     owned.extra_args = vec![format!("{token}=x")];
@@ -266,7 +338,7 @@ mod tests {
     }
 
     #[test]
-    fn environment_is_exactly_the_closed_set() {
+    fn environment_is_exactly_the_closed_set_including_dsh_isolation() {
         let mut owned = Owned::new();
         owned.extra_env = BTreeMap::from([("CRABCODE_CONFIG_DIR".into(), "cfg".into())]);
         for probe in [false, true] {
@@ -295,6 +367,39 @@ mod tests {
             .collect();
             assert_eq!(env, expected);
             assert_eq!(command.as_std().get_current_dir(), Some(Path::new("/work")));
+        }
+
+        let mut dsh = Owned::new();
+        dsh.kind = HostKind::Dsh;
+        dsh.binary = PathBuf::from("/opt/dsh/bin/dsh");
+        dsh.host_dir = PathBuf::from("/data/hosts/dsh");
+        for probe in [false, true] {
+            let command = dsh.spec().command(probe);
+            let env: BTreeMap<String, Option<String>> = command
+                .as_std()
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_str().unwrap().to_owned(),
+                        v.map(|v| v.to_str().unwrap().to_owned()),
+                    )
+                })
+                .collect();
+            let expected: BTreeMap<String, Option<String>> = [
+                ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin:/opt/dsh/bin"),
+                ("HOME", "/home/owner"),
+                ("LANG", "en_US.UTF-8"),
+                ("TERM", "dumb"),
+                ("TMPDIR", "/data/hosts/dsh/tmp"),
+                ("OPENMYBOT_HOST_DRIVER_CHILD", "1"),
+                ("DSH_HOME", "/data/hosts/dsh/home"),
+                ("DSH_AGENTS_HOME", "/data/hosts/dsh/agents"),
+                ("DSH_TELEMETRY_DISABLED", "1"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), Some(v.to_owned())))
+            .collect();
+            assert_eq!(env, expected);
         }
     }
 

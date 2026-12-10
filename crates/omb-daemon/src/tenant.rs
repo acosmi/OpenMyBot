@@ -75,6 +75,7 @@ mod tests {
             [
                 ("omb-crabcode".into(), "extension:crabcode".into()),
                 ("omb-claude".into(), "extension:claude".into()),
+                ("omb-dsh".into(), "extension:dsh".into()),
             ]
         );
         assert!(loaded.package.channels.is_empty());

@@ -110,6 +110,8 @@ impl Fixture {
             ])
             .arg(format!("--pwfile={}", root.join("password").display()))
             .env_clear()
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(log));
@@ -157,6 +159,8 @@ impl Fixture {
                     "track_activity_query_size=16384",
                 ])
                 .env_clear()
+                .env("LANG", "C")
+                .env("LC_ALL", "C")
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(log.try_clone().unwrap()))
                 .stderr(Stdio::from(log))
@@ -414,8 +418,30 @@ pub async fn insert_sender_in(
     thread_id: &str,
     workspace: &str,
 ) -> uuid::Uuid {
+    insert_sender_in_for(
+        client,
+        crate::HostKind::Crabcode,
+        channel,
+        source_key,
+        sender_key,
+        thread_id,
+        workspace,
+    )
+    .await
+}
+/// Like `insert_sender_in`, targeting `host`.
+#[allow(dead_code, reason = "used by omb_store::testkit consumers only")]
+pub async fn insert_sender_in_for(
+    client: &tokio_postgres::Client,
+    host: crate::HostKind,
+    channel: &str,
+    source_key: &str,
+    sender_key: &str,
+    thread_id: &str,
+    workspace: &str,
+) -> uuid::Uuid {
     let id = uuid::Uuid::now_v7();
-    assert_eq!(client.execute("INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,sender_key,chat_key,workspace_dir,thread_id,granted_generation,revision,status,created_at,activated_at,host_kind) VALUES ($1,'sender',$2,$3,$4,$4,$5,$6,1,1,'active',statement_timestamp(),statement_timestamp(),'crabcode')",&[&id,&channel,&source_key,&sender_key,&workspace,&thread_id]).await.unwrap(),1);
+    assert_eq!(client.execute("INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,sender_key,chat_key,workspace_dir,thread_id,granted_generation,revision,status,created_at,activated_at,host_kind) VALUES ($1,'sender',$2,$3,$4,$4,$5,$6,1,1,'active',statement_timestamp(),statement_timestamp(),$7)",&[&id,&channel,&source_key,&sender_key,&workspace,&thread_id,&host.as_str()]).await.unwrap(),1);
     id
 }
 /// An accepted message of the binding carrying the given run, thread and dispatch status.
