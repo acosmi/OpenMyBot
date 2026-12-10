@@ -21,7 +21,7 @@
 //! - `electron-shim-check` —— 在 P1 写 shim 前先锁定文件、LOC 与 API allowlist。
 //! - `first-source-check` —— 只读核第一真源版本/R 行/PA/引擎/GUI 指针与冻结历史。
 //! - `acceptance-check` —— 核 v5/macOS 与 v6 M0/M1/full_v6 收集记录；不认证产品或发行。
-//! - `release`      —— macOS release signing, app assembly, notarization and verification.
+//! - `release`      —— macOS release root, signing, app assembly, notarization and verification.
 //! - `ci`           —— 按 v3 §16.3 的固定顺序跑本机可执行的那一段闸门。
 //!
 //! 用法（`.cargo/config.toml` 已配 alias）：
@@ -112,7 +112,6 @@ mod release_app;
 #[cfg(target_os = "macos")]
 #[path = "../xtask/release_check.rs"]
 mod release_check;
-
 // ---------------------------------------------------------------------------
 // 契约常量
 // ---------------------------------------------------------------------------
@@ -346,6 +345,11 @@ xtask —— OpenBot 仓库闸门驱动器
   cargo xtask acceptance-check --record <json> --candidate <manifest> --evidence-root <dir> [--spec <first-source.md>] [--json]
                                       核 v5/macOS 与 v6 M0/M1/full_v6 收集集合；v6 必须绑定 --spec，
                                       full_v5 及 full_v6 聚合关闭准入明确未支持
+  cargo xtask release root --mode development|release --ui <dir> --tenant <dir> --postgres <dir>
+                          [--maintenance <dir>]
+                          --provider <json> --agent-budgets <json> --recovery-control <json>
+                          [--normal-capture <json>] --out <new dir> [--check-with <wrok-bot>]
+                                      Assemble a Desktop release root and its outer manifest digest
   cargo xtask release sign-components --root-inputs <dir> [--root-inputs <dir>...] [--identity <name|->] [--verify-only]
   cargo xtask release app --root <dir> --launcher <wrok-bot> --out <dir> --minimum-macos <ver>
   cargo xtask release sign-app --app <Wrok Bot.app> [--identity <name|->] [--entitlements <plist>]

@@ -32,9 +32,10 @@ jobs:
       - name: 安装 SAML xmlsec 原生闭包
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxml2-dev libxmlsec1-dev libxmlsec1-openssl libclang-dev pkg-config libssl-dev ripgrep
+          # libxmlsec1-dev selects the OpenSSL backend for the runner's ABI.
+          sudo apt-get install -y libxml2-dev libxmlsec1-dev libclang-dev pkg-config libssl-dev ripgrep
           xmlsec1-config --version
-          pkg-config --modversion libxml-2.0 openssl
+          pkg-config --modversion libxml-2.0 openssl xmlsec1-openssl
           rg --version
 
       - name: 安装 rust-toolchain.toml 钉住的工具链
@@ -95,8 +96,10 @@ jobs:
       - name: 安装 SAML xmlsec 原生闭包
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxml2-dev libxmlsec1-dev libxmlsec1-openssl libclang-dev pkg-config libssl-dev ripgrep
+          # libxmlsec1-dev selects the OpenSSL backend for the runner's ABI.
+          sudo apt-get install -y libxml2-dev libxmlsec1-dev libclang-dev pkg-config libssl-dev ripgrep
           xmlsec1-config --version
+          pkg-config --modversion libxml-2.0 openssl xmlsec1-openssl
           rg --version
 
       - name: 安装 rust-toolchain.toml 钉住的工具链
