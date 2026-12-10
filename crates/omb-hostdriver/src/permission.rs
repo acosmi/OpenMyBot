@@ -226,28 +226,15 @@ mod tests {
             &workspace
         ));
         assert!(readonly(crab, "LS", &json!({}), &workspace));
-        // Claude Code lists no `LS`; its other read-only tools follow the same path rule.
-        let claude = profile(HostKind::Claude);
-        assert!(!readonly(claude, "LS", &json!({}), &workspace));
-        assert!(readonly(
-            claude,
-            "Read",
-            &json!({"file_path": "src/a.rs"}),
-            &workspace
-        ));
-        assert!(!readonly(
-            claude,
-            "Read",
-            &json!({"file_path": "src/link"}),
-            &workspace
-        ));
-        // DeepSeek Harness lists no read-only tools: every tool waits for the owner.
-        let dsh = profile(HostKind::Dsh);
-        for tool in ["Read", "Grep", "Glob", "LS", "Write"] {
-            assert!(
-                !readonly(dsh, tool, &json!({"file_path": "src/a.rs"}), &workspace),
-                "{tool}"
-            );
+        // DeepSeek Harness and Google Antigravity list no read-only tools: every tool waits for the owner.
+        for kind in [HostKind::Dsh, HostKind::Agy] {
+            let host = profile(kind);
+            for tool in ["Read", "Grep", "Glob", "LS", "Write", "read_file"] {
+                assert!(
+                    !readonly(host, tool, &json!({"file_path": "src/a.rs"}), &workspace),
+                    "{kind:?} {tool}"
+                );
+            }
         }
         assert!(!readonly(
             crab,
@@ -386,8 +373,11 @@ mod tests {
             "wrok Code run 3b5a3661 请求使用工具 Write，许可 hp0123456789，{expires} 到期。在本机执行 openmybot approve hp0123456789 放行，或 openmybot deny hp0123456789 拒绝；渠道回复不构成批准。"
         );
         for (kind, prefix) in [
-            (HostKind::Claude, "Claude Code run r1 请求使用工具 Bash，"),
             (HostKind::Dsh, "DeepSeek Harness run r1 请求使用工具 Bash，"),
+            (
+                HostKind::Agy,
+                "Google Antigravity run r1 请求使用工具 Bash，",
+            ),
         ] {
             let text = notice(profile(kind), "r1", "Bash", "hp0000000001");
             assert!(text.starts_with(prefix), "{text}");

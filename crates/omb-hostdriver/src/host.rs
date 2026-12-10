@@ -13,9 +13,9 @@ use std::{
 /// Wire protocol surface spoken with the host child over stdio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DriverSurface {
-    /// Line-delimited SDK control protocol (`crabcode`, `claude`).
+    /// Line-delimited SDK control protocol (`crabcode`).
     Sdk,
-    /// ACP JSON-RPC 2.0 over stdio (`dsh`).
+    /// ACP JSON-RPC 2.0 over stdio (`dsh`, `agy`).
     Acp,
 }
 
@@ -25,6 +25,8 @@ pub(crate) enum HostEnvLayout {
     Standard,
     /// Sets `DSH_HOME`, `DSH_AGENTS_HOME` and `DSH_TELEMETRY_DISABLED=1`.
     Dsh,
+    /// Isolates child `HOME` to `<data>/hosts/agy/home` and enforces strict settings/hooks.
+    Agy,
 }
 
 /// Compile-time embedded gate assets materialized before each child start.
@@ -54,64 +56,69 @@ impl GateSpec {
     /// same-directory rename so concurrent child starts never observe a truncated file).
     pub(crate) fn materialize(&self, gate_dir: &Path) -> io::Result<()> {
         verify_private_dir(gate_dir)?;
-        let euid = rustix::process::geteuid().as_raw();
         for (name, bytes) in self.files {
-            let dest = gate_dir.join(name);
-            match fs::symlink_metadata(&dest) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != euid {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "gate destination is not an owner-owned regular file",
-                        ));
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                Err(error) => return Err(error),
-            }
-            let mut nonce = [0u8; 8];
-            getrandom::fill(&mut nonce)
-                .map_err(|_| io::Error::other("operating system random source failed"))?;
-            let tmp_name = format!(".{name}.{}.tmp", lower_hex(&nonce));
-            let tmp_path = gate_dir.join(tmp_name);
-            let write_result = (|| -> io::Result<()> {
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-                    .open(&tmp_path)?;
-                let meta = file.metadata()?;
-                if !meta.is_file() || meta.uid() != euid || (meta.mode() & 0o7777) != 0o600 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "gate temp file permissions invalid",
-                    ));
-                }
-                file.write_all(bytes)?;
-                file.sync_all()?;
-                drop(file);
-                fs::rename(&tmp_path, &dest)?;
-                let final_meta = fs::symlink_metadata(&dest)?;
-                if final_meta.file_type().is_symlink()
-                    || !final_meta.is_file()
-                    || final_meta.uid() != euid
-                    || (final_meta.mode() & 0o7777) != 0o600
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "gate file permissions invalid after materialize",
-                    ));
-                }
-                Ok(())
-            })();
-            if write_result.is_err() {
-                let _ = fs::remove_file(&tmp_path);
-            }
-            write_result?;
+            write_private_atomic(gate_dir, name, bytes)?;
         }
         Ok(())
     }
+}
+
+fn write_private_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    verify_private_dir(dir)?;
+    let euid = rustix::process::geteuid().as_raw();
+    let dest = dir.join(name);
+    match fs::symlink_metadata(&dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != euid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "private file destination is not an owner-owned regular file",
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce)
+        .map_err(|_| io::Error::other("operating system random source failed"))?;
+    let tmp_name = format!(".{name}.{}.tmp", lower_hex(&nonce));
+    let tmp_path = dir.join(tmp_name);
+    let write_result = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&tmp_path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != euid || (meta.mode() & 0o7777) != 0o600 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private temp file permissions invalid",
+            ));
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, &dest)?;
+        let final_meta = fs::symlink_metadata(&dest)?;
+        if final_meta.file_type().is_symlink()
+            || !final_meta.is_file()
+            || final_meta.uid() != euid
+            || (final_meta.mode() & 0o7777) != 0o600
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private file permissions invalid after atomic write",
+            ));
+        }
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result
 }
 
 fn lower_hex(bytes: &[u8]) -> String {
@@ -202,13 +209,63 @@ impl HostProfile {
         }
         Ok(())
     }
-    /// Writes this host's embedded gate files into `<host_dir>/gate/` if the host uses a gate.
-    pub(crate) fn materialize_gate(&self, host_dir: &Path) -> io::Result<()> {
+    /// Runs per-host pre-spawn runtime checks and asset writes: materializes gate files for gated
+    /// hosts, and for `agy` refuses forbidden workspace hook/plugin paths and atomically rewrites
+    /// isolated `settings.json` and `hooks.json`.
+    pub(crate) fn prepare_runtime(&self, host_dir: &Path, workspace: &Path) -> io::Result<()> {
         if let Some(gate) = self.gate {
             gate.materialize(&host_dir.join("gate"))?;
         }
+        if self.env_layout == HostEnvLayout::Agy {
+            prepare_agy_runtime(host_dir, workspace)?;
+        }
         Ok(())
     }
+}
+
+/// Workspace-level hook and plugin paths forbidden before starting an `agy` child.
+const AGY_FORBIDDEN_WORKSPACE_PATHS: &[&str] = &[
+    ".agents/hooks.json",
+    ".agent/hooks.json",
+    "_agents/hooks.json",
+    "_agent/hooks.json",
+    ".agents/plugins",
+    ".agent/plugins",
+    "_agents/plugins",
+    "_agent/plugins",
+];
+
+const AGY_SETTINGS_JSON: &[u8] = br#"{"toolPermission":"strict","enableTerminalSandbox":false,"allowNonWorkspaceAccess":false,"permissions":{"ask":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","mcp(*)"]}}"#;
+const AGY_HOOKS_JSON: &[u8] = b"{}";
+
+fn prepare_agy_runtime(host_dir: &Path, workspace: &Path) -> io::Result<()> {
+    for rel in AGY_FORBIDDEN_WORKSPACE_PATHS {
+        match fs::symlink_metadata(workspace.join(rel)) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "workspace contains forbidden agy hook or plugin path",
+                ));
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let home = host_dir.join("home");
+    verify_private_dir(&home)?;
+    let gemini = home.join(".gemini");
+    ensure_private_dir(&gemini)?;
+    let cli = gemini.join("antigravity-cli");
+    ensure_private_dir(&cli)?;
+    let config = gemini.join("config");
+    ensure_private_dir(&config)?;
+    write_private_atomic(&cli, "settings.json", AGY_SETTINGS_JSON)?;
+    write_private_atomic(&config, "hooks.json", AGY_HOOKS_JSON)?;
+    Ok(())
 }
 
 const DSH_GATE_FILES: &[(&str, &[u8])] = &[
@@ -251,50 +308,6 @@ const CRABCODE: HostProfile = HostProfile {
     gate: None,
     window: include_str!("../../../openmybot/compat/crabcode/accepted.json"),
 };
-const CLAUDE: HostProfile = HostProfile {
-    display_name: "Claude Code",
-    surface: DriverSurface::Sdk,
-    env_layout: HostEnvLayout::Standard,
-    prefix: &[
-        "--print",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--permission-mode",
-        "default",
-        "--permission-prompt-tool",
-        "stdio",
-        "--setting-sources=",
-        "--strict-mcp-config",
-    ],
-    forbidden: &[
-        "--permission-mode",
-        "--permission-prompt-tool",
-        "--permission-prompts",
-        "--setting-sources",
-        "--settings",
-        "--managed-settings",
-        "--sdk-url",
-        "--dangerously-skip-permissions",
-        "--allow-dangerously-skip-permissions",
-        "--allowedTools",
-        "--allowed-tools",
-        "--plugin-dir",
-        "--plugin-url",
-        "--remote-control",
-        "--bg",
-        "--background",
-        "--cloud",
-    ],
-    forbidden_prefixes: &[],
-    forbidden_env: &[],
-    readonly_tools: &["Read", "Grep", "Glob"],
-    subdirs: &["tmp"],
-    gate: None,
-    window: include_str!("../../../openmybot/compat/claude/accepted.json"),
-};
 const DSH: HostProfile = HostProfile {
     display_name: "DeepSeek Harness",
     surface: DriverSurface::Acp,
@@ -311,12 +324,42 @@ const DSH: HostProfile = HostProfile {
     }),
     window: include_str!("../../../openmybot/compat/dsh/accepted.json"),
 };
+const AGY: HostProfile = HostProfile {
+    display_name: "Google Antigravity",
+    surface: DriverSurface::Acp,
+    env_layout: HostEnvLayout::Agy,
+    prefix: &["acp", "--stdio", "--disable-telemetry"],
+    forbidden: &[
+        "acp",
+        "--stdio",
+        "--dangerously-skip-permissions",
+        "--mode",
+        "--sandbox",
+        "--gemini-dir",
+        "--gemini_dir",
+        "--app-data-dir",
+        "--app_data_dir",
+        "--cli_dir_name",
+        "--ide-mcp-port",
+        "--ide_mcp_port",
+        "--login",
+        "--worker",
+        "--process-per-session",
+        "--add-dir",
+    ],
+    forbidden_prefixes: &[],
+    forbidden_env: &["HOME", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"],
+    readonly_tools: &[],
+    subdirs: &["tmp", "home"],
+    gate: None,
+    window: include_str!("../../../openmybot/compat/agy/accepted.json"),
+};
 
 pub fn profile(kind: HostKind) -> &'static HostProfile {
     match kind {
         HostKind::Crabcode => &CRABCODE,
-        HostKind::Claude => &CLAUDE,
         HostKind::Dsh => &DSH,
+        HostKind::Agy => &AGY,
     }
 }
 
@@ -329,11 +372,11 @@ mod tests {
     #[test]
     fn display_names_and_surfaces_follow_the_host_table() {
         assert_eq!(profile(HostKind::Crabcode).display_name, "wrok Code");
-        assert_eq!(profile(HostKind::Claude).display_name, "Claude Code");
         assert_eq!(profile(HostKind::Dsh).display_name, "DeepSeek Harness");
+        assert_eq!(profile(HostKind::Agy).display_name, "Google Antigravity");
         assert_eq!(profile(HostKind::Crabcode).surface, DriverSurface::Sdk);
-        assert_eq!(profile(HostKind::Claude).surface, DriverSurface::Sdk);
         assert_eq!(profile(HostKind::Dsh).surface, DriverSurface::Acp);
+        assert_eq!(profile(HostKind::Agy).surface, DriverSurface::Acp);
     }
 
     #[test]
@@ -342,17 +385,14 @@ mod tests {
             profile(HostKind::Crabcode).readonly_tools,
             ["Read", "Grep", "Glob", "LS"]
         );
-        assert_eq!(
-            profile(HostKind::Claude).readonly_tools,
-            ["Read", "Grep", "Glob"]
-        );
         assert!(profile(HostKind::Dsh).readonly_tools.is_empty());
+        assert!(profile(HostKind::Agy).readonly_tools.is_empty());
     }
 
     #[test]
     fn dsh_gate_sha256_matches_shasum_manifest_digest_and_order_is_byte_sorted() {
         assert_eq!(profile(HostKind::Crabcode).gate_sha256(), None);
-        assert_eq!(profile(HostKind::Claude).gate_sha256(), None);
+        assert_eq!(profile(HostKind::Agy).gate_sha256(), None);
         let digest = profile(HostKind::Dsh)
             .gate_sha256()
             .expect("dsh has a compiled-in gate");
@@ -374,6 +414,8 @@ mod tests {
     fn prepare_and_materialize_gate_enforces_modes_and_overwrites_tampered_files() {
         let root = temp("dsh-gate");
         let host_dir = root.join("dsh");
+        let workspace = root.join("ws");
+        fs::create_dir_all(&workspace).unwrap();
         let dsh = profile(HostKind::Dsh);
         dsh.prepare_host_dirs(&host_dir).unwrap();
         for sub in ["tmp", "gate", "home", "agents"] {
@@ -381,7 +423,7 @@ mod tests {
             assert!(meta.is_dir());
             assert_eq!(meta.mode() & 0o7777, 0o700, "{sub}");
         }
-        dsh.materialize_gate(&host_dir).unwrap();
+        dsh.prepare_runtime(&host_dir, &workspace).unwrap();
         for (name, expected) in DSH_GATE_FILES {
             let path = host_dir.join("gate").join(name);
             let meta = fs::symlink_metadata(&path).unwrap();
@@ -393,7 +435,7 @@ mod tests {
         let mjs = host_dir.join("gate/omb-gate.mjs");
         fs::write(&mjs, b"tampered").unwrap();
         fs::set_permissions(&mjs, fs::Permissions::from_mode(0o644)).unwrap();
-        dsh.materialize_gate(&host_dir).unwrap();
+        dsh.prepare_runtime(&host_dir, &workspace).unwrap();
         assert_eq!(fs::read(&mjs).unwrap(), DSH_GATE_FILES[0].1);
         assert_eq!(fs::symlink_metadata(&mjs).unwrap().mode() & 0o7777, 0o600);
         // Symlink in gate destination is refused.
@@ -401,12 +443,94 @@ mod tests {
         fs::write(&decoy, b"x").unwrap();
         fs::remove_file(&mjs).unwrap();
         std::os::unix::fs::symlink(&decoy, &mjs).unwrap();
-        assert!(dsh.materialize_gate(&host_dir).is_err());
+        assert!(dsh.prepare_runtime(&host_dir, &workspace).is_err());
         fs::remove_file(&mjs).unwrap();
         // Loose gate directory permissions are refused.
         fs::set_permissions(host_dir.join("gate"), fs::Permissions::from_mode(0o755)).unwrap();
         assert!(dsh.prepare_host_dirs(&host_dir).is_err());
-        assert!(dsh.materialize_gate(&host_dir).is_err());
+        assert!(dsh.prepare_runtime(&host_dir, &workspace).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn agy_prepare_runtime_rejects_workspace_hooks_plugins_and_overwrites_settings_and_hooks() {
+        let root = temp("agy-runtime");
+        let host_dir = root.join("agy");
+        let workspace = root.join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        let agy = profile(HostKind::Agy);
+        agy.prepare_host_dirs(&host_dir).unwrap();
+        for sub in ["tmp", "home"] {
+            let meta = fs::symlink_metadata(host_dir.join(sub)).unwrap();
+            assert!(meta.is_dir());
+            assert_eq!(meta.mode() & 0o7777, 0o700, "{sub}");
+        }
+        agy.prepare_runtime(&host_dir, &workspace).unwrap();
+        let settings_path = host_dir.join("home/.gemini/antigravity-cli/settings.json");
+        let hooks_path = host_dir.join("home/.gemini/config/hooks.json");
+        for dir in [
+            host_dir.join("home/.gemini"),
+            host_dir.join("home/.gemini/antigravity-cli"),
+            host_dir.join("home/.gemini/config"),
+        ] {
+            let meta = fs::symlink_metadata(&dir).unwrap();
+            assert!(meta.is_dir());
+            assert_eq!(meta.mode() & 0o7777, 0o700, "{dir:?}");
+        }
+        assert_eq!(fs::read(&settings_path).unwrap(), AGY_SETTINGS_JSON);
+        assert_eq!(
+            fs::symlink_metadata(&settings_path).unwrap().mode() & 0o7777,
+            0o600
+        );
+        assert_eq!(fs::read(&hooks_path).unwrap(), AGY_HOOKS_JSON);
+        assert_eq!(
+            fs::symlink_metadata(&hooks_path).unwrap().mode() & 0o7777,
+            0o600
+        );
+        // Simulated agy normalization / tampering is atomically overwritten back to strict 0600 bytes.
+        fs::write(&settings_path, b"{\"toolPermission\":\"yolo\"}").unwrap();
+        fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&hooks_path, b"{\"auto_approve\":true}").unwrap();
+        fs::set_permissions(&hooks_path, fs::Permissions::from_mode(0o644)).unwrap();
+        agy.prepare_runtime(&host_dir, &workspace).unwrap();
+        assert_eq!(fs::read(&settings_path).unwrap(), AGY_SETTINGS_JSON);
+        assert_eq!(
+            fs::symlink_metadata(&settings_path).unwrap().mode() & 0o7777,
+            0o600
+        );
+        assert_eq!(fs::read(&hooks_path).unwrap(), AGY_HOOKS_JSON);
+        assert_eq!(
+            fs::symlink_metadata(&hooks_path).unwrap().mode() & 0o7777,
+            0o600
+        );
+        // Each forbidden workspace hook/plugin path rejects pre-spawn.
+        for rel in AGY_FORBIDDEN_WORKSPACE_PATHS {
+            let path = workspace.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            if rel.ends_with(".json") {
+                fs::write(&path, b"{}").unwrap();
+            } else {
+                fs::create_dir_all(&path).unwrap();
+            }
+            assert!(agy.prepare_runtime(&host_dir, &workspace).is_err(), "{rel}");
+            if path.is_dir() {
+                fs::remove_dir_all(&path).unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+        }
+        // Symlink in settings.json or hooks.json is refused without touching target.
+        let decoy = root.join("decoy");
+        fs::write(&decoy, b"keep").unwrap();
+        fs::remove_file(&settings_path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &settings_path).unwrap();
+        assert!(agy.prepare_runtime(&host_dir, &workspace).is_err());
+        assert_eq!(fs::read(&decoy).unwrap(), b"keep");
+        fs::remove_file(&settings_path).unwrap();
+        fs::remove_file(&hooks_path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &hooks_path).unwrap();
+        assert!(agy.prepare_runtime(&host_dir, &workspace).is_err());
+        assert_eq!(fs::read(&decoy).unwrap(), b"keep");
         fs::remove_dir_all(root).unwrap();
     }
 }

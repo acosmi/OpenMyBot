@@ -141,6 +141,14 @@ pub(crate) mod tests {
         assert!(path.is_absolute());
         path
     }
+    /// The in-repository fake ACP host binary for `agy`, defaulting to `fake_dsh()`.
+    pub(crate) fn fake_agy() -> PathBuf {
+        let path = std::env::var_os("OMB_TEST_FAKE_AGY")
+            .map(PathBuf::from)
+            .unwrap_or_else(fake_dsh);
+        assert!(path.is_absolute());
+        path
+    }
     /// A host driver on the root's `home/ws` whose fake plays `scenario` with `extra_env` added.
     pub(crate) fn host(
         root: &Path,
@@ -188,14 +196,6 @@ pub(crate) mod tests {
     pub(crate) fn happy(root: &Path) -> HostDriverConfig {
         host(root, "happy", quick(), &[])
     }
-    /// `happy` as the Claude Code host.
-    pub(crate) fn claude_happy(root: &Path) -> HostDriverConfig {
-        HostDriverConfig {
-            kind: omb_hostdriver::HostKind::Claude,
-            host_dir: root.join("hosts/claude"),
-            ..happy(root)
-        }
-    }
     /// `happy` as the DeepSeek Harness (`dsh`) ACP host.
     pub(crate) fn dsh_happy(root: &Path) -> HostDriverConfig {
         let home = root.join("home");
@@ -224,6 +224,35 @@ pub(crate) mod tests {
             host_dir: root.join("hosts/dsh"),
             roots: WorkspaceRoots::parse(&home, &[workspace]).unwrap(),
             window: VersionWindow::for_host(omb_hostdriver::HostKind::Dsh, &window.to_string())
+                .unwrap(),
+            limits: quick(),
+        }
+    }
+    /// `happy` as the Google Antigravity (`agy`) ACP host.
+    pub(crate) fn agy_happy(root: &Path) -> HostDriverConfig {
+        let home = root.join("home");
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let window = serde_json::json!({"accepted": [{
+            "version": "1.5.28",
+            "extra_args": [],
+            "extra_env": {
+                "FAKE_DSH_SCENARIO": "happy",
+                "FAKE_DSH_VERSION": "1.5.28",
+                "FAKE_DSH_REPORT": home.join("agy-report.jsonl"),
+            },
+            "gates": {"G1": "pass", "G2": "pass", "G3": "pass", "G4": "pass", "G5": "pass", "G6": "pass"},
+            "verified_at": "2026-12-10T00:00:00Z",
+            "engine_commit": "0123456789abcdef0123456789abcdef01234567",
+            "record": "compat/agy/1.5.28.md",
+        }]});
+        HostDriverConfig {
+            kind: omb_hostdriver::HostKind::Agy,
+            binary: Some(fake_agy()),
+            home: home.clone(),
+            host_dir: root.join("hosts/agy"),
+            roots: WorkspaceRoots::parse(&home, &[workspace]).unwrap(),
+            window: VersionWindow::for_host(omb_hostdriver::HostKind::Agy, &window.to_string())
                 .unwrap(),
             limits: quick(),
         }

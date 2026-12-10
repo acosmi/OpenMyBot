@@ -1,4 +1,4 @@
-//! Translation of SDK control protocol frames (CrabCode, Claude Code) into engine provider events
+//! Translation of SDK control protocol frames (CrabCode) into engine provider events
 //! and session row fields.
 use super::{Mapped, PermissionRequest};
 use crate::{

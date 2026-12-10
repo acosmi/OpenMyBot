@@ -97,10 +97,14 @@ impl SpawnSpec<'_> {
         }
         let mut path = OsString::from("/usr/bin:/bin:/usr/sbin:/sbin:");
         path.push(self.binary.parent().unwrap_or(Path::new("/")));
+        let child_home = match self.profile.env_layout {
+            HostEnvLayout::Agy => self.host_dir.join("home"),
+            HostEnvLayout::Standard | HostEnvLayout::Dsh => self.home.to_path_buf(),
+        };
         command
             .env_clear()
             .env("PATH", path)
-            .env("HOME", self.home)
+            .env("HOME", child_home)
             .env("LANG", "en_US.UTF-8")
             .env("TERM", "dumb")
             .env("TMPDIR", self.host_dir.join("tmp"))
@@ -225,37 +229,54 @@ mod tests {
     }
 
     #[test]
-    fn claude_argv_has_no_double_dash_and_adds_verbose_and_isolated_sources() {
+    fn agy_argv_uses_acp_stdio_without_telemetry_or_cli_resume_and_refuses_forbidden_tokens() {
         let mut owned = Owned::new();
-        owned.kind = HostKind::Claude;
-        owned.binary = PathBuf::from("/opt/homebrew/bin/claude");
-        owned.host_dir = PathBuf::from("/data/hosts/claude");
-        owned.resume = Some("s1".into());
-        owned.extra_args = vec!["--model".into(), "m".into()];
+        owned.kind = HostKind::Agy;
+        owned.binary = PathBuf::from("/opt/agy/bin/agy");
+        owned.host_dir = PathBuf::from("/data/hosts/agy");
+        owned.resume = Some("sess-1".into());
+        owned.extra_args = vec!["--model".into(), "gemini".into()];
         assert_eq!(
             strings(owned.spec().argv()),
             [
-                "/opt/homebrew/bin/claude",
-                "--print",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "--permission-mode",
-                "default",
-                "--permission-prompt-tool",
-                "stdio",
-                "--setting-sources=",
-                "--strict-mcp-config",
-                "--resume",
-                "s1",
+                "/opt/agy/bin/agy",
+                "acp",
+                "--stdio",
+                "--disable-telemetry",
                 "--model",
-                "m",
+                "gemini",
             ]
         );
-        // The prefix itself carries words that are forbidden after it.
+        // The prefix itself carries `acp` and `--stdio`, which are forbidden after it.
         assert!(!owned.spec().refused());
+        for bad in [
+            vec!["acp"],
+            vec!["--stdio"],
+            vec!["--dangerously-skip-permissions"],
+            vec!["--mode", "yolo"],
+            vec!["--mode=yolo"],
+            vec!["--sandbox"],
+            vec!["--gemini-dir", "/tmp"],
+            vec!["--gemini_dir=/tmp"],
+            vec!["--app-data-dir", "/tmp"],
+            vec!["--app_data_dir=/tmp"],
+            vec!["--cli_dir_name=x"],
+            vec!["--ide-mcp-port", "1234"],
+            vec!["--ide_mcp_port=1234"],
+            vec!["--login"],
+            vec!["--worker"],
+            vec!["--process-per-session"],
+            vec!["--add-dir", "/etc"],
+            vec!["--add-dir=/etc"],
+        ] {
+            owned.extra_args = bad.iter().map(|s| (*s).to_owned()).collect();
+            assert!(owned.spec().refused(), "{bad:?}");
+        }
+        owned.extra_args.clear();
+        for env_key in ["HOME", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"] {
+            owned.extra_env = BTreeMap::from([(env_key.into(), "x".into())]);
+            assert!(owned.spec().refused(), "{env_key}");
+        }
     }
 
     #[test]
@@ -328,17 +349,16 @@ mod tests {
         assert!(owned.spec().refused());
         owned.extra_args = vec!["--model".into(), "acct:work".into()];
         assert!(!owned.spec().refused());
-        // `--settings` is CrabCode's verified extra argument and forbidden only for Claude Code.
+        // `--settings` is CrabCode's verified extra argument; `account:` prefix is CrabCode-only.
         owned.extra_args = vec!["--settings".into(), "{}".into()];
         assert!(!owned.spec().refused());
-        owned.kind = HostKind::Claude;
-        assert!(owned.spec().refused());
+        owned.kind = HostKind::Agy;
         owned.extra_args = vec!["--model".into(), "account:work".into()];
         assert!(!owned.spec().refused());
     }
 
     #[test]
-    fn environment_is_exactly_the_closed_set_including_dsh_isolation() {
+    fn environment_is_exactly_the_closed_set_including_dsh_and_agy_isolation() {
         let mut owned = Owned::new();
         owned.extra_env = BTreeMap::from([("CRABCODE_CONFIG_DIR".into(), "cfg".into())]);
         for probe in [false, true] {
@@ -395,6 +415,36 @@ mod tests {
                 ("DSH_HOME", "/data/hosts/dsh/home"),
                 ("DSH_AGENTS_HOME", "/data/hosts/dsh/agents"),
                 ("DSH_TELEMETRY_DISABLED", "1"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), Some(v.to_owned())))
+            .collect();
+            assert_eq!(env, expected);
+        }
+
+        let mut agy = Owned::new();
+        agy.kind = HostKind::Agy;
+        agy.binary = PathBuf::from("/opt/agy/bin/agy");
+        agy.host_dir = PathBuf::from("/data/hosts/agy");
+        for probe in [false, true] {
+            let command = agy.spec().command(probe);
+            let env: BTreeMap<String, Option<String>> = command
+                .as_std()
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_str().unwrap().to_owned(),
+                        v.map(|v| v.to_str().unwrap().to_owned()),
+                    )
+                })
+                .collect();
+            let expected: BTreeMap<String, Option<String>> = [
+                ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin:/opt/agy/bin"),
+                ("HOME", "/data/hosts/agy/home"),
+                ("LANG", "en_US.UTF-8"),
+                ("TERM", "dumb"),
+                ("TMPDIR", "/data/hosts/agy/tmp"),
+                ("OPENMYBOT_HOST_DRIVER_CHILD", "1"),
             ]
             .into_iter()
             .map(|(k, v)| (k.to_owned(), Some(v.to_owned())))

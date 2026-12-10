@@ -2899,7 +2899,7 @@ mod tests {
         assert_eq!(
             env.call(
                 "bindings_host",
-                json!({"host": "claude", "workspace": workspace})
+                json!({"host": "agy", "workspace": workspace})
             )
             .await,
             Err(DaemonError::HostNotConfigured)
@@ -2907,7 +2907,7 @@ mod tests {
         assert_eq!(
             env.call(
                 "pair_start",
-                json!({"channel": "telegram", "host": "claude", "workspace": workspace}),
+                json!({"channel": "telegram", "host": "agy", "workspace": workspace}),
             )
             .await,
             Err(DaemonError::HostNotConfigured)
@@ -2933,17 +2933,11 @@ mod tests {
         host_binding(&env).await;
         mcp_call(&env, McpOp::ThreadList, json!({})).await.unwrap();
         assert_eq!(
-            mcp_call_as(&env, HostKind::Claude, McpOp::ThreadList, json!({})).await,
+            mcp_call_as(&env, HostKind::Agy, McpOp::ThreadList, json!({})).await,
             Err(DaemonError::HostNotBound)
         );
         assert_eq!(
-            mcp_call_as(
-                &env,
-                HostKind::Claude,
-                McpOp::RunBegin,
-                begin("op-1", "hello")
-            )
-            .await,
+            mcp_call_as(&env, HostKind::Agy, McpOp::RunBegin, begin("op-1", "hello")).await,
             Err(DaemonError::HostNotBound)
         );
         env.stop().await;
@@ -4132,8 +4126,8 @@ mod tests {
             args
         };
         assert!(matches!(
-            mcp::parse(McpOp::RunBegin, json!({"host": "claude", "operation_id": "a", "message": ""})),
-            Ok((HostKind::Claude, mcp::McpRequest::Begin(operation, message)))
+            mcp::parse(McpOp::RunBegin, json!({"host": "agy", "operation_id": "a", "message": ""})),
+            Ok((HostKind::Agy, mcp::McpRequest::Begin(operation, message)))
                 if operation.as_str() == "a" && message.as_str().is_empty()
         ));
         let longest = "a".repeat(125);
@@ -4162,7 +4156,14 @@ mod tests {
             ),
             Ok((HostKind::Dsh, mcp::McpRequest::Begin(_, _)))
         ));
-        for host in [json!("wrok"), json!("pi"), json!(1), Value::Null] {
+        for host in [
+            json!("wrok"),
+            json!("antigravity"),
+            json!("claude"),
+            json!("pi"),
+            json!(1),
+            Value::Null,
+        ] {
             let args = json!({"host": host, "operation_id": "a", "message": "m"});
             assert!(invalid(McpOp::RunBegin, args.clone()), "{args}");
         }
@@ -4172,9 +4173,9 @@ mod tests {
         ));
         for op in [McpOp::RunStatus, McpOp::RunCancel, McpOp::RunResult] {
             assert!(invalid(op, json!({"run_id": "r1"})), "{op:?}");
-            let key = match mcp::parse(op, json!({"host": "claude", "run_id": "r1"})) {
+            let key = match mcp::parse(op, json!({"host": "agy", "run_id": "r1"})) {
                 Ok((
-                    HostKind::Claude,
+                    HostKind::Agy,
                     mcp::McpRequest::Status(key)
                     | mcp::McpRequest::Cancel(key)
                     | mcp::McpRequest::Result(key),

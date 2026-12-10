@@ -41,9 +41,9 @@ pub(crate) struct Hosts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) crabcode: Option<HostSection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) claude: Option<HostSection>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) dsh: Option<HostSection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agy: Option<HostSection>,
 }
 /// A `hosts.<host>` section as written in `config.toml`.
 #[derive(Default, Serialize, Deserialize)]
@@ -65,8 +65,8 @@ impl HostsConfig {
         let mut binaries = BTreeMap::new();
         for (kind, section) in [
             (HostKind::Crabcode, &config.hosts.crabcode),
-            (HostKind::Claude, &config.hosts.claude),
             (HostKind::Dsh, &config.hosts.dsh),
+            (HostKind::Agy, &config.hosts.agy),
         ] {
             if let Some(binary) = section.as_ref().and_then(|section| section.binary.clone()) {
                 if !binary.is_absolute() {
@@ -371,7 +371,7 @@ mod tests {
     #[test]
     fn rejects_unknown_config_fields_and_hosts_outside_the_table() {
         let base = format!(
-            "{BASE}[hosts.crabcode]\n[hosts.claude]\nbinary='/opt/claude'\n[hosts.dsh]\nbinary='/opt/dsh'\n"
+            "{BASE}[hosts.crabcode]\n[hosts.dsh]\nbinary='/opt/dsh'\n[hosts.agy]\nbinary='/opt/agy'\n"
         );
         assert!(parse_config(&base).is_ok());
         assert!(parse_config(BASE).is_ok());
@@ -379,10 +379,12 @@ mod tests {
             format!("unknown=1\n{base}"),
             format!("{base}unknown=1\n"),
             base.replace("[hosts.crabcode]", "[hosts]\nunknown=1\n[hosts.crabcode]"),
+            format!("{BASE}[hosts.claude]\n"),
             format!("{BASE}[hosts.pi]\n"),
             format!("{BASE}[hosts.wrok]\n"),
-            format!("{BASE}[hosts.claude]\nworkspace_roots=[]\n"),
+            format!("{BASE}[hosts.antigravity]\n"),
             format!("{BASE}[hosts.dsh]\nworkspace_roots=[]\n"),
+            format!("{BASE}[hosts.agy]\nworkspace_roots=[]\n"),
             BASE.replace("workspace_roots=[]\n", ""),
         ] {
             assert_eq!(
@@ -404,8 +406,8 @@ mod tests {
     }
     fn hosts(
         crabcode: Option<&str>,
-        claude: Option<&str>,
         dsh: Option<&str>,
+        agy: Option<&str>,
         roots: &[PathBuf],
     ) -> Config {
         let section = |binary: Option<&str>| {
@@ -419,8 +421,8 @@ mod tests {
             workspace_roots: roots.to_vec(),
             hosts: Hosts {
                 crabcode: section(crabcode),
-                claude: section(claude),
                 dsh: section(dsh),
+                agy: section(agy),
             },
             plugins: PluginsConfig::default(),
         }
@@ -431,7 +433,7 @@ mod tests {
         let project = home.join("code/project");
         fs::create_dir_all(&project).unwrap();
         let text = format!(
-            "{}[hosts.crabcode]\nbinary='/opt/crab/bin/crabcode'\n[hosts.claude]\n",
+            "{}[hosts.crabcode]\nbinary='/opt/crab/bin/crabcode'\n[hosts.agy]\n",
             BASE.replace("[]", &format!("['{}']", home.join("code").display()))
         );
         let parsed = HostsConfig::parse(&parse_config(&text).unwrap(), &home).unwrap();
@@ -445,13 +447,13 @@ mod tests {
         );
         assert_eq!(parsed.roots.resolve(&home), None);
         let all = HostsConfig::parse(
-            &hosts(Some("/a/crabcode"), Some("/b/claude"), Some("/c/dsh"), &[]),
+            &hosts(Some("/a/crabcode"), Some("/b/dsh"), Some("/c/agy"), &[]),
             &home,
         )
         .unwrap();
         assert_eq!(all.binaries.len(), 3);
-        assert_eq!(all.binaries[&HostKind::Claude], PathBuf::from("/b/claude"));
-        assert_eq!(all.binaries[&HostKind::Dsh], PathBuf::from("/c/dsh"));
+        assert_eq!(all.binaries[&HostKind::Dsh], PathBuf::from("/b/dsh"));
+        assert_eq!(all.binaries[&HostKind::Agy], PathBuf::from("/c/agy"));
         let none = HostsConfig::parse(&hosts(None, None, None, &[]), &home).unwrap();
         assert!(none.binaries.is_empty());
         assert_eq!(none.roots.resolve(&project), None);
@@ -486,8 +488,8 @@ mod tests {
         let home = test_dir();
         for config in [
             hosts(Some("bin/crabcode"), None, None, &[]),
-            hosts(None, Some("claude"), None, &[]),
-            hosts(None, None, Some("dsh"), &[]),
+            hosts(None, Some("dsh"), None, &[]),
+            hosts(None, None, Some("agy"), &[]),
         ] {
             assert_eq!(
                 HostsConfig::parse(&config, &home).err(),

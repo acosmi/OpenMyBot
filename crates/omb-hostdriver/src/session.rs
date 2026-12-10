@@ -224,7 +224,7 @@ impl HostDriverAdapter {
             return Err(EndReason::SpawnFailed);
         }
         profile
-            .materialize_gate(&config.host_dir)
+            .prepare_runtime(&config.host_dir, &workspace)
             .map_err(|_| EndReason::SpawnFailed)?;
         let child = spec
             .command(false)

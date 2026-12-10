@@ -413,116 +413,6 @@ async fn child_receives_argv_with_double_dash_then_flags() {
     env.stop().await;
 }
 
-/// A Claude Code driver over the fake, with the given window.
-fn claude(env: &Env, window: VersionWindow, limits: Limits) -> HostDriver {
-    HostDriver::new(
-        HostDriverConfig {
-            kind: HostKind::Claude,
-            host_dir: env.home.join("hosts/claude"),
-            ..env.config(window, limits)
-        },
-        Arc::clone(&env.store),
-    )
-}
-
-#[tokio::test]
-#[ignore = "own PG17.11; explicit binary directory; serial"]
-async fn claude_child_receives_its_own_argv_without_double_dash_and_row_is_claude() {
-    let env = Env::new().await;
-    let binding = insert_host_binding_for(
-        env.client(),
-        HostKind::Claude,
-        env.workspace.to_str().unwrap(),
-    )
-    .await;
-    env.event(binding, "r1", "TH").await;
-    let driver = claude(
-        &env,
-        env.window_with("1.1.16", "happy", &["--model", "m"], &[]),
-        quick(),
-    );
-    let mut session = start(&driver, binding).await.unwrap();
-    assert!(matches!(
-        terminal(&mut session).await.last(),
-        Some(ProviderEvent::Completed)
-    ));
-    let starts = of(&env.observed(), "start");
-    assert_eq!(starts[0]["argv"], json!([FAKE, "--version"]));
-    assert_eq!(
-        starts[1]["argv"],
-        json!([
-            FAKE,
-            "--print",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--permission-mode",
-            "default",
-            "--permission-prompt-tool",
-            "stdio",
-            "--setting-sources=",
-            "--strict-mcp-config",
-            "--model",
-            "m"
-        ])
-    );
-    let row = env.row("r1").await;
-    assert_eq!(row["host_kind"], "claude");
-    assert_eq!(row["end_reason"], "result_success");
-    env.stop().await;
-}
-
-#[tokio::test]
-#[ignore = "own PG17.11; explicit binary directory; serial"]
-async fn claude_embedded_window_rejects_every_version_and_child_receives_no_input() {
-    let env = Env::new().await;
-    let binding = insert_host_binding_for(
-        env.client(),
-        HostKind::Claude,
-        env.workspace.to_str().unwrap(),
-    )
-    .await;
-    env.event(binding, "r1", "TH").await;
-    let driver = claude(&env, VersionWindow::embedded(HostKind::Claude), quick());
-    assert_eq!(
-        start(&driver, binding).await.err(),
-        Some(ProviderPortError::Unavailable)
-    );
-    let row = env.row("r1").await;
-    assert_eq!(row["end_reason"], "version_rejected");
-    assert_eq!(row["host_kind"], "claude");
-    // The empty window gives the probe no extra environment, so the fake writes no report.
-    assert!(env.observed().is_empty());
-    env.stop().await;
-}
-
-#[tokio::test]
-#[ignore = "own PG17.11; explicit binary directory; serial"]
-async fn claude_forbidden_settings_argument_is_spawn_failed() {
-    let env = Env::new().await;
-    let binding = insert_host_binding_for(
-        env.client(),
-        HostKind::Claude,
-        env.workspace.to_str().unwrap(),
-    )
-    .await;
-    env.event(binding, "r1", "TH").await;
-    let driver = claude(
-        &env,
-        env.window_with("1.1.16", "happy", &["--settings={}"], &[]),
-        quick(),
-    );
-    assert_eq!(
-        start(&driver, binding).await.err(),
-        Some(ProviderPortError::Unavailable)
-    );
-    assert_eq!(env.row("r1").await["end_reason"], "spawn_failed");
-    assert_eq!(of(&env.observed(), "start").len(), 1);
-    env.stop().await;
-}
-
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn control_cancel_request_is_counted_and_ignored() {
@@ -551,30 +441,46 @@ async fn control_cancel_request_is_counted_and_ignored() {
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn hosts_share_one_live_child_limit() {
+    const FAKE_ACP: &str = env!("CARGO_BIN_EXE_fake-dsh-acp");
     let env = Env::new().await;
     let crab = env.host().await;
-    let other = insert_host_binding_for(
-        env.client(),
-        HostKind::Claude,
-        env.workspace.to_str().unwrap(),
-    )
-    .await;
+    let other =
+        insert_host_binding_for(env.client(), HostKind::Agy, env.workspace.to_str().unwrap()).await;
     env.event(crab, "r1", "TH").await;
-    env.event(other, "r2", "TC").await;
+    env.event(other, "r2", "TA").await;
     let limits = Limits {
         max_children: 1,
         ..quick()
     };
     let crabcode = env.driver(env.window("cooperative", &[]), limits);
-    let claude = crabcode.sibling(HostDriverConfig {
-        kind: HostKind::Claude,
-        host_dir: env.home.join("hosts/claude"),
-        ..env.config(env.window("cooperative", &[]), limits)
+    let agy_window = VersionWindow::for_host(
+        HostKind::Agy,
+        &json!({"accepted": [{
+            "version": "1.5.28",
+            "extra_args": [],
+            "extra_env": {
+                "FAKE_DSH_SCENARIO": "cooperative",
+                "FAKE_DSH_VERSION": "1.5.28",
+                "FAKE_DSH_REPORT": env.report.to_str().unwrap(),
+            },
+            "gates": {"G1": "pass", "G2": "pass", "G3": "pass", "G4": "pass", "G5": "pass", "G6": "pass"},
+            "verified_at": "2026-12-10T00:00:00Z",
+            "engine_commit": "0123456789abcdef0123456789abcdef01234567",
+            "record": "compat/agy/1.5.28.md",
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let agy = crabcode.sibling(HostDriverConfig {
+        kind: HostKind::Agy,
+        binary: Some(PathBuf::from(FAKE_ACP)),
+        host_dir: env.home.join("hosts/agy"),
+        ..env.config(agy_window, limits)
     });
     let mut live = start(&crabcode, crab).await.unwrap();
     started(&mut live).await;
     assert_eq!(
-        start(&claude, other).await.err(),
+        start(&agy, other).await.err(),
         Some(ProviderPortError::Unavailable)
     );
     assert_eq!(env.row("r2").await["end_reason"], "spawn_failed");
@@ -582,9 +488,9 @@ async fn hosts_share_one_live_child_limit() {
         live.request_stop().await.unwrap(),
         StopOutcome::Confirmed { .. }
     ));
-    let mut session = start(&claude, other).await.unwrap();
+    let mut session = start(&agy, other).await.unwrap();
     started(&mut session).await;
-    assert_eq!(env.row("r2").await["host_kind"], "claude");
+    assert_eq!(env.row("r2").await["host_kind"], "agy");
     session.request_stop().await.unwrap();
     env.stop().await;
 }

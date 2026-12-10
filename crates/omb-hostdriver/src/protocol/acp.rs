@@ -1,4 +1,4 @@
-//! ACP over stdio (JSON-RPC 2.0) protocol subset for DeepSeek Harness (`dsh`).
+//! ACP over stdio (JSON-RPC 2.0) protocol subset for ACP hosts (`dsh`, `agy`).
 use super::{LineError, bounded, line};
 use omb_store::KEY_MAX;
 use serde_json::{Map, Value, json};
@@ -51,6 +51,8 @@ pub(crate) enum AcpFrame {
         native_request_id: String,
         session_id: Option<String>,
         tool_call_id: String,
+        title: Option<String>,
+        raw_input: Option<Value>,
         options: Vec<PermissionOption>,
     },
     /// Any other JSON-RPC request from child -> answer `method_unsupported`.
@@ -169,14 +171,18 @@ fn parse_request_permission(
 ) -> Result<AcpFrame, LineError> {
     let params = params.as_object().ok_or(LineError::Protocol)?;
     let session_id = optional_string(params, "sessionId")?;
-    let tool_call_id = params
+    let tool_call = params
         .get("toolCall")
         .and_then(Value::as_object)
-        .and_then(|tool| tool.get("toolCallId"))
+        .ok_or(LineError::Protocol)?;
+    let tool_call_id = tool_call
+        .get("toolCallId")
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .ok_or(LineError::Protocol)?
         .to_owned();
+    let title = optional_string(tool_call, "title")?.filter(|title| !title.is_empty());
+    let raw_input = tool_call.get("rawInput").filter(|v| !v.is_null()).cloned();
     let options = params
         .get("options")
         .and_then(Value::as_array)
@@ -199,6 +205,8 @@ fn parse_request_permission(
         native_request_id,
         session_id,
         tool_call_id,
+        title,
+        raw_input,
         options,
     })
 }
@@ -466,6 +474,8 @@ mod tests {
                 native_request_id: "7".into(),
                 session_id: Some("s1".into()),
                 tool_call_id: "tc-1".into(),
+                title: None,
+                raw_input: None,
                 options: vec![
                     PermissionOption {
                         option_id: "allow-once".into(),
@@ -476,6 +486,23 @@ mod tests {
                         kind: Some("reject_once".into()),
                     },
                 ],
+            })
+        );
+        assert_eq!(
+            parse(
+                r#"{"jsonrpc":"2.0","id":8,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"tc-2","title":"write_file","rawInput":{"file_path":"b.txt"}},"options":[{"optionId":"allow-once","kind":"allow_once"}]}}"#
+            ),
+            Ok(AcpFrame::RequestPermission {
+                rpc_id: json!(8),
+                native_request_id: "8".into(),
+                session_id: Some("s1".into()),
+                tool_call_id: "tc-2".into(),
+                title: Some("write_file".into()),
+                raw_input: Some(json!({"file_path": "b.txt"})),
+                options: vec![PermissionOption {
+                    option_id: "allow-once".into(),
+                    kind: Some("allow_once".into()),
+                }],
             })
         );
         assert_eq!(

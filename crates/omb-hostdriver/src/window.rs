@@ -370,9 +370,23 @@ mod tests {
             WindowError::Invalid
         );
         assert_eq!(
-            VersionWindow::for_host(HostKind::Claude, &valid).unwrap_err(),
+            VersionWindow::for_host(HostKind::Agy, &valid).unwrap_err(),
             WindowError::Invalid
         );
+        // Agy accepts 7-key entries and rejects HOME, GEMINI_API_KEY and GOOGLE_APPLICATION_CREDENTIALS.
+        let agy_ok = manifest(&entry(COMMIT, "pass", ""));
+        assert!(VersionWindow::for_host(HostKind::Agy, &agy_ok).is_ok());
+        for env_key in ["HOME", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"] {
+            let bad = manifest(
+                &entry(COMMIT, "pass", "")
+                    .replace(r#"{"K":"V"}"#, &format!(r#"{{"{env_key}":"x"}}"#)),
+            );
+            assert_eq!(
+                VersionWindow::for_host(HostKind::Agy, &bad).unwrap_err(),
+                WindowError::Invalid,
+                "{env_key}"
+            );
+        }
     }
 
     #[test]
@@ -390,10 +404,7 @@ mod tests {
             None
         );
         assert_eq!(parse_version_line("crabcode\n1.1.16\n"), None);
-        assert_eq!(
-            parse_version_line("2.1.319 (Claude Code)\n").as_deref(),
-            Some("2.1.319")
-        );
+        assert_eq!(parse_version_line("1.5.28\n").as_deref(), Some("1.5.28"));
         assert_eq!(
             parse_version_line("0.2.2-rc.1\n").as_deref(),
             Some("0.2.2-rc.1")
@@ -407,7 +418,7 @@ mod tests {
             Some("0.167.0-alpha.4.1")
         );
         assert_eq!(
-            parse_version_line("pi 1.5.2- build").as_deref(),
+            parse_version_line("host 1.5.2- build").as_deref(),
             Some("1.5.2")
         );
         assert_eq!(parse_version_line(""), None);
@@ -431,13 +442,13 @@ mod tests {
     }
 
     #[test]
-    fn embedded_manifests_parse_and_claude_and_dsh_are_empty_until_rechecked() {
+    fn embedded_manifests_parse_and_dsh_and_agy_are_empty_until_rechecked() {
         for kind in HostKind::ALL {
             let window = VersionWindow::embedded(kind);
             assert!(window.0.iter().all(|accepted| !accepted.version.is_empty()));
         }
-        assert!(VersionWindow::embedded(HostKind::Claude).0.is_empty());
         assert!(VersionWindow::embedded(HostKind::Dsh).0.is_empty());
+        assert!(VersionWindow::embedded(HostKind::Agy).0.is_empty());
     }
 
     #[test]
@@ -450,7 +461,7 @@ mod tests {
             VersionWindow::for_host(HostKind::Crabcode, &json).unwrap_err(),
             WindowError::Invalid
         );
-        assert!(VersionWindow::for_host(HostKind::Claude, &json).is_ok());
+        assert!(VersionWindow::for_host(HostKind::Agy, &json).is_ok());
         let plain = manifest(&entry(COMMIT, "pass", ""));
         assert!(VersionWindow::for_host(HostKind::Crabcode, &plain).is_ok());
     }

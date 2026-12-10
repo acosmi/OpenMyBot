@@ -461,3 +461,97 @@ async fn dsh_host_binding_and_sender_round_trip() {
     session.close().await;
     fixture.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn agy_host_binding_and_sender_round_trip() {
+    let (fixture, mut session) = setup().await;
+    insert_receiver(&session.client, "telegram", "1001").await;
+    let agy_host = activate_host(
+        &mut session.client,
+        HostBinding {
+            host: omb_store::HostKind::Agy,
+            workspace_dir: "/workspaces/agy",
+            granted_generation: 8,
+            run_deadline: RunDeadline::parse(300),
+        },
+        deadline(),
+    )
+    .await
+    .unwrap();
+    let crab_host = host(&mut session.client).await.unwrap();
+    assert_ne!(agy_host, crab_host);
+    assert_eq!(
+        authority_row(&session.client, agy_host).await.unwrap(),
+        Some(AuthorityRow {
+            kind: GrantKind::Host,
+            host: omb_store::HostKind::Agy,
+            revision: 1,
+            granted_generation: 8,
+            run_deadline_seconds: Some(300),
+        })
+    );
+    assert_eq!(
+        omb_store::host_binding_state(&session.client, omb_store::HostKind::Agy, deadline())
+            .await
+            .unwrap(),
+        omb_store::HostBindingState::Active(agy_host)
+    );
+    let started = pair_start(
+        &mut session.client,
+        PairStart {
+            host: omb_store::HostKind::Agy,
+            channel: ChannelKind::from_static("telegram"),
+            workspace_dir: "/workspaces/agy",
+            thread_id: "thread-agy",
+            granted_generation: 8,
+            run_deadline: None,
+        },
+        deadline(),
+    )
+    .await
+    .unwrap();
+    let sender = IdentityKey::parse("telegram:77").unwrap();
+    let tx = session.client.transaction().await.unwrap();
+    let outcome = pair_attempt(
+        &tx,
+        PairAttempt {
+            channel: ChannelKind::from_static("telegram"),
+            receiver_source_key: "1001",
+            sender_key: &sender,
+            chat_key: &sender,
+            code_text: &started.code.display(),
+            event: AcceptedEvent {
+                event_key: "pair-agy",
+                source_key: "1001",
+                fingerprint: [8; 32],
+                occurred_at: None,
+                event_type: None,
+            },
+        },
+        deadline(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        outcome,
+        PairOutcome::Succeeded {
+            binding_id: started.binding_id
+        }
+    );
+    assert_eq!(
+        authority_row(&session.client, started.binding_id)
+            .await
+            .unwrap(),
+        Some(AuthorityRow {
+            kind: GrantKind::Sender,
+            host: omb_store::HostKind::Agy,
+            revision: 1,
+            granted_generation: 8,
+            run_deadline_seconds: None,
+        })
+    );
+    session.close().await;
+    fixture.stop().await;
+}

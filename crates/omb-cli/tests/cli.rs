@@ -186,11 +186,12 @@ fn control_forms() -> Vec<(Vec<&'static str>, &'static [u8])> {
             vec!["bindings", "host", "crabcode", "--workspace", "/ws"],
             b"",
         ),
+        (vec!["bindings", "host", "dsh", "--workspace", "/ws"], b""),
+        (vec!["bindings", "host", "agy", "--workspace", "/ws"], b""),
         (
-            vec!["bindings", "host", "claude", "--workspace", "/ws"],
+            vec!["bindings", "host", "antigravity", "--workspace", "/ws"],
             b"",
         ),
-        (vec!["bindings", "host", "dsh", "--workspace", "/ws"], b""),
         (vec!["approve", "hp1"], b""),
         (vec!["deny", "hp1"], b""),
         (vec!["cancel", "r1"], b""),
@@ -462,11 +463,6 @@ async fn request_frame_carries_op_and_args_and_the_secret_only_in_args_and_never
             json!({"host": "crabcode", "workspace": "/ws"}),
         ),
         (
-            vec!["pair", "telegram", "--workspace", "/ws", "--host", "claude"],
-            "pair_start",
-            json!({"channel": "telegram", "host": "claude", "workspace": "/ws"}),
-        ),
-        (
             vec!["pair", "telegram", "--workspace", "/ws", "--host", "dsh"],
             "pair_start",
             json!({"channel": "telegram", "host": "dsh", "workspace": "/ws"}),
@@ -475,6 +471,33 @@ async fn request_frame_carries_op_and_args_and_the_secret_only_in_args_and_never
             vec!["bindings", "host", "dsh", "--workspace", "/ws"],
             "bindings_host",
             json!({"host": "dsh", "workspace": "/ws"}),
+        ),
+        (
+            vec!["pair", "telegram", "--workspace", "/ws", "--host", "agy"],
+            "pair_start",
+            json!({"channel": "telegram", "host": "agy", "workspace": "/ws"}),
+        ),
+        (
+            vec![
+                "pair",
+                "telegram",
+                "--workspace",
+                "/ws",
+                "--host",
+                "antigravity",
+            ],
+            "pair_start",
+            json!({"channel": "telegram", "host": "agy", "workspace": "/ws"}),
+        ),
+        (
+            vec!["bindings", "host", "agy", "--workspace", "/ws"],
+            "bindings_host",
+            json!({"host": "agy", "workspace": "/ws"}),
+        ),
+        (
+            vec!["bindings", "host", "antigravity", "--workspace", "/ws"],
+            "bindings_host",
+            json!({"host": "agy", "workspace": "/ws"}),
         ),
     ] {
         let (_, request) = answered(&args, b"", ok.clone()).await;
@@ -650,23 +673,23 @@ async fn mcp_sends_hello_mcp_with_the_op_and_arguments_plus_its_host() {
         json!({"type": "request", "op": "mcp_run_status", "args": {"run_id": 7, "x": [1], "host": "crabcode"}})
     );
     // `--host` routes every call to that host; a caller's own `host` argument is replaced.
-    let (root_claude, listener) = data_dir();
+    let (root_agy, listener) = data_dir();
     let server = serve(listener, vec![success(json!({"runs": []}))]);
-    let mut claude = spawn_mcp(Some(&root_claude), &[], &["--host", "claude"]);
-    claude.send(&call(
+    let mut agy = spawn_mcp(Some(&root_agy), &[], &["--host", "antigravity"]);
+    agy.send(&call(
         1,
         "wrok_thread_list",
         Some(json!({"host": "crabcode"})),
     ));
-    tool_data(&claude.recv(WITHIN).await, &json!({"runs": []}));
+    tool_data(&agy.recv(WITHIN).await, &json!({"runs": []}));
     let records = server.await.unwrap();
     assert_eq!(
         records[0].1,
-        json!({"type": "request", "op": "mcp_thread_list", "args": {"host": "claude"}})
+        json!({"type": "request", "op": "mcp_thread_list", "args": {"host": "agy"}})
     );
-    let (status, _, _) = claude.finish(WITHIN).await;
+    let (status, _, _) = agy.finish(WITHIN).await;
     assert_eq!(status.code(), Some(0));
-    std::fs::remove_dir_all(&root_claude).unwrap();
+    std::fs::remove_dir_all(&root_agy).unwrap();
     let (root_dsh, listener) = data_dir();
     let server = serve(listener, vec![success(json!({"runs": []}))]);
     let mut dsh = spawn_mcp(Some(&root_dsh), &[], &["--host", "dsh"]);
