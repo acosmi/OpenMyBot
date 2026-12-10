@@ -43,3 +43,56 @@ pub(crate) fn run(root: &Path, args: &[String]) -> Result<()> {
         ),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_subcommands_dispatch_and_reject_unknown() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let err = run(&workspace, &[]).unwrap_err().to_string();
+        assert!(err.contains("release_subcommand_unknown"), "{err}");
+        let err = run(&workspace, &["unknown".to_owned()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("release_subcommand_unknown"), "{err}");
+
+        let root_err = run(&workspace, &["root".to_owned()])
+            .unwrap_err()
+            .to_string();
+        #[cfg(unix)]
+        assert!(
+            root_err.contains("release_root_option_missing"),
+            "{root_err}"
+        );
+        #[cfg(not(unix))]
+        assert!(
+            root_err.contains("release_root_platform_unsupported"),
+            "{root_err}"
+        );
+
+        for (subcommand, expected) in [
+            ("sign-components", "release_option_missing: --root-inputs"),
+            ("app", "release_option_missing: --root"),
+            ("sign-app", "release_option_missing: --app"),
+            ("notarize", "release_option_missing: --keychain-profile"),
+            ("check", "release_option_missing: --app"),
+            ("all", "release_option_missing: --root"),
+        ] {
+            let err = run(&workspace, &[subcommand.to_owned()])
+                .unwrap_err()
+                .to_string();
+            #[cfg(target_os = "macos")]
+            assert!(err.contains(expected), "{subcommand}: {err}");
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = expected;
+                assert!(
+                    err.contains("release_platform_unsupported"),
+                    "{subcommand}: {err}"
+                );
+            }
+        }
+    }
+}

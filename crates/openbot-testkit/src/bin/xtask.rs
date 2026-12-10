@@ -351,7 +351,7 @@ xtask —— OpenBot 仓库闸门驱动器
                           [--normal-capture <json>] --out <new dir> [--check-with <wrok-bot>]
                                       Assemble a Desktop release root and its outer manifest digest
   cargo xtask release sign-components --root-inputs <dir> [--root-inputs <dir>...] [--identity <name|->] [--verify-only]
-  cargo xtask release app --root <dir> --launcher <wrok-bot> --out <dir> --minimum-macos <ver>
+  cargo xtask release app --root <dir> --launcher <wrok-bot> --out <dir>
   cargo xtask release sign-app --app <Wrok Bot.app> [--identity <name|->] [--entitlements <plist>]
   cargo xtask release notarize --app <Wrok Bot.app> --keychain-profile <name> --out <dir> [--dry-run]
   cargo xtask release check --app <Wrok Bot.app> --out <dir> [--expect-team <TEAMID>]

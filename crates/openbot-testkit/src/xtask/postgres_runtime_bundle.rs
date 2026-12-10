@@ -29,7 +29,7 @@ const PREFIX: &str = "/wrokbot-runtime-v1";
 const COMPILER: &str = "/Library/Developer/CommandLineTools/usr/bin/clang";
 // The one minimum-macOS input. Provisional until the owner declares the release minimum; 27.0 is
 // the only version this bundle has been built and run on.
-const DEPLOYMENT_TARGET: &str = "27.0";
+pub(crate) const DEPLOYMENT_TARGET: &str = "27.0";
 const CFLAGS: &str = "-O2 -g0 -fstack-protector-strong";
 const LDFLAGS: &str = "-Wl,-headerpad_max_install_names";
 const CONFIGURE_ARGV: [&str; 9] = [

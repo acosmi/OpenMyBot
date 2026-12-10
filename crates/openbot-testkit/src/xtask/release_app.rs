@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use walkdir::WalkDir;
 
+use crate::postgres_source::DEPLOYMENT_TARGET;
 use crate::release_check;
 use crate::release_sign::{self, Identity, Options};
 
@@ -23,7 +24,6 @@ pub(crate) struct AppInput {
     pub(crate) launcher: PathBuf,
     pub(crate) out: PathBuf,
     pub(crate) version: String,
-    pub(crate) minimum_macos: String,
 }
 
 impl AppInput {
@@ -31,7 +31,6 @@ impl AppInput {
         let root = release_sign::existing(&options.required("root")?)?;
         let launcher = release_sign::existing(&options.required("launcher")?)?;
         let out = PathBuf::from(options.required("out")?);
-        let minimum_macos = options.required("minimum-macos")?;
         if !out.is_absolute() {
             bail!("release_absolute_path_required: --out");
         }
@@ -48,30 +47,24 @@ impl AppInput {
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        let numeric = |value: &str, parts: std::ops::RangeInclusive<usize>| {
-            let fields: Vec<_> = value.split('.').collect();
-            parts.contains(&fields.len())
-                && fields
-                    .iter()
-                    .all(|field| !field.is_empty() && field.bytes().all(|b| b.is_ascii_digit()))
-        };
-        if !numeric(&version, 3..=3) {
+        let fields: Vec<_> = version.split('.').collect();
+        if fields.len() != 3
+            || !fields
+                .iter()
+                .all(|field| !field.is_empty() && field.bytes().all(|b| b.is_ascii_digit()))
+        {
             bail!("release_version_invalid: root manifest core_version must be MAJOR.MINOR.PATCH");
-        }
-        if !numeric(&minimum_macos, 1..=3) {
-            bail!("release_minimum_macos_invalid");
         }
         Ok(Self {
             root,
             launcher,
             out,
             version,
-            minimum_macos,
         })
     }
 }
 
-fn info_plist(version: &str, minimum_macos: &str) -> plist::Value {
+fn info_plist(version: &str) -> plist::Value {
     let mut values = plist::Dictionary::new();
     for (key, value) in [
         ("CFBundleExecutable", EXECUTABLE),
@@ -82,7 +75,7 @@ fn info_plist(version: &str, minimum_macos: &str) -> plist::Value {
         ("CFBundlePackageType", "APPL"),
         ("CFBundleShortVersionString", version),
         ("CFBundleVersion", version),
-        ("LSMinimumSystemVersion", minimum_macos),
+        ("LSMinimumSystemVersion", DEPLOYMENT_TARGET),
     ] {
         values.insert(key.to_owned(), plist::Value::String(value.to_owned()));
     }
@@ -124,7 +117,7 @@ pub(crate) fn assemble(workspace: &Path, input: &AppInput) -> Result<PathBuf> {
     let icon = workspace.join("crates/openbot-desktop/icons").join(ICON);
     fs::copy(&icon, resources.join(ICON)).with_context(|| format!("copy {}", icon.display()))?;
     fs::set_permissions(resources.join(ICON), fs::Permissions::from_mode(0o644))?;
-    info_plist(&input.version, &input.minimum_macos).to_file_xml(contents.join("Info.plist"))?;
+    info_plist(&input.version).to_file_xml(contents.join("Info.plist"))?;
     Ok(app)
 }
 
@@ -230,8 +223,9 @@ mod tests {
 
     #[test]
     fn info_plist_has_exactly_the_required_keys() {
-        let plist = info_plist("0.1.0", "13.0");
-        let keys: Vec<_> = plist.as_dictionary().unwrap().keys().cloned().collect();
+        let plist = info_plist("0.1.0");
+        let dict = plist.as_dictionary().unwrap();
+        let keys: Vec<_> = dict.keys().cloned().collect();
         assert_eq!(
             keys,
             [
@@ -246,10 +240,15 @@ mod tests {
                 "LSMinimumSystemVersion",
             ]
         );
+        assert_eq!(
+            dict.get("LSMinimumSystemVersion")
+                .and_then(plist::Value::as_string),
+            Some(DEPLOYMENT_TARGET)
+        );
     }
 
     #[test]
-    fn app_layout_copies_root_launcher_icon_and_requires_explicit_minimum() {
+    fn app_layout_copies_root_launcher_icon_and_reuses_deployment_target() {
         let dir = temp_dir("app");
         let root = dir.join("root");
         fs::create_dir_all(root.join("postgres/bin")).unwrap();
@@ -263,23 +262,23 @@ mod tests {
         .unwrap();
         fs::write(dir.join("launcher"), b"launcher").unwrap();
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let args = |minimum: Option<&str>| {
-            let mut args = vec![
-                "--root".to_owned(),
-                root.display().to_string(),
-                "--launcher".to_owned(),
-                dir.join("launcher").display().to_string(),
-                "--out".to_owned(),
-                dir.join("out").display().to_string(),
-            ];
-            if let Some(minimum) = minimum {
-                args.extend(["--minimum-macos".to_owned(), minimum.to_owned()]);
-            }
-            args
-        };
-        assert!(run(&workspace, &args(None)).is_err());
-        assert!(run(&workspace, &args(Some("13.x"))).is_err());
-        run(&workspace, &args(Some("13.0"))).unwrap();
+        let args = vec![
+            "--root".to_owned(),
+            root.display().to_string(),
+            "--launcher".to_owned(),
+            dir.join("launcher").display().to_string(),
+            "--out".to_owned(),
+            dir.join("out").display().to_string(),
+        ];
+        let mut with_removed_flag = args.clone();
+        with_removed_flag.extend(["--minimum-macos".to_owned(), "13.0".to_owned()]);
+        let err = run(&workspace, &with_removed_flag).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("release_option_unknown: --minimum-macos"),
+            "{err}"
+        );
+        run(&workspace, &args).unwrap();
         let contents = dir.join("out").join(APP_BUNDLE).join("Contents");
         let mode = |path: &str| {
             fs::metadata(contents.join(path))
@@ -299,12 +298,17 @@ mod tests {
             manifest
         );
         assert!(contents.join("Resources/wrok-bot.icns").is_file());
+        let written_plist = plist::Value::from_file(contents.join("Info.plist")).unwrap();
+        assert_eq!(written_plist, info_plist("0.1.0"));
         assert_eq!(
-            plist::Value::from_file(contents.join("Info.plist")).unwrap(),
-            info_plist("0.1.0", "13.0")
+            written_plist
+                .as_dictionary()
+                .and_then(|dict| dict.get("LSMinimumSystemVersion"))
+                .and_then(plist::Value::as_string),
+            Some(DEPLOYMENT_TARGET)
         );
         assert!(
-            run(&workspace, &args(Some("13.0"))).is_err(),
+            run(&workspace, &args).is_err(),
             "existing app is not overwritten"
         );
         fs::remove_dir_all(dir).unwrap();
