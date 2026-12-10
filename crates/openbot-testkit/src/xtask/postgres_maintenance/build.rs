@@ -20,7 +20,7 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
-const FIXED_DEVELOPER_DIR: &str = "/Library/Developer/CommandLineTools";
+pub(crate) const FIXED_DEVELOPER_DIR: &str = "/Library/Developer/CommandLineTools";
 type AliasFileIdentity = (u64, u64, u64, u32, u32, u32, u64, i64, i64, i64, i64);
 
 fn checked_clt_aliases() -> Result<Vec<(AliasFileIdentity, AliasFileIdentity)>> {
@@ -1635,7 +1635,7 @@ fn observe_owned(p: &Profile, b: &Budget, live: bool) -> Result<()> {
     output.verify()?;
     Ok(())
 }
-fn macho_file(path: &Path) -> Result<bool> {
+pub(crate) fn macho_file(path: &Path) -> Result<bool> {
     let mut buf = [0u8; 4];
     let mut f = OpenOptions::new()
         .read(true)
@@ -1652,7 +1652,7 @@ fn macho_file(path: &Path) -> Result<bool> {
             | [0xBE, 0xBA, 0xFE, 0xCA]
     ))
 }
-fn runtime_library_file(path: &Path) -> Result<bool> {
+pub(crate) fn runtime_library_file(path: &Path) -> Result<bool> {
     let mut buf = [0u8; 32];
     let mut f = OpenOptions::new()
         .read(true)
@@ -1788,7 +1788,12 @@ fn copy_tree(
     seen.remove(&(m.dev(), m.ino()));
     Ok(())
 }
-fn validate_loader(root: &Path, file: &Path, libraries: &str, commands: &str) -> Result<()> {
+pub(crate) fn validate_loader(
+    root: &Path,
+    file: &Path,
+    libraries: &str,
+    commands: &str,
+) -> Result<()> {
     fn inside(root: &Path, path: PathBuf) -> Result<PathBuf> {
         let real = fs::canonicalize(path)?;
         if !real.starts_with(root) || !real.is_file() {

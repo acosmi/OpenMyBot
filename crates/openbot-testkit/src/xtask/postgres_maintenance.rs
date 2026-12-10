@@ -7,7 +7,7 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 #[path = "postgres_maintenance/build.rs"]
-mod build;
+pub(crate) mod build;
 #[cfg(target_os = "macos")]
 #[path = "postgres_maintenance/manifest.rs"]
 mod manifest;
@@ -50,7 +50,7 @@ pub(crate) fn run(root: &Path, args: &[String]) -> Result<()> {
     }
 }
 #[cfg(target_os = "macos")]
-fn parse_options(args: &[String]) -> Result<BTreeMap<String, String>> {
+pub(crate) fn parse_options(args: &[String]) -> Result<BTreeMap<String, String>> {
     if !args.len().is_multiple_of(2) {
         bail!("maintenance_option_value_required");
     }
@@ -67,7 +67,7 @@ fn parse_options(args: &[String]) -> Result<BTreeMap<String, String>> {
     Ok(out)
 }
 #[cfg(target_os = "macos")]
-fn take(map: &mut BTreeMap<String, String>, key: &str) -> Result<PathBuf> {
+pub(crate) fn take(map: &mut BTreeMap<String, String>, key: &str) -> Result<PathBuf> {
     let path = PathBuf::from(
         map.remove(key)
             .ok_or_else(|| anyhow::anyhow!("maintenance_option_missing"))?,
