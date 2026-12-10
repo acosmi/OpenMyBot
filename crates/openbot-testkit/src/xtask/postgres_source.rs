@@ -19,6 +19,8 @@ const MAX_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 #[cfg(target_os = "macos")]
 #[path = "postgres_runtime_bundle.rs"]
 mod runtime_bundle;
+#[cfg(target_os = "macos")]
+pub(crate) use runtime_bundle::DEPLOYMENT_TARGET;
 
 pub(crate) fn run(root: &Path, args: &[String]) -> Result<()> {
     match args {
