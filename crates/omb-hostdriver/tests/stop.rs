@@ -52,6 +52,7 @@ mod harness {
             let suffix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
             let home = std::env::temp_dir().join(format!("omb-hd-{suffix}"));
             std::fs::create_dir_all(home.join("ws")).unwrap();
+            std::fs::create_dir_all(home.join("hosts")).unwrap();
             let home = std::fs::canonicalize(home).unwrap();
             Self {
                 fixture,
@@ -112,7 +113,7 @@ mod harness {
                 kind: HostKind::Crabcode,
                 binary: Some(PathBuf::from(FAKE)),
                 home: self.home.clone(),
-                tmp_dir: self.home.clone(),
+                host_dir: self.home.join("hosts/crabcode"),
                 roots: WorkspaceRoots::parse(&self.home, std::slice::from_ref(&self.workspace))
                     .unwrap(),
                 window,
@@ -382,9 +383,9 @@ async fn grandchild_in_same_group_is_killed_and_group_is_empty() {
 
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
-async fn setsid_descendant_is_outside_confirmation() {
+async fn reparented_double_fork_descendant_is_outside_confirmation() {
     let env = Env::new().await;
-    let (_driver, mut session) = live(&env, "setsid", quick()).await;
+    let (_driver, mut session) = live(&env, "double_fork", quick()).await;
     let descendant = eventually(async || {
         of(&env.observed(), "detached")
             .first()
@@ -392,13 +393,126 @@ async fn setsid_descendant_is_outside_confirmation() {
     })
     .await;
     let (outcome, row) = stopped(&env, &mut session).await;
-    // The detached descendant left the child's process group, so it does not block confirmation.
+    // The double-forked descendant was reparented before step 5, so it is outside the live tree.
     assert!(matches!(outcome, StopOutcome::Confirmed { .. }));
     assert!(group_gone(pid_of(&row)));
     assert!(!process_gone(descendant));
     let pid = rustix::process::Pid::from_raw(descendant as i32).unwrap();
     rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
     eventually(async || process_gone(descendant).then_some(())).await;
+    env.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn setsid_descendant_in_tree_is_killed_and_confirmed_across_ten_rounds() {
+    let env = Env::new().await;
+    let binding = env.host().await;
+    let limits = Limits {
+        stop_grace: Duration::from_millis(200),
+        term_grace: Duration::from_millis(300),
+        kill_grace: Duration::from_secs(1),
+        ..quick()
+    };
+    let mut previous = None;
+    for round in 0..10 {
+        if let Some(event) = previous {
+            set_terminal(env.client(), event, "cancelled").await;
+        }
+        let _ = std::fs::remove_file(&env.report);
+        let run = format!("setsid-ok-{round}");
+        previous = Some(env.event(binding, &run, "TH").await);
+        let driver = env.driver(env.window("setsid_ignore_term", &[]), limits);
+        let mut session = start(&driver, binding).await.unwrap();
+        started(&mut session).await;
+        let (desc_pid, desc_pgid) = eventually(async || {
+            of(&env.observed(), "detached").first().map(|d| {
+                (
+                    d["pid"].as_i64().unwrap(),
+                    rustix::process::Pid::from_raw(d["pgid"].as_i64().unwrap() as i32).unwrap(),
+                )
+            })
+        })
+        .await;
+        let outcome = session.request_stop().await.unwrap();
+        let row = env.row(&run).await;
+        assert!(
+            matches!(outcome, StopOutcome::Confirmed { .. }),
+            "round {round}: {outcome:?}"
+        );
+        assert_eq!(row["stop_outcome"], "confirmed", "round {round}");
+        assert_eq!(row["exit_signal"], 15, "round {round}");
+        assert!(group_gone(pid_of(&row)), "round {round}");
+        assert!(group_gone(desc_pgid), "round {round}");
+        assert!(process_gone(desc_pid), "round {round}");
+        assert!(
+            !of(&env.observed(), "descendant_signal").is_empty(),
+            "round {round}: detached descendant should have received SIGTERM before SIGKILL"
+        );
+    }
+    env.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn setsid_descendant_surviving_returns_unknown_across_ten_rounds() {
+    let env = Env::new().await;
+    let binding = env.host().await;
+    let limits = Limits {
+        stop_grace: Duration::from_millis(200),
+        term_grace: Duration::from_millis(300),
+        kill_grace: Duration::ZERO,
+        ..quick()
+    };
+    let mut previous = None;
+    for round in 0..10 {
+        if let Some(event) = previous {
+            set_terminal(env.client(), event, "cancelled").await;
+        }
+        let _ = std::fs::remove_file(&env.report);
+        let run = format!("setsid-unk-{round}");
+        previous = Some(env.event(binding, &run, "TH").await);
+        let driver = env.driver(env.window("setsid_ignore_term", &[]), limits);
+        let mut session = start(&driver, binding).await.unwrap();
+        started(&mut session).await;
+        let desc_pgid = eventually(async || {
+            of(&env.observed(), "detached").first().map(|d| {
+                rustix::process::Pid::from_raw(d["pgid"].as_i64().unwrap() as i32).unwrap()
+            })
+        })
+        .await;
+        let outcome = session.request_stop().await.unwrap();
+        let row = env.row(&run).await;
+        assert_eq!(outcome, StopOutcome::Unknown, "round {round}");
+        assert_eq!(row["stop_outcome"], "unknown", "round {round}");
+        assert!(row["stop_confirmed_at"].is_null(), "round {round}");
+        assert_eq!(row["exit_signal"], 15, "round {round}");
+        let _ = rustix::process::kill_process_group(desc_pgid, rustix::process::Signal::KILL);
+        eventually(async || group_gone(desc_pgid).then_some(())).await;
+    }
+    env.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn setsid_descendant_spawned_on_sigterm_is_caught_before_sigkill() {
+    let env = Env::new().await;
+    let limits = Limits {
+        stop_grace: Duration::from_millis(200),
+        term_grace: Duration::from_millis(500),
+        kill_grace: Duration::from_secs(1),
+        ..quick()
+    };
+    let (_driver, mut session) = live(&env, "setsid_spawn_on_term", limits).await;
+    let (outcome, row) = stopped(&env, &mut session).await;
+    assert!(matches!(outcome, StopOutcome::Confirmed { .. }));
+    assert_eq!(row["exit_signal"], 9);
+    assert!(group_gone(pid_of(&row)));
+    let detached = of(&env.observed(), "detached");
+    assert_eq!(detached.len(), 1);
+    let desc_pgid =
+        rustix::process::Pid::from_raw(detached[0]["pgid"].as_i64().unwrap() as i32).unwrap();
+    assert!(group_gone(desc_pgid));
     env.stop().await;
 }
 

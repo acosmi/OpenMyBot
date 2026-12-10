@@ -137,13 +137,15 @@ impl Child {
 }
 
 fn spawn_descendant(role: &str) {
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
-        .env("FAKE_CRABCODE_ROLE", role)
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.env("FAKE_CRABCODE_ROLE", role)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+        .stderr(std::process::Stdio::null());
+    if let Some(path) = var("FAKE_CRABCODE_REPORT") {
+        cmd.env("FAKE_CRABCODE_REPORT", path);
+    }
+    let child = cmd.spawn().unwrap();
     report(json!({"event": "descendant", "role": role, "pid": child.id()}));
     std::mem::forget(child);
 }
@@ -151,11 +153,32 @@ fn spawn_descendant(role: &str) {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     if let Some(role) = var("FAKE_CRABCODE_ROLE") {
-        if role == "setsid" {
-            rustix::process::setsid().unwrap();
-            report(
-                json!({"event": "detached", "pid": rustix::process::getpid().as_raw_nonzero().get()}),
-            );
+        match role.as_str() {
+            "setsid" => {
+                rustix::process::setsid().unwrap();
+                report(
+                    json!({"event": "detached", "pid": rustix::process::getpid().as_raw_nonzero().get(), "pgid": rustix::process::getpgid(None).unwrap().as_raw_nonzero().get()}),
+                );
+            }
+            "setsid_ignore_term" => {
+                rustix::process::setsid().unwrap();
+                let mut terminate =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .unwrap();
+                tokio::spawn(async move {
+                    while terminate.recv().await.is_some() {
+                        report(json!({"event": "descendant_signal", "signal": 15}));
+                    }
+                });
+                report(
+                    json!({"event": "detached", "pid": rustix::process::getpid().as_raw_nonzero().get(), "pgid": rustix::process::getpgid(None).unwrap().as_raw_nonzero().get()}),
+                );
+            }
+            "double_fork" => {
+                spawn_descendant("setsid");
+                return;
+            }
+            _ => (),
         }
         std::future::pending::<()>().await;
     }
@@ -398,6 +421,42 @@ async fn main() {
                 child.failure().await;
                 std::process::exit(0);
             }
+        }
+        "double_fork" => {
+            spawn_descendant("double_fork");
+            child.init().await;
+            if child.until_interrupt().await {
+                child.failure().await;
+                std::process::exit(0);
+            }
+        }
+        "setsid_held" => {
+            spawn_descendant("setsid");
+            child.init().await;
+            child.until_eof().await;
+            std::future::pending::<()>().await;
+        }
+        "setsid_ignore_term" => {
+            spawn_descendant("setsid_ignore_term");
+            child.init().await;
+            child.until_eof().await;
+            std::future::pending::<()>().await;
+        }
+        "setsid_spawn_on_term" => {
+            let mut terminate =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+            tokio::spawn(async move {
+                if terminate.recv().await.is_some() {
+                    report(json!({"event": "signal", "signal": 15}));
+                    spawn_descendant("setsid_ignore_term");
+                }
+                while terminate.recv().await.is_some() {
+                    report(json!({"event": "signal", "signal": 15}));
+                }
+            });
+            child.init().await;
+            child.until_eof().await;
+            std::future::pending::<()>().await;
         }
         other => panic!("unknown fake scenario {other}"),
     }

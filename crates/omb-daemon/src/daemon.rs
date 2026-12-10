@@ -59,7 +59,7 @@ pub async fn daemon(options: DaemonOptions) -> Result<(), DaemonError> {
         // One driver per host; all share the store connection and the live-child count.
         let store=Arc::new(resident.client);
         for kind in HostKind::ALL {
-            let host_config=HostDriverConfig{kind,binary:hosts.binaries.get(&kind).cloned(),home:home.clone(),tmp_dir:root.join(format!("hosts/{}/tmp",kind.as_str())),roots:hosts.roots.clone(),window:VersionWindow::embedded(kind),limits:Limits::default()};
+            let host_config=HostDriverConfig{kind,binary:hosts.binaries.get(&kind).cloned(),home:home.clone(),host_dir:root.join(format!("hosts/{}",kind.as_str())),roots:hosts.roots.clone(),window:VersionWindow::embedded(kind),limits:Limits::default()};
             let driver=match drivers.first() {Some(first)=>first.sibling(host_config),None=>HostDriver::new(host_config,Arc::clone(&store))};
             drivers.push(driver);
         }

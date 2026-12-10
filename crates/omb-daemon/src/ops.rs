@@ -1342,7 +1342,7 @@ mod tests {
                     json!({"channel": "", "host": "crabcode", "workspace": "/ws"}),
                     json!({"channel": "telegram", "workspace": "/ws"}),
                     json!({"channel": "telegram", "host": "wrok", "workspace": "/ws"}),
-                    json!({"channel": "telegram", "host": "dsh", "workspace": "/ws"}),
+                    json!({"channel": "telegram", "host": "pi", "workspace": "/ws"}),
                     json!({"channel": "telegram", "host": 1, "workspace": "/ws"}),
                 ],
             ),
@@ -4155,7 +4155,14 @@ mod tests {
         ] {
             assert!(invalid(McpOp::RunBegin, with_host(args.clone())), "{args}");
         }
-        for host in [json!("wrok"), json!("dsh"), json!(1), Value::Null] {
+        assert!(matches!(
+            mcp::parse(
+                McpOp::RunBegin,
+                json!({"host": "dsh", "operation_id": "op-dsh", "message": "m"})
+            ),
+            Ok((HostKind::Dsh, mcp::McpRequest::Begin(_, _)))
+        ));
+        for host in [json!("wrok"), json!("pi"), json!(1), Value::Null] {
             let args = json!({"host": host, "operation_id": "a", "message": "m"});
             assert!(invalid(McpOp::RunBegin, args.clone()), "{args}");
         }

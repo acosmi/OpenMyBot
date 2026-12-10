@@ -4,6 +4,7 @@ mod host;
 mod jcs;
 mod mapping;
 mod permission;
+mod process_tree;
 mod protocol;
 mod session;
 mod spawn;
@@ -12,6 +13,9 @@ mod workspace;
 
 pub use host::{HostProfile, profile};
 pub use omb_store::HostKind;
+pub use process_tree::{
+    all_groups_gone, collect_descendant_pgids, expected_process_image, parse_descendant_pgids,
+};
 pub use session::HostDriverSession;
 pub use window::{AcceptedVersion, VersionWindow, WindowError};
 pub use workspace::{WorkspaceRootError, WorkspaceRoots};
@@ -83,8 +87,8 @@ pub struct HostDriverConfig {
     /// `None` refuses every start with `spawn_failed`.
     pub binary: Option<PathBuf>,
     pub home: PathBuf,
-    /// `<data>/hosts/<host>/tmp`.
-    pub tmp_dir: PathBuf,
+    /// `<data>/hosts/<host>`; holds `tmp` (and for gated hosts `gate`, `home`, `agents`).
+    pub host_dir: PathBuf,
     pub roots: WorkspaceRoots,
     pub window: VersionWindow,
     pub limits: Limits,

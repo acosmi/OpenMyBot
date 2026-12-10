@@ -132,6 +132,15 @@ pub(crate) mod tests {
         assert!(path.is_absolute());
         path
     }
+    /// The in-repository fake ACP host binary, built by the hostdriver crate's testkit feature.
+    pub(crate) fn fake_dsh() -> PathBuf {
+        let path = PathBuf::from(
+            std::env::var_os("OMB_TEST_FAKE_DSH")
+                .expect("OMB_TEST_FAKE_DSH: absolute path of the fake dsh ACP host binary"),
+        );
+        assert!(path.is_absolute());
+        path
+    }
     /// A host driver on the root's `home/ws` whose fake plays `scenario` with `extra_env` added.
     pub(crate) fn host(
         root: &Path,
@@ -162,7 +171,7 @@ pub(crate) mod tests {
             kind: omb_hostdriver::HostKind::Crabcode,
             binary: Some(fake()),
             home: home.clone(),
-            tmp_dir: root.join("hosts/crabcode/tmp"),
+            host_dir: root.join("hosts/crabcode"),
             roots: WorkspaceRoots::parse(&home, &[workspace]).unwrap(),
             window: VersionWindow::parse(&window.to_string()).unwrap(),
             limits,
@@ -183,8 +192,40 @@ pub(crate) mod tests {
     pub(crate) fn claude_happy(root: &Path) -> HostDriverConfig {
         HostDriverConfig {
             kind: omb_hostdriver::HostKind::Claude,
-            tmp_dir: root.join("hosts/claude/tmp"),
+            host_dir: root.join("hosts/claude"),
             ..happy(root)
+        }
+    }
+    /// `happy` as the DeepSeek Harness (`dsh`) ACP host.
+    pub(crate) fn dsh_happy(root: &Path) -> HostDriverConfig {
+        let home = root.join("home");
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let digest = omb_hostdriver::profile(omb_hostdriver::HostKind::Dsh)
+            .gate_sha256()
+            .unwrap();
+        let window = serde_json::json!({"accepted": [{
+            "version": "0.2.2-rc.2",
+            "extra_args": [],
+            "extra_env": {
+                "FAKE_DSH_SCENARIO": "happy",
+                "FAKE_DSH_REPORT": home.join("dsh-report.jsonl"),
+            },
+            "gates": {"G1": "pass", "G2": "pass", "G3": "pass", "G4": "pass", "G5": "pass", "G6": "pass"},
+            "verified_at": "2026-12-09T00:00:00Z",
+            "engine_commit": "0123456789abcdef0123456789abcdef01234567",
+            "record": "compat/dsh/0.2.2-rc.2.md",
+            "gate_sha256": digest,
+        }]});
+        HostDriverConfig {
+            kind: omb_hostdriver::HostKind::Dsh,
+            binary: Some(fake_dsh()),
+            home: home.clone(),
+            host_dir: root.join("hosts/dsh"),
+            roots: WorkspaceRoots::parse(&home, &[workspace]).unwrap(),
+            window: VersionWindow::for_host(omb_hostdriver::HostKind::Dsh, &window.to_string())
+                .unwrap(),
+            limits: quick(),
         }
     }
     pub(crate) fn cooperative(root: &Path) -> HostDriverConfig {

@@ -689,7 +689,7 @@ async fn real_crabcode_recheck() {
                 kind: HostKind::Crabcode,
                 binary: Some(binary.clone()),
                 home: home.clone(),
-                tmp_dir: tmp.clone(),
+                host_dir: sandbox.join(format!("host-{suffix}")),
                 roots: WorkspaceRoots::parse(&home, &[workspace.clone(), permissive.clone()])
                     .unwrap(),
                 window,

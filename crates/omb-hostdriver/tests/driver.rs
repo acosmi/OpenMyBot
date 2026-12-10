@@ -52,6 +52,7 @@ mod harness {
             let suffix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
             let home = std::env::temp_dir().join(format!("omb-hd-{suffix}"));
             std::fs::create_dir_all(home.join("ws")).unwrap();
+            std::fs::create_dir_all(home.join("hosts")).unwrap();
             let home = std::fs::canonicalize(home).unwrap();
             Self {
                 fixture,
@@ -112,7 +113,7 @@ mod harness {
                 kind: HostKind::Crabcode,
                 binary: Some(PathBuf::from(FAKE)),
                 home: self.home.clone(),
-                tmp_dir: self.home.clone(),
+                host_dir: self.home.join("hosts/crabcode"),
                 roots: WorkspaceRoots::parse(&self.home, std::slice::from_ref(&self.workspace))
                     .unwrap(),
                 window,
@@ -417,6 +418,7 @@ fn claude(env: &Env, window: VersionWindow, limits: Limits) -> HostDriver {
     HostDriver::new(
         HostDriverConfig {
             kind: HostKind::Claude,
+            host_dir: env.home.join("hosts/claude"),
             ..env.config(window, limits)
         },
         Arc::clone(&env.store),
@@ -566,6 +568,7 @@ async fn hosts_share_one_live_child_limit() {
     let crabcode = env.driver(env.window("cooperative", &[]), limits);
     let claude = crabcode.sibling(HostDriverConfig {
         kind: HostKind::Claude,
+        host_dir: env.home.join("hosts/claude"),
         ..env.config(env.window("cooperative", &[]), limits)
     });
     let mut live = start(&crabcode, crab).await.unwrap();
@@ -778,7 +781,7 @@ async fn child_runs_in_own_process_group_with_workspace_cwd_and_closed_environme
             "HOME": env.home.to_str().unwrap(),
             "LANG": "en_US.UTF-8",
             "TERM": "dumb",
-            "TMPDIR": env.home.to_str().unwrap(),
+            "TMPDIR": env.home.join("hosts/crabcode/tmp").to_str().unwrap(),
             "OPENMYBOT_HOST_DRIVER_CHILD": "1",
             "FAKE_CRABCODE_SCENARIO": "happy",
             "FAKE_CRABCODE_VERSION": "1.1.16",

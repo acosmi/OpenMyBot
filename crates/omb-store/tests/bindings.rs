@@ -367,3 +367,97 @@ async fn authority_row_conversion_failure_returns_none() {
     session.close().await;
     fixture.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn dsh_host_binding_and_sender_round_trip() {
+    let (fixture, mut session) = setup().await;
+    insert_receiver(&session.client, "telegram", "1001").await;
+    let dsh_host = activate_host(
+        &mut session.client,
+        HostBinding {
+            host: omb_store::HostKind::Dsh,
+            workspace_dir: "/workspaces/dsh",
+            granted_generation: 7,
+            run_deadline: RunDeadline::parse(600),
+        },
+        deadline(),
+    )
+    .await
+    .unwrap();
+    let crab_host = host(&mut session.client).await.unwrap();
+    assert_ne!(dsh_host, crab_host);
+    assert_eq!(
+        authority_row(&session.client, dsh_host).await.unwrap(),
+        Some(AuthorityRow {
+            kind: GrantKind::Host,
+            host: omb_store::HostKind::Dsh,
+            revision: 1,
+            granted_generation: 7,
+            run_deadline_seconds: Some(600),
+        })
+    );
+    assert_eq!(
+        omb_store::host_binding_state(&session.client, omb_store::HostKind::Dsh, deadline())
+            .await
+            .unwrap(),
+        omb_store::HostBindingState::Active(dsh_host)
+    );
+    let started = pair_start(
+        &mut session.client,
+        PairStart {
+            host: omb_store::HostKind::Dsh,
+            channel: ChannelKind::from_static("telegram"),
+            workspace_dir: "/workspaces/dsh",
+            thread_id: "thread-dsh",
+            granted_generation: 7,
+            run_deadline: None,
+        },
+        deadline(),
+    )
+    .await
+    .unwrap();
+    let sender = IdentityKey::parse("telegram:99").unwrap();
+    let tx = session.client.transaction().await.unwrap();
+    let outcome = pair_attempt(
+        &tx,
+        PairAttempt {
+            channel: ChannelKind::from_static("telegram"),
+            receiver_source_key: "1001",
+            sender_key: &sender,
+            chat_key: &sender,
+            code_text: &started.code.display(),
+            event: AcceptedEvent {
+                event_key: "pair-dsh",
+                source_key: "1001",
+                fingerprint: [9; 32],
+                occurred_at: None,
+                event_type: None,
+            },
+        },
+        deadline(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        outcome,
+        PairOutcome::Succeeded {
+            binding_id: started.binding_id
+        }
+    );
+    assert_eq!(
+        authority_row(&session.client, started.binding_id)
+            .await
+            .unwrap(),
+        Some(AuthorityRow {
+            kind: GrantKind::Sender,
+            host: omb_store::HostKind::Dsh,
+            revision: 1,
+            granted_generation: 7,
+            run_deadline_seconds: None,
+        })
+    );
+    session.close().await;
+    fixture.stop().await;
+}

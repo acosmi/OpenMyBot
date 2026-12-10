@@ -1,11 +1,12 @@
-//! Adapter start, the per-run session task, the stop ladder and run identification.
+//! Adapter start, the per-run session task, the descendant-group stop ladder and run identification.
 use crate::{
     DELIVERY_ARTIFACTS_MAX, HostDriverAdapter, STDERR_TAIL_MAX, Shared,
-    host::profile,
+    host::{DriverSurface, profile},
     jcs,
-    mapping::{Mapped, Mapper},
-    permission::{self, Pending},
-    protocol::{self, Frame, LineError},
+    mapping::{Mapped, PermissionRequest, SurfaceMapper},
+    permission::{self, Pending, PermissionReplyTarget},
+    process_tree,
+    protocol::{LineError, acp, sdk},
     spawn::{Slot, SpawnSpec},
     window,
 };
@@ -21,7 +22,7 @@ use openbot_application::{
 use rustix::process::{Pid, Signal};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::ExitStatus,
@@ -40,6 +41,8 @@ use uuid::Uuid;
 const STORE_BUDGET: Duration = Duration::from_secs(2);
 /// Interval of the liveness probes while a stop step waits.
 const PROBE: Duration = Duration::from_millis(10);
+/// Brief budget to flush buffered stderr bytes after the child has already exited.
+const STDERR_FLUSH_BUDGET: Duration = Duration::from_millis(25);
 const READ_CHUNK: usize = 8192;
 
 fn deadline() -> Instant {
@@ -63,9 +66,9 @@ pub(crate) fn failure(reason: EndReason) -> Option<ProviderFailure> {
     }
 }
 
-/// Stop step 7: confirmed only when the child was reaped and its process group is empty.
-pub(crate) fn confirm(reaped: bool, group_empty: bool, at: SystemTime) -> StopOutcome {
-    if reaped && group_empty {
+/// Stop step 7: confirmed only when the child was reaped and every tracked process group is empty.
+pub(crate) fn confirm(reaped: bool, all_groups_empty: bool, at: SystemTime) -> StopOutcome {
+    if reaped && all_groups_empty {
         StopOutcome::Confirmed { at }
     } else {
         StopOutcome::Unknown
@@ -184,6 +187,9 @@ impl HostDriverAdapter {
             .ok_or(EndReason::SpawnFailed)?;
         let slot = Slot::reserve(&self.shared.children, config.limits.max_children)
             .ok_or(EndReason::SpawnFailed)?;
+        profile
+            .prepare_host_dirs(&config.host_dir)
+            .map_err(|_| EndReason::SpawnFailed)?;
         let (none_args, none_env) = (Vec::new(), BTreeMap::new());
         let probe = config.window.first();
         let accepted = window::verify(
@@ -192,7 +198,7 @@ impl HostDriverAdapter {
                 binary,
                 cwd: &workspace,
                 home: &config.home,
-                tmp_dir: &config.tmp_dir,
+                host_dir: &config.host_dir,
                 extra_args: probe.map_or(&none_args, |entry| &entry.extra_args),
                 extra_env: probe.map_or(&none_env, |entry| &entry.extra_env),
                 resume: None,
@@ -206,7 +212,7 @@ impl HostDriverAdapter {
             binary,
             cwd: &workspace,
             home: &config.home,
-            tmp_dir: &config.tmp_dir,
+            host_dir: &config.host_dir,
             extra_args: &accepted.extra_args,
             extra_env: &accepted.extra_env,
             resume: target
@@ -217,6 +223,9 @@ impl HostDriverAdapter {
         if spec.refused() {
             return Err(EndReason::SpawnFailed);
         }
+        profile
+            .materialize_gate(&config.host_dir)
+            .map_err(|_| EndReason::SpawnFailed)?;
         let child = spec
             .command(false)
             .spawn()
@@ -288,8 +297,14 @@ impl ProviderAdapter for HostDriverAdapter {
         let (events_tx, events) = mpsc::unbounded_channel();
         let (commands, commands_rx) = mpsc::channel(4);
         let finished = Arc::new(OnceLock::new());
-        let run = Run {
+        let surface = profile(self.shared.config.kind).surface;
+        let resuming = target
+            .resume
+            .as_ref()
+            .map(|resume| resume.native_session_id.clone());
+        let mut run = Run {
             shared: Arc::clone(&self.shared),
+            surface,
             record,
             target,
             workspace,
@@ -307,7 +322,7 @@ impl ProviderAdapter for HostDriverAdapter {
             events: events_tx,
             commands: commands_rx,
             finished: Arc::clone(&finished),
-            mapper: Mapper::default(),
+            mapper: SurfaceMapper::new(surface, resuming),
             line: Vec::new(),
             output: 0,
             tail: Vec::new(),
@@ -317,6 +332,9 @@ impl ProviderAdapter for HostDriverAdapter {
             write_stalled: false,
             slot: Some(slot),
         };
+        if surface == DriverSurface::Acp && !run.acp_initialize().await {
+            return Err(ProviderPortError::Unavailable);
+        }
         {
             let mut tasks = self.shared.tasks.lock().unwrap();
             while tasks.try_join_next().is_some() {}
@@ -336,6 +354,8 @@ enum End {
     Success {
         summary: Option<String>,
     },
+    /// ACP `session/prompt` returned `stopReason: "cancelled"`.
+    Cancelled,
     Stop(oneshot::Sender<StopOutcome>),
     Dropped,
     Shutdown,
@@ -345,6 +365,7 @@ enum End {
 
 struct Run {
     shared: Arc<Shared>,
+    surface: DriverSurface,
     record: Uuid,
     target: RunTarget,
     workspace: PathBuf,
@@ -362,7 +383,7 @@ struct Run {
     events: mpsc::UnboundedSender<Result<ProviderEvent, ProviderPortError>>,
     commands: mpsc::Receiver<Command>,
     finished: Arc<OnceLock<StopOutcome>>,
-    mapper: Mapper,
+    mapper: SurfaceMapper,
     line: Vec<u8>,
     output: u64,
     tail: Vec<u8>,
@@ -376,12 +397,130 @@ struct Run {
     slot: Option<Slot>,
 }
 impl Run {
+    /// Runs the ACP `initialize` handshake synchronously inside `ProviderAdapter::start()`.
+    /// On failure (including child exit before the `initialize` success response, e.g. gate load
+    /// failure), reaps the child through the stop ladder, records the session row end reason
+    /// (`spawn_failed` for early exit or error response) and returns `false` so `start()` returns
+    /// `Err(ProviderPortError::Unavailable)`.
+    async fn acp_initialize(&mut self) -> bool {
+        let limits = self.shared.config.limits;
+        let resumed_from = self
+            .target
+            .resume
+            .as_ref()
+            .map(|resume| resume.native_session_id.clone());
+        if omb_store::session_spawned(
+            &self.shared.store,
+            self.record,
+            &self.version,
+            self.args_sha256,
+            resumed_from.as_deref(),
+            self.pid,
+            self.pid,
+            deadline(),
+        )
+        .await
+        .is_err()
+        {
+            let outcome = self.ladder().await;
+            let _ = self.finished.set(outcome);
+            return false;
+        }
+        if !self.write(&acp::initialize()).await {
+            let outcome = self.ladder().await;
+            let _ = self.close(EndReason::SpawnFailed, None, None).await;
+            let _ = self.finished.set(outcome);
+            return false;
+        }
+        let init_deadline = Instant::now() + limits.init_timeout;
+        let mut shutdown = self.shared.shutdown.subscribe();
+        let mut out = vec![0; READ_CHUNK];
+        let mut err = vec![0; READ_CHUNK];
+        let outcome: Result<(), (EndReason, bool)> = loop {
+            tokio::select! {
+                read = self.stdout.read(&mut out), if self.stdout_open => match read {
+                    Ok(0) | Err(_) => {
+                        self.stdout_open = false;
+                        break Err((EndReason::SpawnFailed, false));
+                    }
+                    Ok(count) => {
+                        if self.count(count) {
+                            break Err((EndReason::OutputLimit, false));
+                        }
+                        self.line.extend_from_slice(&out[..count]);
+                        let mut initialized = false;
+                        let mut failed = None;
+                        while let Some(at) = self.line.iter().position(|byte| *byte == b'\n') {
+                            let line: Vec<u8> = self.line.drain(..=at).collect();
+                            match self.mapper.parse_and_map(&line[..at], limits.line_max) {
+                                Ok(Mapped::AcpInitialized) => {
+                                    initialized = true;
+                                    break;
+                                }
+                                Ok(Mapped::AcpInitError) => {
+                                    failed = Some(EndReason::SpawnFailed);
+                                    break;
+                                }
+                                Ok(Mapped::Refuse(bytes)) => {
+                                    self.write(&bytes).await;
+                                }
+                                Ok(Mapped::Events(_)) => {}
+                                Ok(_) | Err(LineError::Protocol) => {
+                                    failed = Some(EndReason::ProtocolError);
+                                    break;
+                                }
+                                Err(LineError::LineLimit) => {
+                                    failed = Some(EndReason::LineLimit);
+                                    break;
+                                }
+                            }
+                        }
+                        if initialized {
+                            break Ok(());
+                        }
+                        if let Some(reason) = failed {
+                            break Err((reason, false));
+                        }
+                        if self.line.len() > limits.line_max {
+                            break Err((EndReason::LineLimit, false));
+                        }
+                    }
+                },
+                read = self.stderr.read(&mut err), if self.stderr_open => match read {
+                    Ok(0) | Err(_) => self.stderr_open = false,
+                    Ok(count) => {
+                        self.keep_tail(&err[..count]);
+                        if self.count(count) {
+                            break Err((EndReason::OutputLimit, false));
+                        }
+                    }
+                },
+                () = async { drop(shutdown.wait_for(|stopping| *stopping).await) } => {
+                    break Err((EndReason::StopRequested, true));
+                }
+                () = sleep_until(init_deadline) => {
+                    break Err((EndReason::InitTimeout, false));
+                }
+            }
+        };
+        match outcome {
+            Ok(()) => true,
+            Err((reason, record_stop)) => {
+                let stop_outcome = self.ladder().await;
+                let stop = record_stop.then_some(stop_outcome);
+                let _ = self.close(reason, stop, None).await;
+                let _ = self.finished.set(stop_outcome);
+                false
+            }
+        }
+    }
+
     async fn run(mut self, prompt: String) {
         let end = self.drive(prompt).await;
         let outcome = match end {
             End::Stop(reply) => {
                 let settled = self.stop_pending().await;
-                self.write(&protocol::interrupt()).await;
+                self.send_cancel().await;
                 let outcome = self.ladder().await;
                 if settled {
                     let _ = self
@@ -389,6 +528,13 @@ impl Run {
                         .await;
                 }
                 let _ = reply.send(outcome);
+                outcome
+            }
+            End::Cancelled => {
+                let outcome = self.ladder().await;
+                let _ = self
+                    .close(EndReason::StopRequested, Some(outcome), None)
+                    .await;
                 outcome
             }
             End::Shutdown => {
@@ -430,30 +576,60 @@ impl Run {
         let _ = self.finished.set(outcome);
     }
 
+    async fn send_cancel(&mut self) {
+        match self.surface {
+            DriverSurface::Sdk => {
+                self.write(&sdk::interrupt()).await;
+            }
+            DriverSurface::Acp => {
+                if let Some(session_id) = self.mapper.session_id().map(str::to_owned) {
+                    self.write(&acp::session_cancel(&session_id)).await;
+                }
+            }
+        }
+    }
+
     async fn drive(&mut self, prompt: String) -> End {
         let limits = self.shared.config.limits;
-        let resumed_from = self
-            .target
-            .resume
-            .as_ref()
-            .map(|resume| resume.native_session_id.clone());
-        if omb_store::session_spawned(
-            &self.shared.store,
-            self.record,
-            &self.version,
-            self.args_sha256,
-            resumed_from.as_deref(),
-            self.pid,
-            self.pid,
-            deadline(),
-        )
-        .await
-        .is_err()
-        {
-            return End::Store;
+        match self.surface {
+            DriverSurface::Sdk => {
+                let resumed_from = self
+                    .target
+                    .resume
+                    .as_ref()
+                    .map(|resume| resume.native_session_id.clone());
+                if omb_store::session_spawned(
+                    &self.shared.store,
+                    self.record,
+                    &self.version,
+                    self.args_sha256,
+                    resumed_from.as_deref(),
+                    self.pid,
+                    self.pid,
+                    deadline(),
+                )
+                .await
+                .is_err()
+                {
+                    return End::Store;
+                }
+                self.write(&sdk::initialize()).await;
+                self.write(&sdk::user(&prompt)).await;
+            }
+            DriverSurface::Acp => {
+                let Some(cwd) = self.workspace.to_str().map(str::to_owned) else {
+                    return End::Reason(EndReason::SpawnFailed);
+                };
+                let frame = match &self.target.resume {
+                    Some(resume) => acp::session_resume(&resume.native_session_id, &cwd),
+                    None => acp::session_new(&cwd),
+                };
+                self.write(&frame).await;
+                if let Some(end) = self.drain_buffered_lines(&prompt).await {
+                    return end;
+                }
+            }
         }
-        self.write(&protocol::initialize()).await;
-        self.write(&protocol::user(&prompt)).await;
         let init_deadline = Instant::now() + limits.init_timeout;
         let mut last_output = Instant::now();
         let mut shutdown = self.shared.shutdown.subscribe();
@@ -470,15 +646,17 @@ impl Run {
                 read = self.stdout.read(&mut out), if self.stdout_open => match read {
                     Ok(0) | Err(_) => {
                         self.stdout_open = false;
-                        return End::Reason(if self.target.resume.is_some() && !self.mapper.init {
-                            EndReason::ResumeFailed
-                        } else {
-                            EndReason::ChildExited
-                        });
+                        return End::Reason(
+                            if self.target.resume.is_some() && !self.mapper.is_initialized() {
+                                EndReason::ResumeFailed
+                            } else {
+                                EndReason::ChildExited
+                            },
+                        );
                     }
                     Ok(count) => {
                         last_output = Instant::now();
-                        if let Some(end) = self.stdout_bytes(&out[..count]).await {
+                        if let Some(end) = self.stdout_bytes(&out[..count], &prompt).await {
                             return end;
                         }
                     }
@@ -501,7 +679,7 @@ impl Run {
                 () = sleep_until(stall.unwrap_or(init_deadline)), if stall.is_some() => {
                     return End::Reason(EndReason::Stalled);
                 }
-                () = sleep_until(init_deadline), if !self.mapper.init => {
+                () = sleep_until(init_deadline), if !self.mapper.is_initialized() => {
                     return End::Reason(EndReason::InitTimeout);
                 }
                 _ = poll.tick(), if !self.pending.is_empty() => {
@@ -555,28 +733,32 @@ impl Run {
         written
     }
 
-    async fn stdout_bytes(&mut self, bytes: &[u8]) -> Option<End> {
+    async fn stdout_bytes(&mut self, bytes: &[u8], prompt: &str) -> Option<End> {
         if self.count(bytes.len()) {
             return Some(End::Reason(EndReason::OutputLimit));
         }
-        let line_max = self.shared.config.limits.line_max;
         self.line.extend_from_slice(bytes);
+        self.drain_buffered_lines(prompt).await
+    }
+
+    async fn drain_buffered_lines(&mut self, prompt: &str) -> Option<End> {
+        let line_max = self.shared.config.limits.line_max;
         while let Some(at) = self.line.iter().position(|byte| *byte == b'\n') {
             let line: Vec<u8> = self.line.drain(..=at).collect();
-            let frame = match protocol::parse_line(&line[..at], line_max) {
-                Ok(frame) => frame,
+            let mapped = match self.mapper.parse_and_map(&line[..at], line_max) {
+                Ok(mapped) => mapped,
                 Err(LineError::LineLimit) => return Some(End::Reason(EndReason::LineLimit)),
                 Err(LineError::Protocol) => return Some(End::Reason(EndReason::ProtocolError)),
             };
-            if let Some(end) = self.frame(frame).await {
+            if let Some(end) = self.handle_mapped(mapped, prompt).await {
                 return Some(end);
             }
         }
         (self.line.len() > line_max).then_some(End::Reason(EndReason::LineLimit))
     }
 
-    async fn frame(&mut self, frame: Frame) -> Option<End> {
-        match self.mapper.map(frame) {
+    async fn handle_mapped(&mut self, mapped: Mapped, prompt: &str) -> Option<End> {
+        match mapped {
             Mapped::Events(events) => {
                 for event in events {
                     let _ = self.events.send(Ok(event));
@@ -593,19 +775,14 @@ impl Run {
                     return Some(End::Store);
                 }
                 self.emit([event]);
+                if self.surface == DriverSurface::Acp {
+                    self.write(&acp::session_prompt(&session_id, prompt)).await;
+                }
                 None
             }
-            Mapped::Permission {
-                request_id,
-                tool_name,
-                input,
-            } => self
-                .permission(request_id, tool_name, input)
-                .await
-                .err()
-                .map(|_| End::Store),
-            Mapped::Refuse { request_id, code } => {
-                self.write(&protocol::refuse(&request_id, code)).await;
+            Mapped::Permission(request) => self.permission(request).await.err().map(|_| End::Store),
+            Mapped::Refuse(bytes) => {
+                self.write(&bytes).await;
                 None
             }
             Mapped::Success { events, summary } => {
@@ -615,15 +792,26 @@ impl Run {
                 }
                 Some(End::Success { summary })
             }
+            Mapped::Cancelled => {
+                self.result_seen = true;
+                Some(End::Cancelled)
+            }
+            Mapped::ResumeError => {
+                self.result_seen = true;
+                Some(End::Reason(EndReason::ResumeFailed))
+            }
             Mapped::ResultError => {
                 self.result_seen = true;
-                Some(End::Reason(if self.target.resume.is_some() {
+                let reason = if self.surface == DriverSurface::Sdk && self.target.resume.is_some() {
                     EndReason::ResumeFailed
                 } else {
                     EndReason::ResultError
-                }))
+                };
+                Some(End::Reason(reason))
             }
-            Mapped::Violation => Some(End::Reason(EndReason::ProtocolError)),
+            Mapped::AcpInitialized | Mapped::AcpInitError | Mapped::Violation => {
+                Some(End::Reason(EndReason::ProtocolError))
+            }
         }
     }
 
@@ -631,37 +819,39 @@ impl Run {
         omb_store::session_progress(
             &self.shared.store,
             self.record,
-            self.mapper.seq,
+            self.mapper.seq(),
             self.output,
             deadline(),
         )
         .await
     }
 
-    /// Persists a `can_use_tool` request: the read-only rule answers at once, anything else
+    /// Persists a permission request: the read-only rule answers at once, anything else
     /// waits for the owner.
-    async fn permission(
-        &mut self,
-        request_id: String,
-        tool_name: String,
-        input: Value,
-    ) -> Result<(), StoreError> {
+    async fn permission(&mut self, request: PermissionRequest) -> Result<(), StoreError> {
         self.progress().await?;
         let store = Arc::clone(&self.shared.store);
         let ttl = self.shared.config.limits.permission_ttl;
         let permission_id = permission::permission_id();
-        let bytes = jcs::jcs(&input);
+        let bytes = jcs::jcs(&request.input);
         let summary = jcs::summary(&bytes);
         let profile = profile(self.shared.config.kind);
-        let readonly = permission::readonly(profile, &tool_name, &input, &self.workspace);
-        let notice = (self.target.kind == GrantKind::Sender && !readonly)
-            .then(|| permission::notice(profile, &self.target.run_id, &tool_name, &permission_id));
+        let readonly =
+            permission::readonly(profile, &request.tool_name, &request.input, &self.workspace);
+        let notice = (self.target.kind == GrantKind::Sender && !readonly).then(|| {
+            permission::notice(
+                profile,
+                &self.target.run_id,
+                &request.tool_name,
+                &permission_id,
+            )
+        });
         let row = PermissionNew {
             run_id: &self.target.run_id,
             binding_id: self.target.binding_id,
             permission_id: &permission_id,
-            native_request_id: &request_id,
-            tool_name: &tool_name,
+            native_request_id: &request.native_request_id,
+            tool_name: &request.tool_name,
             input_summary: &summary,
             input_sha256: jcs::input_sha256(&bytes),
             ttl,
@@ -672,18 +862,18 @@ impl Run {
             return self
                 .answer(
                     &permission_id,
-                    &request_id,
+                    &request.reply_target,
                     Decision::Allow,
                     DecidedVia::ReadonlyRule,
-                    input,
+                    request.input,
                 )
                 .await;
         }
         omb_store::insert_permission(&store, row, deadline()).await?;
         self.pending.push(Pending {
             permission_id,
-            request_id,
-            input,
+            reply_target: request.reply_target,
+            input: request.input,
             expires: Instant::now() + ttl,
         });
         Ok(())
@@ -692,12 +882,12 @@ impl Run {
     async fn answer(
         &mut self,
         permission_id: &str,
-        request_id: &str,
+        reply_target: &PermissionReplyTarget,
         decision: Decision,
         via: DecidedVia,
         input: Value,
     ) -> Result<(), StoreError> {
-        let response = permission::response(request_id, decision, via, &input);
+        let response = permission::response(reply_target, decision, via, &input);
         if (decision, via) == (Decision::Allow, DecidedVia::Cli) {
             self.allowed.push(input);
         }
@@ -715,7 +905,7 @@ impl Run {
                     let pending = self.pending.remove(index);
                     self.answer(
                         &pending.permission_id,
-                        &pending.request_id,
+                        &pending.reply_target,
                         decision,
                         via,
                         pending.input,
@@ -727,7 +917,7 @@ impl Run {
         }
         Ok(())
     }
-    /// Stop step 1: every waiting request is denied with `run_stopped` before the interrupt;
+    /// Stop step 1: every waiting request is denied with `run_stopped` before the cancel/interrupt;
     /// false when a store write failed.
     async fn stop_pending(&mut self) -> bool {
         let store = Arc::clone(&self.shared.store);
@@ -744,7 +934,7 @@ impl Run {
                 Ok((decision, via)) => self
                     .answer(
                         &pending.permission_id,
-                        &pending.request_id,
+                        &pending.reply_target,
                         decision,
                         via,
                         pending.input,
@@ -757,31 +947,28 @@ impl Run {
         settled
     }
 
-    fn group_alive(&self) -> bool {
-        rustix::process::test_kill_process_group(self.pgid) != Err(rustix::io::Errno::SRCH)
-    }
-    /// Not yet reaped, or another member of its process group remains.
-    fn alive(&mut self) -> bool {
+    /// Not yet reaped, or any tracked process group still has a live member.
+    fn alive(&mut self, groups: &HashSet<Pid>) -> bool {
         if self.status.is_none() {
             self.status = self.child.try_wait().ok().flatten();
         }
-        self.status.is_none() || self.group_alive()
+        self.status.is_none() || !process_tree::all_groups_gone(groups)
     }
-    async fn settle(&mut self, grace: Duration) {
+    async fn settle(&mut self, groups: &HashSet<Pid>, grace: Duration) {
         let until = Instant::now() + grace;
         while Instant::now() < until {
-            if !self.alive() {
+            if !self.alive(groups) {
                 return;
             }
             sleep(PROBE).await;
         }
     }
-    /// While stopping, output is drained and only watched for a result frame.
+    /// While stopping, output is drained and only watched for a terminal result frame.
     fn drain(&mut self, bytes: &[u8]) {
         self.line.extend_from_slice(bytes);
         while let Some(at) = self.line.iter().position(|byte| *byte == b'\n') {
             let line: Vec<u8> = self.line.drain(..=at).collect();
-            if let Ok(Frame::Result(_)) = protocol::parse_line(&line[..at], usize::MAX) {
+            if self.mapper.is_result_line(&line[..at]) {
                 self.result_seen = true;
             }
         }
@@ -789,7 +976,25 @@ impl Run {
             self.line.clear();
         }
     }
-    /// Stop steps 3–6, then the step 7 judgement.
+    /// Drains any remaining buffered stderr bytes after the child exited so `stderr_tail`
+    /// captures crash diagnostics written just before exit.
+    async fn flush_stderr_tail(&mut self) {
+        if !self.stderr_open {
+            return;
+        }
+        let mut err = vec![0; READ_CHUNK];
+        let _ = tokio::time::timeout(STDERR_FLUSH_BUDGET, async {
+            while self.stderr_open {
+                match self.stderr.read(&mut err).await {
+                    Ok(0) | Err(_) => self.stderr_open = false,
+                    Ok(count) => self.keep_tail(&err[..count]),
+                }
+            }
+        })
+        .await;
+    }
+    /// Stop steps 3–6 (collecting descendant process groups before SIGTERM and again before
+    /// SIGKILL while the child is still alive), then the step 7 judgement.
     async fn ladder(&mut self) -> StopOutcome {
         let limits = self.shared.config.limits;
         let until = Instant::now() + limits.stop_grace;
@@ -810,20 +1015,38 @@ impl Run {
             }
         }
         drop(self.stdin.take());
-        if self.alive() {
-            let _ = rustix::process::kill_process_group(self.pgid, Signal::TERM);
-            self.settle(limits.term_grace).await;
+        let mut stopped_groups = HashSet::from([self.pgid]);
+        let mut scan_ok = true;
+        if self.alive(&stopped_groups) {
+            if self.status.is_none() {
+                scan_ok &=
+                    process_tree::collect_descendant_pgids(self.pgid, &mut stopped_groups).await;
+            }
+            for &pgid in &stopped_groups {
+                let _ = rustix::process::kill_process_group(pgid, Signal::TERM);
+            }
+            self.settle(&stopped_groups, limits.term_grace).await;
         }
-        if self.alive() {
-            let _ = rustix::process::kill_process_group(self.pgid, Signal::KILL);
-            self.settle(limits.kill_grace).await;
+        if self.alive(&stopped_groups) {
+            if self.status.is_none() {
+                scan_ok &=
+                    process_tree::collect_descendant_pgids(self.pgid, &mut stopped_groups).await;
+            }
+            for &pgid in &stopped_groups {
+                let _ = rustix::process::kill_process_group(pgid, Signal::KILL);
+            }
+            self.settle(&stopped_groups, limits.kill_grace).await;
         }
+        let still_alive = self.alive(&stopped_groups);
         self.slot = None;
-        if limits.kill_grace.is_zero() {
+        if self.status.is_some() {
+            self.flush_stderr_tail().await;
+        }
+        if limits.kill_grace.is_zero() || !scan_ok {
             return StopOutcome::Unknown;
         }
         let reaped = self.status.is_some();
-        confirm(reaped, reaped && !self.group_alive(), SystemTime::now())
+        confirm(reaped, reaped && !still_alive, SystemTime::now())
     }
 
     /// Writes the end columns; a failed resume also withdraws the resumed session.
