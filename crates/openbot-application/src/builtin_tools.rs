@@ -131,6 +131,15 @@ pub fn remember_provider_tool() -> ProviderToolDefinition {
     }
 }
 
+/// Declared effect classification for known first-party built-in tools.
+#[must_use]
+pub fn builtin_tool_effect(name: &str) -> Option<Effect> {
+    match name {
+        REMEMBER_TOOL_NAME => Some(Effect::Write),
+        _ => None,
+    }
+}
+
 /// Authoritative metadata consumed by the unique tool pipeline.
 #[must_use]
 pub fn remember_tool_metadata() -> ToolMetadata {
@@ -325,6 +334,11 @@ mod tests {
         let definition = remember_provider_tool();
         let metadata = remember_tool_metadata();
         assert_eq!(definition.name, REMEMBER_TOOL_NAME);
+        assert_eq!(
+            builtin_tool_effect(REMEMBER_TOOL_NAME),
+            Some(metadata.effect.effect())
+        );
+        assert_eq!(builtin_tool_effect("unknown_tool"), None);
         assert_eq!(
             metadata.schema_hash,
             Sha256Digest::of(&serde_json::to_vec(&definition.input_schema).unwrap())

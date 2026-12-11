@@ -5,9 +5,11 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use openbot_application::{
     AgentContextError, AgentContextSource, AgentSamplingContext, ComponentAdministration,
-    ComponentRuntimeScope, ProviderMessage, ProviderMessageRole, ProviderRateCard, ProviderRequest,
-    ProviderRoute, ProviderToolCall, ProviderToolDefinition, RemoteAguiAuthorization,
-    RemoteAguiRoute, RunCostCap, RunExecutionLease, SandboxedComponentAdministration,
+    ComponentRuntimeScope, DisclosureInput, DisclosureRunContext, PassThroughDisclosurePolicy,
+    ProviderMessage, ProviderMessageRole, ProviderRateCard, ProviderRequest, ProviderRoute,
+    ProviderToolCall, ProviderToolDefinition, RemoteAguiAuthorization, RemoteAguiRoute, RunCostCap,
+    RunExecutionLease, SandboxedComponentAdministration, ToolCandidate, ToolDisclosurePolicy,
+    format_granted_system_guidance,
 };
 use openbot_contracts::components::{
     compiled_component_manifest, compiled_component_parameter_schema,
@@ -18,7 +20,9 @@ use openbot_domain::vault::{SecretKind, SecretPrincipal, ServiceId};
 use serde_json::Value;
 
 use crate::component_catalogue::PostgresComponentAdministration;
-use crate::mcp_catalog::{GrantedMcpTool, McpCatalogError, PostgresMcpCatalog};
+use crate::mcp_catalog::{
+    GrantedMcpTool, McpCatalogError, PostgresMcpCatalog, VendorTransportKind,
+};
 use crate::sandboxed_components::PostgresSandboxedComponentAdministration;
 use crate::vault::CredentialRecordVault;
 
@@ -59,6 +63,7 @@ pub struct PostgresAgentContextSource {
     package_rate_card: Option<ProviderRateCard>,
     managed_rate_card: Option<ProviderRateCard>,
     tools: Vec<ProviderToolDefinition>,
+    disclosure_policy: std::sync::Arc<dyn ToolDisclosurePolicy>,
     remote_assertions: Option<std::sync::Arc<RemoteRunAssertionSigner>>,
     mcp_catalog: Option<std::sync::Arc<PostgresMcpCatalog>>,
     components: Option<std::sync::Arc<PostgresComponentAdministration>>,
@@ -90,6 +95,7 @@ impl PostgresAgentContextSource {
             package_rate_card: None,
             managed_rate_card: None,
             tools: Vec::new(),
+            disclosure_policy: std::sync::Arc::new(PassThroughDisclosurePolicy),
             remote_assertions: None,
             mcp_catalog: None,
             components: None,
@@ -122,6 +128,16 @@ impl PostgresAgentContextSource {
     #[must_use]
     pub fn with_tools(mut self, tools: Vec<ProviderToolDefinition>) -> Self {
         self.tools = tools;
+        self
+    }
+
+    /// Override the built-in tool disclosure policy (defaults to [`PassThroughDisclosurePolicy`]).
+    #[must_use]
+    pub fn with_tool_disclosure_policy(
+        mut self,
+        policy: std::sync::Arc<dyn ToolDisclosurePolicy>,
+    ) -> Self {
+        self.disclosure_policy = policy;
         self
     }
 
@@ -542,14 +558,25 @@ impl PostgresAgentContextSource {
         let component_tool_count = component_tools.len();
         let sandboxed_tool_count = sandboxed_component_tools.len();
         let mcp_tool_count = granted_mcp.len();
-        let (route, standing_prompt, tools, max_output_tokens, rate_card) = match agent_type
-            .as_str()
-        {
+        enum PreparedSurface {
+            BuiltIn {
+                base_standing_prompt: String,
+                full_granted_standing_prompt: String,
+                candidates: Vec<ToolCandidate>,
+            },
+            RemoteAgUi {
+                standing_prompt: String,
+                tools: Vec<ProviderToolDefinition>,
+            },
+        }
+        let (route, surface, max_output_tokens, rate_card) = match agent_type.as_str() {
             "built_in" => {
-                let mut tools = self.tools.clone();
-                tools.extend(component_tools.clone());
-                tools.extend(sandboxed_component_tools.clone());
-                tools.extend(granted_mcp.iter().map(|tool| tool.provider_definition()));
+                let candidates = build_builtin_tool_candidates(
+                    &self.tools,
+                    component_tools,
+                    sandboxed_component_tools,
+                    &granted_mcp,
+                );
                 let route = match &selection {
                     Some(binding) => ProviderRoute::CustomModel(binding.clone()),
                     None => {
@@ -569,10 +596,16 @@ impl PostgresAgentContextSource {
                     | ProviderRoute::CustomModel(_)
                     | ProviderRoute::Extension(_) => None,
                 };
+                let base_standing_prompt = standing_prompt(&configuration)?;
+                let full_granted_standing_prompt =
+                    append_granted_tool_guidance(base_standing_prompt.clone(), &granted_mcp);
                 (
                     route,
-                    append_granted_tool_guidance(standing_prompt(&configuration)?, &granted_mcp),
-                    tools,
+                    PreparedSurface::BuiltIn {
+                        base_standing_prompt,
+                        full_granted_standing_prompt,
+                        candidates,
+                    },
                     self.max_output_tokens,
                     rate_card,
                 )
@@ -654,15 +687,17 @@ impl PostgresAgentContextSource {
                 }
                 (
                     ProviderRoute::RemoteAgUi(route),
-                    append_granted_tool_guidance(
-                        remote_standing_prompt(&name, &title, &role_description)?,
-                        &granted_mcp,
-                    ),
-                    component_tools
-                        .into_iter()
-                        .chain(sandboxed_component_tools)
-                        .chain(granted_mcp.iter().map(|tool| tool.provider_definition()))
-                        .collect(),
+                    PreparedSurface::RemoteAgUi {
+                        standing_prompt: append_granted_tool_guidance(
+                            remote_standing_prompt(&name, &title, &role_description)?,
+                            &granted_mcp,
+                        ),
+                        tools: component_tools
+                            .into_iter()
+                            .chain(sandboxed_component_tools)
+                            .chain(granted_mcp.iter().map(|tool| tool.provider_definition()))
+                            .collect(),
+                    },
                     None,
                     None,
                 )
@@ -726,18 +761,8 @@ impl PostgresAgentContextSource {
         })? {
             return Err(AgentContextError::Stale);
         }
-        let mut messages = Vec::with_capacity(rows.len() + 1);
-        let mut total_bytes = standing_prompt.len();
-        if total_bytes > MAX_AGENT_CONTEXT_BYTES {
-            return Err(AgentContextError::TooLarge);
-        }
-        messages.push(ProviderMessage {
-            role: ProviderMessageRole::System,
-            content: standing_prompt.clone(),
-            tool_call_id: None,
-            tool_name: None,
-            tool_calls: Vec::new(),
-        });
+        let mut history_messages = Vec::with_capacity(rows.len());
+        let mut history_bytes = 0_usize;
         let mut pending_tool_calls = BTreeMap::<String, String>::new();
         for row in rows {
             let role: String = row
@@ -749,8 +774,23 @@ impl PostgresAgentContextSource {
             let text = text_content(&content).ok_or(AgentContextError::Corrupt {
                 field: "message_content",
             })?;
+            // The standing prompt is always sent as the leading system message, so a stored
+            // system row equal to it is a second copy. Built-in prompts are compared in both
+            // forms, with and without granted-tool guidance: the guidance follows the grants
+            // in force at load time, so a row stored before a grant was added equals only
+            // the base form.
+            let matches_standing_baseline = match &surface {
+                PreparedSurface::BuiltIn {
+                    base_standing_prompt,
+                    full_granted_standing_prompt,
+                    ..
+                } => text == *full_granted_standing_prompt || text == *base_standing_prompt,
+                PreparedSurface::RemoteAgUi {
+                    standing_prompt, ..
+                } => text == *standing_prompt,
+            };
             if role == "system"
-                && text == standing_prompt
+                && matches_standing_baseline
                 && content.get("selectedSkillSlug").is_none()
             {
                 continue;
@@ -825,12 +865,12 @@ impl PostgresAgentContextSource {
                 .map_or(0, |(call_id, name)| {
                     call_id.len().saturating_add(name.len())
                 });
-            total_bytes = total_bytes
+            history_bytes = history_bytes
                 .checked_add(text.len())
                 .and_then(|value| value.checked_add(tool_bytes))
                 .and_then(|value| value.checked_add(result_pair_bytes))
                 .ok_or(AgentContextError::TooLarge)?;
-            if total_bytes > MAX_AGENT_CONTEXT_BYTES {
+            if history_bytes > MAX_AGENT_CONTEXT_BYTES {
                 return Err(AgentContextError::TooLarge);
             }
             let role = match role.as_str() {
@@ -840,7 +880,7 @@ impl PostgresAgentContextSource {
                 "tool" => ProviderMessageRole::Tool,
                 _ => return Err(AgentContextError::Corrupt { field: "role" }),
             };
-            messages.push(ProviderMessage {
+            history_messages.push(ProviderMessage {
                 role,
                 content: text,
                 tool_call_id,
@@ -851,11 +891,61 @@ impl PostgresAgentContextSource {
         if !pending_tool_calls.is_empty() {
             return Err(AgentContextError::ToolHistoryUnsupported);
         }
-        if agent_type == "built_in" {
-            let granted_tool_count = builtin_tool_count
-                .saturating_add(component_tool_count)
-                .saturating_add(sandboxed_tool_count)
-                .saturating_add(mcp_tool_count);
+        let (standing_prompt, tools, builtin_sizing) = match surface {
+            PreparedSurface::BuiltIn {
+                base_standing_prompt,
+                candidates,
+                ..
+            } => {
+                let run_ctx = DisclosureRunContext {
+                    deployment_id: self.deployment.clone(),
+                    tenant_id: self.tenant.clone(),
+                    bot_id: lease.bot_id().clone(),
+                    run_id: lease.run_id().clone(),
+                    route_kind: route.telemetry_kind(),
+                    sampling_index: sampling.sampling_index,
+                    disclosed_canonical_ids: sampling.disclosed_canonical_ids.clone(),
+                };
+                let disclosed = self.disclosure_policy.select(DisclosureInput {
+                    run: &run_ctx,
+                    base_standing_prompt: &base_standing_prompt,
+                    history_messages: &history_messages,
+                    candidates: &candidates,
+                })?;
+                let active_disclosed_count = disclosed
+                    .tools
+                    .iter()
+                    .filter(|tool| !disclosed.deferred_tool_names.contains(&tool.name))
+                    .count();
+                let deferred_tool_count = candidates.len().saturating_sub(active_disclosed_count);
+                (
+                    disclosed.standing_prompt,
+                    disclosed.tools,
+                    Some((candidates.len(), deferred_tool_count)),
+                )
+            }
+            PreparedSurface::RemoteAgUi {
+                standing_prompt,
+                tools,
+            } => (standing_prompt, tools, None),
+        };
+        let total_bytes = standing_prompt
+            .len()
+            .checked_add(history_bytes)
+            .ok_or(AgentContextError::TooLarge)?;
+        if total_bytes > MAX_AGENT_CONTEXT_BYTES {
+            return Err(AgentContextError::TooLarge);
+        }
+        let mut messages = Vec::with_capacity(history_messages.len() + 1);
+        messages.push(ProviderMessage {
+            role: ProviderMessageRole::System,
+            content: standing_prompt.clone(),
+            tool_call_id: None,
+            tool_name: None,
+            tool_calls: Vec::new(),
+        });
+        messages.extend(history_messages);
+        if let Some((granted_tool_count, deferred_tool_count)) = builtin_sizing {
             let tools_json_bytes = measure_tools_json_bytes(&tools);
             tracing::info!(
                 event = "agent.context.tools_sized",
@@ -865,7 +955,7 @@ impl PostgresAgentContextSource {
                 provider_route_kind = route.telemetry_kind(),
                 granted_tool_count = granted_tool_count,
                 disclosed_tool_count = tools.len(),
-                deferred_tool_count = 0_usize,
+                deferred_tool_count = deferred_tool_count,
                 builtin_tool_count = builtin_tool_count,
                 component_tool_count = component_tool_count,
                 sandboxed_tool_count = sandboxed_tool_count,
@@ -885,6 +975,46 @@ impl PostgresAgentContextSource {
             cost_cap,
         })
     }
+}
+
+fn build_builtin_tool_candidates(
+    builtin_tools: &[ProviderToolDefinition],
+    component_tools: Vec<ProviderToolDefinition>,
+    sandboxed_component_tools: Vec<ProviderToolDefinition>,
+    granted_mcp: &[GrantedMcpTool],
+) -> Vec<ToolCandidate> {
+    let total = builtin_tools
+        .len()
+        .saturating_add(component_tools.len())
+        .saturating_add(sandboxed_component_tools.len())
+        .saturating_add(granted_mcp.len());
+    let mut candidates = Vec::with_capacity(total);
+    candidates.extend(builtin_tools.iter().cloned().map(ToolCandidate::builtin));
+    candidates.extend(
+        component_tools
+            .into_iter()
+            .map(ToolCandidate::compiled_component),
+    );
+    candidates.extend(
+        sandboxed_component_tools
+            .into_iter()
+            .map(ToolCandidate::sandboxed_component),
+    );
+    candidates.extend(granted_mcp.iter().map(|tool| match tool.transport {
+        VendorTransportKind::Mcp => ToolCandidate::mcp(
+            tool.server_id.clone(),
+            tool.raw_name.clone(),
+            tool.provider_definition(),
+            tool.effect,
+        ),
+        VendorTransportKind::GoogleDriveRest => ToolCandidate::google_drive_rest(
+            tool.server_id.clone(),
+            tool.raw_name.clone(),
+            tool.provider_definition(),
+            tool.effect,
+        ),
+    }));
+    candidates
 }
 
 fn map_context_dataset(error: crate::model_dataset::ModelDatasetError) -> AgentContextError {
@@ -1017,40 +1147,13 @@ fn map_mcp_catalog_error(error: McpCatalogError) -> AgentContextError {
     }
 }
 
-// SPDX-License-Identifier: MIT
-// Source: CopilotKit/openbot@891df72f1827454d8b353d108fe5dd2313b7e30d
-// File: server/src/plugins/tools.ts::grantedToolGuidance; translated to validated catalog facts.
-fn append_granted_tool_guidance(mut prompt: String, tools: &[GrantedMcpTool]) -> String {
-    if tools.is_empty() {
-        return prompt;
-    }
-    let mut by_system = BTreeMap::<&str, Vec<&str>>::new();
-    for tool in tools {
-        by_system
-            .entry(tool.server_id.as_str())
-            .or_default()
-            .push(tool.raw_name.as_str());
-    }
-    let mut guidance = vec![
-        "You can reach these systems directly, as the person asking, with their own access:"
-            .to_owned(),
-    ];
-    for (system, names) in by_system {
-        guidance.push(format!("- {system}: {}", names.join(", ")));
-    }
-    guidance.extend([
-        "Use them for anything about those systems. Do NOT browse to one of their websites instead: your".to_owned(),
-        "browser is signed in as nobody, so it sees less than these tools do and will meet a sign-in wall".to_owned(),
-        "that connecting an account has already solved.".to_owned(),
-        "If one of these systems is involved and no tool above covers the part you need, that is a".to_owned(),
-        "missing grant and not something to work around. Say so plainly, name the capability you would".to_owned(),
-        "need, and say an administrator can grant it on that connector. Do not reach for the browser, do".to_owned(),
-        "not ask the person to sign in, and do not ask them to fetch it for you: they already have the".to_owned(),
-        "access, and the thing that is missing is yours, not theirs.".to_owned(),
-    ]);
-    prompt.push_str("\n\n");
-    prompt.push_str(&guidance.join("\n"));
-    prompt
+fn append_granted_tool_guidance(prompt: String, tools: &[GrantedMcpTool]) -> String {
+    format_granted_system_guidance(
+        prompt,
+        tools
+            .iter()
+            .map(|tool| (tool.server_id.as_str(), tool.raw_name.as_str())),
+    )
 }
 
 fn provider_tool_calls(content: &Value) -> Result<Vec<ProviderToolCall>, AgentContextError> {
@@ -1319,7 +1422,17 @@ fn measure_tools_json_bytes(tools: &[ProviderToolDefinition]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use openbot_application::{ToolOriginKind, remember_provider_tool};
+    use openbot_contracts::ids::{CatalogGeneration, RunId};
+    use openbot_domain::audit::hash::Sha256Digest;
+    use openbot_domain::tool::metadata::Effect;
+    use openbot_domain::vault::CredentialGeneration;
+
     use super::*;
+    use crate::mcp_catalog::McpAuthentication;
+    use crate::net::safe_http::CidrAllowlist;
 
     #[test]
     fn built_in_standing_prompt_is_trimmed_and_always_carries_provenance_guidance() {
@@ -1383,5 +1496,201 @@ mod tests {
         .unwrap()
         .len();
         assert_eq!(measure_tools_json_bytes(&tools), expected);
+    }
+
+    fn sample_granted_mcp_tool(
+        server_id: &str,
+        raw_name: &str,
+        model_name: &str,
+        effect: Effect,
+        transport: VendorTransportKind,
+    ) -> GrantedMcpTool {
+        GrantedMcpTool {
+            server_id: server_id.to_owned(),
+            raw_name: raw_name.to_owned(),
+            model_name: model_name.to_owned(),
+            description: format!("Description for {model_name}"),
+            input_schema: serde_json::json!({"type": "object"}),
+            schema_hash: Sha256Digest::parse_hex(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            )
+            .expect("zero digest"),
+            effect,
+            catalog_generation: CatalogGeneration::new(1),
+            credential_generation: CredentialGeneration::new(1),
+            endpoint: "https://mcp.example.test/mcp".to_owned(),
+            authentication: McpAuthentication::None,
+            transport,
+            egress_allowlist: CidrAllowlist::parse_exact(["127.0.0.1/32"])
+                .expect("loopback allowlist"),
+        }
+    }
+
+    fn legacy_append_granted_tool_guidance(mut prompt: String, tools: &[GrantedMcpTool]) -> String {
+        if tools.is_empty() {
+            return prompt;
+        }
+        let mut by_system = BTreeMap::<&str, Vec<&str>>::new();
+        for tool in tools {
+            by_system
+                .entry(&tool.server_id)
+                .or_default()
+                .push(&tool.raw_name);
+        }
+        let mut guidance = vec![
+            "You can reach these systems directly, as the person asking, with their own access:"
+                .to_owned(),
+        ];
+        for (system, names) in by_system {
+            guidance.push(format!("- {system}: {}", names.join(", ")));
+        }
+        guidance.extend([
+            "Use them for anything about those systems. Do NOT browse to one of their websites instead: your".to_owned(),
+            "browser is signed in as nobody, so it sees less than these tools do and will meet a sign-in wall".to_owned(),
+            "that connecting an account has already solved.".to_owned(),
+            "If one of these systems is involved and no tool above covers the part you need, that is a".to_owned(),
+            "missing grant and not something to work around. Say so plainly, name the capability you would".to_owned(),
+            "need, and say an administrator can grant it on that connector. Do not reach for the browser, do".to_owned(),
+            "not ask the person to sign in, and do not ask them to fetch it for you: they already have the".to_owned(),
+            "access, and the thing that is missing is yours, not theirs.".to_owned(),
+        ]);
+        prompt.push_str("\n\n");
+        prompt.push_str(&guidance.join("\n"));
+        prompt
+    }
+
+    #[test]
+    fn append_granted_tool_guidance_matches_legacy_golden_output_byte_for_byte() {
+        let base = standing_prompt(&serde_json::json!({"systemPrompt": "Operate carefully."}))
+            .expect("base standing prompt");
+        assert_eq!(
+            append_granted_tool_guidance(base.clone(), &[]),
+            legacy_append_granted_tool_guidance(base.clone(), &[])
+        );
+
+        let single = vec![sample_granted_mcp_tool(
+            "github",
+            "list_issues",
+            "mcp__github__list_issues",
+            Effect::Read,
+            VendorTransportKind::Mcp,
+        )];
+        assert_eq!(
+            append_granted_tool_guidance(base.clone(), &single),
+            legacy_append_granted_tool_guidance(base.clone(), &single)
+        );
+
+        let multi = vec![
+            sample_granted_mcp_tool(
+                "zendesk",
+                "search_tickets",
+                "mcp__zendesk__search_tickets",
+                Effect::Read,
+                VendorTransportKind::Mcp,
+            ),
+            sample_granted_mcp_tool(
+                "google_drive",
+                "files_list",
+                "mcp__google_drive__files_list",
+                Effect::Read,
+                VendorTransportKind::GoogleDriveRest,
+            ),
+            sample_granted_mcp_tool(
+                "zendesk",
+                "reply_ticket",
+                "mcp__zendesk__reply_ticket",
+                Effect::Write,
+                VendorTransportKind::Mcp,
+            ),
+        ];
+        assert_eq!(
+            append_granted_tool_guidance(base.clone(), &multi),
+            legacy_append_granted_tool_guidance(base, &multi)
+        );
+    }
+
+    #[test]
+    fn build_builtin_tool_candidates_and_pass_through_policy_preserve_all_five_origins_and_exact_bytes()
+     {
+        let builtin = vec![remember_provider_tool()];
+        let compiled = vec![ProviderToolDefinition {
+            name: "showCard".to_owned(),
+            description: "Render structured card.".to_owned(),
+            input_schema: serde_json::json!({"type": "object"}),
+        }];
+        let sandboxed = vec![ProviderToolDefinition {
+            name: "custom_timeline".to_owned(),
+            description: "Render custom timeline.".to_owned(),
+            input_schema: serde_json::json!({"type": "object"}),
+        }];
+        let granted_mcp = vec![
+            sample_granted_mcp_tool(
+                "jira",
+                "get_issue",
+                "mcp__jira__get_issue",
+                Effect::Read,
+                VendorTransportKind::Mcp,
+            ),
+            sample_granted_mcp_tool(
+                "google_drive",
+                "files_get",
+                "mcp__google_drive__files_get",
+                Effect::Read,
+                VendorTransportKind::GoogleDriveRest,
+            ),
+        ];
+
+        let expected_legacy_tools: Vec<ProviderToolDefinition> = builtin
+            .iter()
+            .cloned()
+            .chain(compiled.clone())
+            .chain(sandboxed.clone())
+            .chain(granted_mcp.iter().map(GrantedMcpTool::provider_definition))
+            .collect();
+        let base = standing_prompt(&serde_json::json!({"systemPrompt": "Be direct."}))
+            .expect("base prompt");
+        let expected_legacy_prompt =
+            legacy_append_granted_tool_guidance(base.clone(), &granted_mcp);
+
+        let candidates = build_builtin_tool_candidates(&builtin, compiled, sandboxed, &granted_mcp);
+        assert_eq!(candidates.len(), 5);
+        assert_eq!(candidates[0].origin, ToolOriginKind::Builtin);
+        assert_eq!(candidates[0].effect, Some(Effect::Write));
+        assert_eq!(candidates[0].canonical_id, "builtin:8:remember");
+        assert_eq!(candidates[1].origin, ToolOriginKind::CompiledComponent);
+        assert_eq!(candidates[1].effect, None);
+        assert_eq!(candidates[2].origin, ToolOriginKind::SandboxedComponent);
+        assert_eq!(candidates[2].effect, None);
+        assert_eq!(candidates[3].origin, ToolOriginKind::Mcp);
+        assert_eq!(candidates[3].effect, Some(Effect::Read));
+        assert_eq!(candidates[3].canonical_id, "mcp:4:jira:9:get_issue");
+        assert_eq!(candidates[4].origin, ToolOriginKind::GoogleDriveRest);
+        assert_eq!(candidates[4].effect, Some(Effect::Read));
+        assert_eq!(
+            candidates[4].canonical_id,
+            "google_drive_rest:12:google_drive:9:files_get"
+        );
+
+        let run_ctx = DisclosureRunContext {
+            deployment_id: DeploymentId::new("dep-1"),
+            tenant_id: TenantId::new("tenant-1"),
+            bot_id: BotId::new("bot-1"),
+            run_id: RunId::new("run-1"),
+            route_kind: "managed",
+            sampling_index: 0,
+            disclosed_canonical_ids: BTreeSet::new(),
+        };
+        let disclosed = PassThroughDisclosurePolicy
+            .select(DisclosureInput {
+                run: &run_ctx,
+                base_standing_prompt: &base,
+                history_messages: &[],
+                candidates: &candidates,
+            })
+            .expect("pass-through disclosure");
+
+        assert_eq!(disclosed.standing_prompt, expected_legacy_prompt);
+        assert_eq!(disclosed.tools, expected_legacy_tools);
+        assert!(disclosed.deferred_tool_names.is_empty());
     }
 }

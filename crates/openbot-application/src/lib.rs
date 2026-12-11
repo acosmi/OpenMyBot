@@ -107,6 +107,7 @@ pub mod screen_sessions;
 pub mod service;
 pub mod tenant;
 pub mod tool;
+pub mod tool_disclosure;
 pub mod ui_preferences;
 pub mod use_cases;
 
@@ -146,7 +147,8 @@ pub use artifact_read_protocol::{
 pub use builtin_tools::{
     BUILTIN_TOOL_CATALOG_GENERATION, CommittedMemoryEffect, REMEMBER_TOOL_NAME,
     RememberToolArguments, RememberToolMemory, RememberToolMemoryRequest, RememberToolScope,
-    parse_remember_tool_arguments, remember_provider_tool, remember_tool_metadata,
+    builtin_tool_effect, parse_remember_tool_arguments, remember_provider_tool,
+    remember_tool_metadata,
 };
 pub use chunk::{SEMANTIC_CHUNK_MAX_BYTES, SEMANTIC_CHUNK_MAX_DELAY, SemanticChunkAccumulator};
 pub use components::{
@@ -229,6 +231,10 @@ pub use run_runtime::{
     RunTokenUsageReceipt, RunToolExchange, RunWriteReceipt,
 };
 pub use run_terminal::{RunTerminalKind, RunTerminalNotice, RunTerminalSubscriber};
+pub use tool_disclosure::{
+    DisclosureInput, DisclosureOutput, DisclosureRunContext, PassThroughDisclosurePolicy,
+    ToolCandidate, ToolDisclosurePolicy, ToolOriginKind, format_granted_system_guidance,
+};
 
 #[cfg(test)]
 mod provider_extensions_tests;
