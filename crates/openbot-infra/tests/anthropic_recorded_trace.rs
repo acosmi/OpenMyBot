@@ -530,6 +530,8 @@ fn expected_tool_events() -> Vec<ProviderEvent> {
             input_tokens: 397,
             output_tokens: 89,
             total_tokens: 486,
+            cached_input_tokens: Some(0),
+            cache_creation_input_tokens: Some(0),
         }),
         ProviderEvent::Completed,
     ]);
@@ -565,6 +567,8 @@ fn expected_thinking_events() -> Vec<ProviderEvent> {
             input_tokens: 15,
             output_tokens: 20,
             total_tokens: 35,
+            cached_input_tokens: None,
+            cache_creation_input_tokens: None,
         }),
         ProviderEvent::Completed,
     ]

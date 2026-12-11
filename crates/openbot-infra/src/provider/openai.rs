@@ -1028,10 +1028,24 @@ fn parse_usage(value: Option<&Value>) -> Result<Option<ProviderUsage>, ProviderF
     if total < known {
         return Err(ProviderFailure::InvalidResponse);
     }
+    let cached_input_tokens = value
+        .get("input_tokens_details")
+        .and_then(Value::as_object)
+        .and_then(|details| details.get("cached_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            value
+                .get("prompt_tokens_details")
+                .and_then(Value::as_object)
+                .and_then(|details| details.get("cached_tokens"))
+                .and_then(Value::as_u64)
+        });
     Ok(Some(ProviderUsage {
         input_tokens: input,
         output_tokens: output,
         total_tokens: total,
+        cached_input_tokens,
+        cache_creation_input_tokens: None,
     }))
 }
 
@@ -1169,10 +1183,63 @@ mod tests {
                 input_tokens: 3,
                 output_tokens: 4,
                 total_tokens: 7,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
             })
         );
         assert_eq!(events.last(), Some(&ProviderEvent::Completed));
         assert_eq!(decoder.finish(), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn parse_usage_extracts_cached_tokens_across_responses_and_chat_and_degrades_leniently() {
+        assert_eq!(
+            parse_usage(Some(&json!({
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "total_tokens": 120,
+                "input_tokens_details": {"cached_tokens": 64}
+            }))),
+            Ok(Some(ProviderUsage {
+                input_tokens: 100,
+                output_tokens: 20,
+                total_tokens: 120,
+                cached_input_tokens: Some(64),
+                cache_creation_input_tokens: None,
+            }))
+        );
+        assert_eq!(
+            parse_usage(Some(&json!({
+                "prompt_tokens": 80,
+                "completion_tokens": 10,
+                "total_tokens": 90,
+                "prompt_tokens_details": {"cached_tokens": 32}
+            }))),
+            Ok(Some(ProviderUsage {
+                input_tokens: 80,
+                output_tokens: 10,
+                total_tokens: 90,
+                cached_input_tokens: Some(32),
+                cache_creation_input_tokens: None,
+            }))
+        );
+        for malformed in [
+            json!({"input_tokens": 10, "output_tokens": 5, "input_tokens_details": null}),
+            json!({"input_tokens": 10, "output_tokens": 5, "input_tokens_details": "invalid"}),
+            json!({"input_tokens": 10, "output_tokens": 5, "input_tokens_details": {"cached_tokens": "bad"}}),
+            json!({"prompt_tokens": 10, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": -1}}),
+        ] {
+            assert_eq!(
+                parse_usage(Some(&malformed)),
+                Ok(Some(ProviderUsage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    total_tokens: 15,
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
+                }))
+            );
+        }
     }
 
     #[test]

@@ -77,6 +77,8 @@ impl Mapper {
                         input_tokens,
                         output_tokens,
                         total_tokens: input_tokens.saturating_add(output_tokens),
+                        cached_input_tokens: None,
+                        cache_creation_input_tokens: None,
                     }));
                 }
                 // PostgreSQL text holds no NUL.
@@ -179,7 +181,9 @@ mod tests {
                 events: vec![ProviderEvent::Usage(ProviderUsage {
                     input_tokens: 12,
                     output_tokens: 30,
-                    total_tokens: 42
+                    total_tokens: 42,
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
                 })],
                 summary: Some("hello".into())
             }

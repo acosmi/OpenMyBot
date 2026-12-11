@@ -167,6 +167,8 @@ impl ProviderAdapter for Provider {
             input_tokens: 1,
             output_tokens: 1,
             total_tokens: 2,
+            cached_input_tokens: None,
+            cache_creation_input_tokens: None,
         }));
         events.push(ProviderEvent::Completed);
         Ok(Box::new(Session(events.into())))

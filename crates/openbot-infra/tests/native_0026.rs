@@ -280,6 +280,8 @@ async fn actor_budget_is_scoped_frozen_per_run_and_fences_cost_upper_bound() {
                 input_tokens: 6,
                 output_tokens: 0,
                 total_tokens: 6,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
             };
             let aggregate = RunTokenUsage {
                 input_tokens: 6,

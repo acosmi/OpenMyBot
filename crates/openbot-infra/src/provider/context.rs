@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use openbot_application::{
-    AgentContextError, AgentContextSource, ComponentAdministration, ComponentRuntimeScope,
-    ProviderMessage, ProviderMessageRole, ProviderRateCard, ProviderRequest, ProviderRoute,
-    ProviderToolCall, ProviderToolDefinition, RemoteAguiAuthorization, RemoteAguiRoute, RunCostCap,
-    RunExecutionLease, SandboxedComponentAdministration,
+    AgentContextError, AgentContextSource, AgentSamplingContext, ComponentAdministration,
+    ComponentRuntimeScope, ProviderMessage, ProviderMessageRole, ProviderRateCard, ProviderRequest,
+    ProviderRoute, ProviderToolCall, ProviderToolDefinition, RemoteAguiAuthorization,
+    RemoteAguiRoute, RunCostCap, RunExecutionLease, SandboxedComponentAdministration,
 };
 use openbot_contracts::components::{
     compiled_component_manifest, compiled_component_parameter_schema,
@@ -191,6 +191,7 @@ impl PostgresAgentContextSource {
     async fn load_configured(
         &self,
         lease: &RunExecutionLease,
+        sampling: AgentSamplingContext<'_>,
     ) -> Result<ProviderRequest, AgentContextError> {
         let deadline = std::time::Instant::now() + CUSTOM_MODEL_V2_CONTEXT_TIMEOUT;
         let binding = self
@@ -213,11 +214,11 @@ impl PostgresAgentContextSource {
             | crate::model_runtime::StoredSelectionKind::Legacy => {
                 // This new preliminary stage affects configured hosts only. The complete
                 // legacy load follows and is not truncated to the v2 five-second budget.
-                self.load_legacy(lease).await
+                self.load_legacy(lease, sampling).await
             }
             crate::model_runtime::StoredSelectionKind::V2 => tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
-                self.load_v2(lease, binding, deadline),
+                self.load_v2(lease, binding, deadline, sampling),
             )
             .await
             .map_err(|_| AgentContextError::Unavailable)?,
@@ -275,6 +276,7 @@ impl PostgresAgentContextSource {
         lease: &RunExecutionLease,
         binding: &crate::model_dataset::PostgresModelDatasetBinding,
         deadline: std::time::Instant,
+        sampling: AgentSamplingContext<'_>,
     ) -> Result<ProviderRequest, AgentContextError> {
         let selection = {
             let mut checkout = binding
@@ -336,6 +338,7 @@ impl PostgresAgentContextSource {
                     .as_ref()
                     .expect("owned context projection"),
                 Some(selection),
+                sampling,
             )
             .await;
         connection.clean = true;
@@ -348,6 +351,7 @@ impl PostgresAgentContextSource {
     async fn load_legacy(
         &self,
         lease: &RunExecutionLease,
+        sampling: AgentSamplingContext<'_>,
     ) -> Result<ProviderRequest, AgentContextError> {
         let client = self
             .pool
@@ -363,7 +367,7 @@ impl PostgresAgentContextSource {
             lease,
         )
         .await?;
-        self.load_common(lease, &client, selection).await
+        self.load_common(lease, &client, selection, sampling).await
     }
 
     async fn load_common(
@@ -371,6 +375,7 @@ impl PostgresAgentContextSource {
         lease: &RunExecutionLease,
         client: &tokio_postgres::Client,
         selection: Option<openbot_application::RunModelBinding>,
+        sampling: AgentSamplingContext<'_>,
     ) -> Result<ProviderRequest, AgentContextError> {
         let has_custom_selection = selection.is_some();
         let visible = client
@@ -533,6 +538,10 @@ impl PostgresAgentContextSource {
                 });
             }
         };
+        let builtin_tool_count = self.tools.len();
+        let component_tool_count = component_tools.len();
+        let sandboxed_tool_count = sandboxed_component_tools.len();
+        let mcp_tool_count = granted_mcp.len();
         let (route, standing_prompt, tools, max_output_tokens, rate_card) = match agent_type
             .as_str()
         {
@@ -842,6 +851,31 @@ impl PostgresAgentContextSource {
         if !pending_tool_calls.is_empty() {
             return Err(AgentContextError::ToolHistoryUnsupported);
         }
+        if agent_type == "built_in" {
+            let granted_tool_count = builtin_tool_count
+                .saturating_add(component_tool_count)
+                .saturating_add(sandboxed_tool_count)
+                .saturating_add(mcp_tool_count);
+            let tools_json_bytes = measure_tools_json_bytes(&tools);
+            tracing::info!(
+                event = "agent.context.tools_sized",
+                run_id = lease.run_id().as_str(),
+                bot_id = lease.bot_id().as_str(),
+                sampling_index = sampling.sampling_index,
+                provider_route_kind = route.telemetry_kind(),
+                granted_tool_count = granted_tool_count,
+                disclosed_tool_count = tools.len(),
+                deferred_tool_count = 0_usize,
+                builtin_tool_count = builtin_tool_count,
+                component_tool_count = component_tool_count,
+                sandboxed_tool_count = sandboxed_tool_count,
+                mcp_tool_count = mcp_tool_count,
+                tools_json_bytes = tools_json_bytes,
+                standing_prompt_bytes = standing_prompt.len(),
+                context_total_bytes = total_bytes,
+                "sized built-in agent tool definitions and context"
+            );
+        }
         Ok(ProviderRequest {
             route,
             messages,
@@ -911,14 +945,23 @@ impl Drop for V2ContextProjectionConnection {
 #[async_trait]
 impl AgentContextSource for PostgresAgentContextSource {
     async fn load(&self, lease: &RunExecutionLease) -> Result<ProviderRequest, AgentContextError> {
+        self.load_for_sampling(lease, AgentSamplingContext::initial())
+            .await
+    }
+
+    async fn load_for_sampling(
+        &self,
+        lease: &RunExecutionLease,
+        sampling: AgentSamplingContext<'_>,
+    ) -> Result<ProviderRequest, AgentContextError> {
         lease
             .check_delegated_sampling()
             .await
             .map_err(|_| AgentContextError::DelegationNotCurrent)?;
         if self.model_dataset_binding.is_some() {
-            self.load_configured(lease).await
+            self.load_configured(lease, sampling).await
         } else {
-            self.load_legacy(lease).await
+            self.load_legacy(lease, sampling).await
         }
     }
 }
@@ -1231,6 +1274,49 @@ fn text_content(value: &Value) -> Option<String> {
     })
 }
 
+#[derive(serde::Serialize)]
+struct ToolSizingView<'a> {
+    name: &'a str,
+    description: &'a str,
+    input_schema: &'a Value,
+}
+
+struct ToolSliceSizingView<'a>(&'a [ProviderToolDefinition]);
+
+impl serde::Serialize for ToolSliceSizingView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(|tool| ToolSizingView {
+            name: tool.name.as_str(),
+            description: tool.description.as_str(),
+            input_schema: &tool.input_schema,
+        }))
+    }
+}
+
+#[derive(Default)]
+struct ByteCountingWriter {
+    bytes: usize,
+}
+
+impl std::io::Write for ByteCountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes = self.bytes.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn measure_tools_json_bytes(tools: &[ProviderToolDefinition]) -> usize {
+    let mut writer = ByteCountingWriter::default();
+    if serde_json::to_writer(&mut writer, &ToolSliceSizingView(tools)).is_err() {
+        return 0;
+    }
+    writer.bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1257,5 +1343,45 @@ mod tests {
                 field: "provider_source"
             })
         );
+    }
+
+    #[test]
+    fn measure_tools_json_bytes_matches_serialized_json_array_length() {
+        assert_eq!(measure_tools_json_bytes(&[]), 2);
+        let tools = vec![
+            ProviderToolDefinition {
+                name: "remember".to_owned(),
+                description: "Save a durable memory.".to_owned(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {"content": {"type": "string"}},
+                    "required": ["content"]
+                }),
+            },
+            ProviderToolDefinition {
+                name: "mcp__github__list_issues".to_owned(),
+                description: "List repository issues.".to_owned(),
+                input_schema: serde_json::json!({"type": "object"}),
+            },
+        ];
+        let expected = serde_json::to_vec(&serde_json::json!([
+            {
+                "name": "remember",
+                "description": "Save a durable memory.",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"content": {"type": "string"}},
+                    "required": ["content"]
+                }
+            },
+            {
+                "name": "mcp__github__list_issues",
+                "description": "List repository issues.",
+                "input_schema": {"type": "object"}
+            }
+        ]))
+        .unwrap()
+        .len();
+        assert_eq!(measure_tools_json_bytes(&tools), expected);
     }
 }

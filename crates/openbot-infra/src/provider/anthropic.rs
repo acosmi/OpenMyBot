@@ -437,6 +437,8 @@ struct AnthropicDecoder {
     blocks: BTreeMap<u32, AnthropicBlock>,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
     stop_seen: bool,
     terminal: bool,
 }
@@ -663,6 +665,8 @@ impl AnthropicDecoder {
                         .expect("checked")
                         .checked_add(self.output_tokens.expect("checked"))
                         .ok_or(ProviderFailure::InvalidResponse)?,
+                    cached_input_tokens: self.cached_input_tokens,
+                    cache_creation_input_tokens: self.cache_creation_input_tokens,
                 };
                 output.push(ProviderEvent::Usage(usage));
                 output.push(ProviderEvent::Completed);
@@ -715,6 +719,21 @@ impl AnthropicDecoder {
                 return Err(ProviderFailure::InvalidResponse);
             }
             self.output_tokens = Some(output);
+        }
+        if let Some(cached) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
+            self.cached_input_tokens = Some(
+                self.cached_input_tokens
+                    .map_or(cached, |known| known.max(cached)),
+            );
+        }
+        if let Some(created) = usage
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+        {
+            self.cache_creation_input_tokens = Some(
+                self.cache_creation_input_tokens
+                    .map_or(created, |known| known.max(created)),
+            );
         }
         Ok(())
     }
@@ -806,10 +825,59 @@ mod tests {
                 input_tokens: 25,
                 output_tokens: 15,
                 total_tokens: 40,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
             })
         );
         assert_eq!(events.last(), Some(&ProviderEvent::Completed));
         assert_eq!(decoder.finish(), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn prompt_cache_tokens_in_message_start_survive_message_delta_and_degrade_leniently() {
+        let mut decoder = AnthropicDecoder::default();
+        let mut events = Vec::new();
+        for data in [
+            r#"{"type":"message_start","message":{"id":"msg_cache","content":[],"usage":{"input_tokens":50,"output_tokens":1,"cache_read_input_tokens":120,"cache_creation_input_tokens":40}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            events.extend(decoder.ingest(data).unwrap());
+        }
+        assert_eq!(
+            events[events.len() - 2],
+            ProviderEvent::Usage(ProviderUsage {
+                input_tokens: 50,
+                output_tokens: 9,
+                total_tokens: 59,
+                cached_input_tokens: Some(120),
+                cache_creation_input_tokens: Some(40),
+            })
+        );
+
+        let mut malformed = AnthropicDecoder::default();
+        let mut degraded_events = Vec::new();
+        for data in [
+            r#"{"type":"message_start","message":{"id":"msg_bad_cache","content":[],"usage":{"input_tokens":10,"output_tokens":1,"cache_read_input_tokens":"bad","cache_creation_input_tokens":-5}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4,"cache_read_input_tokens":null}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            degraded_events.extend(malformed.ingest(data).unwrap());
+        }
+        assert_eq!(
+            degraded_events[degraded_events.len() - 2],
+            ProviderEvent::Usage(ProviderUsage {
+                input_tokens: 10,
+                output_tokens: 4,
+                total_tokens: 14,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
+            })
+        );
     }
 
     #[test]

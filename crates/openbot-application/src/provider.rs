@@ -276,6 +276,20 @@ pub enum ProviderRoute {
     CustomModel(RunModelBinding),
 }
 
+impl ProviderRoute {
+    /// Stable low-cardinality route kind label for structured telemetry; never emits secrets or endpoints.
+    #[must_use]
+    pub const fn telemetry_kind(&self) -> &'static str {
+        match self {
+            Self::PackageOpenAi => "package_openai",
+            Self::Managed => "managed",
+            Self::CustomModel(_) => "custom_model",
+            Self::RemoteAgUi(_) => "remote_ag_ui",
+            Self::Extension(_) => "extension",
+        }
+    }
+}
+
 /// 当前 dataset 最初登记来源的纯值；不证明本次读取或恢复授权。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RunModelDatasetInitialOrigin {
@@ -1982,6 +1996,24 @@ pub struct ProviderUsage {
     pub output_tokens: u64,
     /// Total tokens；must equal/safely dominate known components。
     pub total_tokens: u64,
+    /// Vendor-reported cached prompt tokens read from cache (`None` when omitted or malformed).
+    pub cached_input_tokens: Option<u64>,
+    /// Vendor-reported prompt tokens written to cache (`None` when omitted or unsupported).
+    pub cache_creation_input_tokens: Option<u64>,
+}
+
+impl ProviderUsage {
+    /// Construct normalized usage without vendor prompt-cache telemetry.
+    #[must_use]
+    pub const fn basic(input_tokens: u64, output_tokens: u64, total_tokens: u64) -> Self {
+        Self {
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            cached_input_tokens: None,
+            cache_creation_input_tokens: None,
+        }
+    }
 }
 
 /// Stable provider failure category；vendor message/body never crosses this boundary。
@@ -2225,11 +2257,45 @@ pub enum AgentContextError {
     ToolHistoryUnsupported,
 }
 
+static EMPTY_DISCLOSED_CANONICAL_IDS: BTreeSet<String> = BTreeSet::new();
+
+/// Per-sampling runtime facts passed from `BuiltInAgentRuntime` into [`AgentContextSource`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentSamplingContext<'a> {
+    /// Zero-based sampling step index within the current run (`0..=TOOL_STEP_CAP`).
+    pub sampling_index: u32,
+    /// Canonical tool IDs already disclosed earlier in this run.
+    pub disclosed_canonical_ids: &'a BTreeSet<String>,
+}
+
+impl AgentSamplingContext<'static> {
+    /// Initial sampling context (`sampling_index = 0`, empty disclosed set) for single-turn or legacy callers.
+    #[must_use]
+    pub const fn initial() -> Self {
+        Self {
+            sampling_index: 0,
+            disclosed_canonical_ids: &EMPTY_DISCLOSED_CANONICAL_IDS,
+        }
+    }
+}
+
 /// PostgreSQL context/catalog projection port for a verified run lease。
 #[async_trait]
 pub trait AgentContextSource: Send + Sync {
     /// Load provider-neutral request；scope must be revalidated in the query。
     async fn load(&self, lease: &RunExecutionLease) -> Result<ProviderRequest, AgentContextError>;
+
+    /// Load provider-neutral request for a specific sampling step within a run.
+    ///
+    /// Defaults to delegating to [`Self::load`] so narrow unit/integration test doubles remain valid.
+    async fn load_for_sampling(
+        &self,
+        lease: &RunExecutionLease,
+        sampling: AgentSamplingContext<'_>,
+    ) -> Result<ProviderRequest, AgentContextError> {
+        let _ = sampling;
+        self.load(lease).await
+    }
 }
 
 /// Built-in Agent lifecycle audit facts；不携带 prompt/delta/key/vendor body。
@@ -2570,6 +2636,8 @@ mod rate_card_tests {
                     input_tokens: 1,
                     output_tokens: 1,
                     total_tokens: 2,
+                    cached_input_tokens: Some(1),
+                    cache_creation_input_tokens: None,
                 },
                 &rate,
             )
@@ -2583,6 +2651,8 @@ mod rate_card_tests {
                     input_tokens: 1,
                     output_tokens: 1,
                     total_tokens: 2,
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: Some(1),
                 },
                 &rate,
             )
@@ -2604,10 +2674,88 @@ mod rate_card_tests {
                     input_tokens: u64::MAX,
                     output_tokens: u64::MAX,
                     total_tokens: u64::MAX,
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
                 },
                 &card(i64::MAX as u64, i64::MAX as u64),
             ),
             Err(ProviderRateCardError::Rate),
         );
+    }
+
+    #[tokio::test]
+    async fn telemetry_kind_basic_usage_and_default_sampling_context_are_stable() {
+        use openbot_contracts::ids::{ActorId, BotId, RunId, ThreadId};
+        use openbot_domain::thread::FencingToken;
+
+        assert_eq!(
+            ProviderRoute::PackageOpenAi.telemetry_kind(),
+            "package_openai"
+        );
+        assert_eq!(ProviderRoute::Managed.telemetry_kind(), "managed");
+        let remote = RemoteAguiRoute::new(
+            "https://agent.example/secret-path".to_owned(),
+            "thread-1".to_owned(),
+            "run-1".to_owned(),
+            "bot-1".to_owned(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            ProviderRoute::RemoteAgUi(remote).telemetry_kind(),
+            "remote_ag_ui"
+        );
+        assert_eq!(
+            ProviderRoute::Extension(crate::ProviderExtensionKey::new("crabcode").unwrap())
+                .telemetry_kind(),
+            "extension"
+        );
+        assert_eq!(
+            ProviderUsage::basic(10, 4, 14),
+            ProviderUsage {
+                input_tokens: 10,
+                output_tokens: 4,
+                total_tokens: 14,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
+            }
+        );
+
+        let initial = AgentSamplingContext::initial();
+        assert_eq!(initial.sampling_index, 0);
+        assert!(initial.disclosed_canonical_ids.is_empty());
+
+        struct MinimalContext;
+        #[async_trait]
+        impl AgentContextSource for MinimalContext {
+            async fn load(
+                &self,
+                _lease: &RunExecutionLease,
+            ) -> Result<ProviderRequest, AgentContextError> {
+                Ok(ProviderRequest {
+                    route: ProviderRoute::Managed,
+                    messages: Vec::new(),
+                    tools: Vec::new(),
+                    max_output_tokens: None,
+                    rate_card: None,
+                    cost_cap: None,
+                })
+            }
+        }
+
+        let lease = RunExecutionLease::new(
+            RunId::new("run-1"),
+            ThreadId::new("thread-1"),
+            BotId::new("bot-1"),
+            ActorId::new("actor-1"),
+            FencingToken::new(1).unwrap(),
+            1,
+        )
+        .unwrap();
+        let req = MinimalContext
+            .load_for_sampling(&lease, initial)
+            .await
+            .unwrap();
+        assert_eq!(req.route, ProviderRoute::Managed);
     }
 }
