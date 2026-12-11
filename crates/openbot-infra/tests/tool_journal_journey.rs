@@ -498,6 +498,8 @@ fn usage() -> ProviderUsage {
         input_tokens: 1,
         output_tokens: 1,
         total_tokens: 2,
+        cached_input_tokens: None,
+        cache_creation_input_tokens: None,
     }
 }
 

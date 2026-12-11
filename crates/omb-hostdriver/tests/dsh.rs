@@ -667,6 +667,8 @@ async fn happy_multi_message_unsupported_requests_and_error_endings() {
                 input_tokens: 11,
                 output_tokens: 7,
                 total_tokens: 18,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
             }),
             ProviderEvent::Completed,
         ]
@@ -723,6 +725,8 @@ async fn happy_multi_message_unsupported_requests_and_error_endings() {
                 input_tokens: 11,
                 output_tokens: 7,
                 total_tokens: 18,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
             }),
             ProviderEvent::Completed,
         ]

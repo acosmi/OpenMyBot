@@ -433,6 +433,8 @@ impl openbot_application::ProviderAdapter for LegacyProviderSpy {
                     input_tokens: 2,
                     output_tokens: 3,
                     total_tokens: 5,
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
                 }),
                 openbot_application::ProviderEvent::Completed,
             ]

@@ -753,6 +753,9 @@ impl PostgresMcpCatalog {
             .map_err(query_unavailable)?;
         transaction.commit().await.map_err(query_unavailable)?;
         drop(client);
+        for (name, listed) in &incoming {
+            warn_on_tool_description_quality(server_id, name, transport, &listed.description);
+        }
 
         let tools = self.granted_tools_any(server_id).await?;
         Ok(McpCatalogRefresh {
@@ -1356,5 +1359,176 @@ fn query_unavailable(error: impl core::fmt::Display) -> McpCatalogError {
 impl From<McpClientError> for McpCatalogError {
     fn from(_: McpClientError) -> Self {
         Self::Unavailable
+    }
+}
+
+const RECOMMENDED_MAX_TOOL_DESCRIPTION_BYTES: usize = 1024;
+
+fn warn_on_tool_description_quality(
+    server_id: &str,
+    tool_name: &str,
+    transport: VendorTransportKind,
+    description: &str,
+) {
+    let empty_description = description.trim().is_empty();
+    let description_bytes = description.len();
+    if empty_description || description_bytes > RECOMMENDED_MAX_TOOL_DESCRIPTION_BYTES {
+        tracing::warn!(
+            event = "mcp.catalog.metadata_quality_warning",
+            server_id = server_id,
+            tool_name = tool_name,
+            transport = transport.as_str(),
+            empty_description = empty_description,
+            description_bytes = description_bytes,
+            "MCP tool description is empty or exceeds recommended size; future progressive disclosure quality may degrade"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct WarningCaptureSubscriber {
+        events: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+    }
+
+    struct WarningFieldVisitor {
+        fields: BTreeMap<String, String>,
+    }
+
+    impl tracing::field::Visit for WarningFieldVisitor {
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.fields
+                .insert(field.name().to_owned(), value.to_string());
+        }
+
+        fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+            self.fields
+                .insert(field.name().to_owned(), value.to_string());
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.fields
+                .insert(field.name().to_owned(), value.to_owned());
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn core::fmt::Debug) {
+            self.fields
+                .insert(field.name().to_owned(), format!("{value:?}"));
+        }
+    }
+
+    impl tracing::Subscriber for WarningCaptureSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = WarningFieldVisitor {
+                fields: BTreeMap::new(),
+            };
+            event.record(&mut visitor);
+            self.events
+                .lock()
+                .expect("warning capture lock")
+                .push(visitor.fields);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn metadata_quality_warning_fires_for_empty_or_oversized_descriptions_without_leaking_text() {
+        let capture = WarningCaptureSubscriber::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+
+        warn_on_tool_description_quality(
+            "github",
+            "list_issues",
+            VendorTransportKind::Mcp,
+            "Concise description within the recommended budget.",
+        );
+        warn_on_tool_description_quality(
+            "github",
+            "empty_tool",
+            VendorTransportKind::Mcp,
+            "   \n\t  ",
+        );
+        let secret_payload = format!("SENSITIVE_VENDOR_DESC_{}", "x".repeat(1025));
+        warn_on_tool_description_quality(
+            "google_drive",
+            "files_search",
+            VendorTransportKind::GoogleDriveRest,
+            &secret_payload,
+        );
+
+        let events = capture.events.lock().expect("warning lock").clone();
+        let warnings: Vec<_> = events
+            .iter()
+            .filter(|e| {
+                e.get("event").map(String::as_str) == Some("mcp.catalog.metadata_quality_warning")
+            })
+            .collect();
+        assert_eq!(warnings.len(), 2);
+
+        assert_eq!(
+            warnings[0].get("server_id").map(String::as_str),
+            Some("github")
+        );
+        assert_eq!(
+            warnings[0].get("tool_name").map(String::as_str),
+            Some("empty_tool")
+        );
+        assert_eq!(
+            warnings[0].get("transport").map(String::as_str),
+            Some("mcp")
+        );
+        assert_eq!(
+            warnings[0].get("empty_description").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            warnings[0].get("description_bytes").map(String::as_str),
+            Some("7")
+        );
+
+        assert_eq!(
+            warnings[1].get("server_id").map(String::as_str),
+            Some("google_drive")
+        );
+        assert_eq!(
+            warnings[1].get("transport").map(String::as_str),
+            Some(GOOGLE_DRIVE_TRANSPORT)
+        );
+        assert_eq!(
+            warnings[1].get("empty_description").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            warnings[1].get("description_bytes").map(String::as_str),
+            Some(&secret_payload.len().to_string()[..])
+        );
+        for warning in warnings {
+            for value in warning.values() {
+                assert!(
+                    !value.contains("SENSITIVE_VENDOR_DESC_"),
+                    "warning log must never leak vendor description text"
+                );
+            }
+        }
     }
 }

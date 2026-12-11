@@ -253,6 +253,8 @@ fn expected_events() -> Vec<ProviderEvent> {
             input_tokens: 85,
             output_tokens: 13,
             total_tokens: 98,
+            cached_input_tokens: Some(0),
+            cache_creation_input_tokens: None,
         }),
         ProviderEvent::Completed,
     ]);

@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use openbot_application::automation::AutomationExecutionBudgets;
 use openbot_application::{
-    AgentAudit, AgentAuditKind, AgentContextError, AgentContextSource, DurableTextRun,
-    NoRemoteInterruptCoordinator, ProviderAdapter, ProviderEvent, ProviderFailure,
+    AgentAudit, AgentAuditKind, AgentContextError, AgentContextSource, AgentSamplingContext,
+    DurableTextRun, NoRemoteInterruptCoordinator, ProviderAdapter, ProviderEvent, ProviderFailure,
     ProviderPortError, ProviderRateCard, ProviderRemoteInterruptBatch, ProviderRemoteResume,
     ProviderRoute, ProviderSession, RemoteInterruptCoordinator, RemoteInterruptError,
     RunCancellationDisposition, RunCostCap, RunDispatchConsumer, RunDispatchDecision,
@@ -811,6 +811,7 @@ async fn execute_run(inner: &Inner, activation: &mut Activation) {
     }
     let mut journal = DurableTextRun::new(inner.runtime.clone(), lease.clone());
     let mut sampling_index = 0_u32;
+    let disclosed_canonical_ids = BTreeSet::<String>::new();
     let mut run_output_ceiling = None::<Option<u64>>;
     let mut run_rate_card = None::<Option<ProviderRateCard>>;
     let mut run_cost_cap = None::<Option<RunCostCap>>;
@@ -871,7 +872,13 @@ async fn execute_run(inner: &Inner, activation: &mut Activation) {
             return;
         }
         let mut request = match await_run_child(
-            inner.context.load(lease),
+            inner.context.load_for_sampling(
+                lease,
+                AgentSamplingContext {
+                    sampling_index,
+                    disclosed_canonical_ids: &disclosed_canonical_ids,
+                },
+            ),
             &mut activation.cancel,
             &mut renew,
             deadline,
@@ -1113,6 +1120,7 @@ async fn execute_run(inner: &Inner, activation: &mut Activation) {
         if !matches!(effects.as_slice(), [AgentEffect::StartProvider]) {
             return;
         }
+        let provider_route_kind = request.route.telemetry_kind();
         let session = match await_run_child(
             provider.start(request),
             &mut activation.cancel,
@@ -1278,6 +1286,7 @@ async fn execute_run(inner: &Inner, activation: &mut Activation) {
                                 max_output_tokens, usage_seen: &mut usage_seen,
                                 current_text_seen: &mut current_text_seen,
                                 runtime: inner.runtime.as_ref(), lease, sampling_index,
+                                provider_route_kind,
                                 max_run_output_tokens: run_output_ceiling.flatten(),
                                 rate_card: run_rate_card.as_ref().and_then(Option::as_ref),
                                 cost_cap: run_cost_cap.as_ref().and_then(Option::as_ref),
@@ -1296,6 +1305,7 @@ async fn execute_run(inner: &Inner, activation: &mut Activation) {
                             runtime: inner.runtime.as_ref(),
                             lease,
                             sampling_index,
+                            provider_route_kind,
                             max_run_output_tokens: run_output_ceiling.flatten(),
                             rate_card: run_rate_card.as_ref().and_then(Option::as_ref),
                             cost_cap: run_cost_cap.as_ref().and_then(Option::as_ref),
@@ -2021,6 +2031,7 @@ struct ProviderSamplingContext<'a> {
     runtime: &'a dyn RunRuntime,
     lease: &'a RunExecutionLease,
     sampling_index: u32,
+    provider_route_kind: &'static str,
     max_run_output_tokens: Option<u64>,
     rate_card: Option<&'a ProviderRateCard>,
     cost_cap: Option<&'a RunCostCap>,
@@ -2129,7 +2140,28 @@ async fn handle_provider_event(
                     )
                     .await
                 {
-                    Ok(RunTokenUsageReceipt::Recorded(_) | RunTokenUsageReceipt::Replayed(_)) => {
+                    Ok(
+                        receipt @ (RunTokenUsageReceipt::Recorded(_)
+                        | RunTokenUsageReceipt::Replayed(_)),
+                    ) => {
+                        if let RunTokenUsageReceipt::Recorded(cumulative) = receipt {
+                            tracing::info!(
+                                event = "agent.sampling.usage_recorded",
+                                run_id = sampling.lease.run_id().as_str(),
+                                bot_id = sampling.lease.bot_id().as_str(),
+                                sampling_index = sampling.sampling_index,
+                                provider_route_kind = sampling.provider_route_kind,
+                                input_tokens = usage.input_tokens,
+                                output_tokens = usage.output_tokens,
+                                total_tokens = usage.total_tokens,
+                                cached_input_tokens = usage.cached_input_tokens,
+                                cache_creation_input_tokens = usage.cache_creation_input_tokens,
+                                cumulative_input_tokens = cumulative.input_tokens,
+                                cumulative_output_tokens = cumulative.output_tokens,
+                                cumulative_total_tokens = cumulative.total_tokens,
+                                "recorded provider sampling token usage"
+                            );
+                        }
                         *sampling.usage_seen = true;
                         if sampling_budget_exceeded {
                             drive_terminal_event(
@@ -3607,6 +3639,8 @@ mod tests {
                     input_tokens: 1,
                     output_tokens: 1,
                     total_tokens: 2,
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
                 }),
                 ProviderEvent::Completed,
             ]);
@@ -3677,6 +3711,8 @@ mod tests {
                 input_tokens: 1,
                 output_tokens: 1,
                 total_tokens: 2,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
             });
             let ending = failure.map_or(ProviderEvent::Completed, ProviderEvent::Failed);
             let provider = Arc::new(SequencedProvider {
@@ -3765,6 +3801,8 @@ mod tests {
                         input_tokens: 1,
                         output_tokens: 1,
                         total_tokens: 2,
+                        cached_input_tokens: None,
+                        cache_creation_input_tokens: None,
                     }),
                     ProviderEvent::Completed,
                 ],
@@ -3901,6 +3939,8 @@ mod tests {
                             input_tokens: 3,
                             output_tokens: 2,
                             total_tokens: 5,
+                            cached_input_tokens: None,
+                            cache_creation_input_tokens: None,
                         }),
                         ProviderEvent::Completed,
                     ],
@@ -3913,6 +3953,8 @@ mod tests {
                             input_tokens: 5,
                             output_tokens: 1,
                             total_tokens: 6,
+                            cached_input_tokens: None,
+                            cache_creation_input_tokens: None,
                         }),
                         ProviderEvent::Completed,
                     ],
@@ -3990,6 +4032,8 @@ mod tests {
                         input_tokens: 3,
                         output_tokens: 2,
                         total_tokens: 5,
+                        cached_input_tokens: None,
+                        cache_creation_input_tokens: None,
                     }),
                     ProviderEvent::Completed,
                 ]]
@@ -4048,6 +4092,8 @@ mod tests {
                     input_tokens: 3,
                     output_tokens: 2,
                     total_tokens: 5,
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
                 })],
                 hold: false,
             }),
@@ -4145,6 +4191,8 @@ mod tests {
                     input_tokens: 3,
                     output_tokens: 2,
                     total_tokens: 5,
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
                 })],
                 hold: false,
             }),
@@ -4201,6 +4249,8 @@ mod tests {
                             input_tokens: 3,
                             output_tokens: 2,
                             total_tokens: 5,
+                            cached_input_tokens: None,
+                            cache_creation_input_tokens: None,
                         }),
                         ProviderEvent::Completed,
                     ],
@@ -4213,6 +4263,8 @@ mod tests {
                             input_tokens: 5,
                             output_tokens: 1,
                             total_tokens: 6,
+                            cached_input_tokens: None,
+                            cache_creation_input_tokens: None,
                         }),
                         ProviderEvent::Completed,
                     ],
@@ -4292,6 +4344,8 @@ mod tests {
                         input_tokens: 3,
                         output_tokens: 2,
                         total_tokens: 5,
+                        cached_input_tokens: None,
+                        cache_creation_input_tokens: None,
                     }),
                     ProviderEvent::Completed,
                 ],
@@ -4360,6 +4414,8 @@ mod tests {
                             input_tokens: 3,
                             output_tokens: 2,
                             total_tokens: 5,
+                            cached_input_tokens: None,
+                            cache_creation_input_tokens: None,
                         }),
                         ProviderEvent::Completed,
                     ],
@@ -4372,6 +4428,8 @@ mod tests {
                             input_tokens: 5,
                             output_tokens: 1,
                             total_tokens: 6,
+                            cached_input_tokens: None,
+                            cache_creation_input_tokens: None,
                         }),
                         ProviderEvent::Completed,
                     ],
@@ -4515,6 +4573,8 @@ mod tests {
                             input_tokens: 4,
                             output_tokens: 4,
                             total_tokens: 8,
+                            cached_input_tokens: None,
+                            cache_creation_input_tokens: None,
                         }),
                         ProviderEvent::Completed,
                     ],
@@ -4527,6 +4587,8 @@ mod tests {
                             input_tokens: 2,
                             output_tokens: 1,
                             total_tokens: 3,
+                            cached_input_tokens: None,
+                            cache_creation_input_tokens: None,
                         }),
                         ProviderEvent::Completed,
                     ],
@@ -4621,6 +4683,8 @@ mod tests {
                             input_tokens: 2,
                             output_tokens: 2,
                             total_tokens: 4,
+                            cached_input_tokens: None,
+                            cache_creation_input_tokens: None,
                         }),
                         ProviderEvent::Completed,
                     ]]
@@ -4700,6 +4764,8 @@ mod tests {
                             input_tokens: 1,
                             output_tokens: 1,
                             total_tokens: 2,
+                            cached_input_tokens: None,
+                            cache_creation_input_tokens: None,
                         }),
                         ProviderEvent::Completed,
                     ],
@@ -4714,6 +4780,8 @@ mod tests {
                             input_tokens: 1,
                             output_tokens: 1,
                             total_tokens: 2,
+                            cached_input_tokens: None,
+                            cache_creation_input_tokens: None,
                         }),
                         ProviderEvent::Completed,
                     ],
@@ -4798,6 +4866,8 @@ mod tests {
                         input_tokens: 2,
                         output_tokens: 2,
                         total_tokens: 4,
+                        cached_input_tokens: None,
+                        cache_creation_input_tokens: None,
                     }),
                     ProviderEvent::Completed,
                 ]]
@@ -4872,6 +4942,8 @@ mod tests {
                         input_tokens: 10,
                         output_tokens: 33,
                         total_tokens: 43,
+                        cached_input_tokens: None,
+                        cache_creation_input_tokens: None,
                     }),
                     ProviderEvent::Completed,
                 ],
@@ -4970,6 +5042,8 @@ mod tests {
                         input_tokens: 1,
                         output_tokens: 1,
                         total_tokens: 2,
+                        cached_input_tokens: None,
+                        cache_creation_input_tokens: None,
                     }),
                     ProviderEvent::Completed,
                 ]]
@@ -5044,6 +5118,8 @@ mod tests {
                         input_tokens: 1,
                         output_tokens: 1,
                         total_tokens: 2,
+                        cached_input_tokens: None,
+                        cache_creation_input_tokens: None,
                     }),
                     ProviderEvent::Completed,
                 ]]
@@ -5118,6 +5194,8 @@ mod tests {
                         input_tokens: 1,
                         output_tokens: 1,
                         total_tokens: 2,
+                        cached_input_tokens: None,
+                        cache_creation_input_tokens: None,
                     }),
                     ProviderEvent::Completed,
                 ],
@@ -5146,6 +5224,484 @@ mod tests {
             )]
         );
         agent.stop().await;
+    }
+
+    #[derive(Clone, Default)]
+    struct TelemetryCaptureSubscriber {
+        events: Arc<StdMutex<Vec<BTreeMap<String, String>>>>,
+    }
+
+    struct TelemetryFieldVisitor {
+        fields: BTreeMap<String, String>,
+    }
+
+    impl tracing::field::Visit for TelemetryFieldVisitor {
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.fields
+                .insert(field.name().to_owned(), value.to_string());
+        }
+
+        fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+            self.fields
+                .insert(field.name().to_owned(), value.to_string());
+        }
+
+        fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+            self.fields
+                .insert(field.name().to_owned(), value.to_string());
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.fields
+                .insert(field.name().to_owned(), value.to_owned());
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn core::fmt::Debug) {
+            self.fields
+                .insert(field.name().to_owned(), format!("{value:?}"));
+        }
+    }
+
+    impl tracing::Subscriber for TelemetryCaptureSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = TelemetryFieldVisitor {
+                fields: BTreeMap::new(),
+            };
+            event.record(&mut visitor);
+            self.events
+                .lock()
+                .expect("telemetry lock")
+                .push(visitor.fields);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    impl TelemetryCaptureSubscriber {
+        fn matching_events(&self, event_name: &str) -> Vec<BTreeMap<String, String>> {
+            self.events
+                .lock()
+                .expect("telemetry lock")
+                .iter()
+                .filter(|fields| fields.get("event").map(String::as_str) == Some(event_name))
+                .cloned()
+                .collect()
+        }
+    }
+
+    #[derive(Default)]
+    struct SamplingTrackingContext {
+        observed: StdMutex<Vec<(u32, BTreeSet<String>)>>,
+    }
+
+    #[async_trait]
+    impl AgentContextSource for SamplingTrackingContext {
+        async fn load(
+            &self,
+            lease: &RunExecutionLease,
+        ) -> Result<ProviderRequest, AgentContextError> {
+            FakeContext.load(lease).await
+        }
+
+        async fn load_for_sampling(
+            &self,
+            lease: &RunExecutionLease,
+            sampling: AgentSamplingContext<'_>,
+        ) -> Result<ProviderRequest, AgentContextError> {
+            self.observed.lock().expect("sampling tracking lock").push((
+                sampling.sampling_index,
+                sampling.disclosed_canonical_ids.clone(),
+            ));
+            FakeContext.load(lease).await
+        }
+    }
+
+    struct SingleToolInvoker;
+
+    #[async_trait]
+    impl AgentToolInvoker for SingleToolInvoker {
+        async fn invoke(
+            &self,
+            _lease: &RunExecutionLease,
+            _provider_call_id: &str,
+            _tool_name: &str,
+            _arguments: serde_json::Value,
+        ) -> Result<crate::AgentToolReply, AgentToolInvokeError> {
+            crate::AgentToolReply::new(
+                openbot_contracts::ids::ToolCallId::new("internal-call-1"),
+                "tool-ok".to_owned(),
+                None,
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn sampling_context_progression_and_usage_telemetry_emit_once_per_recorded_step() {
+        let telemetry = TelemetryCaptureSubscriber::default();
+        let _guard = tracing::subscriber::set_default(telemetry.clone());
+
+        let runtime = Arc::new(FakeRuntime::new());
+        let context = Arc::new(SamplingTrackingContext::default());
+        let provider = Arc::new(SequencedProvider {
+            sessions: StdMutex::new(
+                vec![
+                    vec![
+                        ProviderEvent::ToolCallCompleted {
+                            index: 0,
+                            call_id: "call-step-0".to_owned(),
+                            name: "remember".to_owned(),
+                            arguments: serde_json::json!({"content": "a"}),
+                        },
+                        ProviderEvent::Usage(ProviderUsage {
+                            input_tokens: 10,
+                            output_tokens: 3,
+                            total_tokens: 13,
+                            cached_input_tokens: Some(6),
+                            cache_creation_input_tokens: Some(2),
+                        }),
+                        ProviderEvent::Completed,
+                    ],
+                    vec![
+                        ProviderEvent::TextDelta {
+                            index: 0,
+                            delta: "final answer".to_owned(),
+                        },
+                        ProviderEvent::Usage(ProviderUsage {
+                            input_tokens: 20,
+                            output_tokens: 5,
+                            total_tokens: 25,
+                            cached_input_tokens: Some(12),
+                            cache_creation_input_tokens: None,
+                        }),
+                        ProviderEvent::Completed,
+                    ],
+                ]
+                .into(),
+            ),
+            starts: AtomicUsize::new(0),
+        });
+        let agent = BuiltInAgentRuntime::start(
+            runtime.clone(),
+            context.clone(),
+            provider,
+            Arc::new(SingleToolInvoker),
+            Arc::new(NoAgentAudit),
+            test_config(),
+        )
+        .unwrap();
+        let consumer = agent.consumer();
+        let run = lease("run-usage-telemetry-steps");
+        assert_eq!(
+            consumer.dispatch(run.clone()).await,
+            RunDispatchDecision::Accepted
+        );
+        consumer.activate(&run).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), runtime.terminal.notified())
+            .await
+            .unwrap();
+        agent.stop().await;
+
+        let observed = context.observed.lock().expect("sampling tracking").clone();
+        assert_eq!(
+            observed,
+            vec![(0, BTreeSet::new()), (1, BTreeSet::new())],
+            "each sampling step must pass its zero-based sampling_index"
+        );
+
+        let recorded = telemetry.matching_events("agent.sampling.usage_recorded");
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[0].get("run_id").map(String::as_str),
+            Some("run-usage-telemetry-steps")
+        );
+        assert_eq!(
+            recorded[0].get("sampling_index").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            recorded[0].get("provider_route_kind").map(String::as_str),
+            Some("package_openai")
+        );
+        assert_eq!(
+            recorded[0].get("input_tokens").map(String::as_str),
+            Some("10")
+        );
+        assert_eq!(
+            recorded[0].get("output_tokens").map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(
+            recorded[0].get("total_tokens").map(String::as_str),
+            Some("13")
+        );
+        assert_eq!(
+            recorded[0].get("cached_input_tokens").map(String::as_str),
+            Some("6")
+        );
+        assert_eq!(
+            recorded[0]
+                .get("cache_creation_input_tokens")
+                .map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            recorded[0]
+                .get("cumulative_total_tokens")
+                .map(String::as_str),
+            Some("13")
+        );
+
+        assert_eq!(
+            recorded[1].get("sampling_index").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            recorded[1].get("input_tokens").map(String::as_str),
+            Some("20")
+        );
+        assert_eq!(
+            recorded[1].get("cached_input_tokens").map(String::as_str),
+            Some("12")
+        );
+        assert!(!recorded[1].contains_key("cache_creation_input_tokens"));
+        assert_eq!(
+            recorded[1]
+                .get("cumulative_input_tokens")
+                .map(String::as_str),
+            Some("30")
+        );
+        assert_eq!(
+            recorded[1]
+                .get("cumulative_output_tokens")
+                .map(String::as_str),
+            Some("8")
+        );
+        assert_eq!(
+            recorded[1]
+                .get("cumulative_total_tokens")
+                .map(String::as_str),
+            Some("38")
+        );
+    }
+
+    #[tokio::test]
+    async fn replayed_usage_receipt_does_not_emit_duplicate_usage_telemetry() {
+        let telemetry = TelemetryCaptureSubscriber::default();
+        let _guard = tracing::subscriber::set_default(telemetry.clone());
+
+        let runtime = FakeRuntime::new();
+        let run = lease("run-usage-replay");
+        let usage = ProviderUsage {
+            input_tokens: 7,
+            output_tokens: 3,
+            total_tokens: 10,
+            cached_input_tokens: Some(4),
+            cache_creation_input_tokens: None,
+        };
+
+        let state = AgentState::queued(run.run_id().clone());
+        let (next, _) = reduce(&state, AgentEvent::DispatchActivated).unwrap();
+        let (mut state, _) = reduce(&next, AgentEvent::ContextPrepared).unwrap();
+        let mut journal = DurableTextRun::new(Arc::new(FakeRuntime::new()), run.clone());
+        let mut usage_seen = false;
+        let mut current_text_seen = false;
+
+        let halted = handle_provider_event(
+            &mut state,
+            &mut journal,
+            ProviderEvent::Usage(usage),
+            ProviderSamplingContext {
+                max_output_tokens: Some(32),
+                usage_seen: &mut usage_seen,
+                current_text_seen: &mut current_text_seen,
+                runtime: &runtime,
+                lease: &run,
+                sampling_index: 0,
+                provider_route_kind: "managed",
+                max_run_output_tokens: Some(288),
+                rate_card: None,
+                cost_cap: None,
+                audit: &NoAgentAudit,
+            },
+        )
+        .await;
+        assert!(!halted);
+        assert!(usage_seen);
+        assert_eq!(
+            telemetry
+                .matching_events("agent.sampling.usage_recorded")
+                .len(),
+            1
+        );
+
+        let mut replay_seen = false;
+        let halted_replay = handle_provider_event(
+            &mut state,
+            &mut journal,
+            ProviderEvent::Usage(usage),
+            ProviderSamplingContext {
+                max_output_tokens: Some(32),
+                usage_seen: &mut replay_seen,
+                current_text_seen: &mut current_text_seen,
+                runtime: &runtime,
+                lease: &run,
+                sampling_index: 0,
+                provider_route_kind: "managed",
+                max_run_output_tokens: Some(288),
+                rate_card: None,
+                cost_cap: None,
+                audit: &NoAgentAudit,
+            },
+        )
+        .await;
+        assert!(!halted_replay);
+        assert!(replay_seen);
+        assert_eq!(
+            telemetry
+                .matching_events("agent.sampling.usage_recorded")
+                .len(),
+            1,
+            "Replayed receipt must not emit a duplicate usage_recorded event"
+        );
+    }
+
+    struct AllowingAutomationBudgets {
+        reserves: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AutomationExecutionBudgets for AllowingAutomationBudgets {
+        async fn reserve_sampling(
+            &self,
+            _lease: &RunExecutionLease,
+            _index: u32,
+        ) -> Result<bool, AppError> {
+            self.reserves.fetch_add(1, AtomicOrdering::SeqCst);
+            Ok(true)
+        }
+
+        async fn allows_tool(
+            &self,
+            _auth: &openbot_contracts::auth::AuthContext,
+            _scope: &openbot_application::ResolvedToolScope,
+            _metadata: &openbot_domain::tool::metadata::ToolMetadata,
+        ) -> Result<bool, AppError> {
+            Ok(true)
+        }
+
+        async fn reserve_tool(
+            &self,
+            _auth: &openbot_contracts::auth::AuthContext,
+            _identity: &openbot_application::automation::AutomationToolIdentity,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+
+        async fn settle_tool_outcome(
+            &self,
+            _draft: &openbot_application::ToolOutcomeDraft,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn automation_sampling_run_emits_usage_recorded_telemetry() {
+        let telemetry = TelemetryCaptureSubscriber::default();
+        let _guard = tracing::subscriber::set_default(telemetry.clone());
+
+        let runtime = Arc::new(FakeRuntime::new());
+        let budgets = Arc::new(AllowingAutomationBudgets {
+            reserves: AtomicUsize::new(0),
+        });
+        let fallback_provider = Arc::new(FakeProvider {
+            events: Vec::new(),
+            hold: false,
+        });
+        let automation_provider = Arc::new(FakeProvider {
+            events: vec![
+                ProviderEvent::TextDelta {
+                    index: 0,
+                    delta: "scheduled output".to_owned(),
+                },
+                ProviderEvent::Usage(ProviderUsage {
+                    input_tokens: 42,
+                    output_tokens: 8,
+                    total_tokens: 50,
+                    cached_input_tokens: Some(30),
+                    cache_creation_input_tokens: None,
+                }),
+                ProviderEvent::Completed,
+            ],
+            hold: false,
+        });
+        let agent = BuiltInAgentRuntime::start_with_run_ports(
+            BuiltInRunPorts {
+                runtime: runtime.clone(),
+                automation_sampling: Some(AutomationSamplingPorts {
+                    budgets: budgets.clone(),
+                    provider: automation_provider,
+                }),
+            },
+            Arc::new(FakeContext),
+            fallback_provider,
+            Arc::new(NoAgentToolInvoker),
+            Arc::new(NoAgentAudit),
+            Arc::new(NoRemoteInterruptCoordinator),
+            test_config(),
+        )
+        .unwrap();
+        let consumer = agent.consumer();
+        let delegated = lease("run-automation-telemetry").with_delegated_run_binding(
+            None,
+            std::time::SystemTime::now() + Duration::from_secs(5),
+        );
+        assert!(delegated.delegation_required());
+        assert_eq!(
+            consumer.dispatch(delegated.clone()).await,
+            RunDispatchDecision::Accepted
+        );
+        consumer.activate(&delegated).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), runtime.terminal.notified())
+            .await
+            .unwrap();
+        agent.stop().await;
+
+        assert_eq!(budgets.reserves.load(AtomicOrdering::SeqCst), 1);
+        let recorded = telemetry.matching_events("agent.sampling.usage_recorded");
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].get("run_id").map(String::as_str),
+            Some("run-automation-telemetry")
+        );
+        assert_eq!(
+            recorded[0].get("input_tokens").map(String::as_str),
+            Some("42")
+        );
+        assert_eq!(
+            recorded[0].get("cached_input_tokens").map(String::as_str),
+            Some("30")
+        );
+        assert_eq!(
+            recorded[0]
+                .get("cumulative_total_tokens")
+                .map(String::as_str),
+            Some("50")
+        );
     }
 
     #[tokio::test]

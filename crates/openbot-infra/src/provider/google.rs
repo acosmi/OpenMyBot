@@ -401,6 +401,7 @@ struct GoogleDecoder {
     usage_input: Option<u64>,
     usage_output: Option<u64>,
     usage_total: Option<u64>,
+    usage_cached_input: Option<u64>,
     finish_seen: bool,
     terminal: bool,
     chunk_ordinal: u64,
@@ -634,6 +635,11 @@ impl GoogleDecoder {
         update_monotonic_usage_field(value, "promptTokenCount", &mut self.usage_input)?;
         update_monotonic_usage_field(value, "candidatesTokenCount", &mut self.usage_output)?;
         update_monotonic_usage_field(value, "totalTokenCount", &mut self.usage_total)?;
+        update_optional_lenient_usage_field(
+            value,
+            "cachedContentTokenCount",
+            &mut self.usage_cached_input,
+        );
         if let (Some(input), Some(output), Some(total)) =
             (self.usage_input, self.usage_output, self.usage_total)
             && total
@@ -657,6 +663,8 @@ impl GoogleDecoder {
             input_tokens: self.usage_input.ok_or(ProviderFailure::InvalidResponse)?,
             output_tokens: self.usage_output.ok_or(ProviderFailure::InvalidResponse)?,
             total_tokens: self.usage_total.ok_or(ProviderFailure::InvalidResponse)?,
+            cached_input_tokens: self.usage_cached_input,
+            cache_creation_input_tokens: None,
         };
         self.terminal = true;
         Ok(vec![ProviderEvent::Usage(usage), ProviderEvent::Completed])
@@ -727,6 +735,12 @@ fn update_monotonic_usage_field(
     Ok(())
 }
 
+fn update_optional_lenient_usage_field(value: &Value, field: &str, target: &mut Option<u64>) {
+    if let Some(parsed) = value.get(field).and_then(Value::as_u64) {
+        *target = Some(target.map_or(parsed, |known| known.max(parsed)));
+    }
+}
+
 fn synthetic_response_id(data: &str) -> String {
     let digest = Sha256::digest(data.as_bytes());
     let mut id = String::with_capacity(7 + 32);
@@ -783,9 +797,42 @@ mod tests {
                 input_tokens: 3,
                 output_tokens: 5,
                 total_tokens: 10,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
             })
         );
         assert_eq!(events.last(), Some(&ProviderEvent::Completed));
+    }
+
+    #[test]
+    fn cached_content_token_count_accumulates_across_chunks_and_degrades_leniently() {
+        let mut decoder = GoogleDecoder::default();
+        let mut events = Vec::new();
+        events.extend(
+            decoder
+                .ingest(
+                    r#"{"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":1,"totalTokenCount":21,"cachedContentTokenCount":14}}"#,
+                )
+                .unwrap(),
+        );
+        events.extend(
+            decoder
+                .ingest(
+                    r#"{"candidates":[{"index":0,"content":{"role":"model","parts":[]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":4,"totalTokenCount":24,"cachedContentTokenCount":"invalid"}}"#,
+                )
+                .unwrap(),
+        );
+        events.extend(decoder.finish().unwrap());
+        assert_eq!(
+            events[events.len() - 2],
+            ProviderEvent::Usage(ProviderUsage {
+                input_tokens: 20,
+                output_tokens: 4,
+                total_tokens: 24,
+                cached_input_tokens: Some(14),
+                cache_creation_input_tokens: None,
+            })
+        );
     }
 
     #[test]

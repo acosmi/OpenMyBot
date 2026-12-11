@@ -314,6 +314,8 @@ impl Mapper {
                                             output_tokens,
                                             total_tokens: input_tokens
                                                 .saturating_add(output_tokens),
+                                            cached_input_tokens: None,
+                                            cache_creation_input_tokens: None,
                                         }));
                                     }
                                     let summary = (!self.accumulated_text.is_empty())
@@ -416,6 +418,8 @@ mod tests {
                     input_tokens: 5,
                     output_tokens: 8,
                     total_tokens: 13,
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
                 })],
                 summary: Some("hello world".into()),
             }

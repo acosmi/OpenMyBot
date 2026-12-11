@@ -729,7 +729,9 @@ async fn next_event_future_cancellation_loses_no_event() {
             ProviderEvent::Usage(ProviderUsage {
                 input_tokens: 11,
                 output_tokens: 7,
-                total_tokens: 18
+                total_tokens: 18,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
             }),
             ProviderEvent::Completed,
         ]

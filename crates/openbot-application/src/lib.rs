@@ -107,6 +107,7 @@ pub mod screen_sessions;
 pub mod service;
 pub mod tenant;
 pub mod tool;
+pub mod tool_disclosure;
 pub mod ui_preferences;
 pub mod use_cases;
 
@@ -146,7 +147,8 @@ pub use artifact_read_protocol::{
 pub use builtin_tools::{
     BUILTIN_TOOL_CATALOG_GENERATION, CommittedMemoryEffect, REMEMBER_TOOL_NAME,
     RememberToolArguments, RememberToolMemory, RememberToolMemoryRequest, RememberToolScope,
-    parse_remember_tool_arguments, remember_provider_tool, remember_tool_metadata,
+    builtin_tool_effect, parse_remember_tool_arguments, remember_provider_tool,
+    remember_tool_metadata,
 };
 pub use chunk::{SEMANTIC_CHUNK_MAX_BYTES, SEMANTIC_CHUNK_MAX_DELAY, SemanticChunkAccumulator};
 pub use components::{
@@ -199,20 +201,21 @@ pub use ports::{
 };
 pub use provider::{
     AgentAudit, AgentAuditError, AgentAuditKind, AgentAuthorizationError, AgentAuthorizationSource,
-    AgentContextError, AgentContextSource, NoAgentAudit, NoRemoteInterruptCoordinator,
-    PROVIDER_REMOTE_INTERRUPT_MAX_ITEMS, PROVIDER_REMOTE_PROJECTION_MAX_BYTES,
-    PROVIDER_REMOTE_RESUME_PAYLOAD_MAX_BYTES, ProviderAdapter, ProviderBillingFamily,
-    ProviderCostUpperBound, ProviderEvent, ProviderFailure, ProviderMessage, ProviderMessageRole,
-    ProviderOutputKind, ProviderPortError, ProviderRateCard, ProviderRateCardError,
-    ProviderRateCardInput, ProviderRemoteInterrupt, ProviderRemoteInterruptBatch,
-    ProviderRemoteInterruptInput, ProviderRemoteProjection, ProviderRemoteProjectionError,
-    ProviderRemoteProjectionKind, ProviderRemoteResume, ProviderRemoteResumeEntry,
-    ProviderRemoteResumeStatus, ProviderRequest, ProviderRoute, ProviderSession, ProviderToolCall,
-    ProviderToolDefinition, ProviderUsage, RemoteAguiAuthorization, RemoteAguiEventStream,
-    RemoteAguiRoute, RemoteAguiTransport, RemoteAguiTransportError, RemoteInterruptCoordinator,
-    RemoteInterruptError, RemoteInterruptPending, RemoteInterruptPendingInput,
-    RemoteInterruptResolutionReceipt, RunModelBinding, RunModelCredentialPolicy,
-    RunModelDatasetInitialOrigin, RunModelDatasetSnapshot, RunModelV2Snapshot, StopOutcome,
+    AgentContextError, AgentContextSource, AgentSamplingContext, NoAgentAudit,
+    NoRemoteInterruptCoordinator, PROVIDER_REMOTE_INTERRUPT_MAX_ITEMS,
+    PROVIDER_REMOTE_PROJECTION_MAX_BYTES, PROVIDER_REMOTE_RESUME_PAYLOAD_MAX_BYTES,
+    ProviderAdapter, ProviderBillingFamily, ProviderCostUpperBound, ProviderEvent, ProviderFailure,
+    ProviderMessage, ProviderMessageRole, ProviderOutputKind, ProviderPortError, ProviderRateCard,
+    ProviderRateCardError, ProviderRateCardInput, ProviderRemoteInterrupt,
+    ProviderRemoteInterruptBatch, ProviderRemoteInterruptInput, ProviderRemoteProjection,
+    ProviderRemoteProjectionError, ProviderRemoteProjectionKind, ProviderRemoteResume,
+    ProviderRemoteResumeEntry, ProviderRemoteResumeStatus, ProviderRequest, ProviderRoute,
+    ProviderSession, ProviderToolCall, ProviderToolDefinition, ProviderUsage,
+    RemoteAguiAuthorization, RemoteAguiEventStream, RemoteAguiRoute, RemoteAguiTransport,
+    RemoteAguiTransportError, RemoteInterruptCoordinator, RemoteInterruptError,
+    RemoteInterruptPending, RemoteInterruptPendingInput, RemoteInterruptResolutionReceipt,
+    RunModelBinding, RunModelCredentialPolicy, RunModelDatasetInitialOrigin,
+    RunModelDatasetSnapshot, RunModelV2Snapshot, StopOutcome,
 };
 pub use provider_extensions::{
     ProviderExtensionKey, ProviderExtensionKeyError, ProviderExtensions, ProviderExtensionsError,
@@ -228,6 +231,10 @@ pub use run_runtime::{
     RunTokenUsageReceipt, RunToolExchange, RunWriteReceipt,
 };
 pub use run_terminal::{RunTerminalKind, RunTerminalNotice, RunTerminalSubscriber};
+pub use tool_disclosure::{
+    DisclosureInput, DisclosureOutput, DisclosureRunContext, PassThroughDisclosurePolicy,
+    ToolCandidate, ToolDisclosurePolicy, ToolOriginKind, format_granted_system_guidance,
+};
 
 #[cfg(test)]
 mod provider_extensions_tests;

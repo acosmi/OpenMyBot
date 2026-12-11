@@ -636,7 +636,9 @@ async fn happy_turn_maps_to_closed_event_sequence_and_result_success_row() {
             ProviderEvent::Usage(ProviderUsage {
                 input_tokens: 11,
                 output_tokens: 7,
-                total_tokens: 18
+                total_tokens: 18,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
             }),
             ProviderEvent::Completed,
         ]

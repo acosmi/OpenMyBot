@@ -763,7 +763,7 @@ async fn three_scope_reservations_race_and_settle_once() {
             let before=image(&f).await;
             assert_eq!(store.reserve_sampling(&lease,0).await.unwrap_err(),AppError::ReconciliationRequired{accepted:true});
             assert_eq!(image(&f).await,before,"unknown attempt cannot be re-sent or reserved twice");
-            let usage=ProviderUsage{input_tokens:2,output_tokens:3,total_tokens:5};
+            let usage=ProviderUsage{input_tokens:2,output_tokens:3,total_tokens:5,cached_input_tokens:None,cache_creation_input_tokens:None};
             f.assembly.run_runtime.record_provider_usage(&lease,0,usage,None,None,None).await.unwrap();
             let before=image(&f).await;
             f.assembly.run_runtime.record_provider_usage(&lease,0,usage,None,None,None).await.unwrap();
@@ -1288,6 +1288,8 @@ async fn unknown_usage_survives_windows_and_policy_revisions() {
                     input_tokens: 4,
                     output_tokens: 2,
                     total_tokens: 6,
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
                 },
                 None,
                 None,
@@ -1824,6 +1826,8 @@ async fn agent_sampling_reserves_before_provider_and_keeps_unknown() {
                     input_tokens: 2,
                     output_tokens: 1,
                     total_tokens: 3,
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
                 }),
                 ProviderEvent::Completed,
             ]))))
