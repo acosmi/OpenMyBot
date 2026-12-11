@@ -3745,3 +3745,259 @@ fn header_value<'a>(request: &'a str, name: &str) -> Option<&'a str> {
         candidate.eq_ignore_ascii_case(name).then(|| value.trim())
     })
 }
+
+#[derive(Debug)]
+struct SelectiveSyntheticDisclosurePolicy;
+
+impl openbot_application::ToolDisclosurePolicy for SelectiveSyntheticDisclosurePolicy {
+    fn select(
+        &self,
+        input: openbot_application::DisclosureInput<'_>,
+    ) -> Result<openbot_application::DisclosureOutput, openbot_application::AgentContextError> {
+        if input.candidates.first().map(|candidate| candidate.origin)
+            != Some(openbot_application::ToolOriginKind::Builtin)
+        {
+            return Err(openbot_application::AgentContextError::Corrupt {
+                field: "expected_builtin_candidate_first",
+            });
+        }
+        if !input.history_messages.iter().any(|message| {
+            message.role == openbot_application::ProviderMessageRole::User
+                && message.content == "Filter my tools."
+        }) {
+            return Err(openbot_application::AgentContextError::Corrupt {
+                field: "missing_user_history_message",
+            });
+        }
+        let mut tools: Vec<openbot_application::ProviderToolDefinition> = input
+            .candidates
+            .iter()
+            .filter(|candidate| {
+                candidate.definition.name == "remember"
+                    || candidate.definition.name == SHOW_NOTICE_COMPONENT_NAME
+            })
+            .map(|candidate| candidate.definition.clone())
+            .collect();
+        tools.push(openbot_application::ProviderToolDefinition {
+            name: "tool_search".to_owned(),
+            description: "Synthetic discovery meta-tool.".to_owned(),
+            input_schema: serde_json::json!({"type": "object"}),
+        });
+        Ok(openbot_application::DisclosureOutput {
+            standing_prompt: format!("[POLICY_APPLIED]\n{}", input.base_standing_prompt),
+            tools,
+            deferred_tool_names: std::collections::BTreeSet::new(),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct OversizedStandingPromptPolicy;
+
+impl openbot_application::ToolDisclosurePolicy for OversizedStandingPromptPolicy {
+    fn select(
+        &self,
+        _input: openbot_application::DisclosureInput<'_>,
+    ) -> Result<openbot_application::DisclosureOutput, openbot_application::AgentContextError> {
+        Ok(openbot_application::DisclosureOutput {
+            standing_prompt: "x"
+                .repeat(openbot_infra::provider::context::MAX_AGENT_CONTEXT_BYTES + 1),
+            tools: Vec::new(),
+            deferred_tool_names: std::collections::BTreeSet::new(),
+        })
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要真实 PostgreSQL：设 OPENBOT_TEST_DATABASE_URL 后加 --include-ignored 运行"]
+async fn custom_disclosure_policy_and_context_budget_guard_work_on_real_postgres() {
+    let admin = batch6_admin_config(
+        "custom_disclosure_policy_and_context_budget_guard_work_on_real_postgres",
+    );
+    with_temp_database(&admin, "agentdisclose", |config| async move {
+        let pool = pool::connect(&config)
+            .await
+            .map_err(|error| error.to_string())?;
+        let result = async {
+            provision(&pool).await?;
+            let deployment = DeploymentId::new("dep-a");
+            let tenant = TenantId::new("tenant-a");
+            let auth = AuthContextBuilder::from_verified_session(
+                deployment.clone(),
+                tenant.clone(),
+                ActorId::new("actor-a"),
+                AuthGeneration::new(0),
+                false,
+            )
+            .with_roles([Role::User])
+            .build();
+            let components = Arc::new(
+                PostgresComponentAdministration::new(pool.clone(), vec![0xdc; 32])
+                    .map_err(|error| error.to_string())?,
+            );
+            components
+                .sync_catalogue(&auth, &compiled_component_manifest())
+                .await
+                .map_err(|error| error.to_string())?;
+            let owner = "runtime-disclosure".to_owned();
+            let directory = PostgresThreadDirectory::with_runtime(
+                pool.clone(),
+                config,
+                owner.clone(),
+                DEFAULT_THREAD_LEASE_DURATION,
+                openbot_infra::recovery_control::RecoveryReadGate::outside_recovery_domain(
+                    &pool,
+                    &DeploymentId::new("outside"),
+                    &TenantId::new("outside"),
+                ),
+            )
+            .map_err(|error| error.to_string())?;
+            let runtime: Arc<dyn RunRuntime> = Arc::new(
+                PostgresRunRuntime::new(
+                    pool.clone(),
+                    owner,
+                    DEFAULT_THREAD_LEASE_DURATION,
+                    DEFAULT_DISPATCH_CLAIM_DURATION,
+                    openbot_infra::recovery_control::RecoveryReadGate::outside_recovery_domain(
+                        &pool,
+                        &DeploymentId::new("outside"),
+                        &TenantId::new("outside"),
+                    ),
+                )
+                .map_err(|error| error.to_string())?,
+            );
+
+            let context_ok = Arc::new(
+                PostgresAgentContextSource::new(
+                    pool.clone(),
+                    deployment.clone(),
+                    tenant.clone(),
+                    Some(64),
+                )
+                .map_err(|error| error.to_string())?
+                .with_tools(vec![remember_provider_tool()])
+                .with_components(components)
+                .with_tool_disclosure_policy(Arc::new(SelectiveSyntheticDisclosurePolicy)),
+            );
+            let provider_ok = Arc::new(RecordedProvider::default());
+            let agent_ok = BuiltInAgentRuntime::start(
+                runtime.clone(),
+                context_ok,
+                provider_ok.clone(),
+                Arc::new(NoAgentToolInvoker),
+                Arc::new(
+                    PostgresAgentAudit::new(pool.clone(), vec![0xdd; 32])
+                        .map_err(|error| error.to_string())?,
+                ),
+                BuiltInAgentConfig {
+                    queue_capacity: 4,
+                    max_concurrency: 1,
+                    max_tool_concurrency: 1,
+                    lease_renew_interval: Duration::from_secs(1),
+                    run_deadline: Some(Duration::from_secs(5)),
+                },
+            )
+            .map_err(|code| format!("agent config {code:?}"))?;
+            let relay_ok = RunRelay::start(runtime.clone(), agent_ok.consumer());
+            begin_test_run(
+                &directory,
+                &deployment,
+                &tenant,
+                91,
+                "run-disclosure-ok",
+                "Filter my tools.",
+            )
+            .await?;
+            wait_for_terminal(&pool, "run-disclosure-ok", "provider says hi").await?;
+            relay_ok.stop().await;
+            agent_ok.stop().await;
+
+            let requests = provider_ok.requests.lock().expect("provider lock").clone();
+            if requests.len() != 1 {
+                return Err(format!("expected 1 provider request, got {requests:?}"));
+            }
+            if !requests[0].messages[0]
+                .content
+                .starts_with("[POLICY_APPLIED]\nTest system role.")
+            {
+                return Err(format!(
+                    "standing prompt did not reflect policy output: {:?}",
+                    requests[0].messages[0].content
+                ));
+            }
+            let tool_names: Vec<&str> = requests[0]
+                .tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect();
+            let expected_names = vec!["remember", SHOW_NOTICE_COMPONENT_NAME, "tool_search"];
+            if tool_names != expected_names {
+                return Err(format!(
+                    "unexpected disclosed tool names: {tool_names:?} != {expected_names:?}"
+                ));
+            }
+
+            let context_oversize = Arc::new(
+                PostgresAgentContextSource::new(
+                    pool.clone(),
+                    deployment.clone(),
+                    tenant.clone(),
+                    Some(64),
+                )
+                .map_err(|error| error.to_string())?
+                .with_tool_disclosure_policy(Arc::new(OversizedStandingPromptPolicy)),
+            );
+            let provider_oversize = Arc::new(RecordedProvider::default());
+            let agent_oversize = BuiltInAgentRuntime::start(
+                runtime.clone(),
+                context_oversize,
+                provider_oversize.clone(),
+                Arc::new(NoAgentToolInvoker),
+                Arc::new(
+                    PostgresAgentAudit::new(pool.clone(), vec![0xde; 32])
+                        .map_err(|error| error.to_string())?,
+                ),
+                BuiltInAgentConfig {
+                    queue_capacity: 4,
+                    max_concurrency: 1,
+                    max_tool_concurrency: 1,
+                    lease_renew_interval: Duration::from_secs(1),
+                    run_deadline: Some(Duration::from_secs(5)),
+                },
+            )
+            .map_err(|code| format!("agent config {code:?}"))?;
+            let relay_oversize = RunRelay::start(runtime, agent_oversize.consumer());
+            begin_test_run(
+                &directory,
+                &deployment,
+                &tenant,
+                92,
+                "run-disclosure-oversize",
+                "Trigger context budget ceiling.",
+            )
+            .await?;
+            wait_for_failure(
+                &pool,
+                "run-disclosure-oversize",
+                "provider_invalid_response",
+            )
+            .await?;
+            relay_oversize.stop().await;
+            agent_oversize.stop().await;
+
+            if !provider_oversize
+                .requests
+                .lock()
+                .expect("provider lock")
+                .is_empty()
+            {
+                return Err("oversized standing prompt must fail before provider start".to_owned());
+            }
+            Ok(())
+        }
+        .await;
+        pool.close();
+        result
+    })
+    .await;
+}

@@ -1,14 +1,15 @@
 //! PostgreSQL run/thread history → provider-neutral bounded context。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use openbot_application::{
     AgentContextError, AgentContextSource, AgentSamplingContext, ComponentAdministration,
-    ComponentRuntimeScope, DisclosureInput, DisclosureRunContext, PassThroughDisclosurePolicy,
-    ProviderMessage, ProviderMessageRole, ProviderRateCard, ProviderRequest, ProviderRoute,
-    ProviderToolCall, ProviderToolDefinition, RemoteAguiAuthorization, RemoteAguiRoute, RunCostCap,
-    RunExecutionLease, SandboxedComponentAdministration, ToolCandidate, ToolDisclosurePolicy,
+    ComponentRuntimeScope, DisclosureInput, DisclosureOutput, DisclosureRunContext,
+    PassThroughDisclosurePolicy, ProviderMessage, ProviderMessageRole, ProviderRateCard,
+    ProviderRequest, ProviderRoute, ProviderToolCall, ProviderToolDefinition,
+    RemoteAguiAuthorization, RemoteAguiRoute, RunCostCap, RunExecutionLease,
+    SandboxedComponentAdministration, ToolCandidate, ToolDisclosurePolicy,
     format_granted_system_guidance,
 };
 use openbot_contracts::components::{
@@ -912,12 +913,7 @@ impl PostgresAgentContextSource {
                     history_messages: &history_messages,
                     candidates: &candidates,
                 })?;
-                let active_disclosed_count = disclosed
-                    .tools
-                    .iter()
-                    .filter(|tool| !disclosed.deferred_tool_names.contains(&tool.name))
-                    .count();
-                let deferred_tool_count = candidates.len().saturating_sub(active_disclosed_count);
+                let deferred_tool_count = count_deferred_candidates(&candidates, &disclosed);
                 (
                     disclosed.standing_prompt,
                     disclosed.tools,
@@ -1015,6 +1011,20 @@ fn build_builtin_tool_candidates(
         ),
     }));
     candidates
+}
+
+fn count_deferred_candidates(candidates: &[ToolCandidate], disclosed: &DisclosureOutput) -> usize {
+    let active_disclosed_names: BTreeSet<&str> = disclosed
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .filter(|name| !disclosed.deferred_tool_names.contains(*name))
+        .collect();
+    let active_candidate_count = candidates
+        .iter()
+        .filter(|candidate| active_disclosed_names.contains(candidate.definition.name.as_str()))
+        .count();
+    candidates.len().saturating_sub(active_candidate_count)
 }
 
 fn map_context_dataset(error: crate::model_dataset::ModelDatasetError) -> AgentContextError {
@@ -1422,8 +1432,6 @@ fn measure_tools_json_bytes(tools: &[ProviderToolDefinition]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use openbot_application::{ToolOriginKind, remember_provider_tool};
     use openbot_contracts::ids::{CatalogGeneration, RunId};
     use openbot_domain::audit::hash::Sha256Digest;
@@ -1692,5 +1700,62 @@ mod tests {
         assert_eq!(disclosed.standing_prompt, expected_legacy_prompt);
         assert_eq!(disclosed.tools, expected_legacy_tools);
         assert!(disclosed.deferred_tool_names.is_empty());
+    }
+
+    #[test]
+    fn count_deferred_candidates_handles_native_defer_subset_and_synthetic_meta_tools() {
+        let candidates = vec![
+            ToolCandidate::builtin(remember_provider_tool()),
+            ToolCandidate::compiled_component(ProviderToolDefinition {
+                name: "showCard".to_owned(),
+                description: "Render card.".to_owned(),
+                input_schema: serde_json::json!({"type": "object"}),
+            }),
+            ToolCandidate::mcp(
+                "github".to_owned(),
+                "list_issues".to_owned(),
+                ProviderToolDefinition {
+                    name: "mcp__github__list_issues".to_owned(),
+                    description: "List issues.".to_owned(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                },
+                Effect::Read,
+            ),
+        ];
+
+        let pass_through = DisclosureOutput {
+            standing_prompt: "prompt".to_owned(),
+            tools: candidates.iter().map(|c| c.definition.clone()).collect(),
+            deferred_tool_names: BTreeSet::new(),
+        };
+        assert_eq!(count_deferred_candidates(&candidates, &pass_through), 0);
+
+        let native_deferred = DisclosureOutput {
+            standing_prompt: "prompt".to_owned(),
+            tools: candidates.iter().map(|c| c.definition.clone()).collect(),
+            deferred_tool_names: BTreeSet::from([
+                "showCard".to_owned(),
+                "mcp__github__list_issues".to_owned(),
+            ]),
+        };
+        assert_eq!(count_deferred_candidates(&candidates, &native_deferred), 2);
+
+        let synthetic_meta_injected = DisclosureOutput {
+            standing_prompt: "prompt".to_owned(),
+            tools: vec![
+                candidates[0].definition.clone(),
+                candidates[0].definition.clone(),
+                ProviderToolDefinition {
+                    name: "tool_search".to_owned(),
+                    description: "Synthetic discovery tool.".to_owned(),
+                    input_schema: serde_json::json!({"type": "object"}),
+                },
+            ],
+            deferred_tool_names: BTreeSet::new(),
+        };
+        assert_eq!(
+            count_deferred_candidates(&candidates, &synthetic_meta_injected),
+            2
+        );
     }
 }
