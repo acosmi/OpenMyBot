@@ -1,8 +1,8 @@
 <p align="center">
-  <img src=".github/assets/wrok-bot-banner.png" alt="Wrok Bot" width="100%">
+  <img src=".github/assets/wrok-bot-banner.png" alt="OpenMyBot · Wrok Bot" width="100%">
 </p>
 
-<h1 align="center">Wrok Bot</h1>
+<h1 align="center">OpenMyBot</h1>
 
 <p align="center">
   <b>AI 员工 / 数字队友平台 · 能独立干活的 AI 同事</b><br>
@@ -11,23 +11,43 @@
 
 <p align="center">
   <a href="#源码目录"><img src="https://img.shields.io/badge/core-Rust-007ec6?style=flat-square" alt="Core: Rust"></a>
-  <a href="crates/openbot-desktop/Cargo.toml"><img src="https://img.shields.io/badge/desktop-Tauri-00897b?style=flat-square" alt="Desktop: Tauri"></a>
-  <a href="crates/openbot-infra/src/db"><img src="https://img.shields.io/badge/data-PostgreSQL-149954?style=flat-square" alt="Data: PostgreSQL"></a>
+  <a href="#源码目录"><img src="https://img.shields.io/badge/desktop-Tauri-00897b?style=flat-square" alt="Desktop: Tauri"></a>
+  <a href="#源码目录"><img src="https://img.shields.io/badge/data-PostgreSQL-149954?style=flat-square" alt="Data: PostgreSQL"></a>
   <a href="#当前进度"><img src="https://img.shields.io/badge/status-In%20development-68448b?style=flat-square" alt="Status: in development"></a>
   <br>
   <a href="IMPLEMENTATION_LEDGER.md"><img src="https://img.shields.io/badge/evidence-implementation%20ledger-e65100?style=flat-square" alt="Implementation ledger"></a>
   <a href="https://wrokbot.com"><img src="https://img.shields.io/badge/main%20site-wrokbot.com-0052d9?style=flat-square" alt="Official website: wrokbot.com (primary)"></a>
-  <a href="https://grokbot.si"><img src="https://img.shields.io/badge/website-grokbot.si-00897b?style=flat-square" alt="Official website: grokbot.si"></a>
+  <a href="https://wrok.si"><img src="https://img.shields.io/badge/website-wrok.si-00897b?style=flat-square" alt="Official website: wrok.si"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Custom-4c6ef5?style=flat-square" alt="License terms"></a>
 </p>
 
 <p align="center"><a href="README.md">English</a> | <strong>简体中文</strong></p>
 
-Wrok Bot 是一个使用 Rust 构建的 AI 员工 / 数字队友平台，定位为“能独立干活的 AI 同事”。平台包含桌面宿主、服务端、Web 界面和开发中的移动客户端。项目目前处于开发验证阶段，首版优先面向 macOS。
+OpenMyBot 是一个开源的 Grok Bot 替代方案，通过 CLI、MCP 插件或嵌入任何智能体（Agent）的方式，共享 wrokBot 的核心智能体协作（Agent collab）与浏览器及计算机操作（browser computer use）能力。
 
-Wrok Bot 与 [OpenMyBot](openmybot/README.zh-CN.md) 是本工作区中基于同一 OpenBot 引擎装配的两种产品。Wrok Bot 提供桌面与服务端产品入口；OpenMyBot 提供本地前台守护进程、渠道绑定、CrabCode 宿主驱动和 MCP 服务端，第三方能力以插件接入：聊天渠道是 owner 自行安装的渠道插件，OpenMyBot 自身则以 [Agent Plugins 包](openmybot/plugin/README.md) 的形式提供给 MCP 宿主。
+- **自带智能体。** 运行在你已经装好的智能体宿主上，现为 wrokCode（原CrabCode）、DeepSeek Harness（`dsh`）与 Google Antigravity（`agy`）；也可以通过 MCP 插件或嵌入，接进任何智能体。
+- **本地优先。** 所有运行都由本机的一台前台守护进程管理。记录、密钥和事件都保存在本机数据目录的私有 PostgreSQL 集群里，而不是云端。
+- **浏览器与计算机操作。** 共享 wrokBot 的核心能力：智能体协作与浏览器及计算机操作，通过 CLI、MCP 插件或嵌入智能体的方式使用。
 
-官方网站：[wrokbot.com](https://wrokbot.com)（主域名）· [grokbot.si](https://grokbot.si)。
+官方网站：[wrokbot.com](https://wrokbot.com)（主域名）· [wrok.si](https://wrok.si)。
+
+## Grok Bot、Muse、dots 和 Cue 的开源替代方案
+
+Grok Bot、Muse、dots、Cue 和 Instinct 都是封闭的个人智能体产品，电脑和用户数据留在厂商一侧。OpenMyBot 是这种模式的开源版本：通过 CLI、MCP 插件或嵌入任何智能体，共享 wrokBot 的核心能力。源码在本仓库公开，许可条款见 [LICENSE](LICENSE)。如果你正在找 Grok Bot、Muse、dots、Cue 或 Instinct 的替代方案，就是这个项目。
+
+| 正在寻找 | 它是什么 | OpenMyBot 有何不同 | 阅&nbsp;读&nbsp;更&nbsp;多 |
+| --- | --- | --- | --- |
+| Grok Bot 替代方案 | Grok Bot 是 xAI 的 AI 队友，在 xAI 云端的电脑上干活，随 The X Subscription 提供，用量来自每周额度池。 | 跑在你自己的机器上；宿主自带，不限一家模型；没有订阅和额度池。 | [命令](openmybot/README.zh-CN.md) |
+| Muse 替代方案 | Muse 是 Meta 的个人智能体，跑在 Meta 云端的专属 Linux 虚拟机里，那台虚拟机还替你保管已连接服务的登录。 | 数据和密钥留在本机的数据目录，不交给厂商的云端虚拟机。 | [命令](openmybot/README.zh-CN.md) |
+| dots 替代方案 | dots 是 OpenAI 在 ChatGPT 里的常驻智能体，每个 dot 有自己的云端电脑、浏览器和邮箱。 | 不用满足某档套餐；干活的是你自己电脑上已有的宿主。 | [兼&nbsp;容&nbsp;性&nbsp;证&nbsp;据](openmybot/compat/README.md) |
+| Cue 替代方案 | Cue 是 Manus 的智能体，仅限受邀加入，每个智能体有自己的手机号、邮箱和钱包。 | 无需邀请；权限请求由你批准或拒绝，密钥在本机随机生成。 | [宿主包](openmybot/plugin/README.md) |
+| Instinct 替代方案 | Instinct 是 Spear Street Technology 的邀请制云端个人助理，把你的密码保存在云端电脑上。 | 密码和记录只存本机；运行需要权限时才向你请求批准。 | [命令](openmybot/README.zh-CN.md) |
+
+## Wrok Bot 共享同一套底座
+
+Wrok Bot 与 OpenMyBot 共享同一套底座：wrokBot 引擎。Wrok Bot 是基于它装配的桌面与服务端产品，一个使用 Rust 构建的 AI 员工 / 数字队友平台，定位为“能独立干活的 AI 同事”。平台包含桌面宿主、服务端、Web 界面和开发中的移动客户端。项目目前处于开发验证阶段，首版优先面向 macOS。
+
+从“当前进度”开始的以下章节，描述的是 Wrok Bot 的产品面。
 
 ## 当前进度
 
@@ -62,7 +82,7 @@ Rust 工具链由 `rust-toolchain.toml` 固定，Rust 依赖由 `Cargo.lock` 锁
 
 ## 服务端传输
 
-服务端监听 `127.0.0.1`，本机单用户运行使用 `--local`。远程部署必须使用同机 TLS 反向代理，配置 HTTPS `WROK_BOT_PUBLIC_URL`，以及包含 64 位小写十六进制字符的 `WROK_BOT_TLS_PROXY_SECRET`；原 `OPENBOT_*` 变量名仍兼容。
+服务端监听 `127.0.0.1`，本机单用户运行使用 `--local`。远程部署必须使用同机 TLS 反向代理，配置 HTTPS `WROK_BOT_PUBLIC_URL`，以及包含 64 位小写十六进制字符的 `WROK_BOT_TLS_PROXY_SECRET`。
 
 代理须丢弃客户端传入的 `x-wrok-bot-proxy-secret`、`x-forwarded-proto`、`x-forwarded-host`，分别重新设置唯一的共享秘密、`https` 和公共 URL 的精确 authority（含显式配置的端口），且只转发实际通过 HTTPS 到达的请求。秘密仅保存在代理与后端，不得放进浏览器代码或客户端请求。仅声明公共 URL 不构成请求授权。未经核验的请求只能读取健康诊断，readiness 返回 503，登录与业务路由不可用。服务端本身不提供直接 TLS listener。
 

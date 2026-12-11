@@ -1,8 +1,8 @@
 <p align="center">
-  <img src=".github/assets/wrok-bot-banner.png" alt="Wrok Bot" width="100%">
+  <img src=".github/assets/wrok-bot-banner.png" alt="OpenMyBot · Wrok Bot" width="100%">
 </p>
 
-<h1 align="center">Wrok Bot</h1>
+<h1 align="center">OpenMyBot</h1>
 
 <p align="center">
   <b>AI employee / digital teammate platform · AI coworkers who can work independently</b><br>
@@ -11,23 +11,43 @@
 
 <p align="center">
   <a href="#source-layout"><img src="https://img.shields.io/badge/core-Rust-007ec6?style=flat-square" alt="Core: Rust"></a>
-  <a href="crates/openbot-desktop/Cargo.toml"><img src="https://img.shields.io/badge/desktop-Tauri-00897b?style=flat-square" alt="Desktop: Tauri"></a>
-  <a href="crates/openbot-infra/src/db"><img src="https://img.shields.io/badge/data-PostgreSQL-149954?style=flat-square" alt="Data: PostgreSQL"></a>
+  <a href="#source-layout"><img src="https://img.shields.io/badge/desktop-Tauri-00897b?style=flat-square" alt="Desktop: Tauri"></a>
+  <a href="#source-layout"><img src="https://img.shields.io/badge/data-PostgreSQL-149954?style=flat-square" alt="Data: PostgreSQL"></a>
   <a href="#current-progress"><img src="https://img.shields.io/badge/status-In%20development-68448b?style=flat-square" alt="Status: in development"></a>
   <br>
   <a href="IMPLEMENTATION_LEDGER.md"><img src="https://img.shields.io/badge/evidence-implementation%20ledger-e65100?style=flat-square" alt="Implementation ledger"></a>
   <a href="https://wrokbot.com"><img src="https://img.shields.io/badge/main%20site-wrokbot.com-0052d9?style=flat-square" alt="Official website: wrokbot.com (primary)"></a>
-  <a href="https://grokbot.si"><img src="https://img.shields.io/badge/website-grokbot.si-00897b?style=flat-square" alt="Official website: grokbot.si"></a>
+  <a href="https://wrok.si"><img src="https://img.shields.io/badge/website-wrok.si-00897b?style=flat-square" alt="Official website: wrok.si"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Custom-4c6ef5?style=flat-square" alt="License terms"></a>
 </p>
 
 <p align="center"><strong>English</strong> | <a href="README.zh-CN.md">简体中文</a></p>
 
-Wrok Bot is an AI employee / digital teammate platform built with Rust, designed to provide AI coworkers who can get work done independently. The platform includes a desktop host, server, web interface, and a mobile client under development. The project is currently in development and validation, with macOS as the first release platform.
+OpenMyBot is an open-source Grok Bot alternative. Through the CLI, an MCP plugin, or embedding in any agent, it shares wrokBot's core capabilities: agent collaboration (Agent collab) and browser and computer use (browser computer use).
 
-Wrok Bot and [OpenMyBot](openmybot/README.md) are two products assembled from the same OpenBot engine in this workspace. Wrok Bot provides the desktop and server product surface. OpenMyBot provides a local foreground daemon with channel bindings, the CrabCode host driver and an MCP server; third-party capabilities attach as plugins: chat channels are owner-installed channel plugins, and OpenMyBot itself ships as an [Agent Plugins package](openmybot/plugin/README.md) for MCP hosts.
+- **Bring your own agent.** Runs on the agent hosts you already have, today wrokCode (formerly CrabCode), DeepSeek Harness (`dsh`) and Google Antigravity (`agy`). It also plugs into any agent as an MCP plugin or as an embedded component.
+- **Local first.** Every run is managed by one foreground daemon on your machine. Records, keys and events stay in a private PostgreSQL cluster in a local data directory, not in the cloud.
+- **Browser and computer use.** Shares wrokBot's core capabilities, agent collaboration and browser and computer use, through the CLI, an MCP plugin, or embedding.
 
-Official websites: [wrokbot.com](https://wrokbot.com) (primary) · [grokbot.si](https://grokbot.si).
+Official websites: [wrokbot.com](https://wrokbot.com) (primary) · [wrok.si](https://wrok.si).
+
+## An open-source alternative to Grok Bot, Muse, dots and Cue
+
+Grok Bot, Muse, dots, Cue and Instinct are closed personal-agent products: the computer and the user's data stay with the vendor. OpenMyBot is the open-source version of that model. Through the CLI, an MCP plugin, or embedding in any agent, it shares wrokBot's core capabilities. The source is published in this repository under the terms in [LICENSE](LICENSE). If you are looking for an alternative to Grok Bot, Muse, dots, Cue or Instinct, this is that project.
+
+| Looking for | What it is | How OpenMyBot differs | Read more |
+| --- | --- | --- | --- |
+| A Grok Bot alternative | Grok Bot is xAI's AI teammate. It works on a computer in xAI's cloud, comes with The X Subscription, and draws from a weekly usage pool. | Runs on your own machine; you bring the agent host instead of one vendor's model; no subscription or usage pool. | [Commands](openmybot/README.md) |
+| A Muse alternative | Muse is Meta's personal agent. It runs on a dedicated Linux virtual machine in Meta's cloud that also holds your logins for connected services. | Your data and keys stay in a data directory on your machine, not in a vendor's cloud VM. | [Commands](openmybot/README.md) |
+| A dots alternative | Dots are OpenAI's always-on agents in ChatGPT. Each one gets its own cloud computer, browser and email address. | No plan to qualify for; the work is done by the hosts already on your computer. | [Compatibility evidence](openmybot/compat/README.md) |
+| A Cue alternative | Cue is Manus's invite-only agent. Each agent gets its own phone number, email address and wallet. | No invite needed; permission requests are approved or denied by you, and keys are generated at random on your machine. | [Host package](openmybot/plugin/README.md) |
+| An Instinct alternative | Instinct is Spear Street Technology's invite-only cloud personal assistant. It keeps your passwords on a cloud computer. | Passwords and records stay on your machine; a run asks you for approval only when it needs permission. | [Commands](openmybot/README.md) |
+
+## Wrok Bot shares the same foundation
+
+Wrok Bot and OpenMyBot share one foundation: the wrokBot engine. Wrok Bot is the desktop and server product assembled from it, an AI employee / digital teammate platform built with Rust, designed to provide AI coworkers who can get work done independently. The platform includes a desktop host, server, web interface, and a mobile client under development. The project is currently in development and validation, with macOS as the first release platform.
+
+The sections below, starting with Current progress, describe the Wrok Bot product surface.
 
 ## Current progress
 
@@ -62,7 +82,7 @@ The Rust toolchain is pinned in `rust-toolchain.toml`, and Rust dependencies are
 
 ## Server transport
 
-The server listens on `127.0.0.1`. Local single-user operation uses `--local`. Remote deployments require a TLS reverse proxy on the same machine, an HTTPS `WROK_BOT_PUBLIC_URL`, and `WROK_BOT_TLS_PROXY_SECRET` containing 64 lowercase hexadecimal characters. The original `OPENBOT_*` variable names remain supported.
+The server listens on `127.0.0.1`. Local single-user operation uses `--local`. Remote deployments require a TLS reverse proxy on the same machine, an HTTPS `WROK_BOT_PUBLIC_URL`, and `WROK_BOT_TLS_PROXY_SECRET` containing 64 lowercase hexadecimal characters.
 
 The proxy must discard incoming `x-wrok-bot-proxy-secret`, `x-forwarded-proto`, and `x-forwarded-host` values, then set exactly one of each: the shared secret, `https`, and the exact authority from the public URL (including an explicitly configured port). Forward only requests that arrived over HTTPS. Keep the secret private to the proxy and backend; never put it in browser code or client requests. A public URL alone does not authorize a request. Unverified requests receive only health diagnostics, with readiness returning 503; authentication and business routes remain unavailable. The server does not provide a direct TLS listener.
 
