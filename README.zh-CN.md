@@ -35,11 +35,11 @@ OpenMyBot 是一个开源的 Grok Bot 替代方案，通过 CLI、MCP 插件或�
 
 Grok Bot、Muse、dots、Cue 和 Instinct 都是封闭的个人智能体产品，电脑和用户数据留在厂商一侧。OpenMyBot 是这种模式的开源版本：通过 CLI、MCP 插件或嵌入任何智能体，共享 wrokBot 的核心能力。源码在本仓库公开，许可条款见 [LICENSE](LICENSE)。如果你正在找 Grok Bot、Muse、dots、Cue 或 Instinct 的替代方案，就是这个项目。
 
-| 正在寻找 | 它是什么 | OpenMyBot 有何不同 | 阅读更多 |
+| 正在寻找 | 它是什么 | OpenMyBot 有何不同 | 阅&nbsp;读&nbsp;更&nbsp;多 |
 | --- | --- | --- | --- |
 | Grok Bot 替代方案 | Grok Bot 是 xAI 的 AI 队友，在 xAI 云端的电脑上干活，随 The X Subscription 提供，用量来自每周额度池。 | 跑在你自己的机器上；宿主自带，不限一家模型；没有订阅和额度池。 | [命令](openmybot/README.zh-CN.md) |
 | Muse 替代方案 | Muse 是 Meta 的个人智能体，跑在 Meta 云端的专属 Linux 虚拟机里，那台虚拟机还替你保管已连接服务的登录。 | 数据和密钥留在本机的数据目录，不交给厂商的云端虚拟机。 | [命令](openmybot/README.zh-CN.md) |
-| dots 替代方案 | dots 是 OpenAI 在 ChatGPT 里的常驻智能体，每个 dot 有自己的云端电脑、浏览器和邮箱。 | 不用满足某档套餐；干活的是你自己电脑上已有的宿主。 | [兼容性证据](openmybot/compat/README.md) |
+| dots 替代方案 | dots 是 OpenAI 在 ChatGPT 里的常驻智能体，每个 dot 有自己的云端电脑、浏览器和邮箱。 | 不用满足某档套餐；干活的是你自己电脑上已有的宿主。 | [兼&nbsp;容&nbsp;性&nbsp;证&nbsp;据](openmybot/compat/README.md) |
 | Cue 替代方案 | Cue 是 Manus 的智能体，仅限受邀加入，每个智能体有自己的手机号、邮箱和钱包。 | 无需邀请；权限请求由你批准或拒绝，密钥在本机随机生成。 | [宿主包](openmybot/plugin/README.md) |
 | Instinct 替代方案 | Instinct 是 Spear Street Technology 的邀请制云端个人助理，把你的密码保存在云端电脑上。 | 密码和记录只存本机；运行需要权限时才向你请求批准。 | [命令](openmybot/README.zh-CN.md) |
 
