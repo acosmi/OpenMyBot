@@ -1,6 +1,6 @@
 # OpenMyBot
 
-OpenMyBot 是基于共享 OpenBot 引擎装配的本地前台产品。Wrok Bot 与 OpenMyBot 在同一工作区维护，分别提供产品入口。
+OpenMyBot 是基于共享 wrokBot 引擎装配的本地前台产品。Wrok Bot 与 OpenMyBot 在同一工作区维护，分别提供产品入口。
 
 当前命令为 `openmybot init --pg-bin-dir <绝对目录>`、`openmybot daemon`、`openmybot status [--run <run-id>]`、`openmybot pair <渠道> --workspace <绝对目录> [--run-deadline <秒>] [--host <宿主>]`、`openmybot bindings list`、`openmybot bindings revoke <binding-id>`、`openmybot bindings reconfirm <binding-id>`、`openmybot bindings reset-thread <binding-id> --ack-unknown <run-id>`、`openmybot bindings receiver <渠道>`（按该渠道插件声明的每个凭据字段从标准输入读取一行）、`openmybot bindings host <宿主> --workspace <绝对目录> [--run-deadline <秒>]`、`openmybot approve <permission-id>`、`openmybot deny <permission-id>`、`openmybot cancel <run-id>`、`openmybot plugins list`、`openmybot plugins add <绝对目录>`、`openmybot plugins add --built-in <telegram|feishu>`（从与 `openmybot` 同目录发布的二进制安装第一方渠道插件）、`openmybot plugins remove <名称>` 和 `openmybot mcp [--host <宿主>]`。`<宿主>` 为 `crabcode`、`dsh`（DeepSeek Harness）或 `agy`（Google Antigravity）；`wrok`、`wrokcode` 等同 `crabcode`，`antigravity` 等同 `agy`，`--host` 缺省为 `crabcode`。除 `openmybot mcp` 外，所有命令均接受 `--data-dir <绝对目录>` 与 `--json`；`openmybot mcp` 由宿主启动，经标准输入输出提供五个 MCP 工具，接受 `--data-dir <绝对目录>` 与 `--host <宿主>`，不接受 `--json`。数据目录依次取显式参数、`OPENMYBOT_DATA_DIR`、`$HOME/Library/Application Support/OpenMyBot`。
 
