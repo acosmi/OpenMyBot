@@ -40,6 +40,65 @@ const REPLIES: ReplyTexts<'static> = ReplyTexts {
     queue_full: "R-full",
 };
 
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn platform_event_and_timer_share_the_last_pending_slot() {
+    use omb_store::{
+        DISPATCH_QUEUE_MAX, NewTimer, TimerAdvance, TimerSchedule, add_timer, advance_due_timer,
+    };
+
+    let mut env = Env::new().await;
+    let binding_id = env.sender().await;
+    for index in 1..DISPATCH_QUEUE_MAX {
+        assert_eq!(
+            env.accept(&text(&index.to_string(), "queued")).await,
+            AcceptOutcome::Recorded(Disposition::AcceptedMessage)
+        );
+    }
+    add_timer(
+        &env.session.client,
+        NewTimer {
+            binding_id,
+            name: "Timer".to_owned(),
+            schedule: TimerSchedule::OneShot(OffsetDateTime::UNIX_EPOCH),
+            timezone: "UTC".to_owned(),
+            prompt: "Scheduled message".to_owned(),
+            misfire_policy: Default::default(),
+            notify_policy: Default::default(),
+            max_runs: None,
+        },
+        deadline(),
+    )
+    .await
+    .unwrap();
+
+    let mut worker = env.fixture.connect().await;
+    let incoming = text("last", "platform message");
+    let (platform, timer) = tokio::join!(
+        env.accept(&incoming),
+        advance_due_timer(&mut worker.client, deadline())
+    );
+    match timer.unwrap() {
+        TimerAdvance::Fired => assert_eq!(
+            platform,
+            AcceptOutcome::Recorded(Disposition::RejectedQueueFull)
+        ),
+        TimerAdvance::Idle => assert_eq!(
+            platform,
+            AcceptOutcome::Recorded(Disposition::AcceptedMessage)
+        ),
+        TimerAdvance::Advanced => panic!("the due one-shot should either fire or keep its slot"),
+    }
+    let count: i64 = scalar(
+        &env.session.client,
+        "SELECT count(*) FROM openmybot.channel_events WHERE dispatch_status='pending'",
+    )
+    .await;
+    assert_eq!(count, DISPATCH_QUEUE_MAX);
+    worker.close().await;
+    env.stop().await;
+}
+
 struct Env {
     fixture: Fixture,
     session: Session,

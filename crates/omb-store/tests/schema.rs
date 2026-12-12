@@ -103,6 +103,21 @@ const EXPECTED_CHECKS: &[(&str, &[&str])] = &[
             "status IN ('pending','sending','sent','failed','unknown')",
         ],
     ),
+    (
+        "timers",
+        &[
+            "octet_length(name) BETWEEN 1 AND 128",
+            "kind IN ('one_shot','cron')",
+            "(kind = 'cron') = (cron_expr IS NOT NULL)",
+            "status <> 'active' OR next_fire_at IS NOT NULL",
+            "octet_length(prompt) BETWEEN 1 AND 4096",
+            "notify_policy IN ('always','on_signal','silent')",
+            "misfire_policy IN ('coalesce_latest','skip')",
+            "max_runs IS NULL OR max_runs >= 1",
+            "fired_count >= 0",
+            "status IN ('active','paused','completed')",
+        ],
+    ),
 ];
 async fn rejected(client: &tokio_postgres::Client, sql: &str) {
     let error = client.batch_execute(sql).await.unwrap_err();
@@ -127,7 +142,7 @@ async fn i5_rejected(client: &tokio_postgres::Client, sql: &str, kind: &str) {
 }
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
-async fn catalog_matches_six_tables_all_columns_types_nullability_and_defaults() {
+async fn catalog_matches_seven_tables_all_columns_types_nullability_and_defaults() {
     let (fixture, session) = setup().await;
     let mut expected = BTreeMap::new();
     expected.insert(
@@ -683,12 +698,35 @@ async fn catalog_matches_six_tables_all_columns_types_nullability_and_defaults()
         ("deliveries".to_owned(), "content_cleared_at".to_owned()),
         ("timestamp with time zone".to_owned(), false, None),
     );
+    for (column, typ, required, default) in [
+        ("timer_id", "uuid", true, None),
+        ("binding_id", "uuid", true, None),
+        ("name", "text", true, None),
+        ("kind", "text", true, None),
+        ("cron_expr", "text", false, None),
+        ("timezone", "text", true, None),
+        ("next_fire_at", "timestamp with time zone", false, None),
+        ("prompt", "text", true, None),
+        ("notify_policy", "text", true, None),
+        ("misfire_policy", "text", true, None),
+        ("max_runs", "integer", false, None),
+        ("fired_count", "bigint", true, Some("0")),
+        ("status", "text", true, None),
+        ("last_fired_at", "timestamp with time zone", false, None),
+        ("created_at", "timestamp with time zone", true, None),
+        ("updated_at", "timestamp with time zone", true, None),
+    ] {
+        expected.insert(
+            ("timers".into(), column.into()),
+            (typ.into(), required, default.map(str::to_owned)),
+        );
+    }
     let rows=session.client.query("SELECT c.relname,a.attname,format_type(a.atttypid,a.atttypmod),a.attnotnull,pg_get_expr(d.adbin,d.adrelid) FROM pg_namespace n JOIN pg_class c ON c.relnamespace=n.oid JOIN pg_attribute a ON a.attrelid=c.oid LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum WHERE n.nspname='openmybot' AND c.relkind='r' AND a.attnum>0 AND NOT a.attisdropped",&[]).await.unwrap();
     let actual: BTreeMap<(String, String), (String, bool, Option<String>)> = rows
         .iter()
         .map(|r| ((r.get(0), r.get(1)), (r.get(2), r.get(3), r.get(4))))
         .collect();
-    assert_eq!(actual.len(), 124);
+    assert_eq!(actual.len(), 140);
     assert_eq!(actual, expected);
     session.close().await;
     fixture.stop().await;
@@ -699,8 +737,8 @@ async fn catalog_matches_primary_foreign_unique_and_check_constraints() {
     let (fixture, session) = setup().await;
     let rows=session.client.query("SELECT contype::text,count(*)::bigint FROM pg_constraint c JOIN pg_namespace n ON n.oid=c.connamespace WHERE n.nspname='openmybot' GROUP BY contype",&[]).await.unwrap();
     let counts: BTreeMap<String, i64> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
-    assert_eq!(counts.get("p"), Some(&6));
-    assert_eq!(counts.get("f"), Some(&4));
+    assert_eq!(counts.get("p"), Some(&7));
+    assert_eq!(counts.get("f"), Some(&5));
     assert!(counts["c"] >= 40);
     let foreign=session.client.query("SELECT src.relname,target.relname,dst.nspname,c.confdeltype::text,c.confupdtype::text FROM pg_constraint c JOIN pg_class src ON src.oid=c.conrelid JOIN pg_class target ON target.oid=c.confrelid JOIN pg_namespace dst ON dst.oid=target.relnamespace JOIN pg_namespace n ON n.oid=c.connamespace WHERE n.nspname='openmybot' AND c.contype='f' ORDER BY src.relname,target.relname",&[]).await.unwrap();
     let pairs: Vec<(String, String)> = foreign
@@ -718,7 +756,8 @@ async fn catalog_matches_primary_foreign_unique_and_check_constraints() {
             ("channel_events".into(), "channel_bindings".into()),
             ("deliveries".into(), "channel_bindings".into()),
             ("host_driver_sessions".into(), "channel_bindings".into()),
-            ("host_driver_sessions".into(), "control_tokens".into())
+            ("host_driver_sessions".into(), "control_tokens".into()),
+            ("timers".into(), "channel_bindings".into()),
         ]
     );
     let foreign_columns=session.client.query("SELECT s.relname,a.attname,t.relname,b.attname FROM pg_constraint c JOIN pg_class s ON s.oid=c.conrelid JOIN pg_class t ON t.oid=c.confrelid JOIN pg_namespace n ON n.oid=c.connamespace JOIN pg_attribute a ON a.attrelid=s.oid AND a.attnum=ANY(c.conkey) JOIN pg_attribute b ON b.attrelid=t.oid AND b.attnum=ANY(c.confkey) WHERE n.nspname='openmybot' AND c.contype='f'",&[]).await.unwrap();
@@ -746,6 +785,7 @@ async fn catalog_matches_primary_foreign_unique_and_check_constraints() {
             "token_id",
         ),
         ("deliveries", "binding_id", "channel_bindings", "binding_id"),
+        ("timers", "binding_id", "channel_bindings", "binding_id"),
     ]
     .into_iter()
     .map(|(a, b, c, d)| (a.into(), b.into(), c.into(), d.into()))
@@ -770,6 +810,7 @@ async fn catalog_matches_primary_foreign_unique_and_check_constraints() {
         ("channel_events", "record_id"),
         ("host_driver_sessions", "record_id"),
         ("deliveries", "delivery_id"),
+        ("timers", "timer_id"),
     ]
     .into_iter()
     .map(|(a, b)| (a.into(), b.into()))
@@ -782,6 +823,12 @@ async fn catalog_matches_primary_foreign_unique_and_check_constraints() {
     assert_eq!(batch_index.get::<_, i16>(1), 1);
     assert_eq!(batch_index.get::<_, String>(2), "batch_run_id");
     assert_eq!(normalize(batch_index.get(3)), "batch_run_idISNOTNULL");
+    let timer_index = session.client.query_one("SELECT indisunique,indnkeyatts,pg_get_indexdef(indexrelid,1,true),pg_get_indexdef(indexrelid,2,true),pg_get_expr(indpred,indrelid) FROM pg_index WHERE indrelid='openmybot.timers'::regclass AND indexrelid='openmybot.timer_due'::regclass", &[]).await.unwrap();
+    assert!(!timer_index.get::<_, bool>(0));
+    assert_eq!(timer_index.get::<_, i16>(1), 2);
+    assert_eq!(timer_index.get::<_, &str>(2), "next_fire_at");
+    assert_eq!(timer_index.get::<_, &str>(3), "timer_id");
+    assert_eq!(normalize(timer_index.get(4)), "status='active'");
     let actual: BTreeMap<(String, String), Option<String>> = unique
         .iter()
         .map(|r| {

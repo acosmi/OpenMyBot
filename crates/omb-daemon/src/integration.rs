@@ -290,8 +290,9 @@ impl Rig {
             ]),
             plugins: plugins.clone(),
             receiver,
-            // Replaced by the channels' wake-up at every start of the channel tasks.
+            // Replaced by the channels' wake-ups at every start of the channel tasks.
             wake: Arc::new(Notify::new()),
+            timer_wake: Arc::default(),
             minter: ThreadMinter::new(engine.assembly.application.clone(), engine.resolver.clone()),
             canceller: BindingRunCanceller::new(
                 engine.assembly.application.clone(),
@@ -367,6 +368,7 @@ impl Rig {
         let ops = self.ops.as_mut().unwrap();
         ops.canceller = canceller;
         ops.wake = channels.wake();
+        ops.timer_wake = channels.timer_wake();
         ops.counters = channels.status_source().counters;
         self.channels = Some(channels);
     }
@@ -698,6 +700,79 @@ async fn happy_line_pushed_update_runs_and_sends_one_result() {
         .unwrap();
     assert_eq!(status["terminal_kind"], "succeeded");
     assert_eq!(status["session"]["end_reason"], "result_success");
+    rig.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn one_shot_timer_reaches_terminal_through_the_dispatcher() {
+    let mut rig = Rig::start(
+        agent::happy,
+        Timings {
+            coalesce_window: Duration::from_secs(3600),
+            coalesce_max_wait: Duration::from_secs(3600),
+            ..timings()
+        },
+    )
+    .await;
+    rig.bind("telegram").await;
+    let (binding, _) = rig.pair().await;
+    let now = time::OffsetDateTime::now_utc();
+    rig.call(
+        "timers_add",
+        json!({"binding_id": binding, "name": "Later", "prompt": "later work", "at": utc_millis(now + time::Duration::hours(2))}),
+    )
+    .await
+    .unwrap();
+    let slot = now + time::Duration::seconds(2);
+    let prompt = "Run the synthetic timer check";
+    let timer = rig
+        .call(
+            "timers_add",
+            json!({"binding_id": binding, "name": "Check", "prompt": prompt, "at": utc_millis(slot), "notify_policy": "always"}),
+        )
+        .await
+        .unwrap();
+    let timer_id = timer["timer_id"].as_str().unwrap();
+    let key = format!("timer:{timer_id}:{}", slot.unix_timestamp());
+    let run = run_of(&rig, "telegram", &key).await;
+    assert_eq!(Uuid::parse_str(&run).unwrap().get_version_num(), 5);
+    assert_eq!(rig.terminal_of(&run).await, "succeeded");
+    assert_eq!(rig.result_of(&run).await, result_text(&run));
+    let row = rig.client.query_one(
+        "SELECT event_type, disposition, text, source_key, dispatch_status, thread_id FROM openmybot.channel_events WHERE event_key=$1",
+        &[&key],
+    ).await.unwrap();
+    assert_eq!(row.get::<_, &str>(0), "timer.fired");
+    assert_eq!(row.get::<_, &str>(1), "accepted_message");
+    assert_eq!(row.get::<_, &str>(2), prompt);
+    assert_eq!(row.get::<_, &str>(3), SOURCE);
+    assert_eq!(row.get::<_, &str>(4), "dispatched");
+    assert_eq!(
+        row.get::<_, &str>(5),
+        rig.binding(binding).await["thread_id"].as_str().unwrap()
+    );
+    let status = rig
+        .call("status_run", json!({"run_id": run}))
+        .await
+        .unwrap();
+    assert_eq!(status["session"]["end_reason"], "result_success");
+
+    let listed = rig.call("timers_list", json!({})).await.unwrap();
+    let timers = listed["timers"].as_array().unwrap();
+    let finished = timers
+        .iter()
+        .find(|timer| timer["timer_id"] == timer_id)
+        .unwrap();
+    assert_eq!(finished["status"], "completed");
+    assert_eq!(finished["fired_count"], 1);
+    assert!(finished["next_fire_at"].is_null());
+    assert!(finished["last_fired_at"].is_string());
+    assert_eq!(
+        rig.count("SELECT count(*) FROM openmybot.channel_events WHERE event_type='timer.fired'")
+            .await,
+        1
+    );
     rig.stop().await;
 }
 

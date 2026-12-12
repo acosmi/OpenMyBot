@@ -691,7 +691,7 @@ mod tests {
         }
         assert!(!rendered.contains("data_dir"));
     }
-    const OPS: [&str; 14] = [
+    const OPS: [&str; 19] = [
         "status_run",
         "pair_start",
         "bindings_list",
@@ -706,6 +706,11 @@ mod tests {
         "plugins_list",
         "plugins_add",
         "plugins_remove",
+        "timers_add",
+        "timers_list",
+        "timers_pause",
+        "timers_resume",
+        "timers_remove",
     ];
     const MCP_OPS: [&str; 5] = [
         "mcp_run_begin",
@@ -727,11 +732,11 @@ mod tests {
     #[test]
     fn op_names_are_exactly_the_section_9_2_set() {
         let parsed: Vec<Op> = OPS.iter().filter_map(|name| Op::parse(name)).collect();
-        assert_eq!(parsed.len(), 14);
+        assert_eq!(parsed.len(), OPS.len());
         for (index, op) in parsed.iter().enumerate() {
             assert!(!parsed[..index].contains(op), "{op:?}");
         }
-        // `status` keeps its own snapshot path; together the names are the fifteen operations.
+        // `status` keeps its own snapshot path.
         assert_eq!(Op::parse("status"), None);
         for name in MCP_OPS.iter().chain(&[
             "",

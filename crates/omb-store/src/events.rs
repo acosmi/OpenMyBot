@@ -7,13 +7,13 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use tokio::time::{Instant, timeout_at};
-use tokio_postgres::{Client, Transaction};
+use tokio_postgres::{Client, GenericClient, Transaction};
 use uuid::Uuid;
 
 /// UUIDv5(NAMESPACE_URL, `urn:openmybot:v1`).
-const OMB_NS: Uuid = Uuid::from_u128(0xb09a90b8_a527_5aa1_be6d_0645747da37f);
+pub(crate) const OMB_NS: Uuid = Uuid::from_u128(0xb09a90b8_a527_5aa1_be6d_0645747da37f);
 
-fn uuid_v5(namespace: Uuid, name: &str) -> Uuid {
+pub(crate) fn uuid_v5(namespace: Uuid, name: &str) -> Uuid {
     let digest = sha1::Sha1::new()
         .chain_update(namespace.as_bytes())
         .chain_update(name.as_bytes())
@@ -23,7 +23,7 @@ fn uuid_v5(namespace: Uuid, name: &str) -> Uuid {
     uuid::Builder::from_sha1_bytes(bytes).into_uuid()
 }
 /// Deterministic run identity of one accepted event: the same source and trigger always mint it.
-fn run_id(binding_id: Uuid, trigger_id: Uuid) -> Uuid {
+pub(crate) fn run_id(binding_id: Uuid, trigger_id: Uuid) -> Uuid {
     uuid_v5(OMB_NS, &format!("run:{binding_id}:{trigger_id}"))
 }
 fn rfc3339(at: OffsetDateTime, error: StoreError) -> Result<String, StoreError> {
@@ -33,6 +33,26 @@ fn rfc3339(at: OffsetDateTime, error: StoreError) -> Result<String, StoreError> 
 }
 fn count(row: &tokio_postgres::Row, index: usize, error: StoreError) -> Result<u64, StoreError> {
     u64::try_from(row.try_get::<_, i64>(index).map_err(|_| error)?).map_err(|_| error)
+}
+
+pub(crate) async fn pending_dispatch_count(
+    client: &(impl GenericClient + Sync),
+    binding_id: Uuid,
+    deadline: Instant,
+    error: StoreError,
+) -> Result<i64, StoreError> {
+    rows(
+        client,
+        "SELECT count(*) FROM openmybot.channel_events WHERE binding_id=$1 AND dispatch_status='pending'",
+        &[&binding_id],
+        deadline,
+        error,
+    )
+    .await?
+    .first()
+    .ok_or(error)?
+    .try_get(0)
+    .map_err(|_| error)
 }
 
 /// One platform event after boundary parsing; the receiver owns every value.
@@ -213,7 +233,9 @@ pub async fn accept_event(
             if !event.private {
                 break 'decide bare(Disposition::DroppedNotPrivate);
             }
-            let found = rows(&tx, "SELECT b.binding_id,b.status='active',b.chat_key,b.workspace_dir,b.thread_id,$4::timestamptz BETWEEN statement_timestamp()-make_interval(secs=>$5) AND statement_timestamp()+make_interval(secs=>$6),(SELECT count(*) FROM openmybot.channel_events e WHERE e.binding_id=b.binding_id AND e.dispatch_status='pending') FROM openmybot.channel_bindings b WHERE b.binding_kind='sender' AND b.channel_kind=$1 AND b.source_key=$2 AND b.sender_key=$3 AND b.status IN ('active','suspended') FOR SHARE OF b", &[&channel, &event.source_key, &sender.as_str(), &event.occurred_at, &EVENT_PAST_WINDOW.as_secs_f64(), &EVENT_FUTURE_WINDOW.as_secs_f64()], deadline, error).await?;
+            // Platform events and timers serialize admission on the sender row. The later
+            // count sees the queued rows committed by the previous holder.
+            let found = rows(&tx, "SELECT b.binding_id,b.status='active',b.chat_key,b.workspace_dir,b.thread_id,$4::timestamptz BETWEEN statement_timestamp()-make_interval(secs=>$5) AND statement_timestamp()+make_interval(secs=>$6) FROM openmybot.channel_bindings b WHERE b.binding_kind='sender' AND b.channel_kind=$1 AND b.source_key=$2 AND b.sender_key=$3 AND b.status IN ('active','suspended') FOR NO KEY UPDATE OF b", &[&channel, &event.source_key, &sender.as_str(), &event.occurred_at, &EVENT_PAST_WINDOW.as_secs_f64(), &EVENT_FUTURE_WINDOW.as_secs_f64()], deadline, error).await?;
             let Some(binding) = found.first() else {
                 let Content::Text { pair_code: Some(code), .. } = content else {
                     break 'decide bare(Disposition::DroppedUnbound);
@@ -255,7 +277,7 @@ pub async fn accept_event(
                     Command::Unknown => replies.unknown_command.to_owned(),
                     Command::Status => {
                         let workspace: String = binding.try_get(3).map_err(|_| error)?;
-                        let pending: i64 = binding.try_get(6).map_err(|_| error)?;
+                        let pending = pending_dispatch_count(&tx, binding_id, deadline, error).await?;
                         let latest = rows(&tx, "SELECT s.dispatch_status,s.terminal_kind,g.gap_reason,g.gap_started_at,g.gap_ended_at FROM (SELECT 1) one LEFT JOIN LATERAL (SELECT dispatch_status,terminal_kind FROM openmybot.channel_events WHERE binding_id=$1 AND disposition='accepted_message' ORDER BY accepted_at DESC,record_id DESC LIMIT 1) s ON true LEFT JOIN LATERAL (SELECT gap_reason,gap_started_at,gap_ended_at FROM openmybot.channel_events WHERE binding_id=$2 AND record_kind='gap' ORDER BY gap_started_at DESC,record_id DESC LIMIT 1) g ON true", &[&binding_id, &receiver_binding_id], deadline, error).await?;
                         let latest = latest.first().ok_or(error)?;
                         let states = &replies.states;
@@ -294,7 +316,7 @@ pub async fn accept_event(
                 };
                 break 'decide Record { command: Some(command), reply: Some(("control_reply", body, chat_key.clone())), ..bound(Disposition::ControlCommand) };
             }
-            if binding.try_get::<_, i64>(6).map_err(|_| error)? >= DISPATCH_QUEUE_MAX {
+            if pending_dispatch_count(&tx, binding_id, deadline, error).await? >= DISPATCH_QUEUE_MAX {
                 break 'decide reject(Disposition::RejectedQueueFull, replies.queue_full);
             }
             let thread_id: String = binding.try_get(4).map_err(|_| error)?;
@@ -324,14 +346,14 @@ pub async fn accept_event(
     Ok(outcome)
 }
 
-/// The newest event row of a source by acceptance time, as `(event_key, accepted_at)`.
+/// The newest platform event row of a source by acceptance time, as `(event_key, accepted_at)`.
 pub async fn latest_event(
     client: &Client,
     kind: &ChannelKind,
     source_key: &str,
 ) -> Result<Option<(String, OffsetDateTime)>, StoreError> {
     let error = StoreError::EventFailed;
-    let found = rows(client, "SELECT event_key,accepted_at FROM openmybot.channel_events WHERE record_kind='event' AND channel_kind=$1 AND source_key=$2 ORDER BY accepted_at DESC,record_id DESC LIMIT 1", &[&kind.as_str(), &source_key], Instant::now() + READ_BUDGET, error).await?;
+    let found = rows(client, "SELECT event_key,accepted_at FROM openmybot.channel_events WHERE record_kind='event' AND channel_kind=$1 AND source_key=$2 AND (event_type IS DISTINCT FROM 'timer.fired' OR fingerprint IS NOT NULL) ORDER BY accepted_at DESC,record_id DESC LIMIT 1", &[&kind.as_str(), &source_key], Instant::now() + READ_BUDGET, error).await?;
     found
         .first()
         .map(|row| {
@@ -1171,8 +1193,7 @@ pub async fn accept_host_begin(
                 thread_id: row.try_get(2).map_err(|_| error)?,
             }));
         }
-        let pending = rows(&tx, "SELECT count(*) FROM openmybot.channel_events WHERE binding_id=$1 AND dispatch_status='pending'", &[&binding_id], deadline, error).await?;
-        if pending.first().ok_or(error)?.try_get::<_, i64>(0).map_err(|_| error)? >= DISPATCH_QUEUE_MAX {
+        if pending_dispatch_count(&tx, binding_id, deadline, error).await? >= DISPATCH_QUEUE_MAX {
             return Ok(HostAccept::QueueFull);
         }
         let record_id = Uuid::now_v7();

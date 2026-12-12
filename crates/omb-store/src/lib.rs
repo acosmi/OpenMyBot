@@ -1,6 +1,7 @@
 //! Product-owned PostgreSQL migrations, control-token records, pairing and binding lifecycle.
 mod bindings;
 mod control_tokens;
+mod cron;
 mod deliveries;
 mod events;
 mod host_sessions;
@@ -9,6 +10,7 @@ mod pairing;
 mod sweep;
 #[cfg(feature = "testkit")]
 pub mod testkit;
+mod timers;
 
 pub use bindings::{
     AuthorityRow, BindingView, GrantKind, HostBinding, HostBindingState, HostKind, IdentityKey,
@@ -32,6 +34,11 @@ pub use pairing::{
     pair_attempt, pair_start,
 };
 pub use sweep::{clear_content, delete_expired};
+pub use timers::{
+    MisfirePolicy, NewTimer, NotifyPolicy, TIMER_LIST_PAGE_SIZE, TimerAdvance, TimerKind,
+    TimerSchedule, TimerStatus, TimerView, add_timer, advance_due_timer, list_timers,
+    next_timer_at, pause_timer, remove_timer, resume_timer,
+};
 
 pub const KEY_MAX: usize = 128;
 pub const PAIR_CODE_LEN: usize = 8;
@@ -88,6 +95,18 @@ pub enum StoreError {
     SweepFailed,
     #[error("reconcile_failed")]
     ReconcileFailed,
+    #[error("timer_invalid")]
+    TimerInvalid,
+    #[error("timer_cron_invalid")]
+    TimerCronInvalid,
+    #[error("timer_timezone_invalid")]
+    TimerTimezoneInvalid,
+    #[error("timer_not_found")]
+    TimerNotFound,
+    #[error("timer_state_invalid")]
+    TimerStateInvalid,
+    #[error("timer_failed")]
+    TimerFailed,
 }
 
 pub(crate) fn timely<T>(

@@ -1,4 +1,4 @@
-use omb_cli::{Command, SecretLine, exit_code, parse_args};
+use omb_cli::{Command, SecretLine, exit_code, manage_service, parse_args};
 use omb_daemon::{
     CallOptions, DaemonError, DaemonOptions, DataDirectoryInput, InitOptions, StatusOptions,
     resolve_data_dir,
@@ -23,11 +23,19 @@ async fn main() -> ExitCode {
     // Read once at start: a host-driver child's MCP server refuses every tool call.
     let nested = std::env::var_os("OPENMYBOT_HOST_DRIVER_CHILD").is_some_and(|value| value == "1");
     let result: Result<serde_json::Value, DaemonError> = async {
-        let data_dir = resolve_data_dir(DataDirectoryInput {
+        let data_directory = DataDirectoryInput {
             explicit: invocation.data_dir,
             environment: std::env::var_os("OPENMYBOT_DATA_DIR").map(PathBuf::from),
             home: std::env::var_os("HOME").map(PathBuf::from),
-        })?;
+        };
+        if let Command::Service {
+            action,
+            launch_agents_dir,
+        } = invocation.command
+        {
+            return manage_service(action, launch_agents_dir, data_directory);
+        }
+        let data_dir = resolve_data_dir(data_directory)?;
         match invocation.command {
             Command::Init { pg_bin_dir } => serde_json::to_value(
                 omb_daemon::init(InitOptions {
@@ -97,9 +105,30 @@ async fn main() -> ExitCode {
                 .await
             }
             command => {
-                let (op, args) = command
+                let (op, mut args) = command
                     .control_request()
                     .ok_or(DaemonError::InternalError)?;
+                if matches!(command, Command::TimersList) {
+                    let mut timers = Vec::new();
+                    loop {
+                        let mut page = omb_daemon::call(CallOptions {
+                            data_dir: data_dir.clone(),
+                            op: op.into(),
+                            args,
+                        })
+                        .await?;
+                        let entries = page
+                            .get_mut("timers")
+                            .and_then(serde_json::Value::as_array_mut)
+                            .ok_or(DaemonError::InternalError)?;
+                        timers.append(entries);
+                        let Some(after) = page.get("next_after") else {
+                            return Ok(serde_json::json!({"timers": timers}));
+                        };
+                        let after = after.as_str().ok_or(DaemonError::InternalError)?;
+                        args = serde_json::json!({"after": after});
+                    }
+                }
                 omb_daemon::call(CallOptions {
                     data_dir,
                     op: op.into(),
