@@ -386,7 +386,7 @@ pub async fn advance_due_timer(
         let found = rows(
             &tx,
             "SELECT t.timer_id,t.binding_id,t.cron_expr,t.timezone,t.next_fire_at,t.prompt,
-                    t.misfire_policy,t.max_runs,t.fired_count,
+                    t.misfire_policy,t.notify_policy,t.max_runs,t.fired_count,
                     (b.binding_kind='sender' AND b.status='active') AS sender_active,
                     statement_timestamp() AS now
              FROM openmybot.channel_bindings b JOIN openmybot.timers t ON t.binding_id=b.binding_id
@@ -433,17 +433,18 @@ pub async fn advance_due_timer(
             let record_id = uuid_v5(OMB_NS, &event_key);
             let run_id = run_id(binding_id, record_id).to_string();
             let prompt: &str = timer.try_get("prompt").map_err(|_| ERROR)?;
+            let notify_policy: &str = timer.try_get("notify_policy").map_err(|_| ERROR)?;
             let text_sha256 = Sha256::digest(prompt.as_bytes());
             let inserted = rows(
                 &tx,
                 "INSERT INTO openmybot.channel_events(record_id,record_kind,channel_kind,source_key,event_key,
                      event_type,occurred_at,accepted_at,sender_key,chat_key,binding_id,disposition,
-                     text,text_sha256,run_id,thread_id,dispatch_status)
+                     text,text_sha256,run_id,thread_id,dispatch_status,notify_policy)
                  SELECT $1,'event',b.channel_kind,b.source_key,$2,'timer.fired',$3,statement_timestamp(),
-                     b.sender_key,b.chat_key,b.binding_id,'accepted_message',$4,$5,$6,b.thread_id,'pending'
+                     b.sender_key,b.chat_key,b.binding_id,'accepted_message',$4,$5,$6,b.thread_id,'pending',$8
                  FROM openmybot.channel_bindings b WHERE b.binding_id=$7
                  ON CONFLICT (channel_kind,source_key,event_key) DO NOTHING RETURNING record_id",
-                &[&record_id, &event_key, &slot, &prompt, &text_sha256.as_slice(), &run_id, &binding_id],
+                &[&record_id, &event_key, &slot, &prompt, &text_sha256.as_slice(), &run_id, &binding_id, &notify_policy],
                 deadline,
                 ERROR,
             ).await?;

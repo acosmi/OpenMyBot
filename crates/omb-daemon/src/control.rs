@@ -691,13 +691,14 @@ mod tests {
         }
         assert!(!rendered.contains("data_dir"));
     }
-    const OPS: [&str; 19] = [
+    const OPS: [&str; 20] = [
         "status_run",
         "pair_start",
         "bindings_list",
         "bindings_revoke",
         "bindings_reconfirm",
         "bindings_reset_thread",
+        "bindings_notify_policy",
         "bindings_receiver",
         "bindings_host",
         "approve",

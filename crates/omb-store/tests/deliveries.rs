@@ -2,9 +2,11 @@
 //! 17.11 cluster.
 use omb_store::{
     ChannelKind, Claimed, DeliveryContent, DispatchCoalescing, DispatchOutcome, ErrorCode, Finish,
-    GrantKind, RunResultFacts, StoreError, TerminalKind, TerminalWrite, claim_delivery,
-    finish_delivery, lock_dispatch, migrate, record_dispatch, record_terminal, run_result_facts,
-    send_target,
+    GrantKind, MinNotifyInterval, MisfirePolicy, NewTimer, NotifyPolicy, NotifyPolicyChange,
+    PermissionNew, QuietHours, RunResultFacts, StoreError, TerminalKind, TerminalWrite,
+    TimerAdvance, TimerSchedule, add_timer, advance_due_timer, claim_delivery, finish_delivery,
+    insert_permission, lock_dispatch, migrate, record_dispatch, record_terminal, run_result_facts,
+    send_target, set_binding_notify_policy,
     testkit::{
         Fixture, Session, deadline, insert_delivery, insert_ended_session, insert_event_for_run,
         insert_host_binding, insert_receiver_with, insert_sender, read_row, set_terminal,
@@ -13,6 +15,7 @@ use omb_store::{
 };
 use serde_json::Value;
 use std::time::Duration;
+use time::OffsetDateTime;
 use tokio_postgres::Client;
 use uuid::Uuid;
 
@@ -51,11 +54,32 @@ impl Env {
     async fn row(&self, id: Uuid) -> Value {
         read_row(self.client(), "deliveries", "delivery_id", id).await
     }
-    async fn claim(&self) -> Option<Claimed> {
-        claim_delivery(self.client(), deadline()).await.unwrap()
+    async fn claim(&mut self) -> Option<Claimed> {
+        claim_delivery(&mut self.session.client, deadline())
+            .await
+            .unwrap()
     }
     async fn count(&self, sql: &str) -> i64 {
         self.client().query_one(sql, &[]).await.unwrap().get(0)
+    }
+    async fn policy(
+        &self,
+        quiet: NotifyPolicyChange<QuietHours>,
+        interval: NotifyPolicyChange<MinNotifyInterval>,
+    ) {
+        set_binding_notify_policy(self.client(), self.sender, quiet, interval, deadline())
+            .await
+            .unwrap();
+    }
+    async fn next_attempt(&self, key: &str) -> Option<OffsetDateTime> {
+        self.client()
+            .query_one(
+                "SELECT next_attempt_at FROM openmybot.deliveries WHERE idempotency_key=$1",
+                &[&key],
+            )
+            .await
+            .unwrap()
+            .get(0)
     }
     async fn stop(self) {
         self.session.close().await;
@@ -92,6 +116,458 @@ async fn set_status(client: &Client, binding: Uuid, status: &str) {
     assert_eq!(client.execute("UPDATE openmybot.channel_bindings SET status=$2,ended_at=CASE WHEN $2 IN ('revoked','expired') THEN statement_timestamp() END WHERE binding_id=$1", &[&binding, &status]).await.unwrap(), 1);
 }
 const FAIL_INSERT: &str = "CREATE FUNCTION openmybot.fail_row() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'test failure'; END$$; CREATE TRIGGER fail_insert BEFORE INSERT ON openmybot.deliveries FOR EACH ROW EXECUTE FUNCTION openmybot.fail_row()";
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn ao_t08_timer_policy_snapshot_controls_only_success_results() {
+    let mut env = Env::new().await;
+    for (index, (policy, summary, terminal, expected)) in [
+        (NotifyPolicy::OnSignal, None, TerminalKind::Succeeded, 0),
+        (NotifyPolicy::OnSignal, Some(""), TerminalKind::Succeeded, 0),
+        (
+            NotifyPolicy::OnSignal,
+            Some(" \t\n\u{3000}"),
+            TerminalKind::Succeeded,
+            0,
+        ),
+        (
+            NotifyPolicy::OnSignal,
+            Some("NO_SIGNAL"),
+            TerminalKind::Succeeded,
+            0,
+        ),
+        (
+            NotifyPolicy::OnSignal,
+            Some("[OMB_NO_SIGNAL]"),
+            TerminalKind::Succeeded,
+            0,
+        ),
+        (
+            NotifyPolicy::OnSignal,
+            Some("巡检完成\n[OMB_NO_SIGNAL]"),
+            TerminalKind::Succeeded,
+            0,
+        ),
+        (
+            NotifyPolicy::OnSignal,
+            Some("磁盘占用超过阈值"),
+            TerminalKind::Succeeded,
+            1,
+        ),
+        (
+            NotifyPolicy::OnSignal,
+            Some("NO_SIGNAL threshold unavailable"),
+            TerminalKind::Succeeded,
+            1,
+        ),
+        (
+            NotifyPolicy::Silent,
+            Some("磁盘占用超过阈值"),
+            TerminalKind::Succeeded,
+            0,
+        ),
+        (
+            NotifyPolicy::Always,
+            Some("[OMB_NO_SIGNAL]"),
+            TerminalKind::Succeeded,
+            1,
+        ),
+        (NotifyPolicy::OnSignal, None, TerminalKind::Failed, 1),
+        (
+            NotifyPolicy::OnSignal,
+            Some("[OMB_NO_SIGNAL]"),
+            TerminalKind::ReconciliationRequired,
+            1,
+        ),
+        (NotifyPolicy::Silent, None, TerminalKind::Failed, 1),
+        (
+            NotifyPolicy::Silent,
+            None,
+            TerminalKind::ReconciliationRequired,
+            1,
+        ),
+        (NotifyPolicy::Silent, None, TerminalKind::Cancelled, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let timer = add_timer(
+            env.client(),
+            NewTimer {
+                binding_id: env.sender,
+                name: format!("inspection-{index}"),
+                schedule: TimerSchedule::OneShot(OffsetDateTime::UNIX_EPOCH),
+                timezone: "UTC".into(),
+                prompt: "Inspect fixture".into(),
+                notify_policy: policy,
+                misfire_policy: MisfirePolicy::CoalesceLatest,
+                max_runs: None,
+            },
+            deadline(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            advance_due_timer(&mut env.session.client, deadline()).await,
+            Ok(TimerAdvance::Fired)
+        );
+        let row = env
+            .client()
+            .query_one(
+                "SELECT record_id,run_id,notify_policy FROM openmybot.channel_events
+             WHERE event_type='timer.fired' AND event_key=$1",
+                &[&format!("timer:{}:0", timer.timer_id)],
+            )
+            .await
+            .unwrap();
+        let event = row.get::<_, Uuid>(0);
+        let run = row.get::<_, &str>(1);
+        assert_eq!(row.get::<_, &str>(2), policy.as_str());
+        env.client()
+            .execute(
+                "UPDATE openmybot.timers SET notify_policy=$2 WHERE timer_id=$1",
+                &[
+                    &timer.timer_id,
+                    &if policy == NotifyPolicy::Always {
+                        "silent"
+                    } else {
+                        "always"
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let dispatch = lock_dispatch(
+            &mut env.session.client,
+            event,
+            DispatchCoalescing::default(),
+            deadline(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        record_dispatch(dispatch, DispatchOutcome::Dispatched, deadline())
+            .await
+            .unwrap();
+        if summary.is_some() {
+            insert_ended_session(
+                env.client(),
+                env.sender,
+                run,
+                "result_success",
+                summary,
+                &[],
+            )
+            .await;
+        }
+        let before = env.count("SELECT count(*) FROM openmybot.deliveries").await;
+        assert!(
+            env.record(run, terminal).await.unwrap().written,
+            "case {index}"
+        );
+        assert_eq!(
+            env.count("SELECT count(*) FROM openmybot.deliveries").await - before,
+            expected,
+            "case {index}"
+        );
+        let stored = read_row(env.client(), "channel_events", "record_id", event).await;
+        assert_eq!(stored["terminal_kind"], terminal.as_str());
+        assert_eq!(stored["notify_policy"], policy.as_str());
+        assert!(!env.record(run, terminal).await.unwrap().written);
+        assert_eq!(results(env.client(), run).await, expected);
+    }
+    let interactive = env.event("interactive", "dispatched").await;
+    let stored = read_row(env.client(), "channel_events", "record_id", interactive).await;
+    assert!(stored["notify_policy"].is_null());
+    env.record("interactive", TerminalKind::Succeeded)
+        .await
+        .unwrap();
+    assert_eq!(results(env.client(), "interactive").await, 1);
+    env.stop().await;
+}
+
+async fn quiet_around_now(client: &Client) -> (QuietHours, OffsetDateTime) {
+    let minute: OffsetDateTime = client
+        .query_one(
+            "SELECT date_trunc('minute',statement_timestamp(),'UTC')",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let start = minute - time::Duration::minutes(30);
+    let end = minute + time::Duration::minutes(30);
+    let window = format!(
+        "{:02}:{:02}-{:02}:{:02}",
+        start.hour(),
+        start.minute(),
+        end.hour(),
+        end.minute()
+    );
+    (QuietHours::parse(&window, "UTC").unwrap(), end)
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn quiet_hours_and_interval_defer_success_and_leave_urgent_deliveries_due() {
+    use NotifyPolicyChange::{Clear, Keep, Set};
+    let mut env = Env::new().await;
+    let (quiet, quiet_end) = quiet_around_now(env.client()).await;
+    env.policy(Set(quiet), Set(MinNotifyInterval::parse(60).unwrap()))
+        .await;
+    let previous = env
+        .delivery("run_result", "result:previous", None, "sent")
+        .await;
+    let sent_at: OffsetDateTime = env
+        .client()
+        .query_one(
+            "SELECT finished_at FROM openmybot.deliveries WHERE delivery_id=$1",
+            &[&previous],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    env.event("quiet-wins", "dispatched").await;
+    env.record("quiet-wins", TerminalKind::Succeeded)
+        .await
+        .unwrap();
+    assert_eq!(env.next_attempt("result:quiet-wins").await, Some(quiet_end));
+    env.policy(Keep, Set(MinNotifyInterval::parse(3600).unwrap()))
+        .await;
+    env.event("interval-wins", "dispatched").await;
+    env.record("interval-wins", TerminalKind::Succeeded)
+        .await
+        .unwrap();
+    assert_eq!(
+        env.next_attempt("result:interval-wins").await,
+        Some(sent_at + time::Duration::hours(1))
+    );
+    for (run, kind) in [
+        ("failed", TerminalKind::Failed),
+        ("unknown", TerminalKind::ReconciliationRequired),
+    ] {
+        let event = env.event(run, "dispatched").await;
+        env.client()
+            .execute(
+                "UPDATE openmybot.channel_events SET notify_policy='silent' WHERE record_id=$1",
+                &[&event],
+            )
+            .await
+            .unwrap();
+        env.record(run, kind).await.unwrap();
+        assert_eq!(env.next_attempt(&format!("result:{run}")).await, None);
+    }
+    insert_permission(
+        env.client(),
+        PermissionNew {
+            run_id: "failed",
+            binding_id: env.sender,
+            permission_id: "urgent",
+            native_request_id: "1",
+            tool_name: "Write",
+            input_summary: "Fixture approval",
+            input_sha256: [0; 32],
+            ttl: Duration::from_secs(60),
+            notice: Some("Approve fixture operation"),
+        },
+        deadline(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(env.next_attempt("perm:urgent").await, None);
+    // Simulate a queued success whose earlier due time is now inside the quiet window.
+    env.client().execute("UPDATE openmybot.deliveries SET next_attempt_at=NULL WHERE idempotency_key='result:quiet-wins'", &[]).await.unwrap();
+    let mut urgent = Vec::new();
+    while let Some(claimed) = env.claim().await {
+        urgent.push(claimed.idempotency_key);
+    }
+    urgent.sort();
+    assert_eq!(urgent, ["perm:urgent", "result:failed", "result:unknown"]);
+    assert_eq!(
+        env.next_attempt("result:quiet-wins").await,
+        Some(sent_at + time::Duration::hours(1))
+    );
+    assert_eq!(env.count("SELECT count(*) FROM openmybot.deliveries WHERE status='pending' AND attempts=0 AND first_attempt_at IS NULL").await, 2);
+
+    env.policy(Clear, Keep).await;
+    let binding = read_row(env.client(), "channel_bindings", "binding_id", env.sender).await;
+    assert!(binding["quiet_hours_start"].is_null());
+    assert!(binding["quiet_hours_end"].is_null());
+    assert!(binding["quiet_timezone"].is_null());
+    assert_eq!(binding["min_notify_interval_seconds"], 3600);
+    env.policy(Keep, Clear).await;
+    let binding = read_row(env.client(), "channel_bindings", "binding_id", env.sender).await;
+    assert!(binding["min_notify_interval_seconds"].is_null());
+    assert_eq!(binding["revision"], 1);
+    env.event("after-clear", "dispatched").await;
+    env.record("after-clear", TerminalKind::Succeeded)
+        .await
+        .unwrap();
+    assert_eq!(
+        env.claim().await.unwrap().idempotency_key,
+        "result:after-clear"
+    );
+    env.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn spaced_claims_and_retries_recheck_recent_sends_and_quiet_hours() {
+    use NotifyPolicyChange::{Clear, Keep, Set};
+    let mut env = Env::new().await;
+    env.policy(Keep, Set(MinNotifyInterval::parse(60).unwrap()))
+        .await;
+    for run in ["first", "second"] {
+        env.event(run, "dispatched").await;
+        env.record(run, TerminalKind::Succeeded).await.unwrap();
+    }
+    let mut other = env.fixture.connect().await;
+    let (a, b) = tokio::join!(env.claim(), claim_delivery(&mut other.client, deadline()));
+    let claimed = [a, b.unwrap()].into_iter().flatten().collect::<Vec<_>>();
+    assert_eq!(claimed.len(), 1);
+    let first = &claimed[0];
+    assert_eq!(env.claim().await, None);
+    finish_delivery(
+        env.client(),
+        first.delivery_id,
+        Finish::Sent {
+            platform_message_id: "sent",
+        },
+        deadline(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(env.claim().await, None);
+    let pending = env
+        .client()
+        .query_one(
+            "SELECT delivery_id,attempts,first_attempt_at,next_attempt_at,
+                (SELECT finished_at FROM openmybot.deliveries WHERE delivery_id=$1)
+         FROM openmybot.deliveries WHERE status='pending'",
+            &[&first.delivery_id],
+        )
+        .await
+        .unwrap();
+    let retry_id: Uuid = pending.get(0);
+    assert_eq!(pending.get::<_, i32>(1), 0);
+    assert_eq!(pending.get::<_, Option<OffsetDateTime>>(2), None);
+    assert_eq!(
+        pending.get::<_, OffsetDateTime>(3),
+        pending.get::<_, OffsetDateTime>(4) + time::Duration::minutes(1)
+    );
+    shift_column(
+        env.client(),
+        "deliveries",
+        "delivery_id",
+        first.delivery_id,
+        "finished_at",
+        -120.0,
+    )
+    .await;
+    shift_column(
+        env.client(),
+        "deliveries",
+        "delivery_id",
+        retry_id,
+        "next_attempt_at",
+        -1.0,
+    )
+    .await;
+    let retry = env.claim().await.unwrap();
+    assert_eq!(retry.delivery_id, retry_id);
+    assert_eq!(retry.attempts, 1);
+    env.policy(Keep, Set(MinNotifyInterval::parse(3600).unwrap()))
+        .await;
+    finish_delivery(
+        env.client(),
+        retry_id,
+        Finish::Retry {
+            after: Duration::from_secs(5),
+            code: ErrorCode::ServerError,
+        },
+        deadline(),
+    )
+    .await
+    .unwrap();
+    let sent_at: OffsetDateTime = env
+        .client()
+        .query_one(
+            "SELECT finished_at FROM openmybot.deliveries WHERE delivery_id=$1",
+            &[&first.delivery_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        env.next_attempt(&retry.idempotency_key).await,
+        Some(sent_at + time::Duration::hours(1))
+    );
+    env.policy(Keep, Clear).await;
+    shift_column(
+        env.client(),
+        "deliveries",
+        "delivery_id",
+        retry_id,
+        "next_attempt_at",
+        -1.0,
+    )
+    .await;
+    assert_eq!(env.claim().await.unwrap().attempts, 2);
+    let (quiet, end) = quiet_around_now(env.client()).await;
+    env.policy(Set(quiet), Keep).await;
+    finish_delivery(
+        env.client(),
+        retry_id,
+        Finish::Retry {
+            after: Duration::from_secs(10),
+            code: ErrorCode::RateLimited,
+        },
+        deadline(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(env.next_attempt(&retry.idempotency_key).await, Some(end));
+    shift_column(
+        env.client(),
+        "deliveries",
+        "delivery_id",
+        retry_id,
+        "next_attempt_at",
+        -1.0,
+    )
+    .await;
+    assert_eq!(env.claim().await, None);
+    assert_eq!(env.row(retry_id).await["attempts"], 2);
+    assert_eq!(env.next_attempt(&retry.idempotency_key).await, Some(end));
+    env.policy(Clear, Keep).await;
+    shift_column(
+        env.client(),
+        "deliveries",
+        "delivery_id",
+        retry_id,
+        "next_attempt_at",
+        -1.0,
+    )
+    .await;
+    assert_eq!(env.claim().await.unwrap().attempts, 3);
+    finish_delivery(
+        env.client(),
+        retry_id,
+        Finish::Unknown {
+            code: ErrorCode::ResultUnknown,
+        },
+        deadline(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(env.claim().await, None);
+    let unknown = env.row(retry_id).await;
+    assert_eq!(unknown["status"], "unknown");
+    assert_eq!(unknown["attempts"], 3);
+    assert!(unknown["next_attempt_at"].is_null());
+    other.close().await;
+    env.stop().await;
+}
 
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
@@ -530,7 +1006,7 @@ async fn concurrent_record_terminal_writes_once_per_round() {
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn claim_delivery_marks_sending_counts_attempt_and_keeps_first_attempt_at() {
-    let env = Env::new().await;
+    let mut env = Env::new().await;
     let id = env
         .delivery("control_reply", "control_reply:1", Some("hi"), "pending")
         .await;
@@ -563,7 +1039,7 @@ async fn claim_delivery_marks_sending_counts_attempt_and_keeps_first_attempt_at(
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn claim_delivery_takes_oldest_created_at_first() {
-    let env = Env::new().await;
+    let mut env = Env::new().await;
     let mut ids = Vec::new();
     for (index, age) in [-30.0, -10.0, -20.0].into_iter().enumerate() {
         let id = env
@@ -596,7 +1072,7 @@ async fn claim_delivery_takes_oldest_created_at_first() {
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn claim_delivery_honours_next_attempt_at() {
-    let env = Env::new().await;
+    let mut env = Env::new().await;
     let unscheduled = env
         .delivery("control_reply", "control_reply:a", Some("a"), "pending")
         .await;
@@ -646,7 +1122,7 @@ async fn claim_delivery_honours_next_attempt_at() {
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn claim_delivery_ignores_non_pending_rows_and_empty_table_returns_none() {
-    let env = Env::new().await;
+    let mut env = Env::new().await;
     assert_eq!(env.claim().await, None);
     let mut ids = Vec::new();
     for status in ["sending", "sent", "failed", "unknown"] {
@@ -676,7 +1152,7 @@ async fn rows_of(env: &Env, ids: &[Uuid]) -> Vec<Value> {
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn claim_delivery_claims_feishu_rows_with_channel_and_idempotency_key() {
-    let env = Env::new().await;
+    let mut env = Env::new().await;
     let feishu = insert_sender(env.client(), "feishu", "2002", "feishu:7", "T2").await;
     let id = insert_delivery(
         env.client(),
@@ -712,7 +1188,7 @@ async fn claim_delivery_claims_feishu_rows_with_channel_and_idempotency_key() {
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn claim_delivery_claims_slack_rows_of_a_plugin_channel() {
-    let env = Env::new().await;
+    let mut env = Env::new().await;
     let slack = insert_sender(env.client(), "slack", "T0SLACK", "slack:C1", "T3").await;
     let id = insert_delivery(
         env.client(),
@@ -735,7 +1211,7 @@ async fn claim_delivery_claims_slack_rows_of_a_plugin_channel() {
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn claim_delivery_returns_text_for_stored_kinds_and_run_id_for_run_result() {
-    let env = Env::new().await;
+    let mut env = Env::new().await;
     let mut expected = Vec::new();
     for kind in [
         "permission_notice",
@@ -775,8 +1251,8 @@ async fn claim_delivery_returns_text_for_stored_kinds_and_run_id_for_run_result(
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn concurrent_claims_of_one_pending_row_claim_it_once() {
     let mut env = Env::new().await;
-    let a = env.fixture.connect().await;
-    let b = env.fixture.connect().await;
+    let mut a = env.fixture.connect().await;
+    let mut b = env.fixture.connect().await;
     for round in 0..10 {
         env.delivery(
             "control_reply",
@@ -786,8 +1262,8 @@ async fn concurrent_claims_of_one_pending_row_claim_it_once() {
         )
         .await;
         let (x, y) = tokio::join!(
-            claim_delivery(&a.client, deadline()),
-            claim_delivery(&b.client, deadline())
+            claim_delivery(&mut a.client, deadline()),
+            claim_delivery(&mut b.client, deadline())
         );
         let claims: Vec<Claimed> = [x.unwrap(), y.unwrap()].into_iter().flatten().collect();
         assert_eq!(claims.len(), 1, "round {round}");
@@ -807,7 +1283,7 @@ async fn concurrent_claims_of_one_pending_row_claim_it_once() {
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn finish_sent_records_message_id_and_finished_at_and_clears_schedule() {
-    let env = Env::new().await;
+    let mut env = Env::new().await;
     let id = env
         .delivery("control_reply", "control_reply:1", Some("x"), "pending")
         .await;
@@ -833,7 +1309,7 @@ async fn finish_sent_records_message_id_and_finished_at_and_clears_schedule() {
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn finish_retry_returns_row_to_pending_with_next_attempt_and_code() {
-    let env = Env::new().await;
+    let mut env = Env::new().await;
     let id = env
         .delivery("control_reply", "control_reply:1", Some("x"), "pending")
         .await;
@@ -870,7 +1346,7 @@ async fn finish_retry_returns_row_to_pending_with_next_attempt_and_code() {
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn finish_failed_and_unknown_set_finished_at_code_and_no_schedule() {
-    let env = Env::new().await;
+    let mut env = Env::new().await;
     for (index, (finish, status, code)) in [
         (
             Finish::Failed {
@@ -915,7 +1391,7 @@ async fn finish_failed_and_unknown_set_finished_at_code_and_no_schedule() {
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn finish_secret_redacted_clears_body_and_does_not_requeue() {
-    let env = Env::new().await;
+    let mut env = Env::new().await;
     let id = env
         .delivery(
             "control_reply",

@@ -1128,6 +1128,7 @@ mod tests {
             workspace_roots: Vec::new(),
             hosts: Default::default(),
             plugins: Default::default(),
+            connectors: None,
         };
         assert_eq!(
             stop_stale(&root, &cfg).await,

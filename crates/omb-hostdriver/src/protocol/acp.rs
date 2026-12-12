@@ -281,19 +281,19 @@ pub(crate) fn initialize() -> Vec<u8> {
     }))
 }
 
-pub(crate) fn session_new(cwd: &str) -> Vec<u8> {
+pub(crate) fn session_new(cwd: &str, mcp_servers: &[Value]) -> Vec<u8> {
     line(json!({
         "jsonrpc": "2.0",
         "id": SESSION_REQUEST_ID,
         "method": "session/new",
         "params": {
             "cwd": cwd,
-            "mcpServers": [],
+            "mcpServers": mcp_servers,
         }
     }))
 }
 
-pub(crate) fn session_resume(session_id: &str, cwd: &str) -> Vec<u8> {
+pub(crate) fn session_resume(session_id: &str, cwd: &str, mcp_servers: &[Value]) -> Vec<u8> {
     line(json!({
         "jsonrpc": "2.0",
         "id": SESSION_REQUEST_ID,
@@ -301,7 +301,7 @@ pub(crate) fn session_resume(session_id: &str, cwd: &str) -> Vec<u8> {
         "params": {
             "sessionId": session_id,
             "cwd": cwd,
-            "mcpServers": [],
+            "mcpServers": mcp_servers,
         }
     }))
 }
@@ -393,11 +393,11 @@ mod tests {
         );
 
         assert_eq!(
-            decoded(session_new("/work")),
+            decoded(session_new("/work", &[])),
             json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/work","mcpServers":[]}})
         );
         assert_eq!(
-            decoded(session_resume("s-1", "/work")),
+            decoded(session_resume("s-1", "/work", &[])),
             json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"s-1","cwd":"/work","mcpServers":[]}})
         );
         assert_eq!(

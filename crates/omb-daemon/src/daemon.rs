@@ -34,7 +34,7 @@ pub async fn daemon(options: DaemonOptions) -> Result<(), DaemonError> {
         .map(PathBuf::from)
         .filter(|home| home.is_absolute())
         .ok_or(DaemonError::WorkspaceRootInvalid)?;
-    let hosts = config::HostsConfig::parse(&config, &home)?;
+    let mut hosts = config::HostsConfig::parse(&config, &home)?;
     let plugins = Plugins::load(root, config.plugins.path_extra.clone(), home.clone())?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(|_| DaemonError::InternalError)?;
     let mut terminate = signal(SignalKind::terminate()).map_err(|_| DaemonError::InternalError)?;
@@ -56,11 +56,11 @@ pub async fn daemon(options: DaemonOptions) -> Result<(), DaemonError> {
         let prepared=engine::prepare(root,&config.deployment_id,&mut postgres).await?;
         let resident=postgres.open_resident_connection("omb-hostdriver").await?;
         host_link=Some(resident.driver);
-        // One driver per host; all share the store connection and the live-child count.
+        // One driver per host; all share the store connection, child limit and connector mounts.
         let store=Arc::new(resident.client);
         for kind in HostKind::ALL {
             let host_config=HostDriverConfig{kind,binary:hosts.binaries.get(&kind).cloned(),home:home.clone(),host_dir:root.join(format!("hosts/{}",kind.as_str())),roots:hosts.roots.clone(),window:VersionWindow::embedded(kind),limits:Limits::default()};
-            let driver=match drivers.first() {Some(first)=>first.sibling(host_config),None=>HostDriver::new(host_config,Arc::clone(&store))};
+            let driver=match drivers.first() {Some(first)=>first.sibling(host_config),None=>HostDriver::with_connectors(host_config,Arc::clone(&store),hosts.connectors.take())};
             drivers.push(driver);
         }
         let token=config::hex_random(config::TOKEN_BYTES).map_err(|_|DaemonError::ControlTokenFailed)?;

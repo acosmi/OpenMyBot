@@ -1,5 +1,6 @@
 //! Host driver: one stdio child per run behind the engine's provider ports, one driver per host
 //! of the per-host parameter table.
+mod connectors;
 mod host;
 mod jcs;
 mod mapping;
@@ -11,6 +12,7 @@ mod spawn;
 mod window;
 mod workspace;
 
+pub use connectors::ConnectorsConfig;
 pub use host::{HostProfile, profile};
 pub use omb_store::HostKind;
 pub use process_tree::{
@@ -106,6 +108,7 @@ impl HostDriverConfig {
 /// State shared by the driver, its adapter and every session task.
 pub(crate) struct Shared {
     pub(crate) config: HostDriverConfig,
+    pub(crate) connectors: Option<Arc<ConnectorsConfig>>,
     pub(crate) store: Arc<tokio_postgres::Client>,
     pub(crate) children: Arc<AtomicUsize>,
     pub(crate) shutdown: watch::Sender<bool>,
@@ -119,9 +122,17 @@ pub struct HostDriver {
 }
 impl HostDriver {
     pub fn new(config: HostDriverConfig, store: Arc<tokio_postgres::Client>) -> Self {
+        Self::with_connectors(config, store, None)
+    }
+    pub fn with_connectors(
+        config: HostDriverConfig,
+        store: Arc<tokio_postgres::Client>,
+        connectors: Option<ConnectorsConfig>,
+    ) -> Self {
         Self {
             shared: Arc::new(Shared {
                 config,
+                connectors: connectors.map(Arc::new),
                 store,
                 children: Arc::new(AtomicUsize::new(0)),
                 shutdown: watch::Sender::new(false),
@@ -129,11 +140,12 @@ impl HostDriver {
             }),
         }
     }
-    /// The driver of another host on the same store, sharing this driver's live-child count.
+    /// The driver of another host on the same store, sharing the child limit and connectors.
     pub fn sibling(&self, config: HostDriverConfig) -> Self {
         Self {
             shared: Arc::new(Shared {
                 config,
+                connectors: self.shared.connectors.clone(),
                 store: Arc::clone(&self.shared.store),
                 children: Arc::clone(&self.shared.children),
                 shutdown: watch::Sender::new(false),

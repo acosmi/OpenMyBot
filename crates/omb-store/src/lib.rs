@@ -6,6 +6,7 @@ mod deliveries;
 mod events;
 mod host_sessions;
 mod migration;
+mod notifications;
 mod pairing;
 mod sweep;
 #[cfg(feature = "testkit")]
@@ -29,6 +30,9 @@ pub use deliveries::{
 pub use events::*;
 pub use host_sessions::*;
 pub use migration::{MigrationReport, migrate};
+pub use notifications::{
+    MinNotifyInterval, NotifyPolicyChange, QuietHours, set_binding_notify_policy,
+};
 pub use pairing::{
     AcceptedEvent, ChannelKind, PairAttempt, PairCode, PairOutcome, PairStart, PairStarted,
     pair_attempt, pair_start,

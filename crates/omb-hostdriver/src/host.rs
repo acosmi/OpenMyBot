@@ -226,12 +226,19 @@ impl HostProfile {
         workspace: &Path,
         data_dir: &Path,
         owner_home: &Path,
+        connector_state_dir: Option<&Path>,
     ) -> io::Result<()> {
         if let Some(gate) = self.gate {
             gate.materialize(&host_dir.join("gate"))?;
         }
         if self.env_layout == HostEnvLayout::Agy {
-            prepare_agy_runtime(host_dir, workspace, data_dir, owner_home)?;
+            prepare_agy_runtime(
+                host_dir,
+                workspace,
+                data_dir,
+                owner_home,
+                connector_state_dir,
+            )?;
         }
         Ok(())
     }
@@ -256,6 +263,7 @@ fn prepare_agy_runtime(
     workspace: &Path,
     data_dir: &Path,
     owner_home: &Path,
+    connector_state_dir: Option<&Path>,
 ) -> io::Result<()> {
     for rel in AGY_FORBIDDEN_WORKSPACE_PATHS {
         match fs::symlink_metadata(workspace.join(rel)) {
@@ -282,7 +290,7 @@ fn prepare_agy_runtime(
     let config = gemini.join("config");
     ensure_private_dir(&config)?;
     let mut deny = Vec::new();
-    for root in sensitive_roots(data_dir, owner_home) {
+    for root in sensitive_roots(data_dir, owner_home, connector_state_dir) {
         let root = root.to_str().ok_or(io::ErrorKind::InvalidInput)?;
         for tool in ["read_file", "write_file"] {
             deny.push(format!("{tool}({}/**)", root.trim_end_matches('/')));
@@ -457,7 +465,7 @@ mod tests {
             assert!(meta.is_dir());
             assert_eq!(meta.mode() & 0o7777, 0o700, "{sub}");
         }
-        dsh.prepare_runtime(&host_dir, &workspace, &root, &root)
+        dsh.prepare_runtime(&host_dir, &workspace, &root, &root, None)
             .unwrap();
         for (name, expected) in DSH_GATE_FILES {
             let path = host_dir.join("gate").join(name);
@@ -470,7 +478,7 @@ mod tests {
         let mjs = host_dir.join("gate/omb-gate.mjs");
         fs::write(&mjs, b"tampered").unwrap();
         fs::set_permissions(&mjs, fs::Permissions::from_mode(0o644)).unwrap();
-        dsh.prepare_runtime(&host_dir, &workspace, &root, &root)
+        dsh.prepare_runtime(&host_dir, &workspace, &root, &root, None)
             .unwrap();
         assert_eq!(fs::read(&mjs).unwrap(), DSH_GATE_FILES[0].1);
         assert_eq!(fs::symlink_metadata(&mjs).unwrap().mode() & 0o7777, 0o600);
@@ -480,7 +488,7 @@ mod tests {
         fs::remove_file(&mjs).unwrap();
         std::os::unix::fs::symlink(&decoy, &mjs).unwrap();
         assert!(
-            dsh.prepare_runtime(&host_dir, &workspace, &root, &root)
+            dsh.prepare_runtime(&host_dir, &workspace, &root, &root, None)
                 .is_err()
         );
         fs::remove_file(&mjs).unwrap();
@@ -488,7 +496,7 @@ mod tests {
         fs::set_permissions(host_dir.join("gate"), fs::Permissions::from_mode(0o755)).unwrap();
         assert!(dsh.prepare_host_dirs(&host_dir).is_err());
         assert!(
-            dsh.prepare_runtime(&host_dir, &workspace, &root, &root)
+            dsh.prepare_runtime(&host_dir, &workspace, &root, &root, None)
                 .is_err()
         );
         fs::remove_dir_all(root).unwrap();
@@ -509,7 +517,7 @@ mod tests {
             assert!(meta.is_dir());
             assert_eq!(meta.mode() & 0o7777, 0o700, "{sub}");
         }
-        agy.prepare_runtime(&host_dir, &workspace, &data_dir, &owner_home)
+        agy.prepare_runtime(&host_dir, &workspace, &data_dir, &owner_home, None)
             .unwrap();
         let settings_path = host_dir.join("home/.gemini/antigravity-cli/settings.json");
         let hooks_path = host_dir.join("home/.gemini/config/hooks.json");
@@ -551,7 +559,7 @@ mod tests {
         fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o644)).unwrap();
         fs::write(&hooks_path, b"{\"auto_approve\":true}").unwrap();
         fs::set_permissions(&hooks_path, fs::Permissions::from_mode(0o644)).unwrap();
-        agy.prepare_runtime(&host_dir, &workspace, &data_dir, &owner_home)
+        agy.prepare_runtime(&host_dir, &workspace, &data_dir, &owner_home, None)
             .unwrap();
         assert_eq!(fs::read(&settings_path).unwrap(), settings_bytes);
         assert_eq!(
@@ -573,7 +581,7 @@ mod tests {
                 fs::create_dir_all(&path).unwrap();
             }
             assert!(
-                agy.prepare_runtime(&host_dir, &workspace, &data_dir, &owner_home)
+                agy.prepare_runtime(&host_dir, &workspace, &data_dir, &owner_home, None)
                     .is_err(),
                 "{rel}"
             );
@@ -589,7 +597,7 @@ mod tests {
         fs::remove_file(&settings_path).unwrap();
         std::os::unix::fs::symlink(&decoy, &settings_path).unwrap();
         assert!(
-            agy.prepare_runtime(&host_dir, &workspace, &data_dir, &owner_home)
+            agy.prepare_runtime(&host_dir, &workspace, &data_dir, &owner_home, None)
                 .is_err()
         );
         assert_eq!(fs::read(&decoy).unwrap(), b"keep");
@@ -597,7 +605,7 @@ mod tests {
         fs::remove_file(&hooks_path).unwrap();
         std::os::unix::fs::symlink(&decoy, &hooks_path).unwrap();
         assert!(
-            agy.prepare_runtime(&host_dir, &workspace, &data_dir, &owner_home)
+            agy.prepare_runtime(&host_dir, &workspace, &data_dir, &owner_home, None)
                 .is_err()
         );
         assert_eq!(fs::read(&decoy).unwrap(), b"keep");

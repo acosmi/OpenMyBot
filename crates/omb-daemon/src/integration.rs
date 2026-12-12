@@ -729,7 +729,7 @@ async fn one_shot_timer_reaches_terminal_through_the_dispatcher() {
     let timer = rig
         .call(
             "timers_add",
-            json!({"binding_id": binding, "name": "Check", "prompt": prompt, "at": utc_millis(slot), "notify_policy": "always"}),
+            json!({"binding_id": binding, "name": "Check", "prompt": prompt, "at": utc_millis(slot)}),
         )
         .await
         .unwrap();
@@ -740,7 +740,7 @@ async fn one_shot_timer_reaches_terminal_through_the_dispatcher() {
     assert_eq!(rig.terminal_of(&run).await, "succeeded");
     assert_eq!(rig.result_of(&run).await, result_text(&run));
     let row = rig.client.query_one(
-        "SELECT event_type, disposition, text, source_key, dispatch_status, thread_id FROM openmybot.channel_events WHERE event_key=$1",
+        "SELECT event_type, disposition, text, source_key, dispatch_status, thread_id, notify_policy FROM openmybot.channel_events WHERE event_key=$1",
         &[&key],
     ).await.unwrap();
     assert_eq!(row.get::<_, &str>(0), "timer.fired");
@@ -752,6 +752,7 @@ async fn one_shot_timer_reaches_terminal_through_the_dispatcher() {
         row.get::<_, &str>(5),
         rig.binding(binding).await["thread_id"].as_str().unwrap()
     );
+    assert_eq!(row.get::<_, &str>(6), "on_signal");
     let status = rig
         .call("status_run", json!({"run_id": run}))
         .await
@@ -772,6 +773,46 @@ async fn one_shot_timer_reaches_terminal_through_the_dispatcher() {
         rig.count("SELECT count(*) FROM openmybot.channel_events WHERE event_type='timer.fired'")
             .await,
         1
+    );
+    rig.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn default_timer_without_a_signal_succeeds_without_a_delivery() {
+    let mut rig = Rig::start(
+        |root| {
+            agent::host(
+                root,
+                "happy",
+                agent::quick(),
+                &[("FAKE_CRABCODE_TEXT", "[OMB_NO_SIGNAL]")],
+            )
+        },
+        timings(),
+    )
+    .await;
+    rig.bind("telegram").await;
+    let (binding, _) = rig.pair().await;
+    let slot = time::OffsetDateTime::now_utc() + time::Duration::seconds(2);
+    let timer = rig.call(
+        "timers_add",
+        json!({"binding_id": binding, "name": "Quiet check", "prompt": "Look for actionable changes", "at": utc_millis(slot)}),
+    ).await.unwrap();
+    assert_eq!(timer["notify_policy"], "on_signal");
+    let timer_id = timer["timer_id"].as_str().unwrap();
+    let key = format!("timer:{timer_id}:{}", slot.unix_timestamp());
+    let run = run_of(&rig, "telegram", &key).await;
+    assert_eq!(rig.terminal_of(&run).await, "succeeded");
+    let summary = rig.client.query_one(
+        "SELECT result_summary FROM openmybot.host_driver_sessions WHERE run_id=$1 AND record_kind='session'",
+        &[&run],
+    ).await.unwrap();
+    assert_eq!(summary.get::<_, &str>(0), "[OMB_NO_SIGNAL]");
+    assert_eq!(
+        rig.count("SELECT count(*) FROM openmybot.deliveries WHERE kind='run_result'")
+            .await,
+        0
     );
     rig.stop().await;
 }

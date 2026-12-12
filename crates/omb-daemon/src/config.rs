@@ -1,5 +1,5 @@
 use crate::{DaemonError, DataDirectoryInput};
-use omb_hostdriver::{HostKind, WorkspaceRoots};
+use omb_hostdriver::{ConnectorsConfig, HostKind, WorkspaceRoots};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -26,6 +26,17 @@ pub(crate) struct Config {
     /// Absent in instances initialized before channel plugins.
     #[serde(default)]
     pub(crate) plugins: PluginsConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) connectors: Option<ConnectorsSection>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ConnectorsSection {
+    binary: String,
+    config: String,
+    state_dir: String,
+    account: Option<String>,
+    accounts: Option<Vec<String>>,
 }
 /// The `plugins` section: absolute directories appended to the plugins' fixed `PATH`.
 #[derive(Default, Serialize, Deserialize)]
@@ -57,6 +68,7 @@ pub(crate) struct HostsConfig {
     /// The configured binary of each host that has one.
     pub(crate) binaries: BTreeMap<HostKind, PathBuf>,
     pub(crate) roots: WorkspaceRoots,
+    pub(crate) connectors: Option<ConnectorsConfig>,
 }
 impl HostsConfig {
     /// Every binary must be absolute; each root must be a proper subdirectory of `home` outside
@@ -75,10 +87,29 @@ impl HostsConfig {
                 binaries.insert(kind, binary);
             }
         }
+        let connectors = config
+            .connectors
+            .as_ref()
+            .map(|section| {
+                let accounts = match (&section.account, &section.accounts) {
+                    (Some(account), None) => vec![account.clone()],
+                    (None, Some(accounts)) => accounts.clone(),
+                    _ => return Err(DaemonError::DataDirPermissionsInvalid),
+                };
+                ConnectorsConfig::new(
+                    section.binary.clone(),
+                    section.config.clone(),
+                    section.state_dir.clone(),
+                    accounts,
+                )
+                .ok_or(DaemonError::DataDirPermissionsInvalid)
+            })
+            .transpose()?;
         Ok(Self {
             binaries,
             roots: WorkspaceRoots::parse(home, &config.workspace_roots)
                 .map_err(|_| DaemonError::WorkspaceRootInvalid)?,
+            connectors,
         })
     }
 }
@@ -404,6 +435,58 @@ mod tests {
         );
         assert_eq!(DaemonError::ConfigInvalid.code(), "config_invalid");
     }
+    #[test]
+    fn connectors_section_is_optional_closed_and_requires_absolute_paths_and_accounts() {
+        let home = test_dir();
+        let section = "[connectors]\nbinary='/opt/connectors'\nconfig='/private/gateway.toml'\nstate_dir='/private/gateway state'\n";
+        let parse = |text: &str| HostsConfig::parse(&parse_config(text)?, &home);
+        assert!(parse(BASE).unwrap().connectors.is_none());
+        for selection in [
+            "account='work'",
+            "accounts=['work','2-archive.mail_1']",
+            &format!("account='{}'", "a".repeat(64)),
+        ] {
+            let mounted = parse(&format!("{BASE}{section}{selection}")).unwrap();
+            assert_eq!(
+                mounted.connectors.unwrap().state_dir(),
+                Path::new("/private/gateway state")
+            );
+        }
+        for text in [
+            format!("{section}account='work'\nsecret='unused'"),
+            format!("{section}account='work'\naccounts=['archive']"),
+            format!("{section}account='work'\naccount='archive'"),
+            format!("{section}accounts=['work','work']"),
+            format!("{section}accounts=['archive.mail','archive_mail']"),
+            format!("{section}accounts=[]"),
+            format!("{section}account=''"),
+            format!("{section}account='Work'"),
+            format!("{section}account='-work'"),
+            format!("{section}account='work/other'"),
+            format!("{section}account='{}'", "a".repeat(65)),
+            section.into(),
+            format!(
+                "{}account='work'",
+                section.replace("/opt/connectors", "connectors")
+            ),
+            format!(
+                "{}account='work'",
+                section.replace("/private/gateway.toml", "gateway.toml")
+            ),
+            format!(
+                "{}account='work'",
+                section.replace("/private/gateway state", "gateway state")
+            ),
+        ] {
+            assert_eq!(
+                parse(&format!("{BASE}{text}")).err(),
+                Some(DaemonError::DataDirPermissionsInvalid),
+                "{text}"
+            );
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
     fn hosts(
         crabcode: Option<&str>,
         dsh: Option<&str>,
@@ -425,6 +508,7 @@ mod tests {
                 agy: section(agy),
             },
             plugins: PluginsConfig::default(),
+            connectors: None,
         }
     }
     #[test]

@@ -1,7 +1,8 @@
 use crate::{
     ACCEPT_TX_BUDGET, AcceptedEvent, ChannelKind, DISPATCH_QUEUE_MAX, EVENT_FUTURE_WINDOW,
     EVENT_PAST_WINDOW, GAP_DISPLAY, GrantKind, IdentityKey, KEY_MAX, MSG_TEXT_MAX, OpenRun,
-    PairAttempt, PairOutcome, READ_BUDGET, StoreError, command, finish, pair_attempt, rows, timely,
+    PairAttempt, PairOutcome, READ_BUDGET, StoreError, command, finish,
+    notifications::notification_schedule, pair_attempt, rows, timely,
 };
 use sha2::{Digest, Sha256};
 use std::time::Duration;
@@ -981,7 +982,8 @@ pub struct TerminalWrite {
     pub channel_kind: String,
 }
 /// Records a run's terminal on its leader and followers and, for a sender, queues its single
-/// `run_result` delivery in the same transaction. `None` when the run has no leader event.
+/// `run_result` delivery in the same transaction unless its success policy suppresses it.
+/// `None` when the run has no leader event.
 pub async fn record_terminal(
     client: &mut Client,
     run_id: &str,
@@ -992,8 +994,8 @@ pub async fn record_terminal(
     let result = async {
         command(client, "BEGIN", deadline, error).await?;
         // Lock the leader first. The subsequent statement sees followers committed while waiting.
-        let found = rows(client, "SELECT b.binding_id,b.binding_kind='host',b.chat_key,b.channel_kind,e.terminal_kind IS NULL,
-                 e.record_id,e.dispatch_status='pending' AND e.batch_run_id IS NOT NULL
+        let found = rows(client, "SELECT b.binding_id,b.binding_kind='host',b.chat_key,b.channel_kind,e.terminal_kind,
+                 e.record_id,e.dispatch_status='pending' AND e.batch_run_id IS NOT NULL,e.notify_policy
              FROM openmybot.channel_events e JOIN openmybot.channel_bindings b ON b.binding_id=e.binding_id
              WHERE e.run_id=$1 AND e.dispatch_status IS DISTINCT FROM 'coalesced'
                AND (e.dispatch_status IS DISTINCT FROM 'pending' OR e.batch_run_id IS NULL OR NOT EXISTS (
@@ -1004,7 +1006,7 @@ pub async fn record_terminal(
         let Some(row) = found.first() else {
             return timely(deadline, Ok(None), error);
         };
-        let terminal_missing: bool = row.try_get(4).map_err(|_| error)?;
+        let previous: Option<&str> = row.try_get(4).map_err(|_| error)?;
         let prepared: bool = row.try_get(6).map_err(|_| error)?;
         let confirmed = if prepared {
             let record_id = row.try_get(5).map_err(|_| error)?;
@@ -1012,10 +1014,10 @@ pub async fn record_terminal(
         } else {
             false
         };
-        if terminal_missing {
+        if previous.is_none() {
             rows(client, "UPDATE openmybot.channel_events SET terminal_kind=$2,terminal_at=now() WHERE (run_id=$1 OR (batch_run_id=$1 AND dispatch_status='coalesced')) AND terminal_kind IS NULL", &[&run_id, &kind.as_str()], deadline, error).await?;
         }
-        let written = terminal_missing || confirmed;
+        let written = previous.is_none() || confirmed;
         let terminal = TerminalWrite {
             written,
             binding_kind: if row.try_get::<_, bool>(1).map_err(|_| error)? {
@@ -1028,7 +1030,27 @@ pub async fn record_terminal(
             channel_kind: row.try_get(3).map_err(|_| error)?,
         };
         if written && terminal.binding_kind == GrantKind::Sender {
-            rows(client, "INSERT INTO openmybot.deliveries(delivery_id,binding_id,channel_kind,chat_key,kind,idempotency_key,status,created_at) SELECT gen_random_uuid(), b.binding_id, b.channel_kind, b.chat_key, 'run_result', 'result:'||$1, 'pending', now() FROM openmybot.channel_bindings b WHERE b.binding_id=$2 ON CONFLICT (idempotency_key) DO NOTHING", &[&run_id, &terminal.binding_id], deadline, error).await?;
+            let succeeded = previous.unwrap_or(kind.as_str()) == TerminalKind::Succeeded.as_str();
+            let mut next_attempt = None;
+            if succeeded {
+                match row.try_get::<_, Option<&str>>(7).map_err(|_| error)? {
+                    Some("silent") => return timely(deadline, Ok(Some(terminal)), error),
+                    Some("on_signal") => {
+                        let session = rows(client,
+                            "SELECT result_summary FROM openmybot.host_driver_sessions WHERE run_id=$1 AND record_kind='session'",
+                            &[&run_id], deadline, error,
+                        ).await?;
+                        let summary = session.first().map(|row| row.try_get::<_, Option<&str>>(0))
+                            .transpose().map_err(|_| error)?.flatten();
+                        if summary.is_none_or(|text| text.trim().is_empty() || text == "NO_SIGNAL" || text.contains("[OMB_NO_SIGNAL]")) {
+                            return timely(deadline, Ok(Some(terminal)), error);
+                        }
+                    }
+                    _ => {}
+                }
+                next_attempt = notification_schedule(client, terminal.binding_id, Duration::ZERO, deadline).await?.0;
+            }
+            rows(client, "INSERT INTO openmybot.deliveries(delivery_id,binding_id,channel_kind,chat_key,kind,idempotency_key,status,created_at,next_attempt_at) SELECT gen_random_uuid(), b.binding_id, b.channel_kind, b.chat_key, 'run_result', 'result:'||$1, 'pending', statement_timestamp(), $3 FROM openmybot.channel_bindings b WHERE b.binding_id=$2 ON CONFLICT (idempotency_key) DO NOTHING", &[&run_id, &terminal.binding_id, &next_attempt], deadline, error).await?;
         }
         timely(deadline, Ok(Some(terminal)), error)
     }
