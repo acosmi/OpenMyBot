@@ -37,7 +37,7 @@ all-features = true
 # 一律判错，这就是"unknown 一律 deny"的落地方式，不需要额外开关。
 allow = [
     # v3 §23.1 逐条点名的许可：
-    "MIT",                             # 上游 OpenBot（条 1）、AG-UI（条 4）、Electron（条 5）
+    "MIT",                             # CopilotKit 代码（条 1）、AG-UI（条 4）、Electron（条 5）
     "Apache-2.0",                      # Codex（条 2）、Grok Build 第一方（条 3）
     "Apache-2.0 WITH LLVM-exception",  # Rust 生态里 Apache-2.0 的标准变体（wasi / linux-raw-sys 等）
     "ISC",                             # Lucide 1.33.0（repository contract §3 GUI 资产）
@@ -362,7 +362,7 @@ allow-build-scripts = [
     # - wry: desktop targets only emit link cfg; Android Kotlin generation is target-unreachable;
     # - tauri: emits desktop cfg, generates deterministic permission material in OUT_DIR and upstream
     #   registry-source documentation; its Android and in-Tauri-workspace branches are unreachable;
-    # - swift-rs: the actual Cargo build target is a 21-line no-op unless TEST_SWIFT_RS=true. OpenBot
+    # - swift-rs: the actual Cargo build target is a 21-line no-op unless TEST_SWIFT_RS=true. OpenMyBot
     #   force-sets that variable false in .cargo/config.toml; the dormant 574-line toolchain module is
     #   hash-locked too, so Swift/xcrun/clang/nm/llvm-objcopy cannot be enabled by ambient state.
     # None of the 13 scripts performs network access or downloads.
@@ -486,7 +486,7 @@ allow-globs = ["template/createfn.sh"]
 crate = "webview2-com-sys@0.38.2"
 # Windows Tauri links Microsoft's packaged WebView2 loader. build.rs copies exactly one target
 # directory to OUT_DIR; all three architectures remain in the crates.io archive, so every shipped
-# DLL/import/static library is byte-locked by tools/check-tauri-dependencies.sh. The released OpenBot
+# DLL/import/static library is byte-locked by tools/check-tauri-dependencies.sh. The released OpenMyBot
 # Desktop target is x64; keeping all nine explicit here means a new architecture/file still fails.
 allow-globs = [
     "arm64/WebView2Loader.dll",

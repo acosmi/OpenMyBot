@@ -1,41 +1,34 @@
 NOTICE —— 第三方组件声明
 ================================================================================
 
-本文件是 `acosmi/wrokbot`（内部代号 `openbot-rs`）分发时必须随包的第三方声明。
+分发 Wrok Bot 或 OpenMyBot 时，必须随包附上本第三方声明。
 
-- 第一方作品的个人、教学、科研与商用条款见仓根 **LICENSE**，其中列有免费商用的登记方式与门槛。
-- 本文件列出的第三方组件各自按其原始条款授权。
-- 机器可读的完整来源登记（固定 commit、SHA-256、purl、逐条取证记录）在
-  `provenance/sources.spdx.json`（SPDX 2.3，62 个 package）。**那份是真源**，
-  本文件是它面向发行包的人类可读投影；两者不一致时以 SPDX 文件与实际取证为准，
-  并同 PR 修订本文件。
+本项目的第一方作品适用仓库根目录的 LICENSE。个人使用、教学、科研和商业使用的
+许可条件，以及商业登记方式和再分发要求，均见该文件。第三方组件适用各自的许可。
 
-## 本文件的诚实边界（务必先读）
+组件来源与版本记录见 `provenance/sources.spdx.json`（SPDX 2.3，共 62 个包）。
+该文件记录了固定版本或提交、校验值、包标识符和来源核验结果。如与本声明有出入，
+请以 SPDX 记录和经核实的原始材料为准，并在同一项变更中更新两份文件。
 
-本文件包含已收录的第三方许可文本，以及发行时仍需核对的声明项：
-
-1. **已嵌入正文**的许可证：本轮拿到了原件、逐字读出、可复算 SHA-256。
-2. **声明位（待补全）**：本轮没有取到全文，或该组件此刻尚未真正进入发行包。
-   这些位置写明「随包时必须补全」与**具体的补全条件**，
-   一律**不写**任何未经核对的许可证正文——伪造的许可证正文比缺失更糟，
-   因为它会让下游以为义务已经履行。
-
-第 7 节是待补全项的汇总清单，可直接当发布前检查表用。
-
+已收录的许可原文附有来源和校验信息。标为“待补全”的项目仍需取得原文或核对实际
+发行包中的组件。请在分发前按第 7 节的检查清单逐项确认。
 
 ================================================================================
 1. 项目规划参考与相关第三方代码声明
 ================================================================================
 
-本项目参考 grok bot 与 open bot，并结合开源项目 crabcode-tui 进行产品与技术规划。
+本项目在产品与技术规划中参考了 Grok Bot 和开源项目 crabcode-tui。
 
-以下记录实际复用代码的来源、版权与许可，仅适用于对应第三方代码；
-本项目第一方代码的许可见仓根 LICENSE。
+文中提及第三方名称仅为说明来源、许可与兼容性。本项目与所列第三方无从属、认证或背书关系。
+以下版权声明和许可仅适用于所引用的第三方代码。
 
+  第三方项目 : CopilotKit 的 OpenBot
   来源仓库   : https://github.com/CopilotKit/openbot
   固定 commit: 891df72f1827454d8b353d108fe5dd2313b7e30d
   许可证     : MIT
-  取证       : 上游只读克隆的 LICENSE，SHA-256
+  取证       : 上游提交中的 LICENSE（LF），SHA-256
+               6d35a6bb107ae508da34636387f6208e75a6938e797bc0d5bfa9489d2ca95bad
+               原只读克隆的 LICENSE（CRLF），SHA-256
                f758c9848289ffecfcf65d1a6b078ccc96f53148c4e773f24b817dbc83e80b55
                同 commit 无 NOTICE 文件（HTTP 404）。
 
@@ -67,7 +60,7 @@ NOTICE —— 第三方组件声明
 2. Inter 字体 —— SIL Open Font License 1.1
 ================================================================================
 
-UI 字体，随包交付两个 woff2（GUI 设计系统文档 §4.3）。
+界面随附以下两个 WOFF2 字体文件。
 
   来源       : https://github.com/rsms/inter/releases/tag/v4.1
   版本       : 4.1
@@ -81,11 +74,11 @@ UI 字体，随包交付两个 woff2（GUI 设计系统文档 §4.3）。
   取证       : zip 内 LICENSE.txt（4,380 B），SHA-256
                262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a
 
-OFL-1.1 的两条硬约束在本项目的用法下均满足，但改变用法时必须重新评估：
+本项目按以下条件使用 Inter 字体。更改用途时须重新核对许可。
   - Reserved Font Name：不得以保留字体名发布修改版；本项目不改造字体文件。
   - 不得单独售卖字体本身；随软件打包分发是允许的。
 
-以下为 Inter-4.1.zip 内 LICENSE.txt 全文，逐字读出：
+以下为 Inter-4.1.zip 内的 LICENSE.txt 全文。
 
     Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
 
@@ -184,24 +177,22 @@ OFL-1.1 的两条硬约束在本项目的用法下均满足，但改变用法时
 3. Lucide 图标 —— ISC，其中源自 Feather 的图标另受 MIT
 ================================================================================
 
-图标集，只随包 allowlist 内实际用到的 SVG（GUI 设计系统文档 §4.6.1）。
+发行包仅包含图标清单中实际使用的 SVG 文件。
 
   来源       : https://github.com/lucide-icons/lucide/releases/tag/1.33.0
   版本       : 1.33.0
   分发件     : lucide-icons-1.33.0.zip（1,320,159 B）
                SHA-256 53831c8def65621f88cae315cdb38ac70db1d937062df35c93546efb00260a98
   许可证     : ISC AND MIT
-  取证       : 该 zip **内部没有任何许可证文件**（遍历 3,553 个成员，文件名含
-               `licen` 的为 0；正向对照：同一段代码在 Inter-4.1.zip 上命中
-               LICENSE.txt）。正文改从仓库同 tag 的 LICENSE 取回，3,208 B，
+  许可来源   : 压缩包的 3,553 个文件中未找到许可证文件，故采用同版本仓库的
+               LICENSE 原文（3,208 B）。
                SHA-256 b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57
 
-⚠️ 这份 LICENSE **不是单一 ISC**。正文后半段点名 110 个源自 Feather 项目的图标，
-   这批图标另受 MIT（Copyright (c) 2013-present Cole Bemis）约束。
-   只声明 ISC 会漏掉一半义务。随包 allowlist 一旦命中其中任一图标名，
-   下面的 MIT 段就是必须项，不是可选项。
+Lucide 的许可文件列出了 110 个源自 Feather 的图标。这些图标另受 MIT 许可
+（Copyright (c) 2013-present Cole Bemis）约束。发行包包含其中任何图标时，
+须一并保留下文的 MIT 声明。
 
-以下为 lucide-icons/lucide @ 1.33.0 的 LICENSE 全文，逐字取回：
+以下为 lucide-icons/lucide 1.33.0 的 LICENSE 全文。
 
     ISC License
 
@@ -251,13 +242,12 @@ OFL-1.1 的两条硬约束在本项目的用法下均满足，但改变用法时
 4. Apache-2.0 来源
 ================================================================================
 
-以下来源为 Apache License 2.0。**当前状态：研究快照，尚未复制任何文件进本仓**
-。
-一旦复制或改造其中任一文件，Apache-2.0 §4 的四项义务同时生效：
+第 4.1 至 4.3 节记录的上游源码目前仅供研究，尚未复制到本仓库。
+复制或修改相关 Apache-2.0 文件时，须遵守该许可第 4 节的要求。
   (a) 随附许可证副本；(b) 显著标注被修改的文件；(c) 保留源作品中的版权、专利、
   商标与归属声明；(d) 若源作品含 NOTICE 文件，则其中的归属声明必须在衍生作品的
   NOTICE 中重现。
-另加 v3 §23.1 的加严要求：保留 SPDX 标识与**来源 commit**，写明显著修改声明。
+本项目还要求保留 SPDX 标识和来源提交，并显著标注修改内容。
 
 
 --------------------------------------------------------------------------------
@@ -271,9 +261,7 @@ OFL-1.1 的两条硬约束在本项目的用法下均满足，但改变用法时
   NOTICE     : **存在**（HTTP 200，242 B，SHA-256
                9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915）
 
-  这是本轮四个上游里**唯一**带 NOTICE 的（其余三个同一条探测均 404），
-  所以 v3 §23.1 条 2 说的「适用 NOTICE」在这里有具体落点。
-  以下为该 NOTICE 全文，逐字取回，一旦复用 Codex 任一文件即须原样随包：
+  复用 Codex 文件时，须随包保留以下 NOTICE 全文。
 
     OpenAI Codex
     Copyright 2025 OpenAI
@@ -282,8 +270,7 @@ OFL-1.1 的两条硬约束在本项目的用法下均满足，但改变用法时
     Copyright (c) 2016-2022 Florian Dehau
     Copyright (c) 2023-2025 The Ratatui Developers
 
-  注意其中的 Ratatui 段落是**传递性**义务：Codex 自身派生自 Ratatui（MIT），
-  复用 Codex 代码即同时继承该声明，不得只保留 OpenAI 那两行。
+  Codex 包含源自 Ratatui 的代码，因此须一并保留上述 Ratatui 的 MIT 归属声明。
 
 --------------------------------------------------------------------------------
 4.2 xAI Grok Build
@@ -293,16 +280,11 @@ OFL-1.1 的两条硬约束在本项目的用法下均满足，但改变用法时
   固定 commit: 19d42e35c07a9c9244f03f6df0c4c353f970d4f9
   许可证     : Apache-2.0
   版权行     : Copyright 2023-2026 SpaceXAI
-               （同 commit 的 LICENSE 第一行逐字如此。权利人字面是 **SpaceXAI**，
-                 不是 xAI；声明里不得写成 xAI。）
-  NOTICE     : **不存在**（同 commit 的 NOTICE 与 NOTICES 均 HTTP 404；
-               正向对照：同一条探测在 openai/codex 上返回 200）
+               （与该提交的 LICENSE 首行一致，须保留原始权利人名称。）
+  NOTICE     : 在该提交中未找到 NOTICE 或 NOTICES（均返回 HTTP 404）。
 
-  ⚠️ v3 §23.1 条 3：Grok Build 第一方代码是 Apache-2.0，但**部分工具来自
-     Codex / OpenCode**，必须回溯原始来源与第三方声明，不能只记 xAI。
-     上游既然没有 NOTICE，这份回溯**无处可抄，只能由本项目自己做**。
-     复用任一文件前，须逐文件确认它是 xAI 第一方还是搬运自 Codex/OpenCode，
-     并把原始版权与许可写进本节。
+  Grok Build 的第一方代码采用 Apache-2.0。部分工具源于 Codex 或 OpenCode。
+  复用前须逐文件核实来源，在本节补充原始版权、许可和第三方声明。
 
 --------------------------------------------------------------------------------
 4.3 rmcp（modelcontextprotocol/rust-sdk）
@@ -313,13 +295,11 @@ OFL-1.1 的两条硬约束在本项目的用法下均满足，但改变用法时
   crates.io  : `.version.license` = Apache-2.0
   NOTICE     : 不存在（HTTP 404）
 
-  ⚠️ 该 commit 的 LICENSE **不是一份许可证全文**，而是一段许可迁移声明，原文要点：
-     MCP 项目正从 MIT 迁移到 Apache-2.0；新代码与规范贡献按 Apache-2.0；
-     文档（不含规范）按 CC-BY-4.0；**尚未同意重新授权的原作者的贡献仍为 MIT**。
-     所以整仓不存在单一许可证，SPDX 里本条 licenseConcluded = NOASSERTION。
-     这正是 v3 §23.1 条 4 说的「不能给整个仓库套一个猜测」。
-     作为 crate 依赖使用时按 crates.io 声明的 Apache-2.0 处理；
-     **复制其中任何源码文件之前**必须逐文件判定该文件此刻的实际许可。
+  该提交的 LICENSE 记录了从 MIT 向 Apache-2.0 的迁移。新代码和规范贡献采用
+  Apache-2.0，规范以外的文档采用 CC-BY-4.0。原作者尚未同意重新授权的贡献
+  继续适用 MIT。因此，SPDX 记录将整个仓库的 licenseConcluded 设为 NOASSERTION。
+  作为 crate 依赖使用时，按 crates.io 声明的 Apache-2.0 处理。
+  如需复制源码，须事先逐文件确认实际适用的许可。
 
 --------------------------------------------------------------------------------
 4.3A jsonschema 0.51.0 —— MIT
@@ -400,14 +380,14 @@ OFL-1.1 的两条硬约束在本项目的用法下均满足，但改变用法时
   许可证     : Apache-2.0（同 tag 的 LICENSE 首三行为 Apache License Version 2.0）
 
   仅在构建期使用，不随发行包分发，因此不产生 §4(d) 的随包义务；
-  它属于 v3 §16.3 供应链条目，摘要与 URL 见 `tools/pins.toml`。
+  工具的下载地址与校验值见 `tools/pins.toml`。
   若将来把 wasm-opt 二进制放进发行包，本节须升级为完整的 Apache-2.0 随包声明。
 
 --------------------------------------------------------------------------------
 4.5 Apache License 2.0 全文
 --------------------------------------------------------------------------------
 
-W-7b 的 xmlsec backend 使 OpenSSL 进入 Server 运行时闭包。以下全文逐字取自
+服务端的 xmlsec 后端使用 OpenSSL。以下许可全文取自
 OpenSSL 3.6.3 `LICENSE.txt`（10,175 B），SHA-256
 `7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a`：
 
@@ -603,37 +583,26 @@ OpenSSL 3.6.3 `LICENSE.txt`（10,175 B），SHA-256
                published_at 2026-08-04T18:52:37Z；release body 内两行逐字为
                `Updated Chromium to 150.0.7871.212.` 与
                `Updated Node.js to v24.18.1.`
-               —— v3 §1.2 写的 Chromium 版本由此独立复现，Node 版本是本轮新增事实。
 
-  ⚠️ **Electron 自身的 MIT 远不是全部。** Chromium 发行包内含数百个第三方组件，
-     各自许可不同；顶层那一条 BSD 只覆盖 Chromium 自己的代码。
-     v3 §23.1 条 5 要求的是「随其发行包的第三方 notices **原样交付**」，
-     指的是 Chromium 自带的 credits 文件与 Node / FFmpeg 各自的声明整份随包，
-     不能用上面这几行版权行顶替。
+  Chromium 所含第三方组件分别适用各自的许可。Chromium 的顶层 BSD 许可仅覆盖
+  其自身代码。分发 Electron 时，须原样附上 Chromium、Node.js 和 FFmpeg 的第三方声明。
 
-  状态：**待补全**。含 Electron 的发行包仍需核对完整第三方声明。
-  补全条件：
-    1. 打包腿真正产出带 Electron 的发行物；
-    2. 从**实际随包的那份 Electron 构建产物内部**取出 LICENSES.chromium.html
-       （或等价 credits 文件）与 Node / FFmpeg 声明，记录路径与 SHA-256；
-    3. 原样收进发行包（可以是独立文件，但必须可从本 NOTICE 索引到），
-       并在本节写明文件名与摘要。
-  注意：必须取自**随包的那一份构建**，不是从上游网站另下一份——版本一旦不同，
-        第三方组件集合就不同，声明会失真。
+  状态为待补全。请在生成包含 Electron 的发行包后完成以下核对。
+
+    1. 从随包的 Electron 构建中提取 LICENSES.chromium.html（或等效的归属声明）
+       和 Node.js、FFmpeg 的声明文件，记录路径与 SHA-256。
+    2. 将文件原样纳入发行包，并在本节列出文件名和摘要，便于查阅。
 
 ================================================================================
 6. Steel Browser / CDP 参考代码
 ================================================================================
 
-  状态：**待补全，且当前无任何已复用文件。**
+  尚未复用相关文件。现有记录仅包含 CDP 在线文档（chromedevtools.github.io），
+  Steel Browser 的源码仓库、固定提交及许可仍待核实。
 
-  v3 §23.1 条 6 只说「分别按其 Apache/BSD 等固定来源处理」，**没有钉死任何
-  仓库、commit 或许可证**；v3 §26 的一手来源清单里也只有 CDP 的在线文档链接
-  （chromedevtools.github.io），没有 Steel Browser 的源码仓地址。
-  本轮**未对该项做任何取证**——既没有仓库可探，也没有文件被复用。
+  在复用前须完成以下工作。
 
-  补全条件：
-    1. 先在一次 delta audit 里把来源钉死：仓库、固定 commit、许可证、权利人；
+    1. 核实来源仓库、固定提交、许可证和权利人。
     2. 把该来源登记进 `provenance/sources.spdx.json`；
     3. 复用任一文件时按其许可补齐本节声明（BSD 类需保留版权与免责声明全文，
        Apache 类同第 4 节的四项义务）。
@@ -643,7 +612,7 @@ OpenSSL 3.6.3 `LICENSE.txt`（10,175 B），SHA-256
 6A. webpki-roots —— CDLA-Permissive-2.0
 ================================================================================
 
-HTTP safe dialer 的锁定 Mozilla TLS 根证书数据（W-7 TLS delta audit）。
+HTTP 客户端使用的 Mozilla TLS 根证书数据。
 
   来源       : https://github.com/rustls/webpki-roots
   crate      : webpki-roots 1.0.9
@@ -718,10 +687,10 @@ HTTP safe dialer 的锁定 Mozilla TLS 根证书数据（W-7 TLS delta audit）�
     insights.
 
 ================================================================================
-6B. SAML / XMLDSig 原生闭包 —— samael、xmlsec、libxml2、OpenSSL
+6B. SAML / XMLDSig 原生依赖 —— samael、xmlsec、libxml2、OpenSSL
 ================================================================================
 
-W-7b 固定 `samael 0.0.22` + xmlsec feature。运行时闭包与原件摘要：
+本项目使用启用了 xmlsec 功能的 samael 0.0.22。以下列出运行时依赖和许可原件摘要。
 
   samael 0.0.22  : MIT；crate LICENSE 1,070 B，SHA-256
                    0544f2095045dd6f52fff94000333399cd4fe2dcd6a50659a0a55e4d2b543334
@@ -912,78 +881,70 @@ async-stream 0.3.6 与 async-stream-impl 0.3.6 共用的 LICENSE 全文：
     DEALINGS IN THE SOFTWARE.
 
 ================================================================================
-7. 待补全清单（发布前检查表）
+7. 发布前检查清单
 ================================================================================
 
-| # | 项目 | 当前状态 | 解除条件 |
+| 编号 | 项目 | 当前状态 | 核对要求 |
 |---|---|---|---|
-| 7.1 | Apache-2.0 许可证全文（§4.5） | **已闭合** | W-7b 从 OpenSSL 3.6.3 原件逐字嵌入 |
-| 7.2 | Grok Build 的 Codex/OpenCode 来源回溯（§4.2） | 未做 | 上游无 NOTICE，须逐文件自行回溯并写进 §4.2 |
-| 7.3 | rmcp 逐文件许可判定（§4.3） | 未做 | 复制其任一源码文件之前完成；仅作 crate 依赖时不触发 |
-| 7.4 | Chromium / Node / FFmpeg credits（§5） | 未取 | 打包腿产出发行物后，从随包构建内部取出并原样交付 |
-| 7.5 | Steel Browser / CDP 来源钉版（§6） | 未定 | delta audit 钉死仓库+commit+许可证并登记进 SPDX |
-| 7.6 | AG-UI 版权行权利人 | 不完整 | 见下方说明 |
-| 7.7 | Node.js 许可证 | 未取证 | 见下方说明 |
+| 7.1 | Apache-2.0 许可证全文（§4.5） | 已收录 | 原文来自 OpenSSL 3.6.3 |
+| 7.2 | Grok Build 中的 Codex 和 OpenCode 代码（§4.2） | 待核实 | 复用前逐文件确认来源并补充声明 |
+| 7.3 | rmcp 源码许可（§4.3） | 按需核实 | 复制源码前逐文件核对，仅作为 crate 依赖时无需此步骤 |
+| 7.4 | Chromium、Node.js 和 FFmpeg 声明（§5） | 待提取 | 从实际发行的 Electron 构建中提取并原样随包提供 |
+| 7.5 | Steel Browser 和 CDP 来源（§6） | 待确认 | 核实仓库、提交和许可，并登记至 SPDX |
+| 7.6 | AG-UI 版权行 | 待确认 | 见下文 |
+| 7.7 | Node.js 许可证 | 待提取 | 见下文 |
 
 7.6 AG-UI 版权行不完整
   ag-ui-protocol/ag-ui @ e42bdbedc27cdf982ed9b5de904215acd73a17fb 的 LICENSE 是
   标准 MIT，但版权行逐字为 `Copyright (c) 2025` —— **只有年份，没有权利人姓名**。
-  该原文没有指定姓名，不得自行用package作者名补成版权人。协议fixture已保存
-  0.0.57版本的官方schema资料，根MIT原文逐字保留于下方§10及fixture目录。
-  版权归属文字的进一步确认仍为G8事项，不因协议fixture通过而标为完成。
+  须保留原文，不得自行以包作者的姓名补全权利人。协议测试数据中已保存
+  0.0.57 版官方 schema，原始 MIT 文本见第 10 节及测试数据目录。
+  权利人信息仍需单独确认。
 
-7.7 Node.js 许可证未取证
-  本轮只从 Electron release body 确认了版本号 24.18.1，**没有**拉取 Node 的
-  LICENSE，因此 SPDX 中该 package 的 license 与 copyright 字段均为 NOASSERTION。
-  解除条件同 §5：从随包的那份 Electron 构建内部取出 Node 的声明。
+7.7 Node.js 许可证待提取
+  Electron 发布说明确认了 Node.js 版本 24.18.1。尚未取得该构建中的 Node.js
+  许可文件，SPDX 中相应的许可与版权字段均为 NOASSERTION。须按第 5 节的要求
+  从实际随包的 Electron 构建中提取声明。
 
 
 ================================================================================
 8. 已登记但不随包的来源
 ================================================================================
 
-下列组件已在 `provenance/sources.spdx.json` 登记，但**不进本项目的发行包**，
-因此不在本文件产生随包声明义务。列在这里是为了让「NOTICE 里没有它」这件事
-是一条有据可查的裁决，而不是一次遗漏：
+以下组件已在 `provenance/sources.spdx.json` 登记，由部署方提供或仅用于构建，不随本项目分发。
 
   - PostgreSQL 17（PostgreSQL 许可）：外部数据库服务，由部署方自行安装。
-  - Rust 工具链 1.94.1（Apache-2.0 OR MIT）：构建期。
+  - Rust 工具链 1.98.0（Apache-2.0 OR MIT），版本见 `rust-toolchain.toml`。
   - Tailwind CSS standalone CLI 4.3.3（MIT）：构建期，见 `tools/pins.toml`。
   - trunk 0.21.14（MIT OR Apache-2.0）：构建期。
   - binaryen / wasm-opt version_132（Apache-2.0）：构建期，另见 §4.4。
-  - wasm-bindgen CLI：构建期；版本随 `Cargo.lock`，当前 lock 中尚无该包。
+  - wasm-bindgen CLI 用于构建，版本与 `Cargo.lock` 中的 wasm-bindgen 保持一致。
 
-  ⚠️ Rust **依赖 crate**（tauri / leptos 生态 / cel / openidconnect / samael /
-     pulldown-cmark / syntect / sys-locale / image / xcap / rmcp 等）是另一回事：
-     它们会被静态链接进发行物，**必须**随包声明。本文件不手工逐条列出一般 crate；
-     当前 Cargo.lock 已包含业务依赖，`webpki-roots` 因新增数据许可与逐字随附义务在 §6A
-     单独展开，其余由发行 SBOM 从 lock 机械生成。
-     补全条件：依赖真正进入 lock 后，由 v3 §16.3 的 SBOM 步骤（CycloneDX/SPDX）
-     从 lock 机器生成完整依赖声明并附于发行包；本文件届时改为索引那份生成结果，
-     而不是手工维护一张会漂移的表。
+  发行包必须附上静态链接的 Rust 依赖声明，包括 tauri、leptos、cel、openidconnect、
+  samael、pulldown-cmark、syntect、sys-locale、image、xcap 和 rmcp 等实际引入的包。
+  其中 webpki-roots 的数据许可全文见第 6A 节。发布时须依据 Cargo.lock 生成完整的
+  软件物料清单（CycloneDX 或 SPDX）及依赖声明，随包提供并在本文件中列出索引。
 
 ================================================================================
-维护规则
+9. 声明维护规则
 ================================================================================
 
-1. 本文件与 `provenance/sources.spdx.json` 必须同 PR 修订。SPDX 是真源，
-   本文件是投影。
-2. 新增任何第三方来源，必须同时：登记进 SPDX（含固定版本/commit + 校验和 +
-   取证记录）、在本文件加声明位或正文、更新第 7 节清单。
-3. 任何「待补全」项都必须写出**可判定的解除条件**。写不出解除条件的待补全项，
-   等于永远不会被补全。
-4. 禁止在本文件中写入未经本轮实际取回的许可证正文。缺就是缺，写清楚缺什么。
-5. 本仓 public：本文件不得出现内部路径、私有 URL、凭据或真账号样本。
+1. 在同一个 PR 中同步更新本文件与 `provenance/sources.spdx.json`。
+2. 新增第三方来源时，在 SPDX 中记录固定版本或提交、校验值和核验依据，
+   在本文件中补充相应声明，并更新第 7 节的检查清单。
+3. 每个待补全项均须列出明确、可验证的完成条件。
+4. 仅收录经核实的许可原文。无法取得原文时，列明缺失内容和补全方式。
+5. 本文件公开发布，不得包含内部路径、私有网址、凭据或真实账号样本。
 
 ================================================================================
-10. AG-UI 0.0.57 官方schema资料
+10. AG-UI 0.0.57 官方 schema 资料
 ================================================================================
 
 来源：ag-ui-protocol/ag-ui @ 54f13419055b4d0f442c71e1efab18b310982ce1。
-仅保留用于离线协议fixture的六份官方文件，文件清单与逐字节摘要在
-fixtures/agui/official-event-family.provenance.json；不作为TypeScript/Node生产依赖。
-本地package-manifest.json只是上游package.json的原始字节改名，不参与构建。
-下列为同commit的LICENSE原文。版权行缺少姓名的进一步确认仍见§7.6，不自行补造。
+本项目保留了六份官方文件，仅用于离线协议测试。文件清单与摘要见
+`fixtures/agui/official-event-family.provenance.json`。这些文件不作为 TypeScript 或 Node.js
+生产依赖。本地的 package-manifest.json 由上游 package.json 原样改名，不参与构建。
+以下为同一提交中的 LICENSE 原文。版权行的核对状态见第 7.6 节。
 
 MIT License
 

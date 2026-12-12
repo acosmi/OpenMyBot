@@ -1,8 +1,10 @@
 # OpenMyBot
 
-OpenMyBot 是基于共享 wrokBot 引擎装配的本地前台产品。Wrok Bot 与 OpenMyBot 在同一工作区维护，分别提供产品入口。
+OpenMyBot 通过本地守护进程、CLI 和 MCP 接口管理智能体任务，与 Wrok Bot 共用同一套 Rust 引擎。
 
-当前命令为 `openmybot init --pg-bin-dir <绝对目录>`、`openmybot daemon`、`openmybot status [--run <run-id>]`、`openmybot pair <渠道> --workspace <绝对目录> [--run-deadline <秒>] [--host <宿主>]`、`openmybot bindings list`、`openmybot bindings revoke <binding-id>`、`openmybot bindings reconfirm <binding-id>`、`openmybot bindings reset-thread <binding-id> --ack-unknown <run-id>`、`openmybot bindings receiver <渠道>`（按该渠道插件声明的每个凭据字段从标准输入读取一行）、`openmybot bindings host <宿主> --workspace <绝对目录> [--run-deadline <秒>]`、`openmybot approve <permission-id> [--expect-sha256 <hex-prefix>]`、`openmybot deny <permission-id>`、`openmybot cancel <run-id>`、`openmybot plugins list`、`openmybot plugins add <绝对目录>`、`openmybot plugins add --built-in <telegram|feishu>`（从与 `openmybot` 同目录发布的二进制安装第一方渠道插件）、`openmybot plugins remove <名称>` 和 `openmybot mcp [--host <宿主>]`。`<宿主>` 为 `crabcode`、`dsh`（DeepSeek Harness）或 `agy`（Google Antigravity）；`wrok`、`wrokcode` 等同 `crabcode`，`antigravity` 等同 `agy`，`--host` 缺省为 `crabcode`。除 `openmybot mcp` 外，所有命令均接受 `--data-dir <绝对目录>` 与 `--json`；`openmybot mcp` 由宿主启动，经标准输入输出提供五个 MCP 工具，接受 `--data-dir <绝对目录>` 与 `--host <宿主>`，不接受 `--json`。数据目录依次取显式参数、`OPENMYBOT_DATA_DIR`、`$HOME/Library/Application Support/OpenMyBot`。
+**宿主兼容性**见[验证记录](compat/README.md)。OpenMyBot 当前仅接受已通过真机验证的 CrabCode 1.1.27 和 1.1.32。DeepSeek Harness 和 Google Antigravity 已有驱动，但尚无获准运行的版本，OpenMyBot 暂时无法在这两个宿主上启动任务。本项目与所列第三方无从属、认证或背书关系。
+
+基本命令包括 `openmybot init --pg-bin-dir <绝对目录>`、`openmybot daemon`、`openmybot status [--run <run-id>]`、`openmybot pair <渠道> --workspace <绝对目录> [--run-deadline <秒>] [--host <宿主>]`、`openmybot bindings list`、`openmybot bindings revoke <binding-id>`、`openmybot bindings reconfirm <binding-id>`、`openmybot bindings reset-thread <binding-id> --ack-unknown <run-id>`、`openmybot bindings receiver <渠道>`（按该渠道插件声明的每个凭据字段从标准输入读取一行）、`openmybot bindings host <宿主> --workspace <绝对目录> [--run-deadline <秒>]`、`openmybot approve <permission-id> [--expect-sha256 <hex-prefix>]`、`openmybot deny <permission-id>`、`openmybot cancel <run-id>`、`openmybot plugins list`、`openmybot plugins add <绝对目录>`、`openmybot plugins add --built-in <telegram|feishu>`（从与 `openmybot` 同目录发布的二进制安装第一方渠道插件）、`openmybot plugins remove <名称>` 和 `openmybot mcp [--host <宿主>]`。`<宿主>` 为 `crabcode`、`dsh`（DeepSeek Harness）或 `agy`（Google Antigravity）；`wrok`、`wrokcode` 等同 `crabcode`，`antigravity` 等同 `agy`，`--host` 缺省为 `crabcode`。除 `openmybot mcp` 外，所有命令均接受 `--data-dir <绝对目录>` 与 `--json`；`openmybot mcp` 由宿主启动，经标准输入输出提供五个 MCP 工具，接受 `--data-dir <绝对目录>` 与 `--host <宿主>`，不接受 `--json`。数据目录依次取显式参数、`OPENMYBOT_DATA_DIR`、`$HOME/Library/Application Support/OpenMyBot`。
 
 批准前可用 `openmybot --json status --run <run-id>` 查看许可请求的工具、输入摘要和完整的 `input_sha256`。确认后，执行 `openmybot approve <permission-id> --expect-sha256 <hex-prefix>`，填入指纹开头的 4 至 64 个小写十六进制字符。指纹不匹配时返回 `permission_hash_mismatch`，退出码为 4，许可请求仍保持未决。非法前缀的退出码为 2。`approve` 和 `deny` 成功后显示工具、输入摘要和指纹前 12 位。使用 `--json` 时，两条命令均返回 `permission_id`、`decision`、`tool_name`、`input_summary`、`input_sha256` 和 `expires_at`。
 
@@ -48,7 +50,7 @@ openmybot bindings notify-policy "$binding_id" --clear-quiet-hours --clear-min-i
 
 ## 连接器
 
-要在 CrabCode、DeepSeek Harness 或 Google Antigravity 中使用已配置的 connectors 账号，在 OpenMyBot 数据目录的 `config.toml` 添加顶层配置节，然后重启守护进程。为 connectors 可执行文件、配置文件与 LocalVault 状态目录填写绝对路径。
+要在受支持的宿主中使用已配置的 connectors 账号，在 OpenMyBot 数据目录的 `config.toml` 添加顶层配置节，然后重启守护进程。为 connectors 可执行文件、配置文件与 LocalVault 状态目录填写绝对路径。
 
 ```toml
 [connectors]
