@@ -149,6 +149,12 @@ pub(crate) mod tests {
         assert!(path.is_absolute());
         path
     }
+    fn fake_host_dir(root: &Path, kind: &str) -> PathBuf {
+        // The fixture shares a cleanup root for its home and test data.
+        let hosts = root.join("host-data/hosts");
+        std::fs::create_dir_all(&hosts).unwrap();
+        hosts.join(kind)
+    }
     /// A host driver on the root's `home/ws` whose fake plays `scenario` with `extra_env` added.
     pub(crate) fn host(
         root: &Path,
@@ -179,7 +185,7 @@ pub(crate) mod tests {
             kind: omb_hostdriver::HostKind::Crabcode,
             binary: Some(fake()),
             home: home.clone(),
-            host_dir: root.join("hosts/crabcode"),
+            host_dir: fake_host_dir(root, "crabcode"),
             roots: WorkspaceRoots::parse(&home, &[workspace]).unwrap(),
             window: VersionWindow::parse(&window.to_string()).unwrap(),
             limits,
@@ -221,7 +227,7 @@ pub(crate) mod tests {
             kind: omb_hostdriver::HostKind::Dsh,
             binary: Some(fake_dsh()),
             home: home.clone(),
-            host_dir: root.join("hosts/dsh"),
+            host_dir: fake_host_dir(root, "dsh"),
             roots: WorkspaceRoots::parse(&home, &[workspace]).unwrap(),
             window: VersionWindow::for_host(omb_hostdriver::HostKind::Dsh, &window.to_string())
                 .unwrap(),
@@ -250,7 +256,7 @@ pub(crate) mod tests {
             kind: omb_hostdriver::HostKind::Agy,
             binary: Some(fake_agy()),
             home: home.clone(),
-            host_dir: root.join("hosts/agy"),
+            host_dir: fake_host_dir(root, "agy"),
             roots: WorkspaceRoots::parse(&home, &[workspace]).unwrap(),
             window: VersionWindow::for_host(omb_hostdriver::HostKind::Agy, &window.to_string())
                 .unwrap(),

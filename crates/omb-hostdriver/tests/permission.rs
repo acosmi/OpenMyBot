@@ -52,7 +52,7 @@ mod harness {
             let suffix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
             let home = std::env::temp_dir().join(format!("omb-hd-{suffix}"));
             std::fs::create_dir_all(home.join("ws")).unwrap();
-            std::fs::create_dir_all(home.join("hosts")).unwrap();
+            std::fs::create_dir_all(home.join("data/hosts")).unwrap();
             let home = std::fs::canonicalize(home).unwrap();
             Self {
                 fixture,
@@ -113,7 +113,7 @@ mod harness {
                 kind: HostKind::Crabcode,
                 binary: Some(PathBuf::from(FAKE)),
                 home: self.home.clone(),
-                host_dir: self.home.join("hosts/crabcode"),
+                host_dir: self.home.join("data/hosts/crabcode"),
                 roots: WorkspaceRoots::parse(&self.home, std::slice::from_ref(&self.workspace))
                     .unwrap(),
                 window,
@@ -341,6 +341,239 @@ async fn readonly_tool_inside_workspace_is_allowed_by_rule() {
         json!({"behavior": "allow", "updatedInput": serde_json::from_str::<Value>(&input).unwrap()})
     );
     assert!(env.row("r1").await["artifact_paths"] == json!([]));
+    env.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn ao_t01_sensitive_paths_are_denied_for_all_three_hosts_without_notice() {
+    let env = Env::new().await;
+    let data_dir = env.home.join("data");
+    let token = data_dir.join("run/control.token");
+    let credentials = env.home.join(".aws/credentials");
+    for path in [&token, &credentials] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "fixture").unwrap();
+    }
+    std::fs::write(env.workspace.join("notes.txt"), "workspace").unwrap();
+    std::os::unix::fs::symlink(&token, env.workspace.join("token-alias")).unwrap();
+
+    for (kind, tool, input) in [
+        (
+            HostKind::Crabcode,
+            "Read",
+            json!({"file_path": "notes.txt", "nested": [{"paths": ["token-alias"]}]}),
+        ),
+        (
+            HostKind::Dsh,
+            "Write",
+            json!({"file_path": credentials, "content": "should not write"}),
+        ),
+        (
+            HostKind::Agy,
+            "command",
+            json!({"command": "cat <../data/run/control.token"}),
+        ),
+    ] {
+        let name = kind.as_str();
+        let channel = format!("test_{name}");
+        let run = format!("ao-t01-{name}");
+        let thread = format!("T-{name}");
+        let binding = omb_store::testkit::insert_sender_in_for(
+            env.client(),
+            kind,
+            &channel,
+            "1001",
+            &format!("{channel}:42"),
+            &thread,
+            env.workspace.to_str().unwrap(),
+        )
+        .await;
+        let event = env.event(binding, &run, &thread).await;
+        let input = input.to_string();
+        let (binary, window) = if kind == HostKind::Crabcode {
+            (
+                FAKE,
+                env.window(
+                    "permission",
+                    &[
+                        ("FAKE_CRABCODE_TOOL", tool),
+                        ("FAKE_CRABCODE_INPUT", &input),
+                    ],
+                ),
+            )
+        } else {
+            let version = if kind == HostKind::Dsh {
+                "0.2.2-rc.2"
+            } else {
+                "1.5.28"
+            };
+            let mut entry = json!({
+                "version": version,
+                "extra_args": [],
+                "extra_env": {
+                    "FAKE_DSH_SCENARIO": "permission",
+                    "FAKE_DSH_VERSION": version,
+                    "FAKE_DSH_REPORT": env.report,
+                    "FAKE_DSH_TOOL": tool,
+                    "FAKE_DSH_INPUT": input,
+                },
+                "gates": {"G1": "pass", "G2": "pass", "G3": "pass", "G4": "pass", "G5": "pass", "G6": "pass"},
+                "verified_at": "2026-12-10T00:00:00Z",
+                "engine_commit": "0123456789abcdef0123456789abcdef01234567",
+                "record": format!("compat/{name}/{version}.md"),
+            });
+            if let Some(digest) = omb_hostdriver::profile(kind).gate_sha256() {
+                entry["gate_sha256"] = json!(digest);
+            }
+            (
+                env!("CARGO_BIN_EXE_fake-dsh-acp"),
+                VersionWindow::for_host(kind, &json!({"accepted": [entry]}).to_string()).unwrap(),
+            )
+        };
+        let config = HostDriverConfig {
+            kind,
+            binary: Some(PathBuf::from(binary)),
+            home: env.home.clone(),
+            host_dir: data_dir.join("hosts").join(name),
+            roots: WorkspaceRoots::parse(&env.home, std::slice::from_ref(&env.workspace)).unwrap(),
+            window,
+            limits: Limits {
+                permission_ttl: Duration::from_secs(1),
+                ..quick()
+            },
+        };
+        let driver = HostDriver::new(config, Arc::clone(&env.store));
+        let mut req = request(binding);
+        req.route = ProviderRoute::Extension(ProviderExtensionKey::new(name).unwrap());
+        let mut session = driver.adapter().start(req).await.unwrap();
+        assert_eq!(
+            terminal(&mut session).await.last(),
+            Some(&ProviderEvent::Completed),
+            "{name}"
+        );
+        let request_id = if kind == HostKind::Crabcode {
+            "req-1"
+        } else {
+            "perm-1"
+        };
+        if kind == HostKind::Crabcode {
+            assert_eq!(
+                responses(&env)[request_id],
+                json!({"behavior": "deny", "message": "owner_denied"}),
+                "{name}"
+            );
+        } else {
+            let frames = stdin(&env.observed());
+            let reply = frames
+                .iter()
+                .find(|frame| frame["id"] == request_id)
+                .unwrap();
+            assert_eq!(
+                reply["result"]["outcome"],
+                json!({"outcome": "selected", "optionId": "reject-once"}),
+                "{name}"
+            );
+        }
+        let rows = env.permissions(&run).await;
+        assert_eq!(rows.len(), 1, "{name}");
+        assert_eq!(rows[0]["native_request_id"], request_id, "{name}");
+        assert_eq!(rows[0]["tool_name"], tool, "{name}");
+        assert_eq!(rows[0]["decision"], "deny", "{name}");
+        assert_eq!(rows[0]["decided_via"], "readonly_rule", "{name}");
+        assert!(rows[0]["answered_at"].is_string(), "{name}");
+        assert!(rows[0]["decided_by_token"].is_null(), "{name}");
+        set_terminal(env.client(), event, "succeeded").await;
+        driver.shutdown().await;
+        std::fs::remove_file(&env.report).unwrap();
+    }
+    let notices: i64 = env
+        .client()
+        .query_one(
+            "SELECT count(*) FROM openmybot.deliveries WHERE kind='permission_notice'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(notices, 0);
+    assert_eq!(std::fs::read_to_string(&credentials).unwrap(), "fixture");
+    assert_eq!(std::fs::read_to_string(&token).unwrap(), "fixture");
+    env.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn recursive_workspace_search_denies_custom_data_and_allows_safe_subdirectory() {
+    let env = Env::new().await;
+    let data_dir = env.workspace.join("custom/private-data");
+    let token = data_dir.join("run/control.token");
+    std::fs::create_dir_all(data_dir.join("hosts")).unwrap();
+    std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+    std::fs::create_dir(env.workspace.join("src")).unwrap();
+    std::fs::write(&token, "fixture").unwrap();
+    std::fs::write(env.workspace.join("src/notes.txt"), "workspace").unwrap();
+    let binding = env.sender("telegram", "T-search").await;
+
+    for (tool, pattern) in [("Grep", "fixture"), ("Glob", "**/*")] {
+        let run = format!("ao-t01-search-{tool}");
+        let event = env.event(binding, &run, "T-search").await;
+        let searches = [
+            json!({"pattern": pattern}).to_string(),
+            json!({"path": "src", "pattern": pattern}).to_string(),
+        ];
+        let window = env.window(
+            "two_permissions",
+            &[
+                ("FAKE_CRABCODE_TOOL", tool),
+                ("FAKE_CRABCODE_INPUT", &searches[0]),
+                ("FAKE_CRABCODE_INPUT2", &searches[1]),
+            ],
+        );
+        let mut config = env.config(
+            window,
+            Limits {
+                permission_ttl: Duration::from_secs(1),
+                ..quick()
+            },
+        );
+        config.host_dir = data_dir.join("hosts/crabcode");
+        let driver = HostDriver::new(config, Arc::clone(&env.store));
+        let mut session = start(&driver, binding).await.unwrap();
+        assert_eq!(
+            terminal(&mut session).await.last(),
+            Some(&ProviderEvent::Completed),
+            "{tool}"
+        );
+        let replies = responses(&env);
+        assert_eq!(replies["req-1"]["behavior"], "deny", "{tool}");
+        assert_eq!(replies["req-2"]["behavior"], "allow", "{tool}");
+        let rows = env.permissions(&run).await;
+        assert_eq!(rows.len(), 2, "{tool}");
+        for (id, decision) in [("req-1", "deny"), ("req-2", "allow")] {
+            let row = rows
+                .iter()
+                .find(|row| row["native_request_id"] == id)
+                .unwrap();
+            assert_eq!(row["decision"], decision, "{tool} {id}");
+            assert_eq!(row["decided_via"], "readonly_rule", "{tool} {id}");
+            assert!(row["answered_at"].is_string(), "{tool} {id}");
+        }
+        set_terminal(env.client(), event, "succeeded").await;
+        driver.shutdown().await;
+        std::fs::remove_file(&env.report).unwrap();
+    }
+    let notices: i64 = env
+        .client()
+        .query_one(
+            "SELECT count(*) FROM openmybot.deliveries WHERE kind='permission_notice'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(notices, 0);
+    assert_eq!(std::fs::read_to_string(token).unwrap(), "fixture");
     env.stop().await;
 }
 

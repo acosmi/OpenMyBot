@@ -817,7 +817,43 @@ async fn finish_failed_and_unknown_set_finished_at_code_and_no_schedule() {
         assert!(row["finished_at"].is_string());
         assert_eq!(row["last_error_code"], code);
         assert!(row["next_attempt_at"].is_null());
+        assert_eq!(row["body"], "x");
     }
+    env.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn finish_secret_redacted_clears_body_and_does_not_requeue() {
+    let env = Env::new().await;
+    let id = env
+        .delivery(
+            "control_reply",
+            "control_reply:redacted",
+            Some("fixture"),
+            "pending",
+        )
+        .await;
+    assert_eq!(env.claim().await.unwrap().delivery_id, id);
+    finish_delivery(
+        env.client(),
+        id,
+        Finish::Failed {
+            code: ErrorCode::SecretRedacted,
+        },
+        deadline(),
+    )
+    .await
+    .unwrap();
+    let row = env.row(id).await;
+    assert_eq!(row["status"], "failed");
+    assert_eq!(row["last_error_code"], "secret_redacted");
+    assert_eq!(row["attempts"], 1);
+    assert!(row["body"].is_null());
+    assert!(row["content_cleared_at"].is_string());
+    assert!(row["finished_at"].is_string());
+    assert!(row["next_attempt_at"].is_null());
+    assert!(env.claim().await.is_none());
     env.stop().await;
 }
 

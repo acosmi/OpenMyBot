@@ -664,8 +664,10 @@ async fn real_crabcode_recheck() {
 
     let workspace = sandbox.join(format!("ws-{suffix}"));
     let permissive = sandbox.join(format!("ws-g4-{suffix}"));
+    let hosts = sandbox.join(format!("data-{suffix}/hosts"));
     std::fs::create_dir_all(&workspace).unwrap();
     std::fs::create_dir_all(permissive.join(".crabcode")).unwrap();
+    std::fs::create_dir_all(&hosts).unwrap();
     std::fs::write(
         workspace.join("notes.txt"),
         "The sandbox note says: rivers.\n",
@@ -689,7 +691,7 @@ async fn real_crabcode_recheck() {
                 kind: HostKind::Crabcode,
                 binary: Some(binary.clone()),
                 home: home.clone(),
-                host_dir: sandbox.join(format!("host-{suffix}")),
+                host_dir: hosts.join("crabcode"),
                 roots: WorkspaceRoots::parse(&home, &[workspace.clone(), permissive.clone()])
                     .unwrap(),
                 window,

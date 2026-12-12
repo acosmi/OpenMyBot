@@ -10,10 +10,10 @@ use crate::{
 use omb_channel_sdk::protocol::VerifyFailure;
 use omb_hostdriver::WorkspaceRoots;
 use omb_store::{
-    ChannelKind, Decided, Decision, EventCancel, GrantKind, HostAccept, HostBinding,
+    ChannelKind, Decision, DecisionOutcome, EventCancel, GrantKind, HostAccept, HostBinding,
     HostBindingState, HostKind, HostMessage, IdentityKey, MCP_LIST_MAX, NewReceiver, OperationId,
-    ReceiverRow, RunDeadline, Settled, StoreError, accept_host_begin, binding_run, binding_runs,
-    cancel_pending, cancel_state, host_binding_state,
+    ReceiverRow, RunDeadline, Settled, Sha256Prefix, StoreError, accept_host_begin, binding_run,
+    binding_runs, cancel_pending, cancel_state, host_binding_state,
 };
 use openbot_application::ApplicationService;
 use openbot_contracts::{
@@ -128,6 +128,21 @@ struct PermissionArgs {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ApproveArgs {
+    permission_id: String,
+    #[serde(default, deserialize_with = "sha256_prefix")]
+    expect_sha256: Option<Sha256Prefix>,
+}
+fn sha256_prefix<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Sha256Prefix>, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    Sha256Prefix::parse(&text)
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("invalid SHA-256 prefix"))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PluginsAddArgs {
     dir: Option<PathBuf>,
     built_in: Option<String>,
@@ -148,7 +163,7 @@ enum Request {
     BindingsResetThread(Uuid, IdentityKey),
     BindingsReceiver(ChannelKind, BTreeMap<String, String>),
     BindingsHost(HostKind, PathBuf, Option<RunDeadline>),
-    Decide(IdentityKey, Decision),
+    Decide(IdentityKey, Decision, Option<Sha256Prefix>),
     Cancel(IdentityKey),
     PluginsList,
     PluginsAdd(PathBuf),
@@ -218,13 +233,18 @@ fn parse(op: Op, args: Value) -> Result<Request, DaemonError> {
                 run_deadline(args.run_deadline)?,
             )
         }
-        Op::Approve => Request::Decide(
-            key(&decode::<PermissionArgs>(args)?.permission_id)?,
-            Decision::Allow,
-        ),
+        Op::Approve => {
+            let args: ApproveArgs = decode(args)?;
+            Request::Decide(
+                key(&args.permission_id)?,
+                Decision::Allow,
+                args.expect_sha256,
+            )
+        }
         Op::Deny => Request::Decide(
             key(&decode::<PermissionArgs>(args)?.permission_id)?,
             Decision::Deny,
+            None,
         ),
         Op::Cancel => Request::Cancel(key(&decode::<RunArgs>(args)?.run_id)?),
         Op::PluginsList => {
@@ -609,26 +629,29 @@ impl Ops {
                 .map_err(failed)?;
                 Ok(json!({"binding_id": binding_id.to_string()}))
             }
-            Request::Decide(permission_id, decision) => {
-                let decided = omb_store::decide_permission(
+            Request::Decide(permission_id, decision, expect_sha256) => {
+                let outcome = omb_store::decide_permission_checked(
                     &*self.control.lock().await,
                     permission_id.as_str(),
                     decision,
                     token_id,
+                    expect_sha256.as_ref(),
                     deadline,
                 )
                 .await
                 .map_err(failed)?;
-                match decided {
-                    Decided::Decided => Ok(json!({
+                match outcome {
+                    DecisionOutcome::Applied(receipt) => Ok(json!({
                         "permission_id": permission_id.as_str(),
-                        "decision": match decision {
-                            Decision::Allow => "allow",
-                            Decision::Deny => "deny",
-                        },
+                        "decision": decision.as_str(),
+                        "tool_name": receipt.tool_name,
+                        "input_summary": receipt.input_summary,
+                        "input_sha256": receipt.input_sha256,
+                        "expires_at": rfc3339_utc(receipt.expires_at.unix_timestamp_nanos())?,
                     })),
-                    Decided::NotPending => Err(DaemonError::PermissionNotPending),
-                    Decided::Expired => Err(DaemonError::PermissionExpired),
+                    DecisionOutcome::NotPending => Err(DaemonError::PermissionNotPending),
+                    DecisionOutcome::Expired => Err(DaemonError::PermissionExpired),
+                    DecisionOutcome::HashMismatch => Err(DaemonError::PermissionHashMismatch),
                 }
             }
             Request::Cancel(run_id) => {
@@ -791,6 +814,7 @@ impl Ops {
                     "permission_id": permission.permission_id,
                     "tool_name": permission.tool_name,
                     "input_summary": permission.input_summary,
+                    "input_sha256": permission.input_sha256,
                     "requested_at": rfc3339_utc(permission.requested_at.unix_timestamp_nanos())?,
                     "expires_at": rfc3339_utc(permission.expires_at.unix_timestamp_nanos())?,
                     "decision": permission.decision,
@@ -1520,6 +1544,44 @@ mod tests {
     }
 
     #[test]
+    fn approval_fingerprint_is_validated_on_the_uds_request_boundary() {
+        for prefix in ["abcd".to_owned(), "012ab".to_owned(), "9f".repeat(32)] {
+            assert!(matches!(
+                parse(Op::Approve, json!({"permission_id": "hp1", "expect_sha256": prefix})),
+                Ok(Request::Decide(_, Decision::Allow, Some(expected))) if expected.as_str() == prefix
+            ));
+        }
+        for invalid in [
+            json!(""),
+            json!("abc"),
+            json!("abCD"),
+            json!("abcd "),
+            json!("abcdg"),
+            json!("a".repeat(65)),
+            json!(null),
+            json!(1234),
+        ] {
+            assert!(
+                matches!(
+                    parse(
+                        Op::Approve,
+                        json!({"permission_id": "hp1", "expect_sha256": invalid})
+                    ),
+                    Err(DaemonError::InvalidRequest)
+                ),
+                "{invalid}"
+            );
+        }
+        assert!(matches!(
+            parse(
+                Op::Deny,
+                json!({"permission_id": "hp1", "expect_sha256": "abcd"})
+            ),
+            Err(DaemonError::InvalidRequest)
+        ));
+    }
+
+    #[test]
     fn past_deadline_store_failures_map_to_request_timeout_and_refusals_pass_through() {
         let past = Instant::now() - Duration::from_millis(1);
         for error in [
@@ -1768,6 +1830,7 @@ mod tests {
                 Outbound {
                     terminals,
                     binaries: std::collections::BTreeMap::new(),
+                    control_token: crate::config::hex_random(crate::config::TOKEN_BYTES).unwrap(),
                 },
                 Arc::clone(&self.ops.canceller.gate),
             )
@@ -2069,13 +2132,21 @@ mod tests {
         let mut env = Env::start().await;
         let binding = host_binding(&env).await;
         testkit::insert_permission_row(&env.client, binding, "run-88", "hp-88", 600.0).await;
-        assert_eq!(
-            env.call("approve", json!({"permission_id": "hp-88"}))
-                .await
-                .unwrap(),
-            json!({"permission_id": "hp-88", "decision": "allow"})
-        );
+        let approved = env
+            .call("approve", json!({"permission_id": "hp-88"}))
+            .await
+            .unwrap();
         let row = permission(&env.client, "hp-88").await;
+        assert_eq!(
+            approved,
+            json!({
+                "permission_id": "hp-88", "decision": "allow", "tool_name": "Write",
+                "input_summary": row["input_summary"],
+                "input_sha256": row["input_sha256"].as_str().unwrap().strip_prefix("\\x").unwrap(),
+                "expires_at": approved["expires_at"],
+            })
+        );
+        assert!(rfc3339(&approved["expires_at"]));
         assert_eq!(row["decision"], "allow");
         assert_eq!(row["decided_via"], "cli");
         assert_eq!(row["decided_by_token"], env.token.to_string());
@@ -2088,13 +2159,21 @@ mod tests {
         let mut env = Env::start().await;
         let binding = host_binding(&env).await;
         testkit::insert_permission_row(&env.client, binding, "run-89", "hp-89", 600.0).await;
-        assert_eq!(
-            env.call("deny", json!({"permission_id": "hp-89"}))
-                .await
-                .unwrap(),
-            json!({"permission_id": "hp-89", "decision": "deny"})
-        );
+        let denied = env
+            .call("deny", json!({"permission_id": "hp-89"}))
+            .await
+            .unwrap();
         let row = permission(&env.client, "hp-89").await;
+        assert_eq!(
+            denied,
+            json!({
+                "permission_id": "hp-89", "decision": "deny", "tool_name": "Write",
+                "input_summary": row["input_summary"],
+                "input_sha256": row["input_sha256"].as_str().unwrap().strip_prefix("\\x").unwrap(),
+                "expires_at": denied["expires_at"],
+            })
+        );
+        assert!(rfc3339(&denied["expires_at"]));
         assert_eq!(row["decision"], "deny");
         assert_eq!(row["decided_via"], "cli");
         assert_eq!(row["decided_by_token"], env.token.to_string());
@@ -4737,6 +4816,7 @@ mod tests {
             Outbound {
                 terminals,
                 binaries: std::collections::BTreeMap::new(),
+                control_token: crate::config::hex_random(crate::config::TOKEN_BYTES).unwrap(),
             },
             Arc::default(),
         )

@@ -267,6 +267,7 @@ pub(crate) fn start_heartbeat(connection: Connection, token_id: Uuid, timings: T
 pub(crate) struct Outbound {
     pub(crate) terminals: mpsc::Receiver<RunTerminalNotice>,
     pub(crate) binaries: BTreeMap<omb_store::HostKind, PathBuf>,
+    pub(crate) control_token: String,
 }
 
 /// The kind's supervisor, started on first use.
@@ -414,6 +415,7 @@ impl Channels {
             OutboundContext {
                 processes: Arc::clone(&processes),
                 timings,
+                control_token: outbound.control_token,
                 wake,
             },
             outbound.terminals,
@@ -578,7 +580,7 @@ mod tests {
     use super::*;
     use crate::ops::{Op, Ops};
     use crate::{
-        CANCEL_QUEUE, OMB_REPLY_TEXTS_V1, StatusSnapshot, TERMINAL_QUEUE,
+        CANCEL_QUEUE, OMB_REPLY_TEXTS_V1, StatusSnapshot, TERMINAL_QUEUE, config,
         delegation::fixture::{self, Fixture},
         plugins::tests::{Logs, fake_channel, installed, package},
     };
@@ -619,6 +621,7 @@ mod tests {
         Outbound {
             terminals: mpsc::channel(TERMINAL_QUEUE).1,
             binaries: BTreeMap::new(),
+            control_token: config::hex_random(config::TOKEN_BYTES).unwrap(),
         }
     }
 
@@ -1918,6 +1921,7 @@ mod tests {
             Outbound {
                 terminals,
                 binaries: BTreeMap::new(),
+                control_token: config::hex_random(config::TOKEN_BYTES).unwrap(),
             },
         )
         .await;
@@ -1970,6 +1974,7 @@ mod tests {
             Outbound {
                 terminals,
                 binaries: BTreeMap::new(),
+                control_token: config::hex_random(config::TOKEN_BYTES).unwrap(),
             },
         )
         .await;
@@ -2032,6 +2037,7 @@ mod tests {
             Outbound {
                 terminals,
                 binaries: BTreeMap::new(),
+                control_token: config::hex_random(config::TOKEN_BYTES).unwrap(),
             },
         )
         .await;
@@ -2073,6 +2079,7 @@ mod tests {
             Outbound {
                 terminals,
                 binaries: BTreeMap::new(),
+                control_token: config::hex_random(config::TOKEN_BYTES).unwrap(),
             },
         )
         .await;

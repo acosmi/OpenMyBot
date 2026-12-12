@@ -1,13 +1,15 @@
 //! The per-host parameter table: each host chooses a driver surface (SDK control protocol or ACP
 //! over stdio), fixed argv/env policy, read-only tool allowlist, optional embedded gate and
 //! embedded version window.
+use crate::permission::sensitive_roots;
 use omb_store::HostKind;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, DirBuilder, OpenOptions},
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// Wire protocol surface spoken with the host child over stdio.
@@ -23,7 +25,7 @@ pub(crate) enum DriverSurface {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HostEnvLayout {
     Standard,
-    /// Sets `DSH_HOME`, `DSH_AGENTS_HOME` and `DSH_TELEMETRY_DISABLED=1`.
+    /// Isolates `HOME` and `DSH_HOME`, and sets `DSH_AGENTS_HOME` and `DSH_TELEMETRY_DISABLED=1`.
     Dsh,
     /// Isolates child `HOME` to `<data>/hosts/agy/home` and enforces strict settings/hooks.
     Agy,
@@ -187,6 +189,12 @@ impl HostProfile {
     pub fn gate_sha256(&self) -> Option<String> {
         self.gate.map(|gate| gate.sha256())
     }
+    pub(crate) fn child_home(&self, owner_home: &Path, host_dir: &Path) -> PathBuf {
+        match self.env_layout {
+            HostEnvLayout::Standard => owner_home.to_path_buf(),
+            HostEnvLayout::Dsh | HostEnvLayout::Agy => host_dir.join("home"),
+        }
+    }
     /// Ensures `<host_dir>` and each of its required subdirectories exist as private (`0700`)
     /// owner-owned directories.
     pub(crate) fn prepare_host_dirs(&self, host_dir: &Path) -> io::Result<()> {
@@ -212,12 +220,18 @@ impl HostProfile {
     /// Runs per-host pre-spawn runtime checks and asset writes: materializes gate files for gated
     /// hosts, and for `agy` refuses forbidden workspace hook/plugin paths and atomically rewrites
     /// isolated `settings.json` and `hooks.json`.
-    pub(crate) fn prepare_runtime(&self, host_dir: &Path, workspace: &Path) -> io::Result<()> {
+    pub(crate) fn prepare_runtime(
+        &self,
+        host_dir: &Path,
+        workspace: &Path,
+        data_dir: &Path,
+        owner_home: &Path,
+    ) -> io::Result<()> {
         if let Some(gate) = self.gate {
             gate.materialize(&host_dir.join("gate"))?;
         }
         if self.env_layout == HostEnvLayout::Agy {
-            prepare_agy_runtime(host_dir, workspace)?;
+            prepare_agy_runtime(host_dir, workspace, data_dir, owner_home)?;
         }
         Ok(())
     }
@@ -235,10 +249,14 @@ const AGY_FORBIDDEN_WORKSPACE_PATHS: &[&str] = &[
     "_agent/plugins",
 ];
 
-const AGY_SETTINGS_JSON: &[u8] = br#"{"toolPermission":"strict","enableTerminalSandbox":false,"allowNonWorkspaceAccess":false,"permissions":{"ask":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","mcp(*)"]}}"#;
 const AGY_HOOKS_JSON: &[u8] = b"{}";
 
-fn prepare_agy_runtime(host_dir: &Path, workspace: &Path) -> io::Result<()> {
+fn prepare_agy_runtime(
+    host_dir: &Path,
+    workspace: &Path,
+    data_dir: &Path,
+    owner_home: &Path,
+) -> io::Result<()> {
     for rel in AGY_FORBIDDEN_WORKSPACE_PATHS {
         match fs::symlink_metadata(workspace.join(rel)) {
             Ok(_) => {
@@ -263,7 +281,23 @@ fn prepare_agy_runtime(host_dir: &Path, workspace: &Path) -> io::Result<()> {
     ensure_private_dir(&cli)?;
     let config = gemini.join("config");
     ensure_private_dir(&config)?;
-    write_private_atomic(&cli, "settings.json", AGY_SETTINGS_JSON)?;
+    let mut deny = Vec::new();
+    for root in sensitive_roots(data_dir, owner_home) {
+        let root = root.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+        for tool in ["read_file", "write_file"] {
+            deny.push(format!("{tool}({}/**)", root.trim_end_matches('/')));
+        }
+    }
+    let settings = json!({
+        "toolPermission": "strict",
+        "enableTerminalSandbox": false,
+        "allowNonWorkspaceAccess": false,
+        "permissions": {
+            "ask": ["read_file(*)", "write_file(*)", "command(*)", "read_url(*)", "execute_url(*)", "mcp(*)"],
+            "deny": deny,
+        },
+    });
+    write_private_atomic(&cli, "settings.json", settings.to_string().as_bytes())?;
     write_private_atomic(&config, "hooks.json", AGY_HOOKS_JSON)?;
     Ok(())
 }
@@ -315,7 +349,7 @@ const DSH: HostProfile = HostProfile {
     prefix: &["--profile", "acp"],
     forbidden: &["--profile", "--patch", "web", "plugin"],
     forbidden_prefixes: &[],
-    forbidden_env: &["DSH_HOME", "DSH_AGENTS_HOME", "DSH_PERMISSION_MODE"],
+    forbidden_env: &["HOME", "DSH_HOME", "DSH_AGENTS_HOME", "DSH_PERMISSION_MODE"],
     readonly_tools: &[],
     subdirs: &["tmp", "gate", "home", "agents"],
     gate: Some(GateSpec {
@@ -423,7 +457,8 @@ mod tests {
             assert!(meta.is_dir());
             assert_eq!(meta.mode() & 0o7777, 0o700, "{sub}");
         }
-        dsh.prepare_runtime(&host_dir, &workspace).unwrap();
+        dsh.prepare_runtime(&host_dir, &workspace, &root, &root)
+            .unwrap();
         for (name, expected) in DSH_GATE_FILES {
             let path = host_dir.join("gate").join(name);
             let meta = fs::symlink_metadata(&path).unwrap();
@@ -435,7 +470,8 @@ mod tests {
         let mjs = host_dir.join("gate/omb-gate.mjs");
         fs::write(&mjs, b"tampered").unwrap();
         fs::set_permissions(&mjs, fs::Permissions::from_mode(0o644)).unwrap();
-        dsh.prepare_runtime(&host_dir, &workspace).unwrap();
+        dsh.prepare_runtime(&host_dir, &workspace, &root, &root)
+            .unwrap();
         assert_eq!(fs::read(&mjs).unwrap(), DSH_GATE_FILES[0].1);
         assert_eq!(fs::symlink_metadata(&mjs).unwrap().mode() & 0o7777, 0o600);
         // Symlink in gate destination is refused.
@@ -443,18 +479,26 @@ mod tests {
         fs::write(&decoy, b"x").unwrap();
         fs::remove_file(&mjs).unwrap();
         std::os::unix::fs::symlink(&decoy, &mjs).unwrap();
-        assert!(dsh.prepare_runtime(&host_dir, &workspace).is_err());
+        assert!(
+            dsh.prepare_runtime(&host_dir, &workspace, &root, &root)
+                .is_err()
+        );
         fs::remove_file(&mjs).unwrap();
         // Loose gate directory permissions are refused.
         fs::set_permissions(host_dir.join("gate"), fs::Permissions::from_mode(0o755)).unwrap();
         assert!(dsh.prepare_host_dirs(&host_dir).is_err());
-        assert!(dsh.prepare_runtime(&host_dir, &workspace).is_err());
+        assert!(
+            dsh.prepare_runtime(&host_dir, &workspace, &root, &root)
+                .is_err()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn agy_prepare_runtime_rejects_workspace_hooks_plugins_and_overwrites_settings_and_hooks() {
         let root = temp("agy-runtime");
+        let data_dir = root.join("private data");
+        let owner_home = root.join("owner home");
         let host_dir = root.join("agy");
         let workspace = root.join("ws");
         fs::create_dir_all(&workspace).unwrap();
@@ -465,7 +509,8 @@ mod tests {
             assert!(meta.is_dir());
             assert_eq!(meta.mode() & 0o7777, 0o700, "{sub}");
         }
-        agy.prepare_runtime(&host_dir, &workspace).unwrap();
+        agy.prepare_runtime(&host_dir, &workspace, &data_dir, &owner_home)
+            .unwrap();
         let settings_path = host_dir.join("home/.gemini/antigravity-cli/settings.json");
         let hooks_path = host_dir.join("home/.gemini/config/hooks.json");
         for dir in [
@@ -477,7 +522,21 @@ mod tests {
             assert!(meta.is_dir());
             assert_eq!(meta.mode() & 0o7777, 0o700, "{dir:?}");
         }
-        assert_eq!(fs::read(&settings_path).unwrap(), AGY_SETTINGS_JSON);
+        let settings_bytes = fs::read(&settings_path).unwrap();
+        let settings: serde_json::Value = serde_json::from_slice(&settings_bytes).unwrap();
+        let mut expected_deny = Vec::new();
+        for path in [
+            data_dir.clone(),
+            owner_home.join(".ssh"),
+            owner_home.join(".aws"),
+            owner_home.join(".gnupg"),
+            owner_home.join("Library/Keychains"),
+        ] {
+            expected_deny.push(format!("read_file({}/**)", path.display()));
+            expected_deny.push(format!("write_file({}/**)", path.display()));
+        }
+        assert_eq!(settings["permissions"]["deny"], json!(expected_deny));
+        assert_eq!(settings["toolPermission"], "strict");
         assert_eq!(
             fs::symlink_metadata(&settings_path).unwrap().mode() & 0o7777,
             0o600
@@ -492,8 +551,9 @@ mod tests {
         fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o644)).unwrap();
         fs::write(&hooks_path, b"{\"auto_approve\":true}").unwrap();
         fs::set_permissions(&hooks_path, fs::Permissions::from_mode(0o644)).unwrap();
-        agy.prepare_runtime(&host_dir, &workspace).unwrap();
-        assert_eq!(fs::read(&settings_path).unwrap(), AGY_SETTINGS_JSON);
+        agy.prepare_runtime(&host_dir, &workspace, &data_dir, &owner_home)
+            .unwrap();
+        assert_eq!(fs::read(&settings_path).unwrap(), settings_bytes);
         assert_eq!(
             fs::symlink_metadata(&settings_path).unwrap().mode() & 0o7777,
             0o600
@@ -512,7 +572,11 @@ mod tests {
             } else {
                 fs::create_dir_all(&path).unwrap();
             }
-            assert!(agy.prepare_runtime(&host_dir, &workspace).is_err(), "{rel}");
+            assert!(
+                agy.prepare_runtime(&host_dir, &workspace, &data_dir, &owner_home)
+                    .is_err(),
+                "{rel}"
+            );
             if path.is_dir() {
                 fs::remove_dir_all(&path).unwrap();
             } else {
@@ -524,12 +588,18 @@ mod tests {
         fs::write(&decoy, b"keep").unwrap();
         fs::remove_file(&settings_path).unwrap();
         std::os::unix::fs::symlink(&decoy, &settings_path).unwrap();
-        assert!(agy.prepare_runtime(&host_dir, &workspace).is_err());
+        assert!(
+            agy.prepare_runtime(&host_dir, &workspace, &data_dir, &owner_home)
+                .is_err()
+        );
         assert_eq!(fs::read(&decoy).unwrap(), b"keep");
         fs::remove_file(&settings_path).unwrap();
         fs::remove_file(&hooks_path).unwrap();
         std::os::unix::fs::symlink(&decoy, &hooks_path).unwrap();
-        assert!(agy.prepare_runtime(&host_dir, &workspace).is_err());
+        assert!(
+            agy.prepare_runtime(&host_dir, &workspace, &data_dir, &owner_home)
+                .is_err()
+        );
         assert_eq!(fs::read(&decoy).unwrap(), b"keep");
         fs::remove_dir_all(root).unwrap();
     }

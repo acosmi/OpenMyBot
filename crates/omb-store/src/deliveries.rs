@@ -20,9 +20,10 @@ pub enum ErrorCode {
     RetriesExhausted,
     ResultUnknown,
     DaemonRestart,
+    SecretRedacted,
 }
 impl ErrorCode {
-    pub const ALL: [ErrorCode; 9] = [
+    pub const ALL: [ErrorCode; 10] = [
         Self::Unreachable,
         Self::RateLimited,
         Self::ServerError,
@@ -32,6 +33,7 @@ impl ErrorCode {
         Self::RetriesExhausted,
         Self::ResultUnknown,
         Self::DaemonRestart,
+        Self::SecretRedacted,
     ];
     pub fn as_str(self) -> &'static str {
         match self {
@@ -44,6 +46,7 @@ impl ErrorCode {
             Self::RetriesExhausted => "retries_exhausted",
             Self::ResultUnknown => "result_unknown",
             Self::DaemonRestart => "daemon_restart",
+            Self::SecretRedacted => "secret_redacted",
         }
     }
 }
@@ -190,7 +193,7 @@ pub async fn finish_delivery(
     let changed = match finish {
         Finish::Sent { platform_message_id } => rows(client, "UPDATE openmybot.deliveries SET status='sent',platform_message_id=$2,finished_at=now(),next_attempt_at=NULL WHERE delivery_id=$1 AND status='sending' RETURNING delivery_id", &[&delivery_id, &platform_message_id], deadline, ERROR).await?,
         Finish::Retry { after, code } => rows(client, "UPDATE openmybot.deliveries SET status='pending',next_attempt_at=now()+make_interval(secs=>$2),last_error_code=$3 WHERE delivery_id=$1 AND status='sending' RETURNING delivery_id", &[&delivery_id, &after.as_secs_f64(), &code.as_str()], deadline, ERROR).await?,
-        Finish::Failed { code } => rows(client, "UPDATE openmybot.deliveries SET status='failed',finished_at=now(),next_attempt_at=NULL,last_error_code=$2 WHERE delivery_id=$1 AND status='sending' RETURNING delivery_id", &[&delivery_id, &code.as_str()], deadline, ERROR).await?,
+        Finish::Failed { code } => rows(client, "UPDATE openmybot.deliveries SET status='failed',finished_at=now(),next_attempt_at=NULL,last_error_code=$2,body=CASE WHEN $2='secret_redacted' THEN NULL ELSE body END,content_cleared_at=CASE WHEN $2='secret_redacted' THEN now() ELSE content_cleared_at END WHERE delivery_id=$1 AND status='sending' RETURNING delivery_id", &[&delivery_id, &code.as_str()], deadline, ERROR).await?,
         Finish::Unknown { code } => rows(client, "UPDATE openmybot.deliveries SET status='unknown',finished_at=now(),next_attempt_at=NULL,last_error_code=$2 WHERE delivery_id=$1 AND status='sending' RETURNING delivery_id", &[&delivery_id, &code.as_str()], deadline, ERROR).await?,
     };
     match changed.len() {
@@ -207,7 +210,7 @@ pub async fn mark_sending_unknown(client: &Client, deadline: Instant) -> Result<
 mod tests {
     use super::*;
     #[test]
-    fn error_codes_are_the_nine_ruled_strings() {
+    fn error_codes_are_the_ten_ruled_strings() {
         let texts: Vec<_> = ErrorCode::ALL.iter().map(|code| code.as_str()).collect();
         assert_eq!(
             texts,
@@ -221,11 +224,12 @@ mod tests {
                 "retries_exhausted",
                 "result_unknown",
                 "daemon_restart",
+                "secret_redacted",
             ]
         );
         let mut unique = texts.clone();
         unique.sort_unstable();
         unique.dedup();
-        assert_eq!(unique.len(), 9);
+        assert_eq!(unique.len(), 10);
     }
 }

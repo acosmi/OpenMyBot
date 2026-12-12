@@ -173,6 +173,7 @@ struct Spawned {
     child: Child,
     slot: Slot,
     workspace: PathBuf,
+    data_dir: PathBuf,
     version: String,
     args_sha256: [u8; 32],
 }
@@ -180,6 +181,7 @@ impl HostDriverAdapter {
     async fn spawn(&self, target: &RunTarget) -> Result<Spawned, EndReason> {
         let config = &self.shared.config;
         let profile = profile(config.kind);
+        let data_dir = config.data_dir().ok_or(EndReason::SpawnFailed)?;
         let binary = config.binary.as_deref().ok_or(EndReason::SpawnFailed)?;
         let workspace = config
             .roots
@@ -224,7 +226,7 @@ impl HostDriverAdapter {
             return Err(EndReason::SpawnFailed);
         }
         profile
-            .prepare_runtime(&config.host_dir, &workspace)
+            .prepare_runtime(&config.host_dir, &workspace, data_dir, &config.home)
             .map_err(|_| EndReason::SpawnFailed)?;
         let child = spec
             .command(false)
@@ -235,6 +237,7 @@ impl HostDriverAdapter {
             child,
             slot,
             workspace,
+            data_dir: data_dir.to_path_buf(),
             version: accepted.version.clone(),
         })
     }
@@ -290,6 +293,7 @@ impl ProviderAdapter for HostDriverAdapter {
             mut child,
             slot,
             workspace,
+            data_dir,
             version,
             args_sha256,
         } = spawned;
@@ -308,6 +312,7 @@ impl ProviderAdapter for HostDriverAdapter {
             record,
             target,
             workspace,
+            data_dir,
             version,
             args_sha256,
             pid,
@@ -369,6 +374,7 @@ struct Run {
     record: Uuid,
     target: RunTarget,
     workspace: PathBuf,
+    data_dir: PathBuf,
     version: String,
     args_sha256: [u8; 32],
     pid: i32,
@@ -826,19 +832,34 @@ impl Run {
         .await
     }
 
-    /// Persists a permission request: the read-only rule answers at once, anything else
-    /// waits for the owner.
+    /// Persists a permission request: sensitive paths are denied first, followed by the
+    /// read-only rule. Other requests wait for the owner.
     async fn permission(&mut self, request: PermissionRequest) -> Result<(), StoreError> {
         self.progress().await?;
         let store = Arc::clone(&self.shared.store);
-        let ttl = self.shared.config.limits.permission_ttl;
+        let config = &self.shared.config;
+        let ttl = config.limits.permission_ttl;
+        let profile = profile(config.kind);
+        let child_home = profile.child_home(&config.home, &config.host_dir);
+        let automatic = if permission::touches_sensitive_path(
+            &request.tool_name,
+            &request.input,
+            &self.workspace,
+            &self.data_dir,
+            &config.home,
+            &child_home,
+        ) {
+            Some(Decision::Deny)
+        } else if permission::readonly(profile, &request.tool_name, &request.input, &self.workspace)
+        {
+            Some(Decision::Allow)
+        } else {
+            None
+        };
         let permission_id = permission::permission_id();
         let bytes = jcs::jcs(&request.input);
         let summary = jcs::summary(&bytes);
-        let profile = profile(self.shared.config.kind);
-        let readonly =
-            permission::readonly(profile, &request.tool_name, &request.input, &self.workspace);
-        let notice = (self.target.kind == GrantKind::Sender && !readonly).then(|| {
+        let notice = (self.target.kind == GrantKind::Sender && automatic.is_none()).then(|| {
             permission::notice(
                 profile,
                 &self.target.run_id,
@@ -857,13 +878,13 @@ impl Run {
             ttl,
             notice: notice.as_deref(),
         };
-        if readonly {
-            omb_store::record_readonly_allow(&store, row, deadline()).await?;
+        if let Some(decision) = automatic {
+            omb_store::record_readonly_decision(&store, row, decision, deadline()).await?;
             return self
                 .answer(
                     &permission_id,
                     &request.reply_target,
-                    Decision::Allow,
+                    decision,
                     DecidedVia::ReadonlyRule,
                     request.input,
                 )

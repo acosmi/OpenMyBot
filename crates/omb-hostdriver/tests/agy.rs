@@ -25,7 +25,6 @@ use std::{
 use uuid::Uuid;
 
 const FAKE_ACP: &str = env!("CARGO_BIN_EXE_fake-dsh-acp");
-const STRICT_SETTINGS: &str = r#"{"toolPermission":"strict","enableTerminalSandbox":false,"allowNonWorkspaceAccess":false,"permissions":{"ask":["read_file(*)","write_file(*)","command(*)","read_url(*)","execute_url(*)","mcp(*)"]}}"#;
 
 struct Env {
     fixture: Fixture,
@@ -49,7 +48,7 @@ impl Env {
         let suffix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let home = std::env::temp_dir().join(format!("omb-agy-{suffix}"));
         std::fs::create_dir_all(home.join("ws")).unwrap();
-        std::fs::create_dir_all(home.join("hosts")).unwrap();
+        std::fs::create_dir_all(home.join("data/hosts")).unwrap();
         let home = std::fs::canonicalize(home).unwrap();
         Self {
             fixture,
@@ -57,7 +56,7 @@ impl Env {
             store: Arc::new(client),
             store_driver,
             workspace: home.join("ws"),
-            host_dir: home.join("hosts/agy"),
+            host_dir: home.join("data/hosts/agy"),
             report: home.join("report.jsonl"),
             home,
         }
@@ -499,8 +498,41 @@ async fn agy_prespawn_rejects_workspace_hooks_plugins_and_recovers_normalized_se
         starts[1]["env"]["HOME"],
         json!(env.host_dir.join("home").to_str().unwrap())
     );
+    assert_eq!(
+        starts[0]["env"]["HOME"], starts[1]["env"]["HOME"],
+        "the version probe also uses the isolated home"
+    );
+    let mode = std::fs::symlink_metadata(env.host_dir.join("home"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o7777, 0o700);
     assert_eq!(starts[1]["agy_settings_mode"], json!(0o600));
-    assert_eq!(starts[1]["agy_settings_body"], json!(STRICT_SETTINGS));
+    let settings = starts[1]["agy_settings_body"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(settings).unwrap();
+    let mut deny = Vec::new();
+    for path in [
+        env.home.join("data"),
+        env.home.join(".ssh"),
+        env.home.join(".aws"),
+        env.home.join(".gnupg"),
+        env.home.join("Library/Keychains"),
+    ] {
+        deny.push(format!("read_file({}/**)", path.display()));
+        deny.push(format!("write_file({}/**)", path.display()));
+    }
+    assert_eq!(
+        parsed,
+        json!({
+            "toolPermission": "strict",
+            "enableTerminalSandbox": false,
+            "allowNonWorkspaceAccess": false,
+            "permissions": {
+                "ask": ["read_file(*)", "write_file(*)", "command(*)", "read_url(*)", "execute_url(*)", "mcp(*)"],
+                "deny": deny,
+            },
+        })
+    );
     assert_eq!(starts[1]["agy_hooks_mode"], json!(0o600));
     assert_eq!(starts[1]["agy_hooks_body"], json!("{}"));
     // Confirm the child did drift settings.json and hooks.json on disk.
@@ -508,10 +540,7 @@ async fn agy_prespawn_rejects_workspace_hooks_plugins_and_recovers_normalized_se
         .host_dir
         .join("home/.gemini/antigravity-cli/settings.json");
     let hooks_path = env.host_dir.join("home/.gemini/config/hooks.json");
-    assert_ne!(
-        std::fs::read_to_string(&settings_path).unwrap(),
-        STRICT_SETTINGS
-    );
+    assert_ne!(std::fs::read_to_string(&settings_path).unwrap(), settings);
     assert_ne!(std::fs::read_to_string(&hooks_path).unwrap(), "{}");
     set_terminal(env.client(), e1, "succeeded").await;
 
@@ -526,7 +555,7 @@ async fn agy_prespawn_rejects_workspace_hooks_plugins_and_recovers_normalized_se
     let starts = of(&env.observed(), "start");
     assert_eq!(starts.len(), 2);
     assert_eq!(starts[1]["agy_settings_mode"], json!(0o600));
-    assert_eq!(starts[1]["agy_settings_body"], json!(STRICT_SETTINGS));
+    assert_eq!(starts[1]["agy_settings_body"], json!(settings));
     assert_eq!(starts[1]["agy_hooks_mode"], json!(0o600));
     assert_eq!(starts[1]["agy_hooks_body"], json!("{}"));
     assert!(!env.home.join(".gemini").exists());

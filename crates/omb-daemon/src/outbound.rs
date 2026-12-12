@@ -38,6 +38,7 @@ impl RunTerminalSubscriber for TerminalQueue {
 pub(crate) struct OutboundContext {
     pub(crate) processes: Processes,
     pub(crate) timings: Timings,
+    pub(crate) control_token: String,
     /// The dispatcher's wake-up, signalled after a first terminal write.
     pub(crate) wake: Arc<Notify>,
 }
@@ -113,16 +114,30 @@ async fn deliver(
 ) -> Result<(), ChannelError> {
     let store = |_| ChannelError::StoreFailed;
     let schedule = &context.timings.delivery_retry;
-    let target = send_target(
-        client,
-        claimed.binding_id,
-        claimed.channel.clone(),
-        Instant::now() + STORE_BUDGET,
-    )
-    .await
-    .map_err(store)?;
     let message_id;
     let finish = 'decide: {
+        let body = match claimed.content {
+            DeliveryContent::Text(text) => text,
+            DeliveryContent::RunResult { run_id } => {
+                let facts = run_result_facts(client, &run_id, Instant::now() + STORE_BUDGET)
+                    .await
+                    .map_err(store)?;
+                compose_result(&run_id, &facts)
+            }
+        };
+        if contains_secret(&body, &context.control_token) {
+            break 'decide Finish::Failed {
+                code: ErrorCode::SecretRedacted,
+            };
+        }
+        let target = send_target(
+            client,
+            claimed.binding_id,
+            claimed.channel.clone(),
+            Instant::now() + STORE_BUDGET,
+        )
+        .await
+        .map_err(store)?;
         if !target.sender_active {
             break 'decide Finish::Failed {
                 code: ErrorCode::BindingInactive,
@@ -144,15 +159,6 @@ async fn deliver(
             .cloned();
         let Some(process) = process else {
             break 'decide after_failure(claimed.attempts, ErrorCode::Unreachable, None, schedule);
-        };
-        let body = match &claimed.content {
-            DeliveryContent::Text(text) => text.clone(),
-            DeliveryContent::RunResult { run_id } => {
-                let facts = run_result_facts(client, run_id, Instant::now() + STORE_BUDGET)
-                    .await
-                    .map_err(store)?;
-                compose_result(run_id, &facts)
-            }
         };
         let sent = process
             .send(
@@ -209,6 +215,76 @@ async fn deliver(
     )
     .await
     .map_err(store)
+}
+
+/// Checks the final message with fixed markers and bounded credential-prefix checks.
+fn contains_secret(body: &str, current_control_token: &str) -> bool {
+    if body.contains(current_control_token)
+        || body.lines().any(|line| {
+            line.split("-----BEGIN ").skip(1).any(|head| {
+                head.split_once("-----").is_some_and(|(label, _)| {
+                    label == "PRIVATE KEY" || label.ends_with(" PRIVATE KEY")
+                })
+            })
+        })
+    {
+        return true;
+    }
+
+    const KEY_PREFIXES: &[(&str, usize)] = &[
+        ("sk-", 24),
+        ("ghp_", 36),
+        ("gho_", 36),
+        ("ghu_", 36),
+        ("ghs_", 36),
+        ("ghr_", 36),
+        ("github_pat_", 40),
+        ("glpat-", 20),
+        ("xoxb-", 0),
+        ("xoxp-", 0),
+        ("xoxa-", 0),
+        ("xoxr-", 0),
+        ("xoxs-", 0),
+        ("AKIA", 16),
+        ("AIza", 35),
+    ];
+    let bytes = body.as_bytes();
+    if KEY_PREFIXES.iter().any(|&(prefix, length)| {
+        body.match_indices(prefix).any(|(index, _)| {
+            let start = index + prefix.len();
+            bytes.get(start..start + length).is_some_and(|suffix| {
+                suffix.iter().all(|byte| match prefix {
+                    "AKIA" => byte.is_ascii_uppercase() || byte.is_ascii_digit(),
+                    _ => byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'),
+                })
+            })
+        })
+    }) {
+        return true;
+    }
+
+    const BEARER: &[u8] = b"Bearer";
+    bytes
+        .windows(BEARER.len())
+        .enumerate()
+        .any(|(index, word)| {
+            if !word.eq_ignore_ascii_case(BEARER)
+                || bytes[..index]
+                    .last()
+                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            {
+                return false;
+            }
+            let after = &body[index + BEARER.len()..];
+            after.starts_with(char::is_whitespace)
+                && after
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| !c.is_whitespace())
+                    .take(20)
+                    .count()
+                    == 20
+        })
 }
 
 /// `[OpenMyBot] <state> · run <first 8 of the run id>`, the summary, then the artifact paths; over
@@ -311,6 +387,89 @@ mod tests {
             thread_id: ThreadId::new("thread"),
             run_id: RunId::new(run),
             terminal: RunTerminalKind::Succeeded,
+        }
+    }
+
+    #[test]
+    fn secret_scan_matches_private_key_headers_but_not_public_pem() {
+        let control_token = "a2".repeat(32);
+        for label in [
+            "PRIVATE KEY",
+            "ENCRYPTED PRIVATE KEY",
+            "RSA PRIVATE KEY",
+            "EC PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+        ] {
+            assert!(contains_secret(
+                &format!("quoted: -----BEGIN {label}-----\n"),
+                &control_token
+            ));
+        }
+        for body in [
+            "-----BEGIN PUBLIC KEY-----",
+            "-----BEGIN CERTIFICATE----- next line mentions PRIVATE KEY-----",
+            "-----BEGIN example\nPRIVATE KEY-----",
+        ] {
+            assert!(!contains_secret(body, &control_token));
+        }
+    }
+
+    #[test]
+    fn secret_scan_matches_api_key_prefixes_and_minimum_lengths() {
+        let control_token = "a2".repeat(32);
+        for (prefix, minimum, character) in [
+            ("sk-", 24, "s"),
+            ("ghp_", 36, "g"),
+            ("gho_", 36, "g"),
+            ("ghu_", 36, "g"),
+            ("ghs_", 36, "g"),
+            ("ghr_", 36, "g"),
+            ("github_pat_", 40, "_"),
+            ("glpat-", 20, "_"),
+            ("AKIA", 16, "A"),
+            ("AIza", 35, "-"),
+        ] {
+            assert!(contains_secret(
+                &format!("凭据：`{prefix}{}`", character.repeat(minimum)),
+                &control_token
+            ));
+            assert!(!contains_secret(
+                &format!("{prefix}{}!", character.repeat(minimum - 1)),
+                &control_token
+            ));
+        }
+        for prefix in ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-"] {
+            assert!(contains_secret(&format!("{prefix}001"), &control_token));
+        }
+        assert!(!contains_secret(
+            &format!("AKIA{}", "a".repeat(16)),
+            &control_token
+        ));
+    }
+
+    #[test]
+    fn secret_scan_matches_bearer_and_exact_current_control_token() {
+        let control_token = "a2".repeat(32);
+        for header in [
+            "Bearer ",
+            "Authorization: Bearer ",
+            "Authorization:bearer\t",
+        ] {
+            assert!(contains_secret(
+                &format!("提示：{header}{}", "t".repeat(20)),
+                &control_token
+            ));
+        }
+        assert!(contains_secret(
+            &format!("token={control_token}"),
+            &control_token
+        ));
+        for body in [
+            "b3".repeat(32),
+            format!("Bearer {}", "t".repeat(19)),
+            format!("someBearer {}", "t".repeat(20)),
+        ] {
+            assert!(!contains_secret(&body, &control_token));
         }
     }
 

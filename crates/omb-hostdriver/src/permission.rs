@@ -1,5 +1,4 @@
-//! Tool-permission relay: permission ids, the read-only rule, notices, surface-specific responses
-//! and the decision poll.
+//! Tool-permission relay: automatic decisions, permission ids, notices, wire replies and polling.
 use crate::{
     OMB_NOTICE_PERMISSION_V2,
     host::HostProfile,
@@ -7,7 +6,10 @@ use crate::{
 };
 use omb_store::{DecidedVia, Decision, StoreError};
 use serde_json::Value;
-use std::path::Path;
+use std::{
+    borrow::Cow,
+    path::{Component, Path, PathBuf},
+};
 use tokio::time::Instant;
 
 /// Crockford base32 in lower case: no `i`, `l`, `o` or `u`.
@@ -20,6 +22,204 @@ pub(crate) fn permission_id() -> String {
     let mut id = String::from("hp");
     id.extend(bytes.iter().map(|b| CROCKFORD[usize::from(b & 31)] as char));
     id
+}
+
+pub(crate) fn sensitive_roots(data_dir: &Path, owner_home: &Path) -> [PathBuf; 5] {
+    [
+        data_dir.to_path_buf(),
+        owner_home.join(".ssh"),
+        owner_home.join(".aws"),
+        owner_home.join(".gnupg"),
+        owner_home.join("Library/Keychains"),
+    ]
+}
+
+/// Resolve existing components in filesystem order, then normalize the missing suffix. A
+/// dangling link may be the destination of a write, so follow its stored target as well.
+fn resolve_existing_prefix(path: &Path, workspace: &Path) -> PathBuf {
+    let mut path = Cow::Borrowed(path);
+    // As on Unix path lookup, a symlink cycle has a finite traversal limit.
+    'links: for _ in 0..40 {
+        if let Ok(real) = std::fs::canonicalize(&path) {
+            return real;
+        }
+        let (mut real, relative) = if let Ok(relative) = path.strip_prefix(workspace) {
+            (workspace.to_path_buf(), relative)
+        } else {
+            let root = Path::new("/");
+            (root.to_path_buf(), path.strip_prefix(root).unwrap_or(&path))
+        };
+        let mut parts = relative.components();
+        let mut missing = 0usize;
+        while let Some(part) = parts.next() {
+            if part == Component::ParentDir {
+                real.pop();
+                missing = missing.saturating_sub(1);
+                continue;
+            }
+            real.push(part.as_os_str());
+            if missing != 0 {
+                missing += 1;
+                continue;
+            }
+            if !parts.as_path().as_os_str().is_empty()
+                && let Ok(prefix) = std::fs::canonicalize(&real)
+            {
+                real = prefix;
+                continue;
+            }
+            if let Ok(target) = std::fs::read_link(&real) {
+                real.pop();
+                path = Cow::Owned(real.join(target).join(parts.as_path()));
+                continue 'links;
+            }
+            // Skip lookups below a missing component unless `..` returns to an existing prefix.
+            missing = 1;
+        }
+        return real;
+    }
+    path.into_owned()
+}
+
+/// Scan literal words in command strings, including quoted paths, escaped spaces, assignments
+/// and redirections. This does not run the command or expand arbitrary shell expressions.
+fn shell_words_contain(text: &str, contains: impl Fn(&str) -> bool) -> bool {
+    let mut word = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if escaped {
+            word.push(ch);
+            escaped = false;
+            continue;
+        }
+        match (quote, ch) {
+            (Some(delimiter), ch) if delimiter == ch => quote = None,
+            (None, '\'' | '"') => quote = Some(ch),
+            (Some('\''), _) => word.push(ch),
+            (_, '\\') => escaped = true,
+            (None, ch)
+                if ch.is_whitespace()
+                    || matches!(ch, '=' | '<' | '>' | '|' | '&' | ';' | '(' | ')' | '`') =>
+            {
+                if !word.is_empty() && contains(&word) {
+                    return true;
+                }
+                word.clear();
+            }
+            _ => word.push(ch),
+        }
+    }
+    !word.is_empty() && contains(&word)
+}
+
+pub(crate) fn touches_sensitive_path(
+    tool_name: &str,
+    input: &Value,
+    workspace: &Path,
+    data_dir: &Path,
+    owner_home: &Path,
+    child_home: &Path,
+) -> bool {
+    let roots = sensitive_roots(data_dir, owner_home);
+    let resolved_roots = roots
+        .each_ref()
+        .map(|root| resolve_existing_prefix(root, workspace));
+    let blocked = |path: &Path, recursive: bool| {
+        (roots.iter().any(|root| path.starts_with(root))
+            && !path
+                .components()
+                .any(|component| component == Component::ParentDir))
+            || {
+                let real = resolve_existing_prefix(path, workspace);
+                resolved_roots
+                    .iter()
+                    .any(|root| real.starts_with(root) || (recursive && root.starts_with(&real)))
+            }
+    };
+    if blocked(workspace, false) {
+        return true;
+    }
+    let path_word = |word: &str, recursive: bool| {
+        // A whole input string can also be a file body. Only try words of pathname length.
+        if (word.is_empty() && !recursive) || word.len() > 4096 || word.contains('\0') {
+            return false;
+        }
+        let word = word
+            .strip_prefix("file://localhost")
+            .or_else(|| word.strip_prefix("file://"))
+            .filter(|path| path.starts_with('/'))
+            .unwrap_or(word);
+        let suffix = |prefix| {
+            word.strip_prefix(prefix)
+                .filter(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+                .map(|suffix| suffix.trim_start_matches('/'))
+        };
+        if let Some(relative) = ["~", "$HOME", "${HOME}"].into_iter().find_map(suffix) {
+            return blocked(&owner_home.join(relative), recursive)
+                || (child_home != owner_home && blocked(&child_home.join(relative), recursive));
+        }
+        let relative = ["$PWD", "${PWD}"]
+            .into_iter()
+            .find_map(suffix)
+            .unwrap_or(word);
+        blocked(&workspace.join(relative), recursive)
+    };
+    // A recursive search can access a protected directory below its requested root.
+    let search_root = match (tool_name, &input["path"]) {
+        ("Grep" | "Glob", Value::String(path)) => Some(path.as_str()),
+        ("Grep" | "Glob", Value::Null) => Some(""),
+        _ => None,
+    };
+    if search_root.is_some_and(|path| path_word(path, true)) {
+        return true;
+    }
+    let literal_path = |word: &str| path_word(word, false);
+    let command_tool = tool_name.eq_ignore_ascii_case("bash")
+        || matches!(
+            tool_name,
+            "command"
+                | "shell"
+                | "terminal"
+                | "execute_command"
+                | "run_command"
+                | "run_shell_command"
+        );
+    let mut pending = vec![(input, command_tool)];
+    while let Some((value, command)) = pending.pop() {
+        match value {
+            Value::String(text) => {
+                if (search_root != Some(text.as_str()) && literal_path(text))
+                    || (command
+                        && shell_words_contain(text, |word| {
+                            literal_path(word)
+                                || (word.chars().any(char::is_whitespace)
+                                    && shell_words_contain(word, literal_path))
+                        }))
+                {
+                    return true;
+                }
+            }
+            Value::Array(values) => pending.extend(values.iter().map(|value| (value, command))),
+            Value::Object(values) => pending.extend(values.iter().map(|(name, value)| {
+                (
+                    value,
+                    command
+                        || matches!(
+                            name.as_str(),
+                            "command"
+                                | "cmd"
+                                | "script"
+                                | "argv"
+                                | "shell_command"
+                                | "shellCommand"
+                        ),
+                )
+            })),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Allowed without the owner only for one of the host's read-only tools whose path field resolves
@@ -187,6 +387,190 @@ mod tests {
             jcs::jcs(&json!({"content": format!("{}z", "y".repeat(1999)), "file_path": "a.txt"}));
         assert_eq!(jcs::summary(&bytes), jcs::summary(&other));
         assert_ne!(jcs::input_sha256(&bytes), jcs::input_sha256(&other));
+    }
+
+    #[test]
+    fn sensitive_paths_resolve_nested_inputs_commands_and_missing_targets() {
+        let owner_home = temp("sensitive");
+        let data_dir = owner_home.join("Library/Application Support/OpenMyBot");
+        let isolated_home = data_dir.join("hosts/dsh/home");
+        let workspace = owner_home.join("ws");
+        for dir in [
+            &data_dir,
+            &workspace,
+            &isolated_home,
+            &owner_home.join(".ssh"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let workspace = std::fs::canonicalize(workspace).unwrap();
+        let token = data_dir.join("run/control.token");
+        use std::os::unix::fs::symlink;
+        symlink(&data_dir, workspace.join("data alias")).unwrap();
+        symlink(&token, workspace.join("dangling")).unwrap();
+        symlink(owner_home.join(".ssh"), workspace.join("ssh")).unwrap();
+
+        for (tool, input) in [
+            (
+                "Read",
+                json!({"file_path": "src/lib.rs", "args": [{"some_field": [token]}]}),
+            ),
+            (
+                "Write",
+                json!({"file_path": "../Library/Application Support/OpenMyBot/keys/new/key"}),
+            ),
+            (
+                "Write",
+                json!({"file_path": "data alias/pg/missing/nested"}),
+            ),
+            (
+                "Write",
+                json!({"file_path": "missing/../data alias/keys/new"}),
+            ),
+            ("Write", json!({"file_path": "dangling"})),
+            ("Read", json!({"file_path": "ssh/no/such/file"})),
+            ("Read", json!({"file_path": owner_home.join(".aws/config")})),
+            (
+                "Read",
+                json!({"file_path": owner_home.join("Library/Keychains/item")}),
+            ),
+            ("custom", json!([{"args": ["~/.gnupg/new/key"]}])),
+            ("Bash", json!({"command": "cat ~/.ssh/config"})),
+            ("command", json!(r#"cat "${HOME}/.aws/credentials""#)),
+            (
+                "custom",
+                json!({"nested": [{"cmd": "printf x >data\\ alias/run/no-token"}]}),
+            ),
+            (
+                "command",
+                json!({"command": format!("copy --output=\"{}\"", token.display())}),
+            ),
+            (
+                "command",
+                json!(format!("sh -c 'cat \"{}\"'", token.display())),
+            ),
+            ("read_file", json!(format!("file://{}", token.display()))),
+        ] {
+            for home in [&owner_home, &isolated_home] {
+                assert!(
+                    touches_sensitive_path(tool, &input, &workspace, &data_dir, &owner_home, home),
+                    "{tool}: {input}"
+                );
+            }
+        }
+        if owner_home.join(".SSH").is_dir() {
+            assert!(touches_sensitive_path(
+                "Read",
+                &json!(owner_home.join(".SSH/missing/file")),
+                &workspace,
+                &data_dir,
+                &owner_home,
+                &owner_home,
+            ));
+        }
+        assert!(touches_sensitive_path(
+            "LS",
+            &json!({}),
+            &std::fs::canonicalize(&data_dir).unwrap(),
+            &data_dir,
+            &owner_home,
+            &owner_home,
+        ));
+        assert!(touches_sensitive_path(
+            "write_file",
+            &json!("~/new.txt"),
+            &workspace,
+            &data_dir,
+            &owner_home,
+            &isolated_home,
+        ));
+        for (tool, input) in [
+            ("Read", json!("src/missing.txt")),
+            ("Read", json!("../.ssh-notes/missing.txt")),
+            (
+                "Read",
+                json!("../Library/Application Support/OpenMyBot-extra/file"),
+            ),
+            ("command", json!("cat src/notes.txt")),
+            (
+                "Write",
+                json!({"content": "example text mentioning ~/.ssh", "file_path": "notes.txt"}),
+            ),
+        ] {
+            assert!(
+                !touches_sensitive_path(
+                    tool,
+                    &input,
+                    &workspace,
+                    &data_dir,
+                    &owner_home,
+                    &owner_home
+                ),
+                "{tool}: {input}"
+            );
+        }
+        std::fs::remove_dir_all(owner_home).unwrap();
+    }
+
+    #[test]
+    fn recursive_search_rejects_protected_subtrees_from_default_and_explicit_roots() {
+        let owner = temp("recursive-search");
+        let workspace = owner.join("ws");
+        let data_dir = workspace.join("settings/private-data");
+        let other_data = owner.join("outside-data");
+        let safe = workspace.join("src");
+        let keys = workspace.join("managed/keys");
+        for dir in [&data_dir, &other_data, &safe, &keys] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&keys, owner.join(".aws")).unwrap();
+        let workspace = std::fs::canonicalize(workspace).unwrap();
+
+        for tool in ["Grep", "Glob"] {
+            for input in [
+                json!({"pattern": "**/*"}),
+                json!({"path": ".", "pattern": "**/*"}),
+                json!({"path": "", "pattern": "**/*"}),
+                json!({"path": "settings", "pattern": "**/*"}),
+            ] {
+                assert!(
+                    touches_sensitive_path(tool, &input, &workspace, &data_dir, &owner, &owner),
+                    "{tool}: {input}"
+                );
+            }
+            assert!(touches_sensitive_path(
+                tool,
+                &json!({"path": "managed", "pattern": "**/*"}),
+                &workspace,
+                &other_data,
+                &owner,
+                &owner,
+            ));
+            let safe_input = json!({"path": "src", "pattern": "**/*"});
+            assert!(!touches_sensitive_path(
+                tool,
+                &safe_input,
+                &workspace,
+                &data_dir,
+                &owner,
+                &owner,
+            ));
+            assert!(readonly(
+                profile(HostKind::Crabcode),
+                tool,
+                &safe_input,
+                &workspace,
+            ));
+        }
+        assert!(!touches_sensitive_path(
+            "LS",
+            &json!({}),
+            &workspace,
+            &data_dir,
+            &owner,
+            &owner,
+        ));
+        std::fs::remove_dir_all(owner).unwrap();
     }
 
     #[test]

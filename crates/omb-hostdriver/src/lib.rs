@@ -86,12 +86,21 @@ pub struct HostDriverConfig {
     pub kind: HostKind,
     /// `None` refuses every start with `spawn_failed`.
     pub binary: Option<PathBuf>,
+    /// The daemon owner's real home, also used to validate workspace roots.
     pub home: PathBuf,
-    /// `<data>/hosts/<host>`; holds `tmp` (and for gated hosts `gate`, `home`, `agents`).
+    /// Absolute `<data>/hosts/<host>`; holds the child runtime and its isolated home, if any.
     pub host_dir: PathBuf,
     pub roots: WorkspaceRoots,
     pub window: VersionWindow,
     pub limits: Limits,
+}
+
+impl HostDriverConfig {
+    pub(crate) fn data_dir(&self) -> Option<&std::path::Path> {
+        let hosts = self.host_dir.parent()?;
+        let data = hosts.parent()?;
+        (hosts.file_name()? == "hosts" && data.is_absolute()).then_some(data)
+    }
 }
 
 /// State shared by the driver, its adapter and every session task.

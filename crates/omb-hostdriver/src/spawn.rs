@@ -97,10 +97,7 @@ impl SpawnSpec<'_> {
         }
         let mut path = OsString::from("/usr/bin:/bin:/usr/sbin:/sbin:");
         path.push(self.binary.parent().unwrap_or(Path::new("/")));
-        let child_home = match self.profile.env_layout {
-            HostEnvLayout::Agy => self.host_dir.join("home"),
-            HostEnvLayout::Standard | HostEnvLayout::Dsh => self.home.to_path_buf(),
-        };
+        let child_home = self.profile.child_home(self.home, self.host_dir);
         command
             .env_clear()
             .env("PATH", path)
@@ -116,7 +113,9 @@ impl SpawnSpec<'_> {
                 .env("DSH_TELEMETRY_DISABLED", "1");
         }
         command
-            .envs(self.extra_env)
+            .envs(self.extra_env.iter().filter(|(key, _)| {
+                key.as_str() != "HOME" || self.profile.env_layout == HostEnvLayout::Standard
+            }))
             .current_dir(self.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -407,7 +406,7 @@ mod tests {
                 .collect();
             let expected: BTreeMap<String, Option<String>> = [
                 ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin:/opt/dsh/bin"),
-                ("HOME", "/home/owner"),
+                ("HOME", "/data/hosts/dsh/home"),
                 ("LANG", "en_US.UTF-8"),
                 ("TERM", "dumb"),
                 ("TMPDIR", "/data/hosts/dsh/tmp"),
@@ -450,6 +449,26 @@ mod tests {
             .map(|(k, v)| (k.to_owned(), Some(v.to_owned())))
             .collect();
             assert_eq!(env, expected);
+        }
+    }
+
+    #[test]
+    fn acp_hosts_reject_home_override_and_keep_the_fixed_home_in_the_probe() {
+        for (kind, host) in [(HostKind::Dsh, "dsh"), (HostKind::Agy, "agy")] {
+            let mut owned = Owned::new();
+            owned.kind = kind;
+            owned.host_dir = PathBuf::from("/data/hosts").join(host);
+            owned.extra_env = BTreeMap::from([("HOME".into(), "/other".into())]);
+            assert!(owned.spec().refused());
+            let command = owned.spec().command(true);
+            let home = command
+                .as_std()
+                .get_envs()
+                .find(|(name, _)| *name == "HOME")
+                .unwrap()
+                .1
+                .unwrap();
+            assert_eq!(home, owned.host_dir.join("home").as_os_str());
         }
     }
 

@@ -354,7 +354,7 @@ mod tests {
             assert_eq!(texts(&failed), [error.code()]);
             assert_eq!(failed.structured_content, None);
         }
-        assert_eq!(DaemonError::ALL.len(), 53);
+        assert_eq!(DaemonError::ALL.len(), 54);
     }
 
     #[tokio::test]
