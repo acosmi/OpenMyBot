@@ -267,7 +267,7 @@ pub async fn accept_event(
                             (_, Some("cancelled")) | (Some("cancelled"), _) => states.cancelled,
                             (_, Some(_)) => states.reconciliation,
                             (Some("pending"), _) => states.queued,
-                            (Some("dispatched"), _) => states.running,
+                            (Some("dispatched" | "coalesced"), _) => states.running,
                             (Some("conflict"), _) => states.conflict,
                             (Some(_), _) => states.expired,
                             (None, _) => states.none,
@@ -427,17 +427,79 @@ pub struct DispatchItem {
 }
 pub enum Claim {
     Item(DispatchItem),
-    /// Nothing is due; `wake_at` is the nearest scheduled retry, if any.
+    /// Nothing is due; `wake_at` is the nearest time a binding can dispatch, if any.
     Idle {
         wake_at: Option<OffsetDateTime>,
     },
 }
+
+#[derive(Clone, Copy, Debug)]
+pub struct DispatchCoalescing {
+    pub window: Duration,
+    pub max_wait: Duration,
+    pub max_events: usize,
+}
+impl Default for DispatchCoalescing {
+    fn default() -> Self {
+        Self {
+            window: Duration::from_secs(3),
+            max_wait: Duration::from_secs(8),
+            max_events: 10,
+        }
+    }
+}
+
 /// Reads the oldest dispatchable event: per active binding only its oldest pending event, and only
 /// while the binding has no dispatched event without a terminal and the latest dispatched event of
-/// its current thread did not end in reconciliation (a host binding has no thread to pause).
-pub async fn claim_dispatch(client: &Client) -> Result<Claim, StoreError> {
+/// its current thread did not end in reconciliation. An interactive sender's head waits for its
+/// retry and debounce deadlines, with `timer.fired` as a boundary between batches.
+pub async fn claim_dispatch(
+    client: &Client,
+    coalescing: DispatchCoalescing,
+) -> Result<Claim, StoreError> {
     let error = StoreError::DispatchFailed;
-    let heads = rows(client, "SELECT e.record_id,e.binding_id,b.revision,e.thread_id,e.run_id,e.text,e.dispatch_attempts,e.next_dispatch_at,e.next_dispatch_at IS NULL OR e.next_dispatch_at<=statement_timestamp(),b.host_kind FROM openmybot.channel_events e JOIN openmybot.channel_bindings b ON b.binding_id=e.binding_id WHERE e.dispatch_status='pending' AND b.status='active' AND NOT EXISTS (SELECT 1 FROM openmybot.channel_events p WHERE p.binding_id=e.binding_id AND p.dispatch_status='pending' AND (p.accepted_at,p.record_id)<(e.accepted_at,e.record_id)) AND NOT EXISTS (SELECT 1 FROM openmybot.channel_events d WHERE d.binding_id=e.binding_id AND d.dispatch_status='dispatched' AND d.terminal_kind IS NULL) AND (SELECT d.terminal_kind FROM openmybot.channel_events d WHERE d.binding_id=e.binding_id AND d.thread_id=b.thread_id AND d.dispatch_status='dispatched' ORDER BY d.dispatched_at DESC,d.record_id DESC LIMIT 1) IS DISTINCT FROM 'reconciliation_required' ORDER BY e.accepted_at,e.record_id", &[], Instant::now() + READ_BUDGET, error).await?;
+    let window = coalescing.window.min(Duration::from_secs(10)).as_secs_f64();
+    let max_wait = coalescing.max_wait.as_secs_f64();
+    let max_events = i64::try_from(coalescing.max_events.max(1)).map_err(|_| error)?;
+    let heads = rows(
+        client,
+        "SELECT e.record_id,e.binding_id,b.revision,e.thread_id,e.run_id,e.text,e.dispatch_attempts,
+                ready.at,ready.at IS NULL OR ready.at<=statement_timestamp(),b.host_kind
+         FROM openmybot.channel_bindings b
+         JOIN LATERAL (
+             SELECT e.* FROM openmybot.channel_events e
+             WHERE e.binding_id=b.binding_id AND e.dispatch_status='pending'
+             ORDER BY e.batch_run_id IS NULL,e.accepted_at,e.record_id LIMIT 1
+         ) e ON true
+         LEFT JOIN LATERAL (
+             SELECT max(p.accepted_at) AS latest_at,count(*) AS pending_count
+             FROM (
+                 SELECT p.accepted_at,count(*) FILTER (WHERE p.event_type='timer.fired')
+                     OVER (ORDER BY p.accepted_at,p.record_id) AS timers
+                 FROM openmybot.channel_events p
+                 WHERE p.binding_id=e.binding_id AND p.dispatch_status='pending'
+             ) p WHERE p.timers=0
+         ) queue ON e.batch_run_id IS NULL AND b.binding_kind='sender'
+                AND e.event_type IS DISTINCT FROM 'timer.fired'
+         CROSS JOIN LATERAL (
+             SELECT GREATEST(e.next_dispatch_at, CASE WHEN $1::double precision>0
+                 AND queue.pending_count<$3 THEN LEAST(
+                     queue.latest_at+make_interval(secs=>$1),
+                     e.accepted_at+make_interval(secs=>$2)
+                 ) END) AS at
+         ) ready
+         WHERE b.status='active'
+           AND NOT EXISTS (SELECT 1 FROM openmybot.channel_events d
+               WHERE d.binding_id=e.binding_id AND d.dispatch_status='dispatched' AND d.terminal_kind IS NULL)
+           AND (SELECT d.terminal_kind FROM openmybot.channel_events d
+               WHERE d.binding_id=e.binding_id AND d.thread_id=b.thread_id AND d.dispatch_status='dispatched'
+               ORDER BY d.dispatched_at DESC,d.record_id DESC LIMIT 1) IS DISTINCT FROM 'reconciliation_required'
+         ORDER BY e.accepted_at,e.record_id",
+        &[&window, &max_wait, &max_events],
+        Instant::now() + READ_BUDGET,
+        error,
+    )
+    .await?;
     let mut wake_at = None;
     for row in &heads {
         if row.try_get::<_, bool>(8).map_err(|_| error)? {
@@ -453,7 +515,7 @@ pub async fn claim_dispatch(client: &Client) -> Result<Claim, StoreError> {
                     .map_err(|_| error)?,
             }));
         }
-        // A head that is not due has a scheduled retry time.
+        // A head that is not due has a retry or debounce deadline in the future.
         let at: OffsetDateTime = row.try_get(7).map_err(|_| error)?;
         wake_at = Some(wake_at.map_or(at, |earliest: OffsetDateTime| earliest.min(at)));
     }
@@ -465,41 +527,226 @@ pub enum DispatchOutcome {
     Dispatched,
     Conflict,
     RetryAfter(Duration),
+    RetryUncertain(Duration),
     GrantStale,
 }
-/// Opens the transaction of one dispatch and locks its event while the event is still pending: a
-/// cancel of the event waits until the receipt is recorded, then sees it. `None` when the event
-/// left pending after it was claimed.
+
+/// The text sent to the engine and the exact rows held until its receipt is recorded.
+pub struct LockedDispatch<'a> {
+    tx: Transaction<'a>,
+    record_id: Uuid,
+    follower_ids: Vec<Uuid>,
+    prepared: bool,
+    resuming: bool,
+    pub text: String,
+}
+impl LockedDispatch<'_> {
+    /// A sender batch can be recovered from the pending rows after a process restart.
+    pub fn is_prepared(&self) -> bool {
+        self.prepared
+    }
+}
+
+/// Locks a pending dispatch and its original input. For a new sender batch, the member markers
+/// are committed before the receipt transaction locks the batch again.
 pub async fn lock_dispatch(
     client: &mut Client,
     record_id: Uuid,
+    coalescing: DispatchCoalescing,
     deadline: Instant,
-) -> Result<Option<Transaction<'_>>, StoreError> {
+) -> Result<Option<LockedDispatch<'_>>, StoreError> {
     let error = StoreError::DispatchFailed;
     let tx = timeout_at(deadline, client.transaction())
         .await
         .map_err(|_| error)?
         .map_err(|_| error)?;
-    let locked = rows(&tx, "SELECT 1 FROM openmybot.channel_events WHERE record_id=$1 AND dispatch_status='pending' FOR UPDATE", &[&record_id], deadline, error).await?;
-    Ok((!locked.is_empty()).then_some(tx))
+    let locked = rows(
+        &tx,
+        "SELECT e.binding_id,e.accepted_at,e.text,
+                b.binding_kind='sender' AND e.event_type IS DISTINCT FROM 'timer.fired',
+                e.batch_run_id IS NOT NULL
+         FROM openmybot.channel_events e
+         JOIN openmybot.channel_bindings b ON b.binding_id=e.binding_id
+         WHERE e.record_id=$1 AND e.dispatch_status='pending' FOR UPDATE OF e",
+        &[&record_id],
+        deadline,
+        error,
+    )
+    .await?;
+    let Some(leader) = locked.first() else {
+        return Ok(None);
+    };
+    let prepared: bool = leader.try_get(3).map_err(|_| error)?;
+    let resuming = prepared && leader.try_get::<_, bool>(4).map_err(|_| error)?;
+    let (text, follower_ids) = if prepared {
+        let binding_id: Uuid = leader.try_get(0).map_err(|_| error)?;
+        if !resuming {
+            let accepted_at: OffsetDateTime = leader.try_get(1).map_err(|_| error)?;
+            let limit =
+                i64::try_from(coalescing.max_events.saturating_sub(1)).map_err(|_| error)?;
+            let followers = rows(
+                &tx,
+                "SELECT e.record_id,octet_length(e.text),e.terminal_kind IS NOT NULL
+                 FROM openmybot.channel_events e
+                 WHERE e.binding_id=$1 AND e.dispatch_status='pending' AND e.batch_run_id IS NULL
+                   AND (e.accepted_at,e.record_id)>($2,$3)
+                   AND NOT EXISTS (SELECT 1 FROM openmybot.channel_events t
+                       WHERE t.binding_id=e.binding_id AND t.dispatch_status='pending' AND t.event_type='timer.fired'
+                         AND (t.accepted_at,t.record_id)<=(e.accepted_at,e.record_id))
+                 ORDER BY e.accepted_at,e.record_id LIMIT $4 FOR UPDATE OF e",
+                &[&binding_id, &accepted_at, &record_id, &limit],
+                deadline,
+                error,
+            )
+            .await?;
+            let mut bytes = leader.try_get::<_, &str>(2).map_err(|_| error)?.len();
+            let mut members = vec![record_id];
+            for follower in followers {
+                let next = follower.try_get::<_, i32>(1).map_err(|_| error)? as usize;
+                if follower.try_get::<_, bool>(2).map_err(|_| error)?
+                    || bytes + 2 + next > MSG_TEXT_MAX
+                {
+                    break;
+                }
+                bytes += 2 + next;
+                members.push(follower.try_get::<_, Uuid>(0).map_err(|_| error)?);
+            }
+            rows(
+                &tx,
+                "UPDATE openmybot.channel_events SET batch_run_id=run_id WHERE record_id=ANY($1)",
+                &[&members],
+                deadline,
+                error,
+            )
+            .await?;
+            // Commit membership before contacting the engine. CHAIN opens the receipt transaction
+            // on the same connection, where the transaction guard still owns its cleanup.
+            timeout_at(deadline, tx.batch_execute("COMMIT AND CHAIN"))
+                .await
+                .map_err(|_| error)?
+                .map_err(|_| error)?;
+        }
+        let Some(batch) = lock_prepared(&tx, binding_id, record_id, deadline).await? else {
+            return Ok(None);
+        };
+        batch
+    } else {
+        (leader.try_get(2).map_err(|_| error)?, Vec::new())
+    };
+    Ok(Some(LockedDispatch {
+        tx,
+        record_id,
+        follower_ids,
+        prepared,
+        resuming,
+        text,
+    }))
 }
-/// Records one `begin` receipt in the dispatch's transaction and commits it; every receipt counts
-/// one attempt.
-pub async fn record_dispatch(
-    tx: Transaction<'_>,
+
+/// A binding has at most one prepared batch. Pending members carry their own run id as a marker.
+async fn lock_prepared(
+    tx: &Transaction<'_>,
+    binding_id: Uuid,
     record_id: Uuid,
+    deadline: Instant,
+) -> Result<Option<(String, Vec<Uuid>)>, StoreError> {
+    let error = StoreError::DispatchFailed;
+    let locked = rows(
+        tx,
+        "SELECT record_id,text FROM openmybot.channel_events
+         WHERE binding_id=$1 AND dispatch_status='pending' AND batch_run_id IS NOT NULL
+         ORDER BY accepted_at,record_id FOR UPDATE",
+        &[&binding_id],
+        deadline,
+        error,
+    )
+    .await?;
+    let Some((leader, followers)) = locked.split_first() else {
+        return Ok(None);
+    };
+    if leader.try_get::<_, Uuid>(0).map_err(|_| error)? != record_id {
+        return Ok(None);
+    }
+    let mut text: String = leader.try_get(1).map_err(|_| error)?;
+    let mut follower_ids = Vec::with_capacity(followers.len());
+    for follower in followers {
+        text.push_str("\n\n");
+        text.push_str(follower.try_get(1).map_err(|_| error)?);
+        follower_ids.push(follower.try_get(0).map_err(|_| error)?);
+    }
+    Ok(Some((text, follower_ids)))
+}
+
+/// Settles a confirmed begin and the exact durable members, if it was a prepared batch.
+async fn confirm_dispatch(
+    client: &(impl tokio_postgres::GenericClient + Sync),
+    record_id: Uuid,
+    prepared: bool,
+    deadline: Instant,
+    error: StoreError,
+) -> Result<bool, StoreError> {
+    let confirmed = rows(
+        client,
+        "WITH leader AS (
+             UPDATE openmybot.channel_events SET dispatch_status='dispatched',batch_run_id=run_id,
+                 dispatched_at=statement_timestamp(),dispatch_attempts=dispatch_attempts+1
+             WHERE record_id=$1 AND dispatch_status='pending' AND (NOT $2::boolean OR batch_run_id IS NOT NULL)
+             RETURNING record_id,binding_id,run_id,terminal_kind,terminal_at
+         ), followers AS (
+             UPDATE openmybot.channel_events e SET dispatch_status='coalesced',batch_run_id=leader.run_id,
+                 dispatched_at=statement_timestamp(),dispatch_attempts=e.dispatch_attempts+1,
+                 terminal_kind=leader.terminal_kind,terminal_at=leader.terminal_at
+             FROM leader WHERE $2 AND e.binding_id=leader.binding_id AND e.record_id<>leader.record_id
+               AND e.dispatch_status='pending' AND e.batch_run_id IS NOT NULL
+         ) SELECT record_id FROM leader",
+        &[&record_id, &prepared],
+        deadline,
+        error,
+    )
+    .await?;
+    Ok(!confirmed.is_empty())
+}
+
+/// Records the receipt against the exact dispatched batch and commits its transaction.
+/// A retry increments only the leader's attempts. If an earlier commit may have reached the
+/// engine, the prepared membership stays available for replay.
+pub async fn record_dispatch(
+    dispatch: LockedDispatch<'_>,
     outcome: DispatchOutcome,
     deadline: Instant,
 ) -> Result<(), StoreError> {
     let error = StoreError::DispatchFailed;
-    let recorded = match outcome {
-        DispatchOutcome::Dispatched => rows(&tx, "UPDATE openmybot.channel_events SET dispatch_status='dispatched',dispatched_at=statement_timestamp(),dispatch_attempts=dispatch_attempts+1 WHERE record_id=$1 AND dispatch_status='pending' RETURNING record_id", &[&record_id], deadline, error).await,
-        DispatchOutcome::Conflict => rows(&tx, "UPDATE openmybot.channel_events SET dispatch_status='conflict',dispatch_attempts=dispatch_attempts+1 WHERE record_id=$1 AND dispatch_status='pending' RETURNING record_id", &[&record_id], deadline, error).await,
-        DispatchOutcome::RetryAfter(delay) => rows(&tx, "UPDATE openmybot.channel_events SET dispatch_attempts=dispatch_attempts+1,next_dispatch_at=statement_timestamp()+make_interval(secs=>$2) WHERE record_id=$1 AND dispatch_status='pending' RETURNING record_id", &[&record_id, &delay.as_secs_f64()], deadline, error).await,
-        // One statement: the event is cancelled and its still-active binding suspended together.
-        DispatchOutcome::GrantStale => rows(&tx, "WITH e AS (UPDATE openmybot.channel_events SET dispatch_status='cancelled',dispatch_attempts=dispatch_attempts+1 WHERE record_id=$1 AND dispatch_status='pending' RETURNING binding_id) UPDATE openmybot.channel_bindings b SET status='suspended',status_reason='grant_stale',suspended_at=statement_timestamp() FROM e WHERE b.binding_id=e.binding_id AND b.status='active' RETURNING b.binding_id", &[&record_id], deadline, error).await,
+    let LockedDispatch {
+        tx,
+        record_id,
+        mut follower_ids,
+        prepared,
+        resuming,
+        ..
+    } = dispatch;
+    match outcome {
+        DispatchOutcome::Dispatched => {
+            confirm_dispatch(&tx, record_id, prepared, deadline, error).await?;
+        }
+        DispatchOutcome::RetryAfter(delay) | DispatchOutcome::RetryUncertain(delay) => {
+            let preserve = resuming || matches!(outcome, DispatchOutcome::RetryUncertain(_));
+            rows(&tx, "WITH released AS (
+                 UPDATE openmybot.channel_events SET batch_run_id=NULL WHERE record_id=ANY($3) AND NOT $4::boolean
+             ) UPDATE openmybot.channel_events SET dispatch_attempts=dispatch_attempts+1,
+                 next_dispatch_at=statement_timestamp()+make_interval(secs=>$2),
+                 batch_run_id=CASE WHEN $4 THEN batch_run_id END
+             WHERE record_id=$1 AND dispatch_status='pending'", &[&record_id, &delay.as_secs_f64(), &follower_ids, &preserve], deadline, error).await?;
+        }
+        DispatchOutcome::Conflict => {
+            follower_ids.push(record_id);
+            rows(&tx, "UPDATE openmybot.channel_events SET dispatch_status='conflict',batch_run_id=NULL,dispatch_attempts=dispatch_attempts+1 WHERE record_id=ANY($1) AND dispatch_status='pending'", &[&follower_ids], deadline, error).await?;
+        }
+        // The batch is cancelled and its still-active binding suspended together.
+        DispatchOutcome::GrantStale => {
+            follower_ids.push(record_id);
+            rows(&tx, "WITH e AS (UPDATE openmybot.channel_events SET dispatch_status='cancelled',batch_run_id=NULL,dispatch_attempts=dispatch_attempts+1 WHERE record_id=ANY($1) AND dispatch_status='pending' RETURNING binding_id) UPDATE openmybot.channel_bindings b SET status='suspended',status_reason='grant_stale',suspended_at=statement_timestamp() FROM e WHERE b.binding_id=e.binding_id AND b.status='active' RETURNING b.binding_id", &[&follower_ids], deadline, error).await?;
+        }
     };
-    recorded?;
     timeout_at(deadline, tx.commit())
         .await
         .map_err(|_| error)?
@@ -511,7 +758,8 @@ pub struct Expired {
     /// When the oldest remaining pending event reaches the TTL.
     pub next_due: Option<OffsetDateTime>,
 }
-/// Expires pending events older than `ttl` and queues one expiry notice for each.
+/// Expires pending events older than `ttl` and queues one expiry notice for each. Every pending
+/// member of a prepared batch expires with its leader, so it cannot later dispatch on its own.
 pub async fn expire_pending(
     client: &mut Client,
     ttl: Duration,
@@ -519,7 +767,36 @@ pub async fn expire_pending(
     deadline: Instant,
 ) -> Result<Expired, StoreError> {
     let error = StoreError::DispatchFailed;
-    let found = rows(client, "WITH x AS (UPDATE openmybot.channel_events SET dispatch_status='expired' WHERE dispatch_status='pending' AND accepted_at<=statement_timestamp()-make_interval(secs=>$1) RETURNING record_id,binding_id,channel_kind), d AS (INSERT INTO openmybot.deliveries(delivery_id,binding_id,channel_kind,chat_key,kind,idempotency_key,body,status,created_at) SELECT gen_random_uuid(),x.binding_id,x.channel_kind,b.chat_key,'expiry_notice','expiry_notice:'||x.record_id,$2,'pending',statement_timestamp() FROM x JOIN openmybot.channel_bindings b ON b.binding_id=x.binding_id WHERE x.channel_kind<>'host' RETURNING 1) SELECT (SELECT count(*) FROM x),(SELECT min(accepted_at)+make_interval(secs=>$1) FROM openmybot.channel_events WHERE dispatch_status='pending' AND accepted_at>statement_timestamp()-make_interval(secs=>$1))", &[&ttl.as_secs_f64(), &notice], deadline, error).await?;
+    let found = rows(
+        client,
+        "WITH due_batches AS MATERIALIZED (
+             SELECT e.binding_id FROM openmybot.channel_events e
+             WHERE e.dispatch_status='pending' AND e.batch_run_id IS NOT NULL
+               AND e.accepted_at<=statement_timestamp()-make_interval(secs=>$1)
+               AND NOT EXISTS (SELECT 1 FROM openmybot.channel_events p
+                   WHERE p.binding_id=e.binding_id AND p.dispatch_status='pending' AND p.batch_run_id IS NOT NULL
+                     AND (p.accepted_at,p.record_id)<(e.accepted_at,e.record_id))
+             FOR UPDATE OF e
+         ), x AS (
+             UPDATE openmybot.channel_events SET dispatch_status='expired',batch_run_id=NULL
+             WHERE dispatch_status='pending'
+               AND ((batch_run_id IS NULL AND accepted_at<=statement_timestamp()-make_interval(secs=>$1))
+                    OR (batch_run_id IS NOT NULL AND binding_id IN (SELECT binding_id FROM due_batches)))
+             RETURNING record_id,binding_id,channel_kind
+         ), d AS (
+             INSERT INTO openmybot.deliveries(delivery_id,binding_id,channel_kind,chat_key,kind,idempotency_key,body,status,created_at)
+             SELECT gen_random_uuid(),x.binding_id,x.channel_kind,b.chat_key,'expiry_notice',
+                    'expiry_notice:'||x.record_id,$2,'pending',statement_timestamp()
+             FROM x JOIN openmybot.channel_bindings b ON b.binding_id=x.binding_id
+             WHERE x.channel_kind<>'host'
+         ) SELECT (SELECT count(*) FROM x),
+             (SELECT min(e.accepted_at)+make_interval(secs=>$1) FROM openmybot.channel_events e
+              WHERE e.dispatch_status='pending' AND NOT EXISTS (SELECT 1 FROM x WHERE x.record_id=e.record_id))",
+        &[&ttl.as_secs_f64(), &notice],
+        deadline,
+        error,
+    )
+    .await?;
     let row = found.first().ok_or(error)?;
     Ok(Expired {
         count: count(row, 0, error)?,
@@ -672,7 +949,7 @@ impl TerminalKind {
         }
     }
 }
-/// The binding facts of a run's event; `written` is false when a terminal was already recorded.
+/// The binding facts of a run's event; `written` reports a newly recorded terminal or dispatch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TerminalWrite {
     pub written: bool,
@@ -681,8 +958,8 @@ pub struct TerminalWrite {
     pub chat_key: Option<String>,
     pub channel_kind: String,
 }
-/// Records a run's terminal on its event and, for a sender binding, queues the run's single
-/// `run_result` delivery in the same transaction; `None` when no event carries the run.
+/// Records a run's terminal on its leader and followers and, for a sender, queues its single
+/// `run_result` delivery in the same transaction. `None` when the run has no leader event.
 pub async fn record_terminal(
     client: &mut Client,
     run_id: &str,
@@ -692,11 +969,31 @@ pub async fn record_terminal(
     let error = StoreError::DeliveryFailed;
     let result = async {
         command(client, "BEGIN", deadline, error).await?;
-        let written = !rows(client, "UPDATE openmybot.channel_events SET terminal_kind=$2, terminal_at=now() WHERE run_id=$1 AND terminal_kind IS NULL RETURNING binding_id", &[&run_id, &kind.as_str()], deadline, error).await?.is_empty();
-        let found = rows(client, "SELECT b.binding_id,b.binding_kind='host',b.chat_key,b.channel_kind FROM openmybot.channel_events e JOIN openmybot.channel_bindings b ON b.binding_id=e.binding_id WHERE e.run_id=$1", &[&run_id], deadline, error).await?;
+        // Lock the leader first. The subsequent statement sees followers committed while waiting.
+        let found = rows(client, "SELECT b.binding_id,b.binding_kind='host',b.chat_key,b.channel_kind,e.terminal_kind IS NULL,
+                 e.record_id,e.dispatch_status='pending' AND e.batch_run_id IS NOT NULL
+             FROM openmybot.channel_events e JOIN openmybot.channel_bindings b ON b.binding_id=e.binding_id
+             WHERE e.run_id=$1 AND e.dispatch_status IS DISTINCT FROM 'coalesced'
+               AND (e.dispatch_status IS DISTINCT FROM 'pending' OR e.batch_run_id IS NULL OR NOT EXISTS (
+                   SELECT 1 FROM openmybot.channel_events p
+                   WHERE p.binding_id=e.binding_id AND p.dispatch_status='pending' AND p.batch_run_id IS NOT NULL
+                     AND (p.accepted_at,p.record_id)<(e.accepted_at,e.record_id)
+               )) FOR UPDATE OF e", &[&run_id], deadline, error).await?;
         let Some(row) = found.first() else {
             return timely(deadline, Ok(None), error);
         };
+        let terminal_missing: bool = row.try_get(4).map_err(|_| error)?;
+        let prepared: bool = row.try_get(6).map_err(|_| error)?;
+        let confirmed = if prepared {
+            let record_id = row.try_get(5).map_err(|_| error)?;
+            confirm_dispatch(client, record_id, true, deadline, error).await?
+        } else {
+            false
+        };
+        if terminal_missing {
+            rows(client, "UPDATE openmybot.channel_events SET terminal_kind=$2,terminal_at=now() WHERE (run_id=$1 OR (batch_run_id=$1 AND dispatch_status='coalesced')) AND terminal_kind IS NULL", &[&run_id, &kind.as_str()], deadline, error).await?;
+        }
+        let written = terminal_missing || confirmed;
         let terminal = TerminalWrite {
             written,
             binding_kind: if row.try_get::<_, bool>(1).map_err(|_| error)? {
@@ -716,13 +1013,51 @@ pub async fn record_terminal(
     .await;
     finish(client, deadline, result, error).await
 }
-/// Dispatched runs of either binding kind whose event has no terminal, oldest dispatch first.
+/// Confirms a prepared leader when the engine reports its existing active run.
+pub async fn confirm_prepared_run(
+    client: &Client,
+    run_id: &str,
+    deadline: Instant,
+) -> Result<bool, StoreError> {
+    let error = StoreError::ReconcileFailed;
+    let found = rows(
+        client,
+        "SELECT e.record_id FROM openmybot.channel_events e
+         WHERE e.run_id=$1 AND e.dispatch_status='pending' AND e.batch_run_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM openmybot.channel_events p
+               WHERE p.binding_id=e.binding_id AND p.dispatch_status='pending' AND p.batch_run_id IS NOT NULL
+                 AND (p.accepted_at,p.record_id)<(e.accepted_at,e.record_id))",
+        &[&run_id],
+        deadline,
+        error,
+    )
+    .await?;
+    let Some(row) = found.first() else {
+        return Ok(false);
+    };
+    confirm_dispatch(
+        client,
+        row.try_get(0).map_err(|_| error)?,
+        true,
+        deadline,
+        error,
+    )
+    .await
+}
+
+/// Dispatched leaders without a terminal and prepared leaders still awaiting a confirmed dispatch.
 pub async fn unfinished_runs(
     client: &Client,
     deadline: Instant,
 ) -> Result<Vec<OpenRun>, StoreError> {
     let error = StoreError::ReconcileFailed;
-    rows(client, "SELECT thread_id,run_id FROM openmybot.channel_events WHERE dispatch_status='dispatched' AND terminal_kind IS NULL AND run_id IS NOT NULL ORDER BY dispatched_at,record_id", &[], deadline, error)
+    rows(client, "SELECT e.thread_id,e.run_id FROM openmybot.channel_events e WHERE e.run_id IS NOT NULL
+         AND ((e.dispatch_status='dispatched' AND e.terminal_kind IS NULL)
+           OR (e.dispatch_status='pending' AND e.batch_run_id IS NOT NULL AND NOT EXISTS (
+               SELECT 1 FROM openmybot.channel_events p
+               WHERE p.binding_id=e.binding_id AND p.dispatch_status='pending' AND p.batch_run_id IS NOT NULL
+                 AND (p.accepted_at,p.record_id)<(e.accepted_at,e.record_id)
+           ))) ORDER BY e.dispatched_at,e.record_id", &[], deadline, error)
         .await?
         .iter()
         .map(|row| {
@@ -862,6 +1197,8 @@ pub enum EventCancel {
     NotFound,
     /// The message waits for its dispatch; an earlier begin attempt may have started its run.
     Pending { thread_id: String },
+    /// The pending message may already be included in a prepared run's input.
+    Prepared { thread_id: String },
     /// The run was dispatched and has no terminal yet.
     Open { thread_id: String },
     /// The run has a terminal, or its message never started.
@@ -874,13 +1211,18 @@ pub async fn cancel_state(
     run_id: &str,
 ) -> Result<EventCancel, StoreError> {
     let error = StoreError::EventFailed;
-    let found = rows(client, "SELECT dispatch_status,terminal_kind,thread_id FROM openmybot.channel_events WHERE binding_id=$1 AND run_id=$2 AND disposition='accepted_message'", &[&binding_id, &run_id], Instant::now() + READ_BUDGET, error).await?;
+    let found = rows(client, "SELECT dispatch_status,terminal_kind,thread_id,batch_run_id IS NOT NULL FROM openmybot.channel_events WHERE binding_id=$1 AND run_id=$2 AND disposition='accepted_message'", &[&binding_id, &run_id], Instant::now() + READ_BUDGET, error).await?;
     let Some(row) = found.first() else {
         return Ok(EventCancel::NotFound);
     };
     let status: &str = row.try_get(0).map_err(|_| error)?;
     let terminal: Option<&str> = row.try_get(1).map_err(|_| error)?;
     Ok(match (status, terminal) {
+        ("pending", None) if row.try_get::<_, bool>(3).map_err(|_| error)? => {
+            EventCancel::Prepared {
+                thread_id: row.try_get(2).map_err(|_| error)?,
+            }
+        }
         ("pending", None) => EventCancel::Pending {
             thread_id: row.try_get(2).map_err(|_| error)?,
         },
@@ -890,15 +1232,14 @@ pub async fn cancel_state(
         _ => EventCancel::Ended,
     })
 }
-/// Cancels the binding's accepted message of `run_id` while it is pending without a terminal;
-/// `false` when no such message was pending.
+/// Cancels the binding's unprepared pending message of `run_id` without a terminal.
 pub async fn cancel_pending(
     client: &Client,
     binding_id: Uuid,
     run_id: &str,
 ) -> Result<bool, StoreError> {
     let error = StoreError::EventFailed;
-    let cancelled = rows(client, "UPDATE openmybot.channel_events SET dispatch_status='cancelled' WHERE binding_id=$1 AND run_id=$2 AND disposition='accepted_message' AND dispatch_status='pending' AND terminal_kind IS NULL RETURNING record_id", &[&binding_id, &run_id], Instant::now() + READ_BUDGET, error).await?;
+    let cancelled = rows(client, "UPDATE openmybot.channel_events SET dispatch_status='cancelled' WHERE binding_id=$1 AND run_id=$2 AND disposition='accepted_message' AND dispatch_status='pending' AND batch_run_id IS NULL AND terminal_kind IS NULL RETURNING record_id", &[&binding_id, &run_id], Instant::now() + READ_BUDGET, error).await?;
     Ok(!cancelled.is_empty())
 }
 

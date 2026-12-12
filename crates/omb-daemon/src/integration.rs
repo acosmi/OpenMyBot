@@ -4,8 +4,8 @@
 //! fake plugin emits; events written to the store directly are written before the channel tasks
 //! start.
 use crate::{
-    CANCEL_QUEUE, DaemonError, OMB_REPLY_CANCEL_REQUESTED_V1, StatusOptions, StatusSnapshot,
-    TERMINAL_QUEUE, Timings,
+    CANCEL_QUEUE, DaemonError, OMB_REPLY_CANCEL_NONE_V1, OMB_REPLY_CANCEL_REQUESTED_V1,
+    OMB_REPLY_HELP_V1, StatusOptions, StatusSnapshot, TERMINAL_QUEUE, Timings,
     agent::{AgentRuntime, tests as agent},
     channels::{Channels, Outbound, utc_millis},
     config,
@@ -20,7 +20,10 @@ use crate::{
 use omb_hostdriver::{HostDriverConfig, Limits, WorkspaceRoots};
 use omb_store::{ChannelKind, testkit};
 use openbot_application::RunTerminalNotice;
-use openbot_contracts::ids::{ActorId, RunId, thread::ThreadIdentity};
+use openbot_contracts::{
+    command::ThreadHistoryRole,
+    ids::{ActorId, RunId, ThreadId, thread::ThreadIdentity},
+};
 use openbot_infra::auth::single_user::SINGLE_USER_ACTOR_ID;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -62,6 +65,14 @@ fn timings() -> Timings {
         delivery_poll: Duration::from_millis(50),
         delivery_retry: [Duration::from_millis(300); 5],
         ..Timings::default()
+    }
+}
+/// Legacy redelivery races need each acceptance to be claimable while copies are still arriving.
+fn immediate_dispatch() -> Timings {
+    Timings {
+        coalesce_window: Duration::ZERO,
+        coalesce_max_events: 1,
+        ..timings()
     }
 }
 /// A text event of channel `kind` created now, as the fake plugin emits it.
@@ -692,6 +703,146 @@ async fn happy_line_pushed_update_runs_and_sends_one_result() {
 
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn sender_burst_starts_one_run_settles_each_event_and_sends_one_result() {
+    let mut rig = Rig::start(agent::happy, timings()).await;
+    rig.bind("telegram").await;
+    rig.pair().await;
+    let texts = [
+        "first note",
+        "second note",
+        "third note",
+        "第四条",
+        "last note",
+    ];
+    let updates: Vec<_> = (2..)
+        .zip(texts)
+        .map(|(id, text)| update(id, OWNER, OWNER, text))
+        .collect();
+    for event in &updates {
+        rig.telegram.push(event);
+    }
+    let controls = [
+        (7, "help", OMB_REPLY_HELP_V1),
+        (8, "status", "待处理：5 条"),
+        (9, "cancel", OMB_REPLY_CANCEL_NONE_V1),
+    ];
+    for (id, command, _) in controls {
+        rig.telegram
+            .push(&update(id, OWNER, OWNER, &format!("/{command}")));
+    }
+    rig.consumed("9", 1).await;
+    let run = rig.run_of(2).await;
+    assert_eq!(rig.terminal_of(&run).await, "succeeded");
+    assert_eq!(rig.result_of(&run).await, result_text(&run));
+
+    let accepted = rig.client.query("SELECT row_to_json(e) FROM openmybot.channel_events e WHERE disposition='accepted_message' ORDER BY accepted_at,record_id", &[]).await.unwrap();
+    let accepted: Vec<Value> = accepted.iter().map(|row| row.get(0)).collect();
+    assert_eq!(accepted.len(), 5);
+    let thread = ThreadId::new(accepted[0]["thread_id"].as_str().unwrap());
+    assert!(accepted[0]["terminal_at"].is_string());
+    let mut run_ids = HashSet::new();
+    for (id, (event, text)) in (2..=6).zip(accepted.iter().zip(texts)) {
+        assert_eq!(event["event_key"], id.to_string());
+        assert_eq!(event["text"], text);
+        let expected = if id == 2 { "dispatched" } else { "coalesced" };
+        assert_eq!(event["dispatch_status"], expected, "{event}");
+        assert_eq!(event["dispatch_attempts"], 1);
+        assert_eq!(event["batch_run_id"], run);
+        assert_eq!(event["terminal_kind"], "succeeded");
+        assert_eq!(event["terminal_at"], accepted[0]["terminal_at"]);
+        assert!(run_ids.insert(event["run_id"].as_str().unwrap()));
+    }
+    let timing = rig.client.query_one("SELECT max(accepted_at)-min(accepted_at)<=interval '2 seconds', min(dispatched_at)>=max(accepted_at)+interval '3 seconds' FROM openmybot.channel_events WHERE disposition='accepted_message'", &[]).await.unwrap();
+    assert!(
+        timing.get::<_, bool>(0),
+        "five messages did not arrive within two seconds"
+    );
+    assert!(
+        timing.get::<_, bool>(1),
+        "dispatch did not wait for the sender window"
+    );
+
+    let sent = rig.sent();
+    for (id, command, expected) in controls {
+        let event = rig.event(id).await;
+        assert_eq!(event["disposition"], "control_command");
+        assert_eq!(event["command"], command);
+        assert!(event["run_id"].is_null());
+        assert!(event["batch_run_id"].is_null());
+        let key = format!("control_reply:{}", event["record_id"].as_str().unwrap());
+        let reply = sent
+            .iter()
+            .find(|frame| frame["idempotency_key"] == key)
+            .unwrap();
+        assert!(body(reply).contains(expected), "{reply}");
+    }
+    let control_replies = rig.client.query_one("SELECT count(*) FROM openmybot.deliveries d JOIN openmybot.channel_events leader ON leader.run_id=$1 WHERE d.kind='control_reply' AND d.status='sent' AND d.finished_at < leader.dispatched_at", &[&run]).await.unwrap().get::<_, i64>(0);
+    assert_eq!(
+        control_replies, 3,
+        "all controls must reply before batch dispatch"
+    );
+
+    for event in &updates {
+        rig.telegram.push(event);
+    }
+    rig.consumed("6", 2).await;
+    for (id, before) in (2..=6).zip(accepted) {
+        assert_eq!(acks(&rig.telegram, &id.to_string()), 2);
+        assert_eq!(rig.event(id).await, before);
+    }
+    assert_eq!(
+        rig.count(
+            "SELECT count(*) FROM openmybot.channel_events WHERE disposition='accepted_message'"
+        )
+        .await,
+        5
+    );
+    let conversation = agent::settled(&rig.fixture, &thread).await;
+    assert_eq!(conversation.active_run_id, None);
+    assert_eq!(
+        conversation
+            .messages
+            .iter()
+            .filter(|message| {
+                message.role == ThreadHistoryRole::Assistant && message.content == "hello from fake"
+            })
+            .count(),
+        1
+    );
+    assert_eq!(
+        rig.count(
+            "SELECT count(*) FROM openmybot.host_driver_sessions WHERE record_kind='session'"
+        )
+        .await,
+        1
+    );
+    let session = agent::session(&rig.client, &RunId::new(&run)).await;
+    assert_eq!(session["end_reason"], "result_success");
+    let report = std::fs::read_to_string(rig.fixture.root.join("home/report.jsonl")).unwrap();
+    let prompts: Vec<_> = report
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| entry["event"] == "stdin" && entry["frame"]["type"] == "user")
+        .collect();
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+    assert!(
+        prompts[0]["frame"]["message"]["content"]
+            .as_str()
+            .unwrap()
+            .contains(&texts.join("\n\n")),
+        "{prompts:?}"
+    );
+    assert_eq!(
+        rig.count("SELECT count(*) FROM openmybot.deliveries WHERE kind='run_result'")
+            .await,
+        1
+    );
+    assert_eq!(rig.sent().len(), 5);
+    rig.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn permission_line_notice_cli_approve_then_one_result() {
     let mut rig = Rig::start(asking, timings()).await;
     rig.bind("telegram").await;
@@ -941,7 +1092,7 @@ async fn redelivered_update_adds_no_event_no_run_and_one_result() {
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn race_duplicate_delivery_dispatcher_and_engine_run_once_per_round() {
-    let mut rig = Rig::start(agent::happy, timings()).await;
+    let mut rig = Rig::start(agent::happy, immediate_dispatch()).await;
     rig.bind("telegram").await;
     rig.pair().await;
     // RACE_REPEAT_MIN rounds; each round's redeliveries overlap the claim, `begin` and the start.
@@ -991,7 +1142,7 @@ async fn race_duplicate_delivery_dispatcher_and_engine_run_once_per_round() {
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn feishu_redelivery_racing_dispatch_adds_no_run() {
-    let mut rig = Rig::start(agent::happy, timings()).await;
+    let mut rig = Rig::start(agent::happy, immediate_dispatch()).await;
     rig.bind("feishu").await;
     // Pairs the Feishu chat `oc_rig` of `ou_rig`.
     let (binding, code) = rig.pair_start("feishu", "crabcode").await;

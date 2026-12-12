@@ -64,9 +64,11 @@ const EXPECTED_CHECKS: &[(&str, &[&str])] = &[
             "channel_kind ~ '^[a-z][a-z0-9_]{0,31}$'",
             "disposition IN ('accepted_message','control_command','pairing_succeeded','pairing_failed','pairing_locked','dropped_unbound','dropped_not_private','dropped_inactive','rejected_outside_window','rejected_too_long','rejected_unsupported','rejected_malformed','rejected_queue_full','gap')",
             "command IN ('help','start','status','cancel','pair','unknown')",
-            "dispatch_status IN ('pending','dispatched','conflict','expired','cancelled')",
+            "dispatch_status IN ('pending','dispatched','coalesced','conflict','expired','cancelled')",
             "terminal_kind IN ('succeeded','failed','cancelled','reconciliation_required')",
             "gap_reason IN ('daemon_down','daemon_suspended','connect_failed','stream_broken','receiver_suspended','plugin_missing')",
+            "batch_run_id IS NULL OR octet_length(batch_run_id) <= 128",
+            "(dispatch_status = 'coalesced') = (batch_run_id IS NOT NULL AND batch_run_id <> run_id)",
         ],
     ),
     (
@@ -371,6 +373,10 @@ async fn catalog_matches_six_tables_all_columns_types_nullability_and_defaults()
     );
     expected.insert(
         ("channel_events".to_owned(), "run_id".to_owned()),
+        ("text".to_owned(), false, None),
+    );
+    expected.insert(
+        ("channel_events".to_owned(), "batch_run_id".to_owned()),
         ("text".to_owned(), false, None),
     );
     expected.insert(
@@ -682,7 +688,7 @@ async fn catalog_matches_six_tables_all_columns_types_nullability_and_defaults()
         .iter()
         .map(|r| ((r.get(0), r.get(1)), (r.get(2), r.get(3), r.get(4))))
         .collect();
-    assert_eq!(actual.len(), 123);
+    assert_eq!(actual.len(), 124);
     assert_eq!(actual, expected);
     session.close().await;
     fixture.stop().await;
@@ -771,6 +777,11 @@ async fn catalog_matches_primary_foreign_unique_and_check_constraints() {
     assert_eq!(actual_primary, expected_primary);
     let unique=session.client.query("SELECT c.relname,(SELECT string_agg(pg_get_indexdef(i.indexrelid,k,true),',' ORDER BY k) FROM generate_series(1,i.indnkeyatts) k),pg_get_expr(i.indpred,i.indrelid) FROM pg_index i JOIN pg_class c ON c.oid=i.indrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='openmybot' AND i.indisunique AND NOT i.indisprimary",&[]).await.unwrap();
     let normalize = |text: String| text.replace("::text", "").replace([' ', '(', ')'], "");
+    let batch_index = session.client.query_one("SELECT indisunique,indnkeyatts,pg_get_indexdef(indexrelid,1,true),pg_get_expr(indpred,indrelid) FROM pg_index WHERE indrelid='openmybot.channel_events'::regclass AND indexrelid='openmybot.event_batch_run'::regclass", &[]).await.unwrap();
+    assert!(!batch_index.get::<_, bool>(0));
+    assert_eq!(batch_index.get::<_, i16>(1), 1);
+    assert_eq!(batch_index.get::<_, String>(2), "batch_run_id");
+    assert_eq!(normalize(batch_index.get(3)), "batch_run_idISNOTNULL");
     let actual: BTreeMap<(String, String), Option<String>> = unique
         .iter()
         .map(|r| {
@@ -1171,6 +1182,37 @@ async fn event_i4_accept_and_reject_each_disposition_shape() {
             &format!("UPDATE openmybot.channel_events SET {field}=NULL"),
         )
         .await;
+    }
+    for (change, constraint) in [
+        ("dispatch_status='other'", "channel_events_check_19"),
+        ("dispatch_status='coalesced'", "channel_events_check_23"),
+        (
+            "dispatch_status='coalesced',batch_run_id=run_id",
+            "channel_events_check_23",
+        ),
+        ("batch_run_id='leader'", "channel_events_check_23"),
+        (
+            "dispatch_status='coalesced',batch_run_id=repeat('界',43)",
+            "channel_events_check_22",
+        ),
+    ] {
+        let error = session
+            .client
+            .batch_execute(&format!("UPDATE openmybot.channel_events SET {change}"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.as_db_error().unwrap().constraint(), Some(constraint));
+    }
+    for change in [
+        "dispatch_status='dispatched',batch_run_id=run_id",
+        "dispatch_status='coalesced',batch_run_id=repeat('x',128)",
+        "dispatch_status='pending',batch_run_id=NULL",
+    ] {
+        session
+            .client
+            .batch_execute(&format!("UPDATE openmybot.channel_events SET {change}"))
+            .await
+            .unwrap();
     }
     for disposition in ["dropped_unbound", "dropped_not_private"] {
         session.client.batch_execute(&format!("UPDATE openmybot.channel_events SET disposition='{disposition}',text=NULL,fingerprint=NULL,sender_key=NULL,chat_key=NULL")).await.unwrap();

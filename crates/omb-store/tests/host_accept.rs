@@ -1,8 +1,9 @@
 //! Host run acceptance and per-binding cancel against an own PostgreSQL 17.11 cluster.
 use omb_store::{
-    Claim, DISPATCH_QUEUE_MAX, DispatchOutcome, EventCancel, HostAccept, HostMessage, HostRun,
-    OperationId, accept_host_begin, cancel_pending, cancel_state, claim_dispatch, expire_pending,
-    lock_dispatch, migrate, reconfirm_binding, record_dispatch, revoke_binding,
+    Claim, DISPATCH_QUEUE_MAX, DispatchCoalescing, DispatchOutcome, EventCancel, HostAccept,
+    HostMessage, HostRun, OperationId, accept_host_begin, cancel_pending, cancel_state,
+    claim_dispatch, expire_pending, lock_dispatch, migrate, reconfirm_binding, record_dispatch,
+    revoke_binding,
     testkit::{
         Fixture, Session, deadline, insert_event_for_run, insert_host_binding, insert_sender,
         set_terminal, shift_event, suspend_binding,
@@ -306,7 +307,10 @@ async fn accepted_begins_are_claimed_oldest_first_one_open_run_at_a_time() {
     let host = env.host().await;
     let first = accepted(env.begin("op-1", "first").await);
     let second = accepted(env.begin("op-2", "second").await);
-    let Claim::Item(item) = claim_dispatch(env.client()).await.unwrap() else {
+    let Claim::Item(item) = claim_dispatch(env.client(), DispatchCoalescing::default())
+        .await
+        .unwrap()
+    else {
         panic!("first claim");
     };
     let record = env.record("op-1").await;
@@ -316,19 +320,31 @@ async fn accepted_begins_are_claimed_oldest_first_one_open_run_at_a_time() {
     assert_eq!(item.run_id, first.run_id);
     assert_eq!(item.text, "first");
     assert_eq!(item.attempts, 0);
-    let dispatch = lock_dispatch(&mut env.session.client, record, deadline())
+    let dispatch = lock_dispatch(
+        &mut env.session.client,
+        record,
+        DispatchCoalescing::default(),
+        deadline(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(dispatch.text, "first");
+    record_dispatch(dispatch, DispatchOutcome::Dispatched, deadline())
         .await
-        .unwrap()
         .unwrap();
-    record_dispatch(dispatch, record, DispatchOutcome::Dispatched, deadline())
-        .await
-        .unwrap();
+    assert_eq!(env.event("op-2").await["dispatch_status"], "pending");
     assert!(matches!(
-        claim_dispatch(env.client()).await.unwrap(),
+        claim_dispatch(env.client(), DispatchCoalescing::default())
+            .await
+            .unwrap(),
         Claim::Idle { .. }
     ));
     set_terminal(env.client(), record, "succeeded").await;
-    let Claim::Item(item) = claim_dispatch(env.client()).await.unwrap() else {
+    let Claim::Item(item) = claim_dispatch(env.client(), DispatchCoalescing::default())
+        .await
+        .unwrap()
+    else {
         panic!("second claim");
     };
     assert_eq!(item.record_id, env.record("op-2").await);
@@ -486,7 +502,9 @@ async fn cancel_acts_only_on_a_pending_run_of_the_binding() {
         EventCancel::Ended
     );
     assert!(matches!(
-        claim_dispatch(env.client()).await.unwrap(),
+        claim_dispatch(env.client(), DispatchCoalescing::default())
+            .await
+            .unwrap(),
         Claim::Idle { .. }
     ));
     let client = env.client();
@@ -565,14 +583,18 @@ async fn cancel_racing_the_dispatch_receipt_leaves_one_consistent_outcome() {
         let record = env.record(&id).await;
         // The dispatcher's side: the lock, an engine begin of a few milliseconds, the receipt.
         let dispatch = async {
-            let Some(dispatch) = lock_dispatch(&mut dispatcher.client, record, deadline())
-                .await
-                .unwrap()
-            else {
+            let Some(dispatch) = lock_dispatch(
+                &mut dispatcher.client,
+                record,
+                DispatchCoalescing::default(),
+                deadline(),
+            )
+            .await
+            .unwrap() else {
                 return false;
             };
             tokio::time::sleep(Duration::from_millis(round % 3)).await;
-            record_dispatch(dispatch, record, DispatchOutcome::Dispatched, deadline())
+            record_dispatch(dispatch, DispatchOutcome::Dispatched, deadline())
                 .await
                 .unwrap();
             true

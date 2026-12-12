@@ -29,13 +29,22 @@ pub struct ResumeSession {
     pub record_id: Uuid,
     pub native_session_id: String,
 }
-/// Resolves the binding's earliest event with a run that is pending or dispatched and has no
-/// terminal, and for a sender binding the session it resumes.
+/// Resolves the binding's open dispatched run or next pending leader, and a sender's resumable
+/// session. Prepared membership takes precedence over pending arrivals.
 pub async fn resolve_run(
     client: &Client,
     binding_id: Uuid,
 ) -> Result<Option<RunTarget>, StoreError> {
-    let found = rows(client, "SELECT b.binding_kind='host',e.run_id,e.thread_id,b.workspace_dir,b.chat_key,s.record_id,s.native_session_id FROM openmybot.channel_bindings b JOIN LATERAL (SELECT run_id,thread_id FROM openmybot.channel_events WHERE binding_id=b.binding_id AND run_id IS NOT NULL AND dispatch_status IN ('pending','dispatched') AND terminal_kind IS NULL ORDER BY accepted_at,record_id LIMIT 1) e ON true LEFT JOIN LATERAL (SELECT h.record_id,h.native_session_id FROM openmybot.host_driver_sessions h JOIN openmybot.channel_events r ON r.run_id=h.run_id WHERE b.binding_kind='sender' AND h.record_kind='session' AND h.binding_id=b.binding_id AND h.end_reason='result_success' AND h.resumable AND h.native_session_id IS NOT NULL AND r.thread_id=e.thread_id ORDER BY h.ended_at DESC,h.record_id DESC LIMIT 1) s ON true WHERE b.binding_id=$1 AND b.status='active' AND b.binding_kind IN ('sender','host')", &[&binding_id], Instant::now() + READ_BUDGET, ERROR).await?;
+    let found = rows(client, "SELECT b.binding_kind='host',e.run_id,e.thread_id,b.workspace_dir,b.chat_key,s.record_id,s.native_session_id
+         FROM openmybot.channel_bindings b
+         JOIN LATERAL (
+             SELECT run_id,thread_id,terminal_kind FROM openmybot.channel_events
+             WHERE binding_id=b.binding_id AND run_id IS NOT NULL AND dispatch_status IN ('pending','dispatched')
+               AND (terminal_kind IS NULL OR (dispatch_status='pending' AND batch_run_id IS NOT NULL))
+             ORDER BY (dispatch_status='dispatched') DESC,batch_run_id IS NULL,accepted_at,record_id LIMIT 1
+         ) e ON e.terminal_kind IS NULL
+         LEFT JOIN LATERAL (SELECT h.record_id,h.native_session_id FROM openmybot.host_driver_sessions h JOIN openmybot.channel_events r ON r.run_id=h.run_id WHERE b.binding_kind='sender' AND h.record_kind='session' AND h.binding_id=b.binding_id AND h.end_reason='result_success' AND h.resumable AND h.native_session_id IS NOT NULL AND r.thread_id=e.thread_id ORDER BY h.ended_at DESC,h.record_id DESC LIMIT 1) s ON true
+         WHERE b.binding_id=$1 AND b.status='active' AND b.binding_kind IN ('sender','host')", &[&binding_id], Instant::now() + READ_BUDGET, ERROR).await?;
     let Some(row) = found.first() else {
         return Ok(None);
     };

@@ -1030,15 +1030,15 @@ impl BindingRunCanceller {
         let mut found = cancel_state(&self.client, binding_id, run_id)
             .await
             .map_err(pg::map_store_error)?;
-        if let EventCancel::Pending { thread_id } = &found {
+        if let EventCancel::Pending { thread_id } | EventCancel::Prepared { thread_id } = &found {
             if let Some(state) =
                 cancel_run(self.application.as_ref(), &self.resolver, thread_id, run_id).await?
             {
                 return Ok(state);
             }
-            // The engine has no run yet, but a begin of it whose COMMIT outcome is unknown may
-            // still land; the next dispatch attempt settles it.
-            if unknown.contains(run_id) {
+            // A prepared message may be in its leader's input even if its own run does not exist.
+            // A single direct dispatch can also still land after an unknown begin receipt.
+            if matches!(found, EventCancel::Prepared { .. }) || unknown.contains(run_id) {
                 return Err(DaemonError::RequestTimeout);
             }
             if cancel_pending(&self.client, binding_id, run_id)
@@ -1054,6 +1054,7 @@ impl BindingRunCanceller {
         match found {
             EventCancel::NotFound => Err(DaemonError::RunNotFound),
             EventCancel::Ended => Ok("already_terminal"),
+            EventCancel::Prepared { .. } => Err(DaemonError::RequestTimeout),
             EventCancel::Open { thread_id } => cancel_run(
                 self.application.as_ref(),
                 &self.resolver,
@@ -1311,8 +1312,8 @@ mod tests {
     use omb_channel_sdk::PLUGIN_MAX;
     use omb_hostdriver::{HostDriverConfig, Limits, OMB_NOTICE_PERMISSION_V2};
     use omb_store::{
-        Claim, DispatchOutcome, Suspension, TerminalKind, lock_dispatch, record_dispatch,
-        record_terminal, testkit,
+        Claim, DispatchCoalescing, DispatchOutcome, Suspension, TerminalKind, claim_dispatch,
+        lock_dispatch, record_dispatch, record_terminal, testkit,
     };
     use openbot_application::{
         BeginDelegatedThreadRun, DelegatedUntrustedMaterial, RunTerminalKind,
@@ -1631,12 +1632,19 @@ mod tests {
     // ---- Real PostgreSQL cases --------------------------------------------------------------
 
     const TEXT: &str = "test message";
+    const SINGLE_EVENT: DispatchCoalescing = DispatchCoalescing {
+        window: Duration::ZERO,
+        max_wait: Duration::ZERO,
+        max_events: 1,
+    };
     fn quick_channels() -> Timings {
         Timings {
             heartbeat: Duration::from_millis(100),
             backoff_min: Duration::from_millis(10),
             backoff_max: Duration::from_millis(100),
             dispatch_retry: Duration::from_millis(100),
+            coalesce_window: SINGLE_EVENT.window,
+            coalesce_max_events: SINGLE_EVENT.max_events,
             ..Timings::default()
         }
     }
@@ -2687,7 +2695,7 @@ mod tests {
         let env = Env::start().await;
         let (_, _, _, next) = paused(&env).await;
         assert!(matches!(
-            omb_store::claim_dispatch(&env.client).await.unwrap(),
+            claim_dispatch(&env.client, SINGLE_EVENT).await.unwrap(),
             Claim::Idle { .. }
         ));
         let row = testkit::read_row(&env.client, "channel_events", "record_id", next).await;
@@ -2766,7 +2774,7 @@ mod tests {
             testkit::read_row(&env.client, "channel_events", "record_id", old).await,
             old_row
         );
-        let Claim::Item(item) = omb_store::claim_dispatch(&env.client).await.unwrap() else {
+        let Claim::Item(item) = claim_dispatch(&env.client, SINGLE_EVENT).await.unwrap() else {
             panic!("next event is claimed");
         };
         assert_eq!(item.record_id, next);
@@ -5162,13 +5170,12 @@ mod tests {
             })
             .await
             .unwrap();
-        let dispatch = lock_dispatch(&mut env.client, record, later())
+        let dispatch = lock_dispatch(&mut env.client, record, SINGLE_EVENT, later())
             .await
             .unwrap()
             .unwrap();
         record_dispatch(
             dispatch,
-            record,
             DispatchOutcome::RetryAfter(Duration::from_secs(5)),
             later(),
         )
@@ -5291,13 +5298,12 @@ mod tests {
         // receipt scheduled a retry.
         let first = host_event(&env, "a-1").await;
         let record: Uuid = first["record_id"].as_str().unwrap().parse().unwrap();
-        let dispatch = lock_dispatch(&mut env.client, record, later())
+        let dispatch = lock_dispatch(&mut env.client, record, SINGLE_EVENT, later())
             .await
             .unwrap()
             .unwrap();
         record_dispatch(
             dispatch,
-            record,
             DispatchOutcome::RetryAfter(Duration::from_millis(100)),
             later(),
         )
@@ -5869,13 +5875,12 @@ mod tests {
             })
             .await
             .unwrap();
-        let dispatch = lock_dispatch(&mut env.client, record, later())
+        let dispatch = lock_dispatch(&mut env.client, record, SINGLE_EVENT, later())
             .await
             .unwrap()
             .unwrap();
         record_dispatch(
             dispatch,
-            record,
             DispatchOutcome::RetryAfter(Duration::from_secs(5)),
             later(),
         )

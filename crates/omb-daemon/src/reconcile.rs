@@ -3,8 +3,8 @@
 use crate::{ChannelError, Connection, Task, Timings};
 use omb_store::{
     EndReason, HostKind, OpenRun, SessionEnd, StopRecord, StoreError, TerminalKind, clear_content,
-    delete_expired, deny_undecided_permissions, end_session, list_orphan_sessions,
-    mark_sending_unknown, record_terminal, unfinished_runs,
+    confirm_prepared_run, delete_expired, deny_undecided_permissions, end_session,
+    list_orphan_sessions, mark_sending_unknown, record_terminal, unfinished_runs,
 };
 use openbot_application::ApplicationService;
 use openbot_contracts::{
@@ -132,23 +132,34 @@ pub(crate) fn start_sweeper(
     })
 }
 
-/// Writes the terminal of each dispatched run the engine has finished; a run the engine still
-/// runs, or whose terminal is not seen, waits for the next reconciliation.
+/// Reconciles positive engine evidence for dispatched runs and prepared batches.
 async fn backfill(client: &mut Client, reconciler: &Reconciler) -> Result<(), StoreError> {
     for open in unfinished_runs(client, deadline()).await? {
-        let Some(kind) = engine_terminal(reconciler, &open).await else {
-            continue;
+        let written = match engine_run(reconciler, &open).await {
+            Some(EngineRun::Active) => {
+                confirm_prepared_run(client, &open.run_id, deadline()).await?
+            }
+            Some(EngineRun::Terminal(kind)) => {
+                record_terminal(client, &open.run_id, kind, deadline())
+                    .await?
+                    .is_some_and(|terminal| terminal.written)
+            }
+            None => false,
         };
-        let written = record_terminal(client, &open.run_id, kind, deadline()).await?;
-        if written.is_some_and(|terminal| terminal.written) {
+        if written {
             reconciler.wake.notify_one();
         }
     }
     Ok(())
 }
-/// The run's terminal from the thread's journal, replayed up to the conversation snapshot; an
-/// unavailable conversation read replays without a bound.
-async fn engine_terminal(reconciler: &Reconciler, open: &OpenRun) -> Option<TerminalKind> {
+enum EngineRun {
+    Active,
+    Terminal(TerminalKind),
+}
+
+/// The conversation identifies an active run; terminal evidence comes from its thread journal.
+/// When a conversation read is unavailable, the replay has only its time budget as a bound.
+async fn engine_run(reconciler: &Reconciler, open: &OpenRun) -> Option<EngineRun> {
     let thread_id = ThreadId::new(&open.thread_id);
     let run_id = RunId::new(&open.run_id);
     let conversation = reconciler
@@ -166,7 +177,7 @@ async fn engine_terminal(reconciler: &Reconciler, open: &OpenRun) -> Option<Term
                 && snapshot.active_run_state
                     != Some(ThreadForegroundRunState::ReconciliationRequired)
             {
-                return None;
+                return Some(EngineRun::Active);
             }
             Some(snapshot.last_event_sequence?)
         }
@@ -202,6 +213,7 @@ async fn engine_terminal(reconciler: &Reconciler, open: &OpenRun) -> Option<Term
     .await
     .ok()
     .flatten()
+    .map(EngineRun::Terminal)
 }
 fn terminal_of(kind: ThreadRunEventKind) -> Option<TerminalKind> {
     match kind {
@@ -428,6 +440,25 @@ pub(crate) mod tests {
         let run = format!("run-{}", Uuid::now_v7());
         let record = Uuid::now_v7();
         assert_eq!(client.execute("INSERT INTO openmybot.channel_events(record_id,record_kind,channel_kind,source_key,event_key,accepted_at,binding_id,disposition,text,text_sha256,run_id,thread_id,dispatch_status,dispatched_at) SELECT $1,'event',b.channel_kind,b.source_key,(SELECT count(*)+1 FROM openmybot.channel_events e WHERE e.record_kind='event' AND e.channel_kind=b.channel_kind AND e.source_key=b.source_key)::text,statement_timestamp(),b.binding_id,'accepted_message','test message',sha256('test message'::bytea),$3,$4,'dispatched',statement_timestamp() FROM openmybot.channel_bindings b WHERE b.binding_id=$2", &[&record, &binding, &run, &thread.as_str()]).await.unwrap(), 1);
+        begin_event(
+            fixture,
+            binding,
+            thread,
+            record,
+            &run,
+            "test message".into(),
+        )
+        .await
+    }
+
+    async fn begin_event(
+        fixture: &Fixture,
+        binding: Uuid,
+        thread: &ThreadId,
+        record: Uuid,
+        run: &str,
+        text: String,
+    ) -> Run {
         fixture
             .engine()
             .assembly
@@ -441,18 +472,18 @@ pub(crate) mod tests {
                 revision: 1,
                 trigger_id: record.to_string(),
                 thread_id: thread.clone(),
-                run_id: RunId::new(&run),
+                run_id: RunId::new(run),
                 bot_id: BotId::new(BOT_ID),
                 untrusted_material: Some(DelegatedUntrustedMaterial {
                     source_ref: format!("omb:channel_events:{record}"),
-                    text: "test message".into(),
+                    text,
                 }),
             })
             .await
             .unwrap();
         Run {
             thread: thread.clone(),
-            run: RunId::new(&run),
+            run: RunId::new(run),
         }
     }
     /// An active Telegram receiver on source `1001` whose envelope seals [`TOKEN`].
@@ -1254,6 +1285,93 @@ pub(crate) mod tests {
         assert_eq!(event(&client, &run.run).await, first);
         assert_eq!(results(&client, &run.run).await, rows);
         assert!(!woken(&reconciler.wake).await);
+        drop(client);
+        fixture.stop().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "own PG17.11; explicit binary directory; serial"]
+    async fn startup_recovers_finished_prepared_batch_past_ttl() {
+        let mut fixture = Fixture::start_with_host(happy).await;
+        let mut client = fixture.client().await;
+        drop(fixture.take_terminals());
+        let runtime = AgentRuntime::start(fixture.engine(), fixture.pg.database_config()).unwrap();
+        let (binding, thread) = sender(&fixture, &client, "telegram").await;
+        let leader_run = format!("run-{}", Uuid::now_v7());
+        let follower_run = RunId::new(format!("run-{}", Uuid::now_v7()));
+        let leader = testkit::insert_event_for_run(
+            &client,
+            binding,
+            &leader_run,
+            thread.as_str(),
+            "pending",
+        )
+        .await;
+        let follower = testkit::insert_event_for_run(
+            &client,
+            binding,
+            follower_run.as_str(),
+            thread.as_str(),
+            "pending",
+        )
+        .await;
+        testkit::shift_event(&client, leader, "accepted_at", -2.0).await;
+        testkit::shift_event(&client, follower, "accepted_at", -1.0).await;
+        let mut dispatch = omb_store::lock_dispatch(
+            &mut client,
+            leader,
+            omb_store::DispatchCoalescing::default(),
+            deadline(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(dispatch.text, "test message\n\ntest message");
+        let run = begin_event(
+            &fixture,
+            binding,
+            &thread,
+            leader,
+            &leader_run,
+            std::mem::take(&mut dispatch.text),
+        )
+        .await;
+        drop(dispatch);
+        agent::settled(&fixture, &thread).await;
+        runtime.stop().await;
+
+        let ttl = crate::DISPATCH_PENDING_TTL;
+        testkit::shift_event(&client, leader, "accepted_at", -ttl.as_secs_f64() - 2.0).await;
+        testkit::shift_event(&client, follower, "accepted_at", -ttl.as_secs_f64() - 1.0).await;
+        let before = event(&client, &run.run).await;
+        assert_eq!(before["dispatch_status"], "pending");
+        assert!(before["terminal_kind"].is_null());
+
+        let reconciler = reconciler(&fixture);
+        startup(&mut client, &reconciler).await.unwrap();
+        let first = event(&client, &run.run).await;
+        let second = event(&client, &follower_run).await;
+        assert_eq!(first["dispatch_status"], "dispatched");
+        assert_eq!(second["dispatch_status"], "coalesced");
+        assert_eq!(first["batch_run_id"], leader_run);
+        assert_eq!(second["batch_run_id"], leader_run);
+        assert_eq!(first["terminal_kind"], "succeeded");
+        assert_eq!(second["terminal_kind"], "succeeded");
+        assert!(first["terminal_at"].is_string());
+        assert_eq!(second["terminal_at"], first["terminal_at"]);
+        let deliveries = results(&client, &run.run).await;
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0]["status"], "pending");
+        assert!(results(&client, &follower_run).await.is_empty());
+        assert_eq!(
+            omb_store::expire_pending(&mut client, ttl, crate::OMB_EXPIRY_NOTICE_V1, deadline())
+                .await
+                .unwrap()
+                .count,
+            0
+        );
+        startup(&mut client, &reconciler).await.unwrap();
+        assert_eq!(results(&client, &run.run).await, deliveries);
         drop(client);
         fixture.stop().await;
     }

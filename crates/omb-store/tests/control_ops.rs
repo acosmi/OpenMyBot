@@ -1,10 +1,10 @@
 //! Store functions of the owner's control operations against an own PostgreSQL 17.11 cluster.
 use omb_store::{
-    AcceptOutcome, AcceptedEvent, ChannelKind, Claim, Command, Content, Disposition, IdentityKey,
-    NewReceiver, NormalizedEvent, OpenRun, PairAttempt, PairOutcome, PairStart, ReplyTexts,
-    ResetDone, SessionStart, Settled, StateLabels, StoreError, Suspension, accept_event,
-    activate_host, activate_receiver, claim_dispatch, list_bindings, migrate, open_run,
-    pair_attempt, pair_start, receiver_row, reset_thread, revoke_binding, run_facts,
+    AcceptOutcome, AcceptedEvent, ChannelKind, Claim, Command, Content, DispatchCoalescing,
+    Disposition, IdentityKey, NewReceiver, NormalizedEvent, OpenRun, PairAttempt, PairOutcome,
+    PairStart, ReplyTexts, ResetDone, SessionStart, Settled, StateLabels, StoreError, Suspension,
+    accept_event, activate_host, activate_receiver, claim_dispatch, list_bindings, migrate,
+    open_run, pair_attempt, pair_start, receiver_row, reset_thread, revoke_binding, run_facts,
     suspend_receiver,
     testkit::{
         Fixture, Session, deadline, insert_event_for_run, insert_host_binding,
@@ -152,7 +152,10 @@ async fn replies(client: &Client) -> Vec<String> {
         .collect()
 }
 async fn claimed(client: &Client) -> Option<(Uuid, String)> {
-    match claim_dispatch(client).await.unwrap() {
+    match claim_dispatch(client, DispatchCoalescing::default())
+        .await
+        .unwrap()
+    {
         Claim::Item(item) => Some((item.record_id, item.thread_id)),
         Claim::Idle { .. } => None,
     }
@@ -970,6 +973,7 @@ async fn claim_dispatch_is_paused_until_reset_thread() {
     let unknown = dispatched(env.client(), sender, "r1", "thread-T").await;
     set_terminal(env.client(), unknown, "reconciliation_required").await;
     let queued = insert_event_for_run(env.client(), sender, "r2", "thread-T", "pending").await;
+    shift_event(env.client(), queued, "accepted_at", -4.0).await;
     assert_eq!(claimed(env.client()).await, None);
     reset(&mut env, sender, "r1", "thread-N").await.unwrap();
     assert_eq!(
@@ -987,6 +991,7 @@ async fn claim_dispatch_pause_ignores_reconciliation_on_other_threads() {
     let old = dispatched(env.client(), sender, "r1", "thread-OLD").await;
     set_terminal(env.client(), old, "reconciliation_required").await;
     let queued = insert_event_for_run(env.client(), sender, "r2", "thread-T", "pending").await;
+    shift_event(env.client(), queued, "accepted_at", -4.0).await;
     assert_eq!(
         claimed(env.client()).await,
         Some((queued, "thread-T".to_owned()))
