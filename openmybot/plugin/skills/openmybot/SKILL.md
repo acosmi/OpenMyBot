@@ -20,7 +20,7 @@ These tools hand work to the local OpenMyBot daemon and report on it. Each run e
 A failed call returns an error result whose text is one code:
 
 - `wrok_not_running`: the daemon is not running. Ask the owner to start `openmybot daemon`; these tools never start it.
-- `host_not_bound`: this host has no host binding. Ask the owner to run `openmybot bindings host <host> --workspace <directory>`, with `crabcode` or `claude` as `<host>` for the host you are running in.
+- `host_not_bound` means the host has no binding. For wrok Code, ask the owner to run `openmybot bindings host wrokcode --workspace <absolute-directory>`. For another host, use its configured host identifier.
 - `host_binding_suspended`: the owner has to run `openmybot bindings reconfirm <binding_id>`.
 - `run_not_found`: the run does not belong to this host binding.
 - `dispatch_queue_full`: 20 runs are already waiting; try again later.
