@@ -96,7 +96,7 @@ A pending or unknown OAuth refresh operation also blocks reuse of that credentia
 
 ```sh
 cargo fmt --all -- --check
-cargo test -p openbot-testkit --features xtask --bin xtask
+cargo test -p "*-testkit" --features xtask --bin xtask
 cargo xtask parity-check --fixtures-only
 cargo xtask recount --fixtures-only
 cargo xtask i18n-check
@@ -121,4 +121,4 @@ For small-scale commercial use, send one registration email before you start. Yo
 
 For registration, licensing, or an extension, email any one of <bot@wrokbot.com>, <bot@openmybot.com>, or <fuwu@acosmi.com>. Registration details, counting rules, and full terms are in [LICENSE](LICENSE).
 
-Product and technical planning draws on grok bot and open bot, together with the open-source project crabcode-tui. See [NOTICE](NOTICE) for third-party acknowledgements. Third-party code, fonts, icons, and other assets retain their respective licenses.
+Product and technical planning draws on Grok Bot and the open-source project crabcode-tui. See [NOTICE](NOTICE) for third-party acknowledgements. Third-party code, fonts, icons, and other assets retain their respective licenses.

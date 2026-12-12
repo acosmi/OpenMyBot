@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Source: CopilotKit/openbot@891df72f1827454d8b353d108fe5dd2313b7e30d examples/fintech/brand.yaml
-# Modified: neutral example brand; external product naming does not reuse OpenBot/CopilotKit marks.
+# Modified: neutral example brand; the product name does not use third-party trademarks.
 tenant:
   id: fintech
   product_name: Ledgerline

@@ -96,7 +96,7 @@ Rust 工具链由 `rust-toolchain.toml` 固定，Rust 依赖由 `Cargo.lock` 锁
 
 ```sh
 cargo fmt --all -- --check
-cargo test -p openbot-testkit --features xtask --bin xtask
+cargo test -p "*-testkit" --features xtask --bin xtask
 cargo xtask parity-check --fixtures-only
 cargo xtask recount --fixtures-only
 cargo xtask i18n-check
@@ -121,4 +121,4 @@ python3 tools/repository_guard.py install
 
 登记、授权与延期可发至 <bot@wrokbot.com>、<bot@openmybot.com> 或 <fuwu@acosmi.com>，任选其一。登记内容、统计口径和完整条款见 [LICENSE](LICENSE)。
 
-项目参考 grok bot 与 open bot，并结合开源项目 crabcode-tui 进行产品与技术规划。第三方声明见 [NOTICE](NOTICE)，相关代码、字体、图标等资源保留各自许可证。
+项目在产品与技术规划中参考了 Grok Bot 和开源项目 crabcode-tui。第三方声明见 [NOTICE](NOTICE)，相关代码、字体、图标等资源保留各自许可证。

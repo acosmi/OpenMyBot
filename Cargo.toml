@@ -1,4 +1,4 @@
-# OpenBot Rust workspace —— Phase 0 骨架（v3 §19.3 / §24 G0）。
+# OpenMyBot Rust workspace —— Phase 0 骨架（v3 §19.3 / §24 G0）。
 #
 # 成员集合由 v3 §5.1〈精简 workspace〉的十个核心 crate，加 R127 Windows、R228 macOS
 # LocalAuthentication 与 R282 macOS 进程观察三个窄 OS 安全边界组成。新增 crate 的四个允许理由（v4 §5.1）：
