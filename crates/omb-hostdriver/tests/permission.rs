@@ -376,14 +376,15 @@ async fn ao_t01_sensitive_paths_are_denied_for_all_three_hosts_without_notice() 
         ),
     ] {
         let name = kind.as_str();
+        let channel = format!("test_{name}");
         let run = format!("ao-t01-{name}");
         let thread = format!("T-{name}");
         let binding = omb_store::testkit::insert_sender_in_for(
             env.client(),
             kind,
-            "telegram",
+            &channel,
             "1001",
-            &format!("telegram:{name}"),
+            &format!("{channel}:42"),
             &thread,
             env.workspace.to_str().unwrap(),
         )
@@ -451,11 +452,23 @@ async fn ao_t01_sensitive_paths_are_denied_for_all_three_hosts_without_notice() 
             Some(&ProviderEvent::Completed),
             "{name}"
         );
+        let request_id = if kind == HostKind::Crabcode {
+            "req-1"
+        } else {
+            "perm-1"
+        };
         if kind == HostKind::Crabcode {
-            assert_eq!(responses(&env)["req-1"]["behavior"], "deny");
+            assert_eq!(
+                responses(&env)[request_id],
+                json!({"behavior": "deny", "message": "owner_denied"}),
+                "{name}"
+            );
         } else {
             let frames = stdin(&env.observed());
-            let reply = frames.iter().find(|frame| frame["id"] == "perm-1").unwrap();
+            let reply = frames
+                .iter()
+                .find(|frame| frame["id"] == request_id)
+                .unwrap();
             assert_eq!(
                 reply["result"]["outcome"],
                 json!({"outcome": "selected", "optionId": "reject-once"}),
@@ -464,6 +477,7 @@ async fn ao_t01_sensitive_paths_are_denied_for_all_three_hosts_without_notice() 
         }
         let rows = env.permissions(&run).await;
         assert_eq!(rows.len(), 1, "{name}");
+        assert_eq!(rows[0]["native_request_id"], request_id, "{name}");
         assert_eq!(rows[0]["tool_name"], tool, "{name}");
         assert_eq!(rows[0]["decision"], "deny", "{name}");
         assert_eq!(rows[0]["decided_via"], "readonly_rule", "{name}");
