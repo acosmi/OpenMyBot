@@ -1,9 +1,34 @@
 # Compatibility evidence
 
-This directory is reserved for version-specific compatibility evidence as integrations are delivered. The accepted CrabCode versions are listed in [`crabcode/accepted.json`](crabcode/accepted.json): 1.1.27, recorded in [`crabcode/1.1.27.md`](crabcode/1.1.27.md), and 1.1.32, recorded in [`crabcode/1.1.32.md`](crabcode/1.1.32.md). CrabCode 1.1.16 is no longer accepted; its recheck record [`crabcode/1.1.16.md`](crabcode/1.1.16.md) is kept as history, and 1.1.16 must pass the gates again before it re-enters the window. No DeepSeek Harness (`dsh`) version is accepted: [`dsh/accepted.json`](dsh/accepted.json) is empty, so the driver refuses every DeepSeek Harness start before the child receives input; each entry in `dsh/accepted.json` also carries `"gate_sha256"`, the SHA-256 manifest digest of the compiled-in gate files, and a version enters it only after a real-machine recheck passes gates G1 to G6 and is recorded in `dsh/<version>.md`. No Google Antigravity (`agy`) version is accepted: [`agy/accepted.json`](agy/accepted.json) is empty, so the driver refuses every Google Antigravity start before the child receives input, and a version enters it only after a real-machine recheck passes gates G1 to G6 and is recorded in `agy/<version>.md`. There are no accepted channel version claims, Feishu included; the real-channel recheck is pending with the owner. The Feishu long-connection wire protocol this project implements is recorded in [`feishu/long-connection.md`](feishu/long-connection.md); that record is not a version claim. The local daemon does not establish channel, model or MCP compatibility. The host package under [openmybot/plugin](../plugin/README.md) is validated offline for CrabCode only.
+## wrok Code (formerly CrabCode)
+
+OpenMyBot accepts the versions in the [host compatibility list](crabcode/accepted.json). For a new installation, download the [v1.1.32 terminal build](https://github.com/acosmi/wrokcode/releases/tag/v1.1.32) from the [official release repository](https://github.com/acosmi/wrokcode). Check this list before upgrading to a [newer release](https://github.com/acosmi/wrokcode/releases).
+
+| Version | Real-machine verification |
+| --- | --- |
+| [1.1.32](crabcode/1.1.32.md) | Passed and currently accepted |
+| [1.1.27](crabcode/1.1.27.md) | Passed and currently accepted |
+| [1.1.16](crabcode/1.1.16.md) | Historical record only. Another successful recheck is required before this version can run again. |
+
+Use `--host wrokcode` in the CLI. The compatibility directory, configuration key and recorded CLI output retain the identifier `crabcode`. The [host plugin](../plugin/README.md) has passed offline validation for wrok Code only. Loading the plugin in a live host still needs verification.
+
+## Other hosts and channels
+
+DeepSeek Harness (`dsh`) and Google Antigravity (`agy`) currently have empty compatibility lists. Both drivers refuse to start a run before sending input to the host. Each version must pass gates G1 to G6 on a real machine before it can be added.
+
+- [DeepSeek Harness](dsh/accepted.json) requires a record in `dsh/<version>.md`. Each entry includes `gate_sha256`, the SHA-256 manifest digest of the compiled-in gate files.
+- [Google Antigravity](agy/accepted.json) requires a record in `agy/<version>.md`.
+
+Channel verification with real accounts is pending. The [Feishu long-connection protocol](feishu/long-connection.md) describes the implementation. No channel version has been accepted. A running local daemon alone does not establish channel, model or MCP compatibility.
 
 ## Grok Bot
 
-Grok Bot reads Agent Plugins packages; no compatibility is claimed until the owner records a real-machine check in `grokbot/<version>.md` with the same layout as the CrabCode records. The gates are: G1 the package directory is accepted by the host's plugin install; G2 the stdio server from `mcp.json` is started and `openmybot mcp` negotiates 2026-07-28 or 2025-11-25; G3 the five `wrok_*` tools are listed; G4 the `openmybot` skill is loaded; G5 the host registers the server once even though `.crabcode-plugin/` is also present.
+Grok Bot reads Agent Plugins packages. Compatibility remains unverified until the owner records a real-machine check in `grokbot/<version>.md` using the same layout as the wrok Code records.
+
+1. **G1** — The host accepts the package directory during plugin installation.
+2. **G2** — The host starts the stdio server from `mcp.json` and `openmybot mcp` negotiates 2026-07-28 or 2025-11-25.
+3. **G3** — The host lists the five `wrok_*` tools.
+4. **G4** — The host loads the `openmybot` skill.
+5. **G5** — The host registers the server once even though `.crabcode-plugin/` is also present.
 
 See the [OpenMyBot entry point](../README.md) for the currently available commands.
