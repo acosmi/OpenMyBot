@@ -274,6 +274,9 @@ pub(crate) struct Timings {
     pub(crate) backoff_max: Duration,
     pub(crate) dispatch_retry: Duration,
     pub(crate) pending_ttl: Duration,
+    pub(crate) coalesce_window: Duration,
+    pub(crate) coalesce_max_wait: Duration,
+    pub(crate) coalesce_max_events: usize,
     pub(crate) delivery_poll: Duration,
     pub(crate) delivery_retry: [Duration; 5],
     pub(crate) sweep_interval: Duration,
@@ -287,6 +290,7 @@ pub(crate) struct Timings {
 }
 impl Default for Timings {
     fn default() -> Self {
+        let coalescing = omb_store::DispatchCoalescing::default();
         Self {
             heartbeat: HEARTBEAT,
             heartbeat_gap: HEARTBEAT_GAP,
@@ -294,6 +298,9 @@ impl Default for Timings {
             backoff_max: BACKOFF_MAX,
             dispatch_retry: DISPATCH_RETRY,
             pending_ttl: DISPATCH_PENDING_TTL,
+            coalesce_window: coalescing.window,
+            coalesce_max_wait: coalescing.max_wait,
+            coalesce_max_events: coalescing.max_events,
             delivery_poll: DELIVERY_POLL,
             delivery_retry: DELIVERY_RETRY,
             sweep_interval: SWEEP_INTERVAL,

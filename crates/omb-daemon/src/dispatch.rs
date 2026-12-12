@@ -1,8 +1,8 @@
 //! Turns pending accepted messages into delegated runs through the engine's single entry.
 use crate::{ChannelError, Connection, OMB_EXPIRY_NOTICE_V1, STORE_BUDGET, Task, Timings};
 use omb_store::{
-    Claim, DispatchItem, DispatchOutcome, claim_dispatch, expire_pending, lock_dispatch,
-    record_dispatch,
+    Claim, DispatchCoalescing, DispatchItem, DispatchOutcome, claim_dispatch, expire_pending,
+    lock_dispatch, record_dispatch,
 };
 use openbot_application::{BeginDelegatedThreadRun, DelegatedRunEntry, DelegatedUntrustedMaterial};
 use openbot_contracts::{
@@ -63,17 +63,22 @@ fn outcome(
         Err(AppError::PolicyRefused { rule, .. }) if rule == "delegation_not_current" => {
             DispatchOutcome::GrantStale
         }
-        Err(
-            AppError::DependencyUnavailable { .. }
-            | AppError::ReconciliationRequired { accepted: true },
-        ) => {
+        Err(AppError::DependencyUnavailable { .. }) => {
             DispatchOutcome::RetryAfter(backoff(attempts, timings.backoff_min, timings.backoff_max))
+        }
+        Err(AppError::ReconciliationRequired { accepted: true }) => {
+            DispatchOutcome::RetryUncertain(backoff(
+                attempts,
+                timings.backoff_min,
+                timings.backoff_max,
+            ))
         }
         Err(_) => DispatchOutcome::Conflict,
     }
 }
 
-/// Starts the dispatcher; it wakes on `wake`, at the nearest retry or expiry time, or on stop.
+/// Starts the dispatcher; it wakes on `wake`, at the nearest debounce, retry, or expiry time, or
+/// on stop.
 /// Each dispatch holds `gate`, which the daemon's run canceller shares, from before its event lock
 /// until `record_dispatch` returns. A COMMIT already sent can still land after this client gives
 /// up; the canceller asks the engine first, so the begun run is still stopped, and at worst its
@@ -99,6 +104,11 @@ async fn dispatch(
     mut stop: oneshot::Receiver<()>,
 ) -> Result<(), ChannelError> {
     let store = |_| ChannelError::StoreFailed;
+    let coalescing = DispatchCoalescing {
+        window: timings.coalesce_window,
+        max_wait: timings.coalesce_max_wait,
+        max_events: timings.coalesce_max_events,
+    };
     while matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         let expired = expire_pending(
             &mut client,
@@ -108,41 +118,39 @@ async fn dispatch(
         )
         .await
         .map_err(store)?;
-        match claim_dispatch(&client).await.map_err(store)? {
-            Claim::Item(item) => {
+        match claim_dispatch(&client, coalescing).await.map_err(store)? {
+            Claim::Item(mut item) => {
                 let (record_id, attempts, run_id) =
                     (item.record_id, item.attempts, item.run_id.clone());
                 // Held until `record_dispatch` returns, on every exit of this dispatch: a cancel
                 // waits for the begin to settle, also when this connection is lost mid-dispatch.
-                // It also holds the run ids whose begin outcome is unknown.
+                // It also holds the unknown run ids for single dispatches without prepared rows.
                 let mut unknown = gate.lock().await;
-                // The event stays locked from before the begin until its receipt is recorded.
-                let Some(dispatch) =
-                    lock_dispatch(&mut client, record_id, Instant::now() + STORE_BUDGET)
+                // The selected batch stays locked until the receipt is recorded.
+                let deadline = Instant::now() + STORE_BUDGET;
+                let Some(mut dispatch) =
+                    lock_dispatch(&mut client, record_id, coalescing, deadline)
                         .await
                         .map_err(store)?
                 else {
                     continue;
                 };
+                item.text = std::mem::take(&mut dispatch.text);
                 let receipt = entry.begin(request(item)).await;
-                // A begin whose COMMIT outcome is unknown may still land; a started run settles it.
-                match &receipt {
-                    Err(AppError::ReconciliationRequired { accepted: true }) => {
-                        unknown.insert(run_id);
-                    }
-                    Ok(_) => {
-                        unknown.remove(&run_id);
-                    }
-                    Err(_) => {}
+                let outcome = outcome(&receipt, attempts, &timings);
+                if !dispatch.is_prepared() && matches!(outcome, DispatchOutcome::RetryUncertain(_))
+                {
+                    unknown.insert(run_id.clone());
                 }
-                record_dispatch(
-                    dispatch,
-                    record_id,
-                    outcome(&receipt, attempts, &timings),
-                    Instant::now() + STORE_BUDGET,
-                )
-                .await
-                .map_err(store)?;
+                record_dispatch(dispatch, outcome, Instant::now() + STORE_BUDGET)
+                    .await
+                    .map_err(store)?;
+                if !matches!(
+                    outcome,
+                    DispatchOutcome::RetryAfter(_) | DispatchOutcome::RetryUncertain(_)
+                ) {
+                    unknown.remove(&run_id);
+                }
             }
             Claim::Idle { wake_at } => {
                 let next = wake_at.into_iter().chain(expired.next_due).min();
@@ -249,16 +257,16 @@ mod tests {
             })),
             DispatchOutcome::GrantStale
         );
-        for retried in [
-            AppError::DependencyUnavailable {
+        assert!(matches!(
+            map(Err(AppError::DependencyUnavailable {
                 dependency: "delegation_authority",
-            },
-            AppError::ReconciliationRequired { accepted: true },
-        ] {
-            assert!(
-                matches!(map(Err(retried)), DispatchOutcome::RetryAfter(d) if d <= Duration::from_secs(1))
-            );
-        }
+            })),
+            DispatchOutcome::RetryAfter(d) if d <= Duration::from_secs(1)
+        ));
+        assert!(matches!(
+            map(Err(AppError::ReconciliationRequired { accepted: true })),
+            DispatchOutcome::RetryUncertain(d) if d <= Duration::from_secs(1)
+        ));
         for refused in [
             AppError::MalformedPayload {
                 field: "delegation",

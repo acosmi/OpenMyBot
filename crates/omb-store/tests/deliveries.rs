@@ -1,13 +1,14 @@
 //! Terminal recording, the delivery claim and the end of one attempt against an own PostgreSQL
 //! 17.11 cluster.
 use omb_store::{
-    ChannelKind, Claimed, DeliveryContent, DispatchOutcome, ErrorCode, Finish, GrantKind,
-    RunResultFacts, StoreError, TerminalKind, TerminalWrite, claim_delivery, finish_delivery,
-    lock_dispatch, migrate, record_dispatch, record_terminal, run_result_facts, send_target,
+    ChannelKind, Claimed, DeliveryContent, DispatchCoalescing, DispatchOutcome, ErrorCode, Finish,
+    GrantKind, RunResultFacts, StoreError, TerminalKind, TerminalWrite, claim_delivery,
+    finish_delivery, lock_dispatch, migrate, record_dispatch, record_terminal, run_result_facts,
+    send_target,
     testkit::{
         Fixture, Session, deadline, insert_delivery, insert_ended_session, insert_event_for_run,
         insert_host_binding, insert_receiver_with, insert_sender, read_row, set_terminal,
-        shift_column,
+        shift_column, shift_event,
     },
 };
 use serde_json::Value;
@@ -159,6 +160,9 @@ async fn record_terminal_stores_each_of_the_four_kinds() {
 async fn record_terminal_does_not_require_dispatched_status_and_dispatch_keeps_the_terminal() {
     let mut env = Env::new().await;
     let event = env.event("run-1", "pending").await;
+    let follower = env.event("run-2", "pending").await;
+    shift_event(env.client(), event, "accepted_at", -5.0).await;
+    shift_event(env.client(), follower, "accepted_at", -4.0).await;
     assert!(
         env.record("run-1", TerminalKind::Failed)
             .await
@@ -168,16 +172,33 @@ async fn record_terminal_does_not_require_dispatched_status_and_dispatch_keeps_t
     let stored = read_row(env.client(), "channel_events", "record_id", event).await;
     assert_eq!(stored["dispatch_status"], "pending");
     assert_eq!(stored["terminal_kind"], "failed");
-    let dispatch = lock_dispatch(&mut env.session.client, event, deadline())
-        .await
-        .unwrap()
-        .unwrap();
-    record_dispatch(dispatch, event, DispatchOutcome::Dispatched, deadline())
+    assert!(stored["batch_run_id"].is_null());
+    let queued = read_row(env.client(), "channel_events", "record_id", follower).await;
+    assert_eq!(queued["dispatch_status"], "pending");
+    assert!(queued["terminal_kind"].is_null());
+    let dispatch = lock_dispatch(
+        &mut env.session.client,
+        event,
+        DispatchCoalescing::default(),
+        deadline(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(dispatch.text, "test message\n\ntest message");
+    record_dispatch(dispatch, DispatchOutcome::Dispatched, deadline())
         .await
         .unwrap();
     let stored = read_row(env.client(), "channel_events", "record_id", event).await;
     assert_eq!(stored["dispatch_status"], "dispatched");
     assert_eq!(stored["terminal_kind"], "failed");
+    let follower = read_row(env.client(), "channel_events", "record_id", follower).await;
+    assert_eq!(follower["dispatch_status"], "coalesced");
+    assert_eq!(follower["batch_run_id"], "run-1");
+    assert_eq!(follower["terminal_kind"], "failed");
+    assert_eq!(follower["terminal_at"], stored["terminal_at"]);
+    assert_eq!(results(env.client(), "run-1").await, 1);
+    assert_eq!(results(env.client(), "run-2").await, 0);
     env.stop().await;
 }
 
@@ -407,14 +428,71 @@ async fn concurrent_record_terminal_writes_once_per_round() {
     let mut a = env.fixture.connect().await;
     let mut b = env.fixture.connect().await;
     let mut c = env.fixture.connect().await;
+    let observer = env.fixture.connect().await;
+    let mut writers = Vec::new();
+    for session in [&a, &b, &c] {
+        writers.push(
+            session
+                .client
+                .query_one("SELECT pg_backend_pid()", &[])
+                .await
+                .unwrap()
+                .get::<_, i32>(0),
+        );
+    }
+    let dispatcher = env
+        .client()
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get::<_, i32>(0);
     for round in 0..10 {
         let run = format!("run-{round}");
-        let event = env.event(&run, "dispatched").await;
-        let (x, y, z) = tokio::join!(
+        let member_run = format!("member-{round}");
+        let event = env.event(&run, "pending").await;
+        let member = env.event(&member_run, "pending").await;
+        shift_event(env.client(), event, "accepted_at", -5.0).await;
+        shift_event(env.client(), member, "accepted_at", -4.0).await;
+        let dispatch = lock_dispatch(
+            &mut env.session.client,
+            event,
+            DispatchCoalescing::default(),
+            deadline(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let settle = async {
+            let limit = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let waiting = observer
+                    .client
+                    .query_one(
+                        "SELECT count(*)=3 AND bool_or($2=ANY(pg_blocking_pids(pid)))
+                     FROM pg_stat_activity WHERE pid=ANY($1) AND wait_event_type='Lock'",
+                        &[&writers, &dispatcher],
+                    )
+                    .await
+                    .unwrap()
+                    .get::<_, bool>(0);
+                if waiting {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < limit,
+                    "terminal writes did not wait for dispatch"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            record_dispatch(dispatch, DispatchOutcome::Dispatched, deadline()).await
+        };
+        let (x, y, z, receipt) = tokio::join!(
             record_terminal(&mut a.client, &run, TerminalKind::Succeeded, deadline()),
             record_terminal(&mut b.client, &run, TerminalKind::Failed, deadline()),
             record_terminal(&mut c.client, &run, TerminalKind::Cancelled, deadline()),
+            settle,
         );
+        receipt.unwrap();
         let outcomes = [
             x.unwrap().unwrap(),
             y.unwrap().unwrap(),
@@ -429,9 +507,21 @@ async fn concurrent_record_terminal_writes_once_per_round() {
         assert_eq!(winners.len(), 1, "round {round}");
         let stored = read_row(env.client(), "channel_events", "record_id", event).await;
         assert_eq!(stored["terminal_kind"], *winners[0], "round {round}");
+        assert!(stored["terminal_at"].is_string(), "round {round}");
+        let member = read_row(env.client(), "channel_events", "record_id", member).await;
+        assert_eq!(member["dispatch_status"], "coalesced", "round {round}");
+        assert_eq!(
+            member["terminal_kind"], stored["terminal_kind"],
+            "round {round}"
+        );
+        assert_eq!(
+            member["terminal_at"], stored["terminal_at"],
+            "round {round}"
+        );
         assert_eq!(results(env.client(), &run).await, 1, "round {round}");
+        assert_eq!(results(env.client(), &member_run).await, 0, "round {round}");
     }
-    for session in [a, b, c] {
+    for session in [a, b, c, observer] {
         session.close().await;
     }
     env.stop().await;

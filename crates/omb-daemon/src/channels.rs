@@ -634,6 +634,8 @@ mod tests {
             backoff_min: Duration::from_millis(10),
             backoff_max: Duration::from_millis(100),
             dispatch_retry: Duration::from_millis(100),
+            coalesce_window: Duration::ZERO,
+            coalesce_max_events: 1,
             plugin_restart: Duration::from_millis(50),
             ..Timings::default()
         }
@@ -889,7 +891,7 @@ mod tests {
         assert_eq!(first["dispatch_status"], "dispatched");
         let entry = fixture.engine().assembly.delegated_entry.clone().unwrap();
         assert!(entry.begin(replay(binding, &first)).await.unwrap().replayed);
-        client.execute("UPDATE openmybot.channel_events SET dispatch_status='pending',dispatched_at=NULL WHERE event_key='10'", &[]).await.unwrap();
+        client.execute("UPDATE openmybot.channel_events SET dispatch_status='pending',batch_run_id=NULL,dispatched_at=NULL WHERE event_key='10'", &[]).await.unwrap();
         wake.notify_one();
         let second = settled(&client, "10").await;
         assert_eq!(second["dispatch_status"], "dispatched");
@@ -919,7 +921,7 @@ mod tests {
             ),
             "{error:?}"
         );
-        client.execute("UPDATE openmybot.channel_events SET dispatch_status='pending',dispatched_at=NULL,text='something else' WHERE event_key='10'", &[]).await.unwrap();
+        client.execute("UPDATE openmybot.channel_events SET dispatch_status='pending',batch_run_id=NULL,dispatched_at=NULL,text='something else' WHERE event_key='10'", &[]).await.unwrap();
         wake.notify_one();
         let second = settled(&client, "10").await;
         assert_eq!(second["dispatch_status"], "conflict");

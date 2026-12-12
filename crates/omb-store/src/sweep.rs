@@ -14,7 +14,7 @@ pub async fn clear_content(client: &Client, retention: Duration) -> Result<u64, 
     let seconds = retention.as_secs_f64();
     let mut cleared = 0;
     for sql in [
-        "UPDATE openmybot.channel_events SET text='', content_cleared_at=now() WHERE record_kind='event' AND disposition='accepted_message' AND content_cleared_at IS NULL AND COALESCE(terminal_at, CASE WHEN dispatch_status IN ('conflict','expired','cancelled') THEN accepted_at END) <= now() - make_interval(secs=>$1) RETURNING 1",
+        "UPDATE openmybot.channel_events SET text='', content_cleared_at=now() WHERE record_kind='event' AND disposition='accepted_message' AND content_cleared_at IS NULL AND NOT (dispatch_status='pending' AND batch_run_id IS NOT NULL) AND COALESCE(terminal_at, CASE WHEN dispatch_status IN ('conflict','expired','cancelled') THEN accepted_at END) <= now() - make_interval(secs=>$1) RETURNING 1",
         "UPDATE openmybot.deliveries SET body=NULL, content_cleared_at=now() WHERE content_cleared_at IS NULL AND finished_at IS NOT NULL AND finished_at <= now() - make_interval(secs=>$1) RETURNING 1",
         "UPDATE openmybot.host_driver_sessions SET result_summary=NULL, stderr_tail=NULL, content_cleared_at=now() WHERE record_kind='session' AND content_cleared_at IS NULL AND ended_at <= now() - make_interval(secs=>$1) RETURNING 1",
         "UPDATE openmybot.host_driver_sessions SET input_summary=NULL, content_cleared_at=now() WHERE record_kind='permission' AND content_cleared_at IS NULL AND decided_at <= now() - make_interval(secs=>$1) RETURNING 1",
@@ -32,8 +32,8 @@ pub async fn clear_content(client: &Client, retention: Duration) -> Result<u64, 
     Ok(cleared)
 }
 
-/// Deletes rows older than `retention` in batches of 500: events and gaps (an event of a
-/// dispatched run without a terminal stays), finished deliveries, permissions with their ended
+/// Deletes rows older than `retention` in batches of 500: events and gaps (prepared batches and
+/// events of dispatched runs without a terminal stay), finished deliveries, permissions with their ended
 /// session or by request time, ended sessions, then every control token that is neither the
 /// newest nor referenced by a decision; returns the rows deleted.
 pub async fn delete_expired(client: &Client, retention: Duration) -> Result<u64, StoreError> {
@@ -42,7 +42,7 @@ pub async fn delete_expired(client: &Client, retention: Duration) -> Result<u64,
     let mut deleted = 0;
     for (sql, parameters) in [
         (
-            "DELETE FROM openmybot.channel_events WHERE record_id IN (SELECT record_id FROM openmybot.channel_events WHERE record_kind='event' AND accepted_at <= now() - make_interval(secs=>$1) AND NOT (run_id IS NOT NULL AND dispatch_status='dispatched' AND terminal_kind IS NULL) LIMIT 500) RETURNING 1",
+            "DELETE FROM openmybot.channel_events WHERE record_id IN (SELECT record_id FROM openmybot.channel_events WHERE record_kind='event' AND accepted_at <= now() - make_interval(secs=>$1) AND NOT (run_id IS NOT NULL AND dispatch_status IN ('dispatched','coalesced') AND terminal_kind IS NULL) AND NOT (dispatch_status='pending' AND batch_run_id IS NOT NULL) LIMIT 500) RETURNING 1",
             aged,
         ),
         (
