@@ -751,8 +751,8 @@ async fn daemon_runs_store_migrations_before_control_token_publication() {
         fixture.spawn("daemon_runs_store_migrations_before_control_token_publication");
     wait_for_token(&fixture).await;
     let rows=query_own(&fixture,"SELECT (SELECT array_agg(version ORDER BY version) FROM openmybot.omb_migrations),(SELECT count(*)::bigint FROM information_schema.tables WHERE table_schema='openmybot')").await;
-    assert_eq!(rows[0].get::<_, Vec<i32>>(0), [1, 2, 3, 4, 5]);
-    assert_eq!(rows[0].get::<_, i64>(1), 6);
+    assert_eq!(rows[0].get::<_, Vec<i32>>(0), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(rows[0].get::<_, i64>(1), 7);
     fixture.ready().await;
     let token = fs::read(fixture.root.join("run/control.token")).unwrap();
     use sha2::Digest as _;
@@ -1141,6 +1141,172 @@ async fn op(
         args,
     })
     .await
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn daemon_serves_timers_over_control_and_stops_with_future_timer() {
+    use serde_json::json;
+
+    if child_entry().await {
+        return;
+    }
+    let fixture = Fixture::new();
+    fixture.initialize().await;
+    let mut process =
+        fixture.spawn("daemon_serves_timers_over_control_and_stops_with_future_timer");
+    fixture.ready().await;
+    let (client, driver) = connect_own(&fixture).await;
+    let sender =
+        omb_store::testkit::insert_sender(&client, "telegram", "1001", "telegram:42", "T1").await;
+    let host =
+        omb_store::testkit::insert_host_binding(&client, fixture.root.to_str().unwrap()).await;
+    let args = json!({
+        "binding_id": sender,
+        "name": "Inspect the workspace",
+        "at": "2099-05-01T10:15:00+08:00",
+        "prompt": "Summarize the workspace",
+    });
+    assert_eq!(
+        op(&fixture, "timers_list", json!({})).await.unwrap(),
+        json!({"timers": []})
+    );
+    assert_eq!(
+        op(&fixture, "timers_list", json!([])).await,
+        Err(DaemonError::InvalidRequest)
+    );
+    assert_eq!(
+        op(&fixture, "timers_list", json!({"after": "not-a-uuid"})).await,
+        Err(DaemonError::InvalidRequest)
+    );
+    for (field, value, error) in [
+        ("extra", json!(false), DaemonError::InvalidRequest),
+        ("cron", json!("* * * * *"), DaemonError::InvalidRequest),
+        ("at", json!("not RFC3339"), DaemonError::InvalidRequest),
+        ("notify_policy", json!("all"), DaemonError::InvalidRequest),
+        (
+            "misfire_policy",
+            json!("replay_all"),
+            DaemonError::InvalidRequest,
+        ),
+        ("name", json!("日".repeat(43)), DaemonError::TimerInvalid),
+        ("prompt", json!("with\0nul"), DaemonError::TimerInvalid),
+        ("max_runs", json!(0), DaemonError::TimerInvalid),
+        (
+            "timezone",
+            json!("UTC+8"),
+            DaemonError::TimerTimezoneInvalid,
+        ),
+        (
+            "binding_id",
+            json!(uuid::Uuid::now_v7()),
+            DaemonError::BindingNotFound,
+        ),
+        ("binding_id", json!(host), DaemonError::BindingStateInvalid),
+    ] {
+        let mut invalid = args.clone();
+        invalid[field] = value;
+        assert_eq!(
+            op(&fixture, "timers_add", invalid).await,
+            Err(error),
+            "{field}"
+        );
+    }
+    let mut invalid = args.clone();
+    invalid.as_object_mut().unwrap().remove("at");
+    assert_eq!(
+        op(&fixture, "timers_add", invalid.clone()).await,
+        Err(DaemonError::InvalidRequest)
+    );
+    invalid["cron"] = json!("* * * *");
+    assert_eq!(
+        op(&fixture, "timers_add", invalid).await,
+        Err(DaemonError::TimerCronInvalid)
+    );
+
+    let timer = op(&fixture, "timers_add", args.clone()).await.unwrap();
+    let id = &timer["timer_id"];
+    let target = json!({"timer_id": id});
+    assert_eq!(timer["binding_id"], args["binding_id"]);
+    assert_eq!(timer["kind"], "one_shot");
+    assert_eq!(timer["status"], "active");
+    assert_eq!(timer["next_fire_at"], "2099-05-01T02:15:00Z");
+    assert_eq!(timer["timezone"], "UTC");
+    assert_eq!(timer["notify_policy"], "on_signal");
+    assert_eq!(timer["misfire_policy"], "coalesce_latest");
+    let listed = op(&fixture, "timers_list", json!({})).await.unwrap();
+    assert_eq!(listed["timers"], json!([timer]));
+
+    for (name, arguments) in [
+        ("timers_add", args.clone()),
+        ("timers_list", json!({})),
+        ("timers_pause", target.clone()),
+        ("timers_resume", target.clone()),
+        ("timers_remove", target.clone()),
+    ] {
+        let reply = omb_daemon::call_mcp(CallOptions {
+            data_dir: fixture.root.clone(),
+            op: name.into(),
+            args: arguments,
+        })
+        .await;
+        assert_eq!(reply, Err(DaemonError::OpNotAllowed), "{name}");
+    }
+
+    let paused = op(&fixture, "timers_pause", target.clone()).await.unwrap();
+    assert_eq!(paused["status"], "paused");
+    let active = op(&fixture, "timers_resume", target.clone()).await.unwrap();
+    assert_eq!(active["status"], "active");
+    assert_eq!(active["next_fire_at"], timer["next_fire_at"]);
+    let removed = op(&fixture, "timers_remove", target.clone()).await.unwrap();
+    assert_eq!(removed, json!({"timer_id": id, "status": "removed"}));
+    for name in ["timers_pause", "timers_resume", "timers_remove"] {
+        assert_eq!(
+            op(&fixture, name, target.clone()).await,
+            Err(DaemonError::TimerNotFound)
+        );
+    }
+    assert_eq!(
+        op(&fixture, "timers_list", json!({})).await.unwrap(),
+        json!({"timers": []})
+    );
+
+    // More than one frame of timers after JSON escaping. Keep them in the future so shutdown
+    // also exercises a sleeping timer task.
+    let mut bulky = args;
+    bulky["prompt"] = json!("\u{1}".repeat(4096));
+    let mut timers = Vec::new();
+    for _ in 0..43 {
+        timers.push(op(&fixture, "timers_add", bulky.clone()).await.unwrap());
+    }
+    assert!(serde_json::to_vec(&timers).unwrap().len() > 1024 * 1024);
+    timers.sort_unstable_by_key(|timer| {
+        uuid::Uuid::parse_str(timer["timer_id"].as_str().unwrap()).unwrap()
+    });
+    let mut cursor = json!({});
+    let mut expected_pages = timers.chunks(16).peekable();
+    while let Some(expected) = expected_pages.next() {
+        let page = op(&fixture, "timers_list", cursor).await.unwrap();
+        let listed = page["timers"].as_array().unwrap();
+        assert_eq!(listed.len(), expected.len());
+        assert!(
+            listed
+                .iter()
+                .zip(expected)
+                .all(|(actual, expected)| actual == expected)
+        );
+        let next = page.get("next_after");
+        assert_eq!(
+            next,
+            expected_pages
+                .peek()
+                .map(|_| &expected[expected.len() - 1]["timer_id"])
+        );
+        cursor = next.map_or_else(|| json!({}), |after| json!({"after": after}));
+    }
+    close_own(client, driver).await;
+    process.stop(Signal::TERM).await;
+    assert_runtime_released(&fixture);
 }
 
 /// Installs the fake channel plugin for `kind` through the running daemon's `plugins_add`: the

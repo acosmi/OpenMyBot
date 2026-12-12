@@ -25,6 +25,8 @@ rustix.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
 sha1 = "0.10.7"
+jiff.workspace = true
+jiff-tzdb.workspace = true
 
 [[test]]
 name = "migrations"
@@ -32,6 +34,10 @@ required-features = ["testkit"]
 
 [[test]]
 name = "schema"
+required-features = ["testkit"]
+
+[[test]]
+name = "timers"
 required-features = ["testkit"]
 
 [[test]]

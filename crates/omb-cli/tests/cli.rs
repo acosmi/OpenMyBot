@@ -47,8 +47,7 @@ fn stdout_json(output: &Output) -> Value {
 fn missing_dir() -> PathBuf {
     std::env::temp_dir().join(format!("omb-cli-missing-{}", std::process::id()))
 }
-/// A data directory with private permissions, a control token and a bound control socket.
-fn data_dir() -> (PathBuf, UnixListener) {
+fn private_temp_dir() -> PathBuf {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let root = std::env::temp_dir().join(format!(
         "omb-cli-{}-{}",
@@ -59,6 +58,11 @@ fn data_dir() -> (PathBuf, UnixListener) {
         .mode(0o700)
         .create(&root)
         .unwrap();
+    root
+}
+/// A data directory with private permissions, a control token and a bound control socket.
+fn data_dir() -> (PathBuf, UnixListener) {
+    let root = private_temp_dir();
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(root.join("run"))
@@ -195,6 +199,25 @@ fn control_forms() -> Vec<(Vec<&'static str>, &'static [u8])> {
         (vec!["approve", "hp1"], b""),
         (vec!["deny", "hp1"], b""),
         (vec!["cancel", "r1"], b""),
+        (vec!["timers", "list"], b""),
+        (vec!["timers", "pause", "t1"], b""),
+        (vec!["timers", "resume", "t1"], b""),
+        (vec!["timers", "remove", "t1"], b""),
+        (
+            vec![
+                "timers",
+                "add",
+                "--binding",
+                "b1",
+                "--name",
+                "Check",
+                "--at",
+                "2099-01-01T00:00:00Z",
+                "--prompt",
+                "Check the system",
+            ],
+            b"",
+        ),
     ]
 }
 
@@ -231,6 +254,49 @@ async fn usage_errors_exit_2_with_invalid_arguments_in_json() {
         vec!["--json", "bindings", "reset-thread", "b1"],
         vec!["--json", "plugins", "add", "/pkg", "--built-in", "telegram"],
         vec!["--json", "plugins", "add"],
+        vec!["--json", "timers", "remove"],
+        vec!["--json", "timers", "list", "--tz", "UTC"],
+        vec![
+            "--json",
+            "timers",
+            "add",
+            "--binding",
+            "b1",
+            "--name",
+            "Check",
+            "--prompt",
+            "Check",
+        ],
+        vec![
+            "--json",
+            "timers",
+            "add",
+            "--binding",
+            "b1",
+            "--name",
+            "Check",
+            "--cron",
+            "0 9 * * *",
+            "--at",
+            "2099-01-01T00:00:00Z",
+            "--prompt",
+            "Check",
+        ],
+        vec![
+            "--json",
+            "timers",
+            "add",
+            "--binding",
+            "b1",
+            "--name",
+            "Check",
+            "--cron",
+            "0 9 * * *",
+            "--misfire",
+            "replay_all",
+            "--prompt",
+            "Check",
+        ],
         vec![
             "--json", "bindings", "receiver", "feishu", "--app-id", "cli_a",
         ],
@@ -427,6 +493,254 @@ async fn approval_sends_the_fingerprint_and_prints_the_decision_details() {
         stdout_json(&output),
         json!({"ok": false, "code": "permission_hash_mismatch"})
     );
+}
+
+#[tokio::test]
+async fn timers_cli_sends_crud_requests_and_returns_daemon_results() {
+    const BINDING: &str = "c6a83d88-4877-4e84-a711-28cf7c791919";
+    const TIMER: &str = "63d3fe6f-51dd-4b76-9c4a-de072d34fa24";
+    let timer = json!({"timer_id": TIMER, "status": "active"});
+    for (args, op, expected, data) in [
+        (
+            vec![
+                "timers",
+                "add",
+                "--binding",
+                BINDING,
+                "--name",
+                "Morning",
+                "--cron",
+                "0 9 * * 1-5",
+                "--tz",
+                "Asia/Shanghai",
+                "--notify",
+                "silent",
+                "--misfire",
+                "skip",
+                "--max-runs",
+                "3",
+                "--prompt",
+                "Inspect the latest report",
+            ],
+            "timers_add",
+            json!({
+                "binding_id": BINDING, "name": "Morning", "cron": "0 9 * * 1-5",
+                "timezone": "Asia/Shanghai", "notify_policy": "silent", "misfire_policy": "skip",
+                "max_runs": 3, "prompt": "Inspect the latest report",
+            }),
+            timer.clone(),
+        ),
+        (
+            vec![
+                "timers",
+                "add",
+                "--binding",
+                BINDING,
+                "--name",
+                "Once",
+                "--at",
+                "2099-01-01T08:00:00+08:00",
+                "--prompt",
+                "Inspect the latest report",
+            ],
+            "timers_add",
+            json!({
+                "binding_id": BINDING, "name": "Once", "at": "2099-01-01T08:00:00+08:00",
+                "prompt": "Inspect the latest report",
+            }),
+            timer.clone(),
+        ),
+        (
+            vec!["timers", "list"],
+            "timers_list",
+            json!({}),
+            json!({"timers": [timer.clone()]}),
+        ),
+        (
+            vec!["timers", "pause", TIMER],
+            "timers_pause",
+            json!({"timer_id": TIMER}),
+            json!({"timer_id": TIMER, "status": "paused"}),
+        ),
+        (
+            vec!["timers", "resume", TIMER],
+            "timers_resume",
+            json!({"timer_id": TIMER}),
+            timer,
+        ),
+        (
+            vec!["timers", "remove", TIMER],
+            "timers_remove",
+            json!({"timer_id": TIMER}),
+            json!({"timer_id": TIMER, "status": "removed"}),
+        ),
+    ] {
+        let args = [&["--json"][..], args.as_slice()].concat();
+        let response = json!({"type": "response", "ok": true, "data": data});
+        let (output, request) = answered(&args, b"", response).await;
+        assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
+        assert_eq!(
+            request,
+            json!({"type": "request", "op": op, "args": expected})
+        );
+        assert_eq!(stdout_json(&output), json!({"ok": true, "data": data}));
+    }
+    let (output, _) = answered(
+        &["--json", "timers", "remove", TIMER],
+        b"",
+        json!({"type": "response", "ok": false, "code": "timer_not_found"}),
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(
+        stdout_json(&output),
+        json!({"ok": false, "code": "timer_not_found"})
+    );
+}
+
+#[tokio::test]
+async fn timers_cli_follows_the_list_cursor_and_prints_one_combined_result() {
+    const FIRST: &str = "00000000-0000-0000-0000-000000000001";
+    const SECOND: &str = "00000000-0000-0000-0000-000000000002";
+    let first = json!({"timer_id": FIRST, "status": "active"});
+    let second = json!({"timer_id": SECOND, "status": "paused"});
+    let (root, listener) = data_dir();
+    let server = serve(
+        listener,
+        vec![
+            success(json!({"timers": [first], "next_after": FIRST})),
+            success(json!({"timers": [second]})),
+        ],
+    );
+    let output = run(
+        strings(&[
+            "--json",
+            "timers",
+            "list",
+            "--data-dir",
+            root.to_str().unwrap(),
+        ]),
+        b"",
+    )
+    .await;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(
+        stdout_json(&output),
+        json!({"ok": true, "data": {"timers": [first, second]}}),
+    );
+    let requests = server.await.unwrap();
+    assert_eq!(
+        requests[0].1,
+        json!({"type": "request", "op": "timers_list", "args": {}}),
+    );
+    assert_eq!(
+        requests[1].1,
+        json!({"type": "request", "op": "timers_list", "args": {"after": FIRST}}),
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn service_manages_only_the_override_plist_and_replaces_it_atomically() {
+    let root = private_temp_dir();
+    let agents = root.join("LaunchAgents");
+    let path = agents.join("com.acosmi.openmybot.plist");
+    let data_dir = root.join("data &'\"<>\r");
+    let action = |subcommand, data: &Path| {
+        strings(&[
+            "--json",
+            "service",
+            subcommand,
+            "--launch-agents-dir",
+            agents.to_str().unwrap(),
+            "--data-dir",
+            data.to_str().unwrap(),
+        ])
+    };
+    let expected = |installed| json!({"ok": true, "data": {"installed": installed, "path": path}});
+
+    let output = run(action("status", &data_dir), b"").await;
+    assert!(output.status.success());
+    assert_eq!(stdout_json(&output), expected(false));
+    assert!(!agents.exists());
+
+    let output = run(action("install", &data_dir), b"").await;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(stdout_json(&output), expected(true));
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    assert!(
+        !data_dir.exists(),
+        "service install leaves init to the init command"
+    );
+    let mut original = std::fs::File::open(&path).unwrap();
+    let xml = std::fs::read_to_string(&path).unwrap();
+    assert!(xml.contains("data &amp;&apos;&quot;&lt;&gt;&#13;"));
+    assert!(xml.contains("<key>Umask</key>\n    <integer>63</integer>"));
+
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("/usr/bin/plutil")
+            .args(["-convert", "json", "-o", "-", "--"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let plist = stdout_json(&output);
+        assert_eq!(plist["Label"], "com.acosmi.openmybot");
+        assert_eq!(plist["RunAtLoad"], true);
+        assert_eq!(plist["KeepAlive"], true);
+        assert_eq!(plist["Umask"], 63);
+        assert_eq!(plist["WorkingDirectory"], json!(data_dir));
+        assert_eq!(
+            plist["StandardOutPath"],
+            json!(data_dir.join("logs/launchd.out.log"))
+        );
+        assert_eq!(
+            plist["StandardErrorPath"],
+            json!(data_dir.join("logs/launchd.err.log"))
+        );
+        let executable = Path::new(plist["ProgramArguments"][0].as_str().unwrap());
+        assert_eq!(
+            executable.canonicalize().unwrap(),
+            Path::new(env!("CARGO_BIN_EXE_openmybot"))
+                .canonicalize()
+                .unwrap()
+        );
+        assert_eq!(
+            plist["ProgramArguments"],
+            json!([executable, "--data-dir", data_dir, "daemon"])
+        );
+    }
+
+    let updated = root.join("updated data");
+    let output = run(action("install", &updated), b"").await;
+    assert!(output.status.success());
+    assert_eq!(stdout_json(&output), expected(true));
+    let mut old_xml = String::new();
+    original.read_to_string(&mut old_xml).unwrap();
+    assert_eq!(old_xml, xml);
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("updated data")
+    );
+    assert_eq!(std::fs::read_dir(&agents).unwrap().count(), 1);
+
+    for (subcommand, installed) in [
+        ("status", true),
+        ("uninstall", false),
+        ("status", false),
+        ("uninstall", false),
+    ] {
+        let output = run(action(subcommand, &updated), b"").await;
+        assert!(output.status.success(), "{subcommand}: {:?}", output.stderr);
+        assert_eq!(stdout_json(&output), expected(installed));
+    }
+    assert_eq!(std::fs::read_dir(&agents).unwrap().count(), 0);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]

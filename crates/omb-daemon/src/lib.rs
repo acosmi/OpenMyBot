@@ -19,6 +19,7 @@ mod plugins;
 mod reconcile;
 mod supervisor;
 mod tenant;
+mod timers;
 
 use omb_store::{ReplyTexts, StateLabels};
 use serde::{Deserialize, Serialize};
@@ -181,6 +182,12 @@ errors! {
     CredentialRejected => ("credential_rejected", Rejected),
     WebhookConflict => ("webhook_conflict", Rejected),
     ChannelUnreachable => ("channel_unreachable", Rejected),
+    TimerNotFound => ("timer_not_found", Rejected),
+    TimerStateInvalid => ("timer_state_invalid", Rejected),
+    TimerInvalid => ("timer_invalid", Rejected),
+    TimerCronInvalid => ("timer_cron_invalid", Rejected),
+    TimerTimezoneInvalid => ("timer_timezone_invalid", Rejected),
+    TimerFailed => ("timer_failed", Internal),
     HostNotBound => ("host_not_bound", Rejected),
     HostBindingSuspended => ("host_binding_suspended", Rejected),
     OperationConflict => ("operation_conflict", Rejected),
@@ -334,7 +341,7 @@ pub(crate) enum ChannelError {
     #[error("channel_store_failed")]
     StoreFailed,
 }
-/// One running dispatcher, heartbeat, outbound task or sweeper with its stop signal and connection.
+/// A resident task with its stop signal and store connection.
 pub(crate) struct Task {
     stop: oneshot::Sender<()>,
     handle: JoinHandle<Result<(), ChannelError>>,
@@ -379,7 +386,7 @@ mod tests {
         for error in DaemonError::ALL {
             assert_eq!(DaemonError::from_code(error.code()), Some(*error));
         }
-        assert_eq!(DaemonError::ALL.len(), 54);
+        assert_eq!(DaemonError::ALL.len(), 60);
         assert_eq!(DaemonError::from_code("channel_not_supported"), None);
         for unknown in ["", "INTERNAL_ERROR", "not_a_code", "internal_error "] {
             assert_eq!(DaemonError::from_code(unknown), None);
@@ -395,6 +402,11 @@ mod tests {
             ("credential_rejected", DaemonError::CredentialRejected),
             ("webhook_conflict", DaemonError::WebhookConflict),
             ("channel_unreachable", DaemonError::ChannelUnreachable),
+            ("timer_not_found", DaemonError::TimerNotFound),
+            ("timer_state_invalid", DaemonError::TimerStateInvalid),
+            ("timer_invalid", DaemonError::TimerInvalid),
+            ("timer_cron_invalid", DaemonError::TimerCronInvalid),
+            ("timer_timezone_invalid", DaemonError::TimerTimezoneInvalid),
             ("host_not_bound", DaemonError::HostNotBound),
             ("host_binding_suspended", DaemonError::HostBindingSuspended),
             ("operation_conflict", DaemonError::OperationConflict),

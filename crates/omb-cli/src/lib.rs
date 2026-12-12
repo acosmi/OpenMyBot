@@ -1,7 +1,10 @@
 //! Closed local command parsing; credentials never enter arguments. Channel kinds are free words
 //! the daemon checks; host names are parsed here, where `wrok` and `wrokcode` name CrabCode.
+mod service;
+
 use omb_daemon::{DaemonError, ErrorClass, HostKind, Sha256Prefix};
 use serde_json::{Value, json};
+pub use service::{ServiceAction, manage_service};
 use std::{
     ffi::OsString,
     fmt,
@@ -64,10 +67,39 @@ pub enum Command {
     PluginsRemove {
         name: String,
     },
+    TimersAdd {
+        binding_id: String,
+        name: String,
+        schedule: TimerSchedule,
+        timezone: Option<String>,
+        notify_policy: Option<String>,
+        misfire_policy: Option<String>,
+        max_runs: Option<i32>,
+        prompt: String,
+    },
+    TimersList,
+    TimersPause {
+        timer_id: String,
+    },
+    TimersResume {
+        timer_id: String,
+    },
+    TimersRemove {
+        timer_id: String,
+    },
+    Service {
+        action: ServiceAction,
+        launch_agents_dir: Option<PathBuf>,
+    },
     /// Calls route to this host's binding.
     Mcp {
         host: HostKind,
     },
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum TimerSchedule {
+    Cron(String),
+    At(String),
 }
 #[derive(Debug, PartialEq, Eq)]
 pub struct Invocation {
@@ -123,6 +155,18 @@ pub fn parse_args(args: &[OsString]) -> Result<Invocation, UsageError> {
         ["bindings", "reset-thread", _] => &["--ack-unknown"],
         ["approve", _] => &["--expect-sha256"],
         ["plugins", "add"] => &["--built-in"],
+        ["timers", "add"] => &[
+            "--binding",
+            "--name",
+            "--cron",
+            "--at",
+            "--tz",
+            "--notify",
+            "--misfire",
+            "--max-runs",
+            "--prompt",
+        ],
+        ["service", "install" | "uninstall" | "status"] => &["--launch-agents-dir"],
         _ => &[],
     };
     // Subcommand flags are legal only after all command words.
@@ -215,6 +259,55 @@ pub fn parse_args(args: &[OsString]) -> Result<Invocation, UsageError> {
         ["plugins", "remove", name] => Command::PluginsRemove {
             name: (*name).into(),
         },
+        ["timers", "add"] => {
+            let schedule = match (text("--cron")?, text("--at")?) {
+                (Some(cron), None) => TimerSchedule::Cron(cron),
+                (None, Some(at)) => TimerSchedule::At(at),
+                _ => return Err(UsageError),
+            };
+            let notify_policy = text("--notify")?;
+            let misfire_policy = text("--misfire")?;
+            if notify_policy
+                .as_deref()
+                .is_some_and(|value| !matches!(value, "always" | "on_signal" | "silent"))
+                || misfire_policy
+                    .as_deref()
+                    .is_some_and(|value| !matches!(value, "coalesce_latest" | "skip"))
+            {
+                return Err(UsageError);
+            }
+            Command::TimersAdd {
+                binding_id: text("--binding")?.ok_or(UsageError)?,
+                name: text("--name")?.ok_or(UsageError)?,
+                schedule,
+                timezone: text("--tz")?,
+                notify_policy,
+                misfire_policy,
+                max_runs: text("--max-runs")?
+                    .map(|value| value.parse::<i32>().map_err(|_| UsageError))
+                    .transpose()?,
+                prompt: text("--prompt")?.ok_or(UsageError)?,
+            }
+        }
+        ["timers", "list"] => Command::TimersList,
+        ["timers", "pause", id] => Command::TimersPause {
+            timer_id: (*id).into(),
+        },
+        ["timers", "resume", id] => Command::TimersResume {
+            timer_id: (*id).into(),
+        },
+        ["timers", "remove", id] => Command::TimersRemove {
+            timer_id: (*id).into(),
+        },
+        ["service", action] => Command::Service {
+            action: match *action {
+                "install" => ServiceAction::Install,
+                "uninstall" => ServiceAction::Uninstall,
+                "status" => ServiceAction::Status,
+                _ => return Err(UsageError),
+            },
+            launch_agents_dir: flag("--launch-agents-dir").map(PathBuf::from),
+        },
         ["mcp"] if !json => Command::Mcp { host: host_flag()? },
         _ => return Err(UsageError),
     };
@@ -225,8 +318,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Invocation, UsageError> {
     })
 }
 impl Command {
-    /// The control operation and its arguments; `init`, `daemon` and `mcp` run locally, and the
-    /// receiver command asks for its credential fields first.
+    /// The daemon control operation and arguments. The receiver command asks for its credential
+    /// fields before sending a request.
     pub fn control_request(&self) -> Option<(&'static str, Value)> {
         let with_deadline = |mut args: Value, run_deadline: &Option<u32>| {
             if let Some(seconds) = run_deadline {
@@ -235,9 +328,11 @@ impl Command {
             args
         };
         Some(match self {
-            Self::Init { .. } | Self::Daemon | Self::Mcp { .. } | Self::BindingsReceiver { .. } => {
-                return None;
-            }
+            Self::Init { .. }
+            | Self::Daemon
+            | Self::Mcp { .. }
+            | Self::BindingsReceiver { .. }
+            | Self::Service { .. } => return None,
             Self::Status { run: None } => ("status", json!({})),
             Self::Status { run: Some(run_id) } => ("status_run", json!({"run_id": run_id})),
             Self::Pair {
@@ -293,6 +388,39 @@ impl Command {
             Self::PluginsAdd { dir } => ("plugins_add", json!({"dir": dir})),
             Self::PluginsAddBuiltIn { kind } => ("plugins_add", json!({"built_in": kind})),
             Self::PluginsRemove { name } => ("plugins_remove", json!({"name": name})),
+            Self::TimersAdd {
+                binding_id,
+                name,
+                schedule,
+                timezone,
+                notify_policy,
+                misfire_policy,
+                max_runs,
+                prompt,
+            } => {
+                let mut args = json!({"binding_id": binding_id, "name": name, "prompt": prompt});
+                match schedule {
+                    TimerSchedule::Cron(cron) => args["cron"] = json!(cron),
+                    TimerSchedule::At(at) => args["at"] = json!(at),
+                }
+                for (key, value) in [
+                    ("timezone", timezone),
+                    ("notify_policy", notify_policy),
+                    ("misfire_policy", misfire_policy),
+                ] {
+                    if let Some(value) = value {
+                        args[key] = json!(value);
+                    }
+                }
+                if let Some(max_runs) = max_runs {
+                    args["max_runs"] = json!(max_runs);
+                }
+                ("timers_add", args)
+            }
+            Self::TimersList => ("timers_list", json!({})),
+            Self::TimersPause { timer_id } => ("timers_pause", json!({"timer_id": timer_id})),
+            Self::TimersResume { timer_id } => ("timers_resume", json!({"timer_id": timer_id})),
+            Self::TimersRemove { timer_id } => ("timers_remove", json!({"timer_id": timer_id})),
         })
     }
 }
@@ -774,6 +902,31 @@ mod tests {
             vec!["plugins", "install", "/pkg"],
         ] {
             assert_eq!(command(&values), Err(UsageError), "{values:?}");
+        }
+    }
+    #[test]
+    fn parses_service_actions_and_the_local_directory_override() {
+        for (word, action) in [
+            ("install", ServiceAction::Install),
+            ("status", ServiceAction::Status),
+            ("uninstall", ServiceAction::Uninstall),
+        ] {
+            let parsed = command(&["service", word, "--launch-agents-dir", "agents"]).unwrap();
+            assert_eq!(
+                parsed,
+                Command::Service {
+                    action,
+                    launch_agents_dir: Some("agents".into()),
+                }
+            );
+            assert_eq!(parsed.control_request(), None);
+        }
+        for args in [
+            &["service", "restart"][..],
+            &["service", "--launch-agents-dir", "agents", "status"][..],
+            &["service", "status", "--working-dir", "dir"][..],
+        ] {
+            assert_eq!(command(args), Err(UsageError), "{args:?}");
         }
     }
     #[test]

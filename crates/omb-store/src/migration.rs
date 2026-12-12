@@ -29,6 +29,11 @@ const MIGRATIONS: &[(i32, &str, &[u8])] = &[
         "omb_0005_event_coalescing.sql",
         include_bytes!("../migrations/omb_0005_event_coalescing.sql"),
     ),
+    (
+        6,
+        "omb_0006_timers.sql",
+        include_bytes!("../migrations/omb_0006_timers.sql"),
+    ),
 ];
 const BOOTSTRAP: &str = "CREATE SCHEMA IF NOT EXISTS openmybot; CREATE TABLE IF NOT EXISTS openmybot.omb_migrations(version integer PRIMARY KEY,name text NOT NULL,sha256 bytea NOT NULL CHECK(octet_length(sha256)=32),applied_at timestamptz NOT NULL)";
 #[derive(Debug, PartialEq, Eq)]

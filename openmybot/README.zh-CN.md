@@ -10,6 +10,30 @@ OpenMyBot 是基于共享 wrokBot 引擎装配的本地前台产品。Wrok Bot �
 
 数据目录的 `config.toml` 以顶层 `workspace_roots` 数组列出允许的工作区目录，每个宿主各用一节 `[hosts.<宿主>]` 配置，其 `binary` 为该宿主可执行文件的绝对路径。未配置 `binary` 的宿主，其 run 的每次启动均以 `spawn_failed` 拒绝，对它的 `pair --host` 与 `bindings host` 回 `host_not_configured`。`workspace_roots` 写在 `[hosts.crabcode]` 内的旧布局以 `config_invalid` 拒绝。
 
-总览报告进程、PostgreSQL、版本、部署、认证失败计数、渠道段与已安装的渠道插件。渠道以进程外渠道插件运行，由 `openmybot plugins add` 安装到数据目录，守护进程监管其进程。派发器、经渠道插件的成果外发、CrabCode、DeepSeek Harness（`dsh`，经 ACP stdio 与内嵌门控件）与 Google Antigravity（`agy`，经 ACP stdio 与隔离 `HOME` 启动前配置/钩子约束）的宿主驱动、`openmybot mcp` 以及 CrabCode 的宿主投影已交付。每个宿主只运行其兼容窗口接受的版本；DeepSeek Harness 与 Google Antigravity 窗口在真机复验记录前为空。嵌入的装配包不代表模型可用。不会安装后台启动服务。
+总览报告进程、PostgreSQL、版本、部署、认证失败计数、渠道段与已安装的渠道插件。渠道以进程外渠道插件运行，由 `openmybot plugins add` 安装到数据目录，守护进程监管其进程。派发器、经渠道插件的成果外发、CrabCode、DeepSeek Harness（`dsh`，经 ACP stdio 与内嵌门控件）与 Google Antigravity（`agy`，经 ACP stdio 与隔离 `HOME` 启动前配置/钩子约束）的宿主驱动、`openmybot mcp` 以及 CrabCode 的宿主投影已交付。每个宿主只运行其兼容窗口接受的版本；DeepSeek Harness 与 Google Antigravity 窗口在真机复验记录前为空。嵌入的装配包不代表模型可用。
+
+## 定时器
+
+定时器通过已启用的发送者绑定提交提示词。用 `openmybot bindings list` 查询绑定 ID，再在守护进程运行时创建定时器。
+
+```sh
+openmybot timers add --binding <uuid> --name <name> (--cron <expr> | --at <rfc3339>) \
+  [--tz <iana>] [--notify <always|on_signal|silent>] [--misfire <coalesce_latest|skip>] \
+  [--max-runs <n>] --prompt <text>
+openmybot timers list
+openmybot timers pause <timer-id>
+openmybot timers resume <timer-id>
+openmybot timers remove <timer-id>
+```
+
+单次执行用 `--at` 指定含时区偏移的 RFC 3339 时间。重复执行用 `--cron` 传入带引号的五字段数字表达式，最长 4096 个 UTF-8 字节。例如 `'0 9 * * 1-5'` 表示在所选 IANA 时区的工作日 09:00 执行。默认值为 `--tz UTC`、`--notify on_signal` 和 `--misfire coalesce_latest`。时钟前拨时跳过缺失的本地时间，时钟回拨时选取重复时间第一次出现的时刻。
+
+`openmybot timers list` 会自动读取全部分页并合并成一份列表。
+
+停机或暂停后，`coalesce_latest` 最多补跑最近一次到期时刻。若记录的到期时刻已超过 60 秒，`skip` 会跳过积压的时刻。用 `--max-runs` 限制重复定时器的总执行次数。
+
+## macOS LaunchAgent
+
+初始化数据目录后，运行 `openmybot service install` 配置下次登录时自动启动。`openmybot service status` 查看安装状态，`openmybot service uninstall` 移除配置。三条命令均支持 `--launch-agents-dir <目录>`，默认配置文件为 `$HOME/Library/LaunchAgents/com.acosmi.openmybot.plist`。使用 `openmybot status` 查看守护进程状态。日志位于数据目录下的 `logs/launchd.out.log` 和 `logs/launchd.err.log`。
 
 另见 [English](README.md)、[兼容性证据](compat/README.md) 与 [宿主包](plugin/README.md)。该开发入口尚未完成产品发布验收。

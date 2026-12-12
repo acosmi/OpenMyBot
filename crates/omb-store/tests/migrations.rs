@@ -1,4 +1,4 @@
-use omb_store::testkit::{Fixture, deadline, insert_event_for_run};
+use omb_store::testkit::{Fixture, deadline, insert_event_for_run, insert_sender};
 use omb_store::{
     Claim, DispatchCoalescing, DispatchOutcome, MigrationReport, StoreError, claim_dispatch,
     lock_dispatch, migrate, record_dispatch,
@@ -31,6 +31,11 @@ const MIGRATIONS: &[(i32, &str, &[u8])] = &[
         "omb_0005_event_coalescing.sql",
         include_bytes!("../migrations/omb_0005_event_coalescing.sql"),
     ),
+    (
+        6,
+        "omb_0006_timers.sql",
+        include_bytes!("../migrations/omb_0006_timers.sql"),
+    ),
 ];
 
 async fn seed_version(client: &tokio_postgres::Client, version: usize) {
@@ -52,14 +57,14 @@ async fn seed_version(client: &tokio_postgres::Client, version: usize) {
 
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
-async fn bootstrap_and_initial_migration_create_exact_version_record() {
+async fn bootstrap_creates_exact_version_records() {
     let mut fixture = Fixture::new().await;
     let mut session = fixture.connect().await;
     let result = migrate(&mut session.client, deadline()).await.unwrap();
-    assert_eq!(result.applied_count, 5);
-    assert_eq!(result.current_version, 5);
+    assert_eq!(result.applied_count, 6);
+    assert_eq!(result.current_version, 6);
     let rows=session.client.query("SELECT version,name,sha256,applied_at<=statement_timestamp() FROM openmybot.omb_migrations ORDER BY version",&[]).await.unwrap();
-    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.len(), 6);
     for (row, &(version, name, sql)) in rows.iter().zip(MIGRATIONS) {
         assert_eq!(row.get::<_, i32>(0), version);
         assert_eq!(row.get::<_, String>(1), name);
@@ -147,7 +152,7 @@ async fn unknown_database_version_is_rejected_without_mutation() {
     let mut fixture = Fixture::new().await;
     let mut session = fixture.connect().await;
     migrate(&mut session.client, deadline()).await.unwrap();
-    session.client.batch_execute("INSERT INTO openmybot.omb_migrations VALUES(6,'fixture-newer',decode(repeat('11',32),'hex'),statement_timestamp())").await.unwrap();
+    session.client.batch_execute("INSERT INTO openmybot.omb_migrations VALUES(7,'fixture-newer',decode(repeat('11',32),'hex'),statement_timestamp())").await.unwrap();
     assert_eq!(
         migrate(&mut session.client, deadline()).await.unwrap_err(),
         StoreError::SchemaNewer
@@ -159,7 +164,7 @@ async fn unknown_database_version_is_rejected_without_mutation() {
             .await
             .unwrap()
             .get::<_, i64>(0),
-        6
+        7
     );
     session.close().await;
     fixture.stop().await;
@@ -211,7 +216,7 @@ async fn failed_migration_rolls_back_ddl_and_version_record() {
             .await
             .unwrap()
             .applied_count,
-        5
+        6
     );
     session.close().await;
     fixture.stop().await;
@@ -251,7 +256,7 @@ async fn concurrent_migrators_apply_once_under_transaction_lock() {
             .await
             .unwrap()
             .applied_count,
-        5
+        6
     );
     candidate.close().await;
     holder.close().await;
@@ -265,14 +270,14 @@ async fn concurrent_migrators_apply_once_under_transaction_lock() {
             migrate(&mut a.client, deadline()),
             migrate(&mut b.client, deadline())
         );
-        assert_eq!(x.unwrap().applied_count + y.unwrap().applied_count, 5);
+        assert_eq!(x.unwrap().applied_count + y.unwrap().applied_count, 6);
         assert_eq!(
             a.client
                 .query_one("SELECT count(*)::bigint FROM openmybot.omb_migrations", &[])
                 .await
                 .unwrap()
                 .get::<_, i64>(0),
-            5
+            6
         );
         a.close().await;
         b.close().await;
@@ -288,8 +293,8 @@ async fn upgrade_from_version_two_applies_the_third_and_fills_host_kind() {
     // One binding of each kind as version 2 holds them.
     session.client.batch_execute("INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,credential_envelope,status,created_at) VALUES('00000000-0000-0000-0000-000000000001','receiver','telegram','1','envelope','active',statement_timestamp()); INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,sender_key,workspace_dir,granted_generation,status,created_at) VALUES('00000000-0000-0000-0000-000000000002','host','host','crabcode','host:crabcode','/workspace',1,'active',statement_timestamp()); INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,pairing_code_hash,pairing_expires_at,workspace_dir,thread_id,granted_generation,status,created_at) VALUES('00000000-0000-0000-0000-000000000003','sender','telegram','1',decode(repeat('aa',32),'hex'),statement_timestamp(),'/workspace','thread',1,'pending',statement_timestamp())").await.unwrap();
     let result = migrate(&mut session.client, deadline()).await.unwrap();
-    assert_eq!(result.applied_count, 3);
-    assert_eq!(result.current_version, 5);
+    assert_eq!(result.applied_count, 4);
+    assert_eq!(result.current_version, 6);
     let kinds: Vec<(String, Option<String>)> = session
         .client
         .query(
@@ -348,8 +353,8 @@ async fn upgrade_from_version_three_settles_live_claude_and_pi_and_preserves_ter
     ).await.unwrap();
 
     let result = migrate(&mut session.client, deadline()).await.unwrap();
-    assert_eq!(result.applied_count, 2);
-    assert_eq!(result.current_version, 5);
+    assert_eq!(result.applied_count, 3);
+    assert_eq!(result.current_version, 6);
 
     // Every formerly live claude/pi binding is now revoked/owner_revoked with secrets cleared and revision incremented.
     for (id, expected_rev) in [
@@ -468,8 +473,8 @@ async fn upgrade_from_version_four_preserves_history_and_replays_only_the_sender
     assert_eq!(
         migrate(&mut session.client, deadline()).await.unwrap(),
         MigrationReport {
-            applied_count: 1,
-            current_version: 5
+            applied_count: 2,
+            current_version: 6
         },
     );
     let after: String = session
@@ -513,6 +518,37 @@ async fn upgrade_from_version_four_preserves_history_and_replays_only_the_sender
     let pending: Vec<(&str, Option<&str>)> =
         pending.iter().map(|row| (row.get(0), row.get(1))).collect();
     assert_eq!(pending, [("run-14", None), ("run-15", None)]);
+    session.close().await;
+    fixture.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn upgrade_from_version_five_adds_empty_timers_without_touching_live_rows() {
+    let mut fixture = Fixture::new().await;
+    let mut session = fixture.connect().await;
+    seed_version(&session.client, 5).await;
+    let binding = insert_sender(&session.client, "telegram", "1", "telegram:42", "thread").await;
+    insert_event_for_run(&session.client, binding, "run-5", "thread", "pending").await;
+    let snapshot = "SELECT (SELECT row_to_json(b) FROM openmybot.channel_bindings b)::text,
+                           (SELECT row_to_json(e) FROM openmybot.channel_events e)::text";
+    let before = session.client.query_one(snapshot, &[]).await.unwrap();
+    assert_eq!(
+        migrate(&mut session.client, deadline()).await.unwrap(),
+        MigrationReport {
+            applied_count: 1,
+            current_version: 6
+        },
+    );
+    let after = session.client.query_one(snapshot, &[]).await.unwrap();
+    assert_eq!(after.get::<_, String>(0), before.get::<_, String>(0));
+    assert_eq!(after.get::<_, String>(1), before.get::<_, String>(1));
+    let count = session
+        .client
+        .query_one("SELECT count(*) FROM openmybot.timers", &[])
+        .await
+        .unwrap();
+    assert_eq!(count.get::<_, i64>(0), 0);
     session.close().await;
     fixture.stop().await;
 }

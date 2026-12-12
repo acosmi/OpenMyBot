@@ -94,7 +94,7 @@ pub async fn activate_host(
 }
 
 /// Distinguishes a missing binding from one whose state forbids the transition.
-async fn refusal(client: &Client, binding_id: Uuid, deadline: Instant) -> StoreError {
+pub(crate) async fn refusal(client: &Client, binding_id: Uuid, deadline: Instant) -> StoreError {
     match rows(
         client,
         "SELECT 1 FROM openmybot.channel_bindings WHERE binding_id=$1",
@@ -140,6 +140,7 @@ async fn settle(
             ended.push(row.try_get(0).map_err(|_| error)?);
         }
     }
+    rows(client, "UPDATE openmybot.timers SET status='paused',updated_at=statement_timestamp() WHERE binding_id=ANY($1) AND status='active'", &[&ended], deadline, error).await?;
     let pending = rows(client, "WITH c AS (UPDATE openmybot.channel_events SET dispatch_status='cancelled',batch_run_id=NULL WHERE binding_id=ANY($1) AND dispatch_status='pending' RETURNING thread_id,run_id,accepted_at,record_id) SELECT thread_id,run_id FROM c ORDER BY accepted_at,record_id", &[&ended], deadline, error).await?;
     rows(client, "UPDATE openmybot.host_driver_sessions SET decision='deny',decided_via='run_stopped',decided_at=statement_timestamp() WHERE record_kind='permission' AND binding_id=ANY($1) AND decision IS NULL RETURNING record_id", &[&ended], deadline, error).await?;
     let dispatched = rows(client, "SELECT thread_id,run_id FROM openmybot.channel_events WHERE binding_id=ANY($1) AND dispatch_status='dispatched' AND terminal_kind IS NULL AND run_id IS NOT NULL ORDER BY dispatched_at,record_id", &[&ended], deadline, error).await?;

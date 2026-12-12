@@ -35,6 +35,12 @@ pub(crate) fn map_store_error(error: omb_store::StoreError) -> DaemonError {
         omb_store::StoreError::BindingNotFound => DaemonError::BindingNotFound,
         omb_store::StoreError::BindingStateInvalid => DaemonError::BindingStateInvalid,
         omb_store::StoreError::BindingFailed => DaemonError::BindingFailed,
+        omb_store::StoreError::TimerNotFound => DaemonError::TimerNotFound,
+        omb_store::StoreError::TimerStateInvalid => DaemonError::TimerStateInvalid,
+        omb_store::StoreError::TimerInvalid => DaemonError::TimerInvalid,
+        omb_store::StoreError::TimerCronInvalid => DaemonError::TimerCronInvalid,
+        omb_store::StoreError::TimerTimezoneInvalid => DaemonError::TimerTimezoneInvalid,
+        omb_store::StoreError::TimerFailed => DaemonError::TimerFailed,
         omb_store::StoreError::EventFailed
         | omb_store::StoreError::DispatchFailed
         | omb_store::StoreError::GapFailed

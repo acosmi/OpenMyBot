@@ -1,5 +1,5 @@
 //! Daemon wiring of the channel plugins and the receivers they serve, the dispatcher, the heartbeat,
-//! the outbound task, the sweeper and the status segment; the one boundary mapping of plugin events.
+//! the outbound task, the sweeper, the timers and the status segment; the plugin event boundary.
 use crate::reconcile::{self, REPLAY_DEADLINE, Reconciler};
 use crate::{
     CancelRequests, ChannelCounters, ChannelError, ChannelStatus, Connection, Counters,
@@ -10,6 +10,7 @@ use crate::{
     pg::{AuthorityConnection, Postgres, map_store_error},
     plugins::Plugins,
     supervisor::{Context, PluginProcess},
+    timers,
 };
 use omb_channel_sdk::{
     PLUGIN_MAX,
@@ -171,9 +172,21 @@ pub(crate) fn normalize(
         text.strip_prefix(kind.as_str())
             .is_some_and(|rest| rest.starts_with(separator))
     };
+    // The local scheduler owns the synthetic event type and its canonical key form.
     if !(1..=KEY_MAX).contains(&frame.event_key.len())
         || frame.event_key.contains('\0')
         || !ours(&frame.event_type, '.')
+        || frame.event_type == "timer.fired"
+        || frame
+            .event_key
+            .strip_prefix("timer:")
+            .and_then(|key| key.split_once(':'))
+            .is_some_and(|(id, slot)| {
+                Uuid::try_parse(id).is_ok_and(|uuid| id == uuid.to_string())
+                    && slot
+                        .parse::<i64>()
+                        .is_ok_and(|epoch| slot == epoch.to_string())
+            })
     {
         return None;
     }
@@ -286,7 +299,7 @@ fn supervisor(
 }
 
 /// One plugin supervisor per channel kind in use with the binding of its receiver, the dispatcher,
-/// the heartbeat, the outbound task, the sweeper and the status connection.
+/// the heartbeat, the outbound task, the sweeper, the timers and the status connection.
 pub(crate) struct Channels {
     processes: Processes,
     supervisors: JoinSet<Result<(), ChannelError>>,
@@ -296,13 +309,15 @@ pub(crate) struct Channels {
     heartbeat: Task,
     outbound: Task,
     sweeper: Task,
+    timers: Task,
+    timer_wake: Arc<Notify>,
     status: Arc<tokio_postgres::Client>,
     status_driver: JoinHandle<Result<(), tokio_postgres::Error>>,
 }
 impl Channels {
     /// Records startup gaps and reconciles the store, then starts the heartbeat, the dispatcher on
-    /// `gate`, the plugin of every active receiver, the outbound task and the sweeper, each on its
-    /// own connection. An active receiver whose channel has no installed plugin only gets a
+    /// `gate`, the plugin of every active receiver, the outbound task, the sweeper and the timers,
+    /// each on its own connection. An active receiver whose channel has no installed plugin gets a
     /// `plugin_missing` gap.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn start(
@@ -375,6 +390,11 @@ impl Channels {
                 .open_resident_connection("openmybot-sweeper")
                 .await?,
         );
+        let timer_connection = connection(
+            postgres
+                .open_resident_connection("openmybot-timers")
+                .await?,
+        );
         let wake = Arc::new(Notify::new());
         let reconciler = Reconciler {
             application: engine.assembly.application.clone(),
@@ -400,6 +420,8 @@ impl Channels {
         });
         let heartbeat = start_heartbeat(heartbeat, token_id, timings);
         let dispatcher = start_dispatcher(dispatcher, entry, timings, Arc::clone(&wake), gate);
+        let timer_wake = Arc::new(Notify::new());
+        let timers = timers::start(timer_connection, Arc::clone(&timer_wake), Arc::clone(&wake));
         let processes = Processes::default();
         let mut supervisors = JoinSet::new();
         let mut running = HashMap::new();
@@ -429,6 +451,8 @@ impl Channels {
             heartbeat,
             outbound,
             sweeper: reconcile::start_sweeper(sweeper, reconciler, timings),
+            timers,
+            timer_wake,
             status: Arc::new(status.client),
             status_driver: status.driver,
         })
@@ -443,6 +467,9 @@ impl Channels {
     /// The dispatcher's wake-up, shared with the supervisors, the outbound task and the reconciler.
     pub(crate) fn wake(&self) -> Arc<Notify> {
         Arc::clone(&self.context.wake)
+    }
+    pub(crate) fn timer_wake(&self) -> Arc<Notify> {
+        Arc::clone(&self.timer_wake)
     }
     /// The supervisor of `kind`, when a plugin provides it.
     fn process(&mut self, kind: &ChannelKind) -> Option<PluginProcess> {
@@ -540,18 +567,19 @@ impl Channels {
         }
     }
     /// Resolves with `internal_error` when the heartbeat, the dispatcher, the outbound task, the
-    /// sweeper or a plugin supervisor ends; a supervisor ends only on a store failure.
+    /// sweeper, timer task or a plugin supervisor ends; a supervisor ends only on a store failure.
     pub(crate) async fn finished(&mut self) -> DaemonError {
         tokio::select! {
             _ = self.heartbeat.finished() => {}
             _ = self.dispatcher.finished() => {}
             _ = self.outbound.finished() => {}
             _ = self.sweeper.finished() => {}
+            _ = self.timers.finished() => {}
             Some(_) = self.supervisors.join_next(), if !self.supervisors.is_empty() => {}
         }
         DaemonError::InternalError
     }
-    /// Receiving stops first; then the outbound task, the sweeper and the dispatcher; then every
+    /// Receiving stops first; then the timers, outbound task, sweeper and dispatcher; then every
     /// plugin process goes through the stop ladder; the heartbeat and the status connection that
     /// request handlers may still share end last.
     pub(crate) async fn stop(mut self) {
@@ -562,6 +590,7 @@ impl Channels {
             process.stop(None, done).await;
             let _ = stopped.await;
         }
+        self.timers.stop().await;
         self.outbound.stop().await;
         self.sweeper.stop().await;
         self.dispatcher.stop().await;
@@ -680,6 +709,33 @@ mod tests {
             "text": text,
             "data": {"text": text},
         })
+    }
+    #[test]
+    fn plugin_events_cannot_claim_a_timer_type_or_key() {
+        let timer_channel = ChannelKind::from_static("timer");
+        let mut frame = message("timer", "original-key", "work");
+        frame["event_type"] = json!("timer.fired");
+        assert!(
+            normalize(
+                &timer_channel,
+                "1001",
+                serde_json::from_value(frame).unwrap()
+            )
+            .is_none()
+        );
+
+        for (key, valid) in [
+            (format!("timer:{}:1760000000", Uuid::now_v7()), false),
+            ("timer:ordinary-plugin-key:1760000000".to_owned(), true),
+            ("123".to_owned(), true),
+        ] {
+            let frame = serde_json::from_value(message("telegram", &key, "work")).unwrap();
+            assert_eq!(
+                normalize(&TELEGRAM, "1001", frame).is_some(),
+                valid,
+                "{key}"
+            );
+        }
     }
     /// The `start` frames the fake received with `credential`, once there is one.
     async fn starts_with(logs: &Logs, credential: &str) -> usize {
@@ -2141,6 +2197,7 @@ mod tests {
             plugins: none(&fixture),
             receiver: mpsc::channel(8).0,
             wake: channels.wake(),
+            timer_wake: channels.timer_wake(),
             minter: crate::ops::ThreadMinter::new(
                 engine.assembly.application.clone(),
                 engine.resolver.clone(),

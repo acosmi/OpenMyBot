@@ -34,7 +34,7 @@ pub async fn clear_content(client: &Client, retention: Duration) -> Result<u64, 
 
 /// Deletes rows older than `retention` in batches of 500: events and gaps (prepared batches and
 /// events of dispatched runs without a terminal stay), finished deliveries, permissions with their ended
-/// session or by request time, ended sessions, then every control token that is neither the
+/// session or by request time, ended sessions, completed timers, then every control token that is neither the
 /// newest nor referenced by a decision; returns the rows deleted.
 pub async fn delete_expired(client: &Client, retention: Duration) -> Result<u64, StoreError> {
     let seconds = retention.as_secs_f64();
@@ -59,6 +59,10 @@ pub async fn delete_expired(client: &Client, retention: Duration) -> Result<u64,
         ),
         (
             "DELETE FROM openmybot.host_driver_sessions WHERE record_id IN (SELECT record_id FROM openmybot.host_driver_sessions WHERE record_kind='session' AND ended_at <= now() - make_interval(secs=>$1) LIMIT 500) RETURNING 1",
+            aged,
+        ),
+        (
+            "DELETE FROM openmybot.timers WHERE status='completed' AND timer_id IN (SELECT timer_id FROM openmybot.timers WHERE status='completed' AND updated_at <= now() - make_interval(secs=>$1) LIMIT 500) RETURNING 1",
             aged,
         ),
         (

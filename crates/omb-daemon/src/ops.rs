@@ -6,14 +6,16 @@ use crate::{
     pairing::{self, PairRequest},
     pg,
     plugins::Plugins,
+    timers,
 };
 use omb_channel_sdk::protocol::VerifyFailure;
 use omb_hostdriver::WorkspaceRoots;
 use omb_store::{
     ChannelKind, Decision, DecisionOutcome, EventCancel, GrantKind, HostAccept, HostBinding,
-    HostBindingState, HostKind, HostMessage, IdentityKey, MCP_LIST_MAX, NewReceiver, OperationId,
-    ReceiverRow, RunDeadline, Settled, Sha256Prefix, StoreError, accept_host_begin, binding_run,
-    binding_runs, cancel_pending, cancel_state, host_binding_state,
+    HostBindingState, HostKind, HostMessage, IdentityKey, MCP_LIST_MAX, NewReceiver, NewTimer,
+    OperationId, ReceiverRow, RunDeadline, Settled, Sha256Prefix, StoreError, TIMER_LIST_PAGE_SIZE,
+    TimerSchedule, accept_host_begin, binding_run, binding_runs, cancel_pending, cancel_state,
+    host_binding_state,
 };
 use openbot_application::ApplicationService;
 use openbot_contracts::{
@@ -33,6 +35,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
 };
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
     sync::{Mutex, Notify, mpsc, oneshot},
     task::JoinHandle,
@@ -57,6 +60,11 @@ pub(crate) enum Op {
     PluginsList,
     PluginsAdd,
     PluginsRemove,
+    TimersAdd,
+    TimersList,
+    TimersPause,
+    TimersResume,
+    TimersRemove,
 }
 impl Op {
     pub(crate) fn parse(name: &str) -> Option<Op> {
@@ -75,6 +83,11 @@ impl Op {
             "plugins_list" => Self::PluginsList,
             "plugins_add" => Self::PluginsAdd,
             "plugins_remove" => Self::PluginsRemove,
+            "timers_add" => Self::TimersAdd,
+            "timers_list" => Self::TimersList,
+            "timers_pause" => Self::TimersPause,
+            "timers_resume" => Self::TimersResume,
+            "timers_remove" => Self::TimersRemove,
             _ => return None,
         })
     }
@@ -152,6 +165,29 @@ struct PluginsAddArgs {
 struct PluginsRemoveArgs {
     name: String,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimerAddArgs {
+    binding_id: String,
+    name: String,
+    cron: Option<String>,
+    at: Option<String>,
+    timezone: Option<String>,
+    notify_policy: Option<String>,
+    misfire_policy: Option<String>,
+    max_runs: Option<i32>,
+    prompt: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimerArgs {
+    timer_id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimerListArgs {
+    after: Option<String>,
+}
 
 /// One request after its single boundary parse.
 enum Request {
@@ -169,6 +205,11 @@ enum Request {
     PluginsAdd(PathBuf),
     PluginsAddBuiltIn(ChannelKind),
     PluginsRemove(String),
+    TimersAdd(NewTimer),
+    TimersList(Option<Uuid>),
+    TimersPause(Uuid),
+    TimersResume(Uuid),
+    TimersRemove(Uuid),
 }
 fn decode<T: DeserializeOwned>(args: Value) -> Result<T, DaemonError> {
     // A struct also deserializes from a JSON array, so anything but an object is refused here.
@@ -263,6 +304,46 @@ fn parse(op: Op, args: Value) -> Result<Request, DaemonError> {
             _ => return Err(DaemonError::InvalidRequest),
         },
         Op::PluginsRemove => Request::PluginsRemove(decode::<PluginsRemoveArgs>(args)?.name),
+        Op::TimersAdd => {
+            let args: TimerAddArgs = decode(args)?;
+            let schedule = match (args.cron, args.at) {
+                (Some(cron), None) => TimerSchedule::Cron(cron),
+                (None, Some(at)) => TimerSchedule::OneShot(
+                    OffsetDateTime::parse(&at, &Rfc3339)
+                        .map_err(|_| DaemonError::InvalidRequest)?,
+                ),
+                _ => return Err(DaemonError::InvalidRequest),
+            };
+            Request::TimersAdd(NewTimer {
+                binding_id: uuid(&args.binding_id)?,
+                name: args.name,
+                schedule,
+                timezone: args.timezone.unwrap_or_else(|| "UTC".into()),
+                prompt: args.prompt,
+                notify_policy: args
+                    .notify_policy
+                    .as_deref()
+                    .map(str::parse)
+                    .transpose()
+                    .map_err(|_| DaemonError::InvalidRequest)?
+                    .unwrap_or_default(),
+                misfire_policy: args
+                    .misfire_policy
+                    .as_deref()
+                    .map(str::parse)
+                    .transpose()
+                    .map_err(|_| DaemonError::InvalidRequest)?
+                    .unwrap_or_default(),
+                max_runs: args.max_runs,
+            })
+        }
+        Op::TimersList => {
+            let after = decode::<TimerListArgs>(args)?.after;
+            Request::TimersList(after.as_deref().map(uuid).transpose()?)
+        }
+        Op::TimersPause => Request::TimersPause(uuid(&decode::<TimerArgs>(args)?.timer_id)?),
+        Op::TimersResume => Request::TimersResume(uuid(&decode::<TimerArgs>(args)?.timer_id)?),
+        Op::TimersRemove => Request::TimersRemove(uuid(&decode::<TimerArgs>(args)?.timer_id)?),
     })
 }
 
@@ -290,7 +371,10 @@ pub(crate) enum ReceiverCommand {
 /// A store failure after the operation's deadline is the request timeout.
 pub(crate) fn store_error(error: StoreError, deadline: Instant) -> DaemonError {
     match error {
-        StoreError::BindingFailed | StoreError::EventFailed | StoreError::HostSessionFailed
+        StoreError::BindingFailed
+        | StoreError::EventFailed
+        | StoreError::HostSessionFailed
+        | StoreError::TimerFailed
             if Instant::now() >= deadline =>
         {
             DaemonError::RequestTimeout
@@ -345,6 +429,7 @@ pub(crate) struct Ops {
     pub(crate) plugins: Plugins,
     pub(crate) receiver: mpsc::Sender<ReceiverCommand>,
     pub(crate) wake: Arc<Notify>,
+    pub(crate) timer_wake: Arc<Notify>,
     pub(crate) minter: ThreadMinter,
     pub(crate) canceller: BindingRunCanceller,
     /// The receivers' counters: a host operation conflict counts as an event conflict.
@@ -419,9 +504,10 @@ impl Ops {
                         let _gate = timeout_at(deadline, self.canceller.gate.lock())
                             .await
                             .map_err(|_| DaemonError::RequestTimeout)?;
-                        omb_store::revoke_binding(&mut client, binding_id, deadline)
-                            .await
-                            .map_err(failed)?
+                        let result =
+                            omb_store::revoke_binding(&mut client, binding_id, deadline).await;
+                        self.timer_wake.notify_one();
+                        result.map_err(failed)?
                     };
                     let stopped = self
                         .command(|done| ReceiverCommand::Stop(binding_id, done), deadline)
@@ -576,7 +662,7 @@ impl Ops {
                         let _gate = timeout_at(deadline, self.canceller.gate.lock())
                             .await
                             .map_err(|_| DaemonError::RequestTimeout)?;
-                        omb_store::activate_receiver(
+                        let result = omb_store::activate_receiver(
                             &mut client,
                             NewReceiver {
                                 binding_id,
@@ -586,8 +672,9 @@ impl Ops {
                             },
                             deadline,
                         )
-                        .await
-                        .map_err(failed)?
+                        .await;
+                        self.timer_wake.notify_one();
+                        result.map_err(failed)?
                     };
                     let row = ReceiverRow {
                         binding_id,
@@ -733,6 +820,51 @@ impl Ops {
                     .await?;
                 self.plugins.remove(&name)?;
                 Ok(json!({ "name": name }))
+            }
+            Request::TimersAdd(timer) => {
+                let result =
+                    omb_store::add_timer(&*self.control.lock().await, timer, deadline).await;
+                // Wake after the store call, including a timeout whose commit may have landed.
+                self.timer_wake.notify_one();
+                timers::view(result.map_err(failed)?)
+            }
+            Request::TimersList(after) => {
+                let views = timeout_at(deadline, async {
+                    omb_store::list_timers(&*self.control.lock().await, after).await
+                })
+                .await
+                .map_err(|_| DaemonError::RequestTimeout)?
+                .map_err(failed)?;
+                let next_after = (views.len() > TIMER_LIST_PAGE_SIZE)
+                    .then(|| views[TIMER_LIST_PAGE_SIZE - 1].timer_id);
+                let timers = views
+                    .into_iter()
+                    .take(TIMER_LIST_PAGE_SIZE)
+                    .map(timers::view)
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(match next_after {
+                    Some(after) => json!({"timers": timers, "next_after": after}),
+                    None => json!({"timers": timers}),
+                })
+            }
+            Request::TimersPause(timer_id) => {
+                let result =
+                    omb_store::pause_timer(&*self.control.lock().await, timer_id, deadline).await;
+                self.timer_wake.notify_one();
+                timers::view(result.map_err(failed)?)
+            }
+            Request::TimersResume(timer_id) => {
+                let result =
+                    omb_store::resume_timer(&*self.control.lock().await, timer_id, deadline).await;
+                self.timer_wake.notify_one();
+                timers::view(result.map_err(failed)?)
+            }
+            Request::TimersRemove(timer_id) => {
+                let result =
+                    omb_store::remove_timer(&*self.control.lock().await, timer_id, deadline).await;
+                self.timer_wake.notify_one();
+                result.map_err(failed)?;
+                Ok(json!({"timer_id": timer_id, "status": "removed"}))
             }
         }
     }
@@ -1744,6 +1876,7 @@ mod tests {
                 plugins: Plugins::load(&fixture.root, Vec::new(), fixture.root.clone()).unwrap(),
                 receiver,
                 wake: Arc::new(Notify::new()),
+                timer_wake: Arc::default(),
                 minter: ThreadMinter::new(
                     engine.assembly.application.clone(),
                     engine.resolver.clone(),
