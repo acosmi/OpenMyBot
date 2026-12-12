@@ -2,11 +2,13 @@
   <img src=".github/assets/wrok-bot-banner.png" alt="OpenMyBot · Wrok Bot" width="100%">
 </p>
 
+<p align="right"><a href="https://openmybot.com"><strong>openmybot.com ↗</strong></a></p>
+
 <h1 align="center">OpenMyBot</h1>
 
 <p align="center">
-  <b>AI employee / digital teammate platform · AI coworkers who can work independently</b><br>
-  Built with Rust · macOS first · In development
+  <b>Run AI agents on your computer, schedule tasks and review requests</b><br>
+  Rust · Local first · Source available · In development
 </p>
 
 <p align="center">
@@ -18,60 +20,48 @@
   <a href="IMPLEMENTATION_LEDGER.md"><img src="https://img.shields.io/badge/evidence-implementation%20ledger-e65100?style=flat-square" alt="Implementation ledger"></a>
   <a href="https://wrokbot.com"><img src="https://img.shields.io/badge/main%20site-wrokbot.com-0052d9?style=flat-square" alt="Official website: wrokbot.com (primary)"></a>
   <a href="https://wrok.si"><img src="https://img.shields.io/badge/website-wrok.si-00897b?style=flat-square" alt="Official website: wrok.si"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Custom-4c6ef5?style=flat-square" alt="License terms"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Community%201.0-4c6ef5?style=flat-square" alt="Community Use License 1.0"></a>
 </p>
 
 <p align="center"><strong>English</strong> | <a href="README.zh-CN.md">简体中文</a></p>
 
-OpenMyBot is an open-source Grok Bot alternative. Through the CLI, an MCP plugin, or embedding in any agent, it shares wrokBot's core capabilities: agent collaboration (Agent collab) and browser and computer use (browser computer use).
+OpenMyBot connects the agents you already run on your computer to a CLI and an MCP plugin. You can schedule a weekday morning digest, set quiet hours for notifications, and review what an agent wants to do before approving a permission request.
 
-- **Bring your own agent.** Runs on the agent hosts you already have, today wrokCode (formerly CrabCode), DeepSeek Harness (`dsh`) and Google Antigravity (`agy`). It also plugs into any agent as an MCP plugin or as an embedded component.
-- **Local first.** Every run is managed by one foreground daemon on your machine. Records, keys and events stay in a private PostgreSQL cluster in a local data directory, not in the cloud.
-- **Browser and computer use.** Shares wrokBot's core capabilities, agent collaboration and browser and computer use, through the CLI, an MCP plugin, or embedding.
+[Commands and setup](openmybot/README.md) · [Host compatibility](openmybot/compat/README.md) · [MCP plugin](openmybot/plugin/README.md) · [License](#license-and-acknowledgements)
 
-Official websites: [wrokbot.com](https://wrokbot.com) (primary) · [wrok.si](https://wrok.si).
+## Get started locally
 
-## An open-source alternative to Grok Bot, Muse, dots and Cue
+1. **Choose a host.** CrabCode [1.1.27](openmybot/compat/crabcode/1.1.27.md) and [1.1.32](openmybot/compat/crabcode/1.1.32.md) have passed real-machine checks. The CLI accepts `wrok` and `wrokcode` as aliases for `crabcode`.
+2. **Set up the local service.** Follow the [setup guide](openmybot/README.md) to configure PostgreSQL 17 and the host executable. The daemon manages tasks and run history locally. Check what data your models and connectors send to external services.
+3. **Schedule a task.** Use [timers](openmybot/README.md#timers) for one-time or recurring work. Run `openmybot status --run <run-id>` to check progress and review pending requests.
 
-Grok Bot, Muse, dots, Cue and Instinct are closed personal-agent products: the computer and the user's data stay with the vendor. OpenMyBot is the open-source version of that model. Through the CLI, an MCP plugin, or embedding in any agent, it shares wrokBot's core capabilities. The source is published in this repository under the terms in [LICENSE](LICENSE). If you are looking for an alternative to Grok Bot, Muse, dots, Cue or Instinct, this is that project.
+Drivers exist for DeepSeek Harness (`dsh`) and Google Antigravity (`agy`). Neither has an accepted version yet, so both are currently blocked from starting. The host plugin package has passed offline validation for CrabCode only. See the [compatibility records](openmybot/compat/README.md) for the scope of each check.
 
-| Looking for | What it is | How OpenMyBot differs | Read more |
-| --- | --- | --- | --- |
-| A Grok Bot alternative | Grok Bot is xAI's AI teammate. It works on a computer in xAI's cloud, comes with The X Subscription, and draws from a weekly usage pool. | Runs on your own machine; you bring the agent host instead of one vendor's model; no subscription or usage pool. | [Commands](openmybot/README.md) |
-| A Muse alternative | Muse is Meta's personal agent. It runs on a dedicated Linux virtual machine in Meta's cloud that also holds your logins for connected services. | Your data and keys stay in a data directory on your machine, not in a vendor's cloud VM. | [Commands](openmybot/README.md) |
-| A dots alternative | Dots are OpenAI's always-on agents in ChatGPT. Each one gets its own cloud computer, browser and email address. | No plan to qualify for; the work is done by the hosts already on your computer. | [Compatibility evidence](openmybot/compat/README.md) |
-| A Cue alternative | Cue is Manus's invite-only agent. Each agent gets its own phone number, email address and wallet. | No invite needed; permission requests are approved or denied by you, and keys are generated at random on your machine. | [Host package](openmybot/plugin/README.md) |
-| An Instinct alternative | Instinct is Spear Street Technology's invite-only cloud personal assistant. It keeps your passwords on a cloud computer. | Passwords and records stay on your machine; a run asks you for approval only when it needs permission. | [Commands](openmybot/README.md) |
+## OpenMyBot and Wrok Bot
 
-## Wrok Bot shares the same foundation
-
-Wrok Bot and OpenMyBot share one foundation: the wrokBot engine. Wrok Bot is the desktop and server product assembled from it, an AI employee / digital teammate platform built with Rust, designed to provide AI coworkers who can get work done independently. The platform includes a desktop host, server, web interface, and a mobile client under development. The project is currently in development and validation, with macOS as the first release platform.
-
-The sections below, starting with Current progress, describe the Wrok Bot product surface.
+Both products share a Rust engine. **OpenMyBot** provides a local daemon, CLI and MCP interface. **Wrok Bot** provides desktop, server and web interfaces, with a mobile client in development. The shared engine supports agent collaboration, browser interaction and computer control. Available features depend on the product and host version.
 
 ## Current progress
 
-Status as of October 16, 2026, based on the current v7 baseline and the published main line. Passing individual checks does not mean the installer or the complete product has passed release validation.
+As of December 12, 2026, the following changes have landed on the main branch. See the [implementation ledger](IMPLEMENTATION_LEDGER.md) for individual pull requests.
 
-| Module | Current status | Remaining work for the first release |
+| Area | Implemented | Still to verify |
 | --- | --- | --- |
-| Workbench and UI | Branding, channels, coworkers, skills, memory, administration, and conversation screens are implemented. Directed UI tests and web builds have been validated. Merged browser journeys cover system-language fallback when locale is unset, cancelling roster reads when their owner leaves, and refreshing unknown facts after a language change | Complete workflow, keyboard, and accessibility validation in actual macOS windows. Reference pixels, native windows, and production acceptance remain open |
-| Local services and data | Local services, PostgreSQL, sessions, and persistence have passed individual checks. An authorized close can stop one thread history. Later context reads, custom starts, tool effects, explicit saves, and sourced memory on that closed history are refused. In-flight runs on the closed history are drained by a system action. Directed macOS host checks cover the local stop window and the related deadline cases. Bounded clearing of persisted closed-history copies, completion-gated reader visibility, and a maintenance CLI for deleted threads are also implemented, with directed evidence tied to the merged candidates | Complete GUI history stop/clear controls, clean installation, credential access, reliable startup and shutdown, upgrades, and full recovery. Recovery after clearing and complete signed-product validation remain open |
-| Model connections | Custom connection management, a persisted custom catalog, and a limited current-library custom v2 path for accept, snapshot, context, and start are implemented. Shared inference is implemented. SDK authorization, registration, and dispatch have limited delivered pieces; gateway transport still awaits integration validation | End-to-end model selection, live conversations, tools, cancellation, and recovery across the gateway, account bridge, and custom model connections. Readiness across those three sources is not established |
-| System confirmation and authorization | The local confirmation state machine, window lifecycle handling, and related tests are implemented | Native authentication, cancellation, screen locking, and sleep validation in a properly signed app |
-| Browser and computer interaction | Engine, screen transport, control permissions, and input have individual implementations | End-to-end validation of real operations, manual takeover, stopping, and failure recovery within the product |
-| Mobile client | Shared page source and local web previews are available, with iOS/Android resource compilation records | Real accounts, device binding, native installation, and testing on physical devices for each platform; outside the macOS first-release scope |
+| OpenMyBot | Message batching, approval fingerprint checks, local timers, quiet hours and startup at macOS login | Additional host versions on real machines |
+| Messaging and connectors | Telegram and Feishu channel plugins and [account-specific MCP connectors](openmybot/README.md#connectors) | End-to-end delivery with real Telegram and Feishu accounts |
+| Wrok Bot desktop | Workbench, conversation management, model connections and local confirmations | Live model calls, native authentication and accessibility in a signed app |
+| Data and recovery | Local PostgreSQL, history cleanup and database restore workflows | Installation, upgrades and a two-account recovery rehearsal on hardware |
+| Browser and computer interaction | Screen streaming, control permissions and input handling | Live interaction, manual takeover, stopping and recovery from failures |
+| Mobile client | Shared pages, web previews and resource builds for iOS and Android | Device pairing, native installation and testing on physical devices |
 
 ## Release readiness
 
-**Current delivery target: the first macOS release; release validation remains incomplete.** The earlier September estimate is not a verified delivery commitment. A new date will require evidence from the remaining product workflows and signed installer validation.
-
-The first release aims to provide an installable macOS product covering three core workflows: the workbench and AI tools, browser interaction with manual takeover, and native computer interaction with stopping controls. Model connections, credential protection, data recovery, installation, and startup must also be validated.
-
-The first release is not yet complete. Closing, draining, and bounded clearing of thread history do not finish installation, credential protection, recovery, or signed-app validation. Release validation still requires a signed installer, live model services, and testing on physical Macs. Apple Silicon and Intel support will be stated according to actual validation results. Windows, Linux, and mobile platforms will be validated separately, with progress published as work advances.
+The first Wrok Bot release targets macOS. Release validation is still in progress. A signed installer must pass checks on physical Macs for startup, model connections, credential protection, data recovery and manual takeover. Support for Apple Silicon, Intel and other platforms will reflect actual test results.
 
 ## Source layout
 
+- [openmybot/](openmybot/README.md) contains command documentation, the host plugin and compatibility records.
+- [conn/](conn/README.md) contains the standalone connector gateway and the DingTalk channel plugin.
 - `crates/`: domain, application, infrastructure, desktop, server, UI, and test tools.
 - `apps/wrok-bot-mobile/`: mobile client source.
 - `examples/`: sample application configuration.
@@ -115,10 +105,16 @@ The guard checks staged content before commits and the complete history being pu
 
 ## License and acknowledgements
 
-Noncommercial personal use, study, teaching, and research are free and require no registration, including at universities and research institutions.
+The source is available under the [Wrok Bot / OpenMyBot Community Use License 1.0](LICENSE) for first-party code and materials. The full license governs use, registration and how to count users and revenue.
 
-For small-scale commercial use, send one registration email before you start. You can begin as soon as you send it. Internal deployments and paid online services qualify if you have fewer than **1,000 monthly active users** and the relevant products or services generated less than **CNY 1 million** over the **trailing 12 months**. A registered business that reaches either threshold has **60 calendar days** to obtain a written license or agree on a written extension. Obtain written authorization in advance if you already meet either threshold before first commercial use, or if you distribute this software, its container images, or its installers to customers.
+| Use | Requirements |
+| --- | --- |
+| Noncommercial personal use, study, teaching and research | Free without registration. |
+| First commercial use with fewer than **1,000 active users** in the current calendar month and less than **CNY 1 million** in relevant revenue over the **trailing 12 months** | Send the required registration email before starting. You can begin for free as soon as you send it. Eligible uses include internal deployments, professional services and online services, including paid SaaS. |
+| Either threshold already reached before first commercial use | Obtain written commercial authorization in advance. |
+| Either threshold first reached after registration | You may continue the registered use for **60 calendar days**, including the day you reach the threshold. Obtain written authorization or a mutually agreed written extension before the period ends, or stop commercial use when it expires. |
+| Distributing, sublicensing or selling the software or a modified version to third parties, including source, binaries, container images and installers | Obtain separate written authorization in advance regardless of user count or revenue. You may deliver results such as reports or analyses that you can lawfully share and that contain no part of the software. |
 
-For registration, licensing, or an extension, email any one of <bot@wrokbot.com>, <bot@openmybot.com>, or <fuwu@acosmi.com>. Registration details, counting rules, and full terms are in [LICENSE](LICENSE).
+For registration, licensing or an extension, email any one of <bot@openmybot.com>, <bot@wrokbot.com> or <fuwu@acosmi.com>. See the end of [LICENSE](LICENSE) for the required registration details.
 
-Product and technical planning draws on Grok Bot and the open-source project crabcode-tui. See [NOTICE](NOTICE) for third-party acknowledgements. Third-party code, fonts, icons, and other assets retain their respective licenses.
+Product and technical planning draws on Grok Bot and the open-source project crabcode-tui. Third-party code, fonts, icons and other assets retain their respective licenses. See [NOTICE](NOTICE) for acknowledgements.
