@@ -100,8 +100,9 @@ Google Drive 及各 IdP 等服务，另受其各自的服务条款、数据处�
 
 MIT / Apache-2.0 等开源许可不授予商标权。本文件同样不授予任何商标许可。
 
-对外产品名称、bundle ID、域名、deep-link scheme 与图标不得包含或仿冒
-CopilotKit、Codex、OpenAI、Grok、xAI。对外发行前必须使用完成商标清查的新品牌。
+对外产品名称、bundle ID、域名、deep-link scheme 与图标不得包含或仿冒 OpenBot、
+CopilotKit、Codex、OpenAI、Grok、xAI。此处的 OpenBot 指 NOTICE 第 1 节所列的第三方项目。
+对外发行前必须使用完成商标清查的新品牌。
 法律声明与准确的兼容性说明可以引用来源名称，但必须同时写明「无从属、认证或背书关系」。
 
 ================================================================================

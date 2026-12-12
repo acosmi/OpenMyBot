@@ -31,11 +31,11 @@ OpenMyBot connects the agents you already run on your computer to a CLI and an M
 
 ## Get started locally
 
-1. **Choose a host.** CrabCode [1.1.27](openmybot/compat/crabcode/1.1.27.md) and [1.1.32](openmybot/compat/crabcode/1.1.32.md) have passed real-machine checks. The CLI accepts `wrok` and `wrokcode` as aliases for `crabcode`.
+1. **Choose a host.** OpenMyBot currently accepts two versions of CrabCode, [1.1.27](openmybot/compat/crabcode/1.1.27.md) and [1.1.32](openmybot/compat/crabcode/1.1.32.md). Both have passed real-machine checks. The CLI accepts `wrok` and `wrokcode` as aliases for `crabcode`.
 2. **Set up the local service.** Follow the [setup guide](openmybot/README.md) to configure PostgreSQL 17 and the host executable. The daemon manages tasks and run history locally. Check what data your models and connectors send to external services.
-3. **Schedule a task.** Use [timers](openmybot/README.md#timers) for one-time or recurring work. Run `openmybot status --run <run-id>` to check progress and review pending requests.
+3. **Schedule a task.** With the daemon running, use `openmybot bindings list` to find an active sender binding for your [one-time or recurring timer](openmybot/README.md#timers). Run `openmybot status --run <run-id>` to check progress and review pending requests.
 
-Drivers exist for DeepSeek Harness (`dsh`) and Google Antigravity (`agy`). Neither has an accepted version yet, so both are currently blocked from starting. The host plugin package has passed offline validation for CrabCode only. See the [compatibility records](openmybot/compat/README.md) for the scope of each check.
+Drivers exist for DeepSeek Harness (`dsh`) and Google Antigravity (`agy`). Neither has an accepted version yet, so both are currently blocked from starting. Only the CrabCode plugin configuration has passed offline validation. Loading the plugin in a live host remains unverified. See the [compatibility records](openmybot/compat/README.md) for the scope of each check.
 
 ## OpenMyBot and Wrok Bot
 
@@ -112,9 +112,9 @@ The source is available under the [Wrok Bot / OpenMyBot Community Use License 1.
 | Noncommercial personal use, study, teaching and research | Free without registration. |
 | First commercial use with fewer than **1,000 active users** in the current calendar month and less than **CNY 1 million** in relevant revenue over the **trailing 12 months** | Send the required registration email before starting. You can begin for free as soon as you send it. Eligible uses include internal deployments, professional services and online services, including paid SaaS. |
 | Either threshold already reached before first commercial use | Obtain written commercial authorization in advance. |
-| Either threshold first reached after registration | You may continue the registered use for **60 calendar days**, including the day you reach the threshold. Obtain written authorization or a mutually agreed written extension before the period ends, or stop commercial use when it expires. |
+| Either threshold first reached after registration | The registered use remains free for **60 calendar days**, starting on the day you reach the threshold. Contact the rights holder during this period. Obtain written authorization or a mutually agreed written extension before the period ends, or stop commercial use when it expires. |
 | Distributing, sublicensing or selling the software or a modified version to third parties, including source, binaries, container images and installers | Obtain separate written authorization in advance regardless of user count or revenue. You may deliver results such as reports or analyses that you can lawfully share and that contain no part of the software. |
 
-For registration, licensing or an extension, email any one of <bot@openmybot.com>, <bot@wrokbot.com> or <fuwu@acosmi.com>. See the end of [LICENSE](LICENSE) for the required registration details.
+For registration, licensing or an extension, email any one of <bot@wrokbot.com>, <bot@openmybot.com> or <fuwu@acosmi.com>. If your message bounces, check the address or use another one on the list. See the end of [LICENSE](LICENSE) for the required registration details.
 
-Product and technical planning draws on Grok Bot and the open-source project crabcode-tui. Third-party code, fonts, icons and other assets retain their respective licenses. See [NOTICE](NOTICE) for acknowledgements.
+Product and technical planning draws on Grok Bot and the open-source project crabcode-tui. Third-party code, fonts, icons and other assets retain their respective licenses. See [NOTICE](NOTICE) and the [SPDX source records](provenance/sources.spdx.json). References to third parties imply no affiliation, certification or endorsement.

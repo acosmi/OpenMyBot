@@ -1,7 +1,7 @@
 NOTICE —— 第三方组件声明
 ================================================================================
 
-分发 OpenMyBot 时，必须随包附上本第三方声明。
+分发 Wrok Bot 或 OpenMyBot 时，必须随包附上本第三方声明。
 
 本项目的第一方作品适用仓库根目录的 LICENSE。个人使用、教学、科研和商业使用的
 许可条件，以及商业登记方式和再分发要求，均见该文件。第三方组件适用各自的许可。
@@ -19,12 +19,16 @@ NOTICE —— 第三方组件声明
 
 本项目在产品与技术规划中参考了 Grok Bot 和开源项目 crabcode-tui。
 
+文中提及第三方名称仅为说明来源、许可与兼容性。本项目与所列第三方无从属、认证或背书关系。
 以下版权声明和许可仅适用于所引用的第三方代码。
 
-  代码来源   : CopilotKit（可在 `provenance/sources.spdx.json` 中按下列提交查找仓库地址）
+  第三方项目 : CopilotKit 的 OpenBot
+  来源仓库   : https://github.com/CopilotKit/openbot
   固定 commit: 891df72f1827454d8b353d108fe5dd2313b7e30d
   许可证     : MIT
-  取证       : 上游只读克隆的 LICENSE，SHA-256
+  取证       : 上游提交中的 LICENSE（LF），SHA-256
+               6d35a6bb107ae508da34636387f6208e75a6938e797bc0d5bfa9489d2ca95bad
+               原只读克隆的 LICENSE（CRLF），SHA-256
                f758c9848289ffecfcf65d1a6b078ccc96f53148c4e773f24b817dbc83e80b55
                同 commit 无 NOTICE 文件（HTTP 404）。
 

@@ -31,11 +31,11 @@ OpenMyBot 让你通过命令行或 MCP 插件，把任务交给本机已有的�
 
 ## 从本机开始
 
-1. **选择宿主。** 当前已通过真机验证的是 CrabCode [1.1.27](openmybot/compat/crabcode/1.1.27.md) 和 [1.1.32](openmybot/compat/crabcode/1.1.32.md)。命令行中的 `wrok` 和 `wrokcode` 都指向 `crabcode`。
+1. **选择宿主。** OpenMyBot 当前仅接受已通过真机验证的 CrabCode [1.1.27](openmybot/compat/crabcode/1.1.27.md) 和 [1.1.32](openmybot/compat/crabcode/1.1.32.md)。命令行中的 `wrok` 和 `wrokcode` 都指向 `crabcode`。
 2. **配置本地服务。** 按照[配置指南](openmybot/README.zh-CN.md)准备 PostgreSQL 17 和宿主程序。守护进程在本机管理任务和运行记录。调用外部模型或连接器时，请留意发往相应服务的数据。
-3. **安排任务。** 使用[定时器](openmybot/README.zh-CN.md#定时器)创建单次或周期任务。用 `openmybot status --run <run-id>` 查看进度和待审批的操作。
+3. **安排任务。** 启动守护进程后，用 `openmybot bindings list` 找到已启用的发送者绑定，再用[定时器](openmybot/README.zh-CN.md#定时器)创建单次或周期任务。用 `openmybot status --run <run-id>` 查看进度和待审批的操作。
 
-DeepSeek Harness（`dsh`）和 Google Antigravity（`agy`）已有驱动，尚无通过验证的版本，当前无法启动。宿主插件包仅通过了 CrabCode 离线校验。[兼容性记录](openmybot/compat/README.md)列出了各项验证范围。
+DeepSeek Harness（`dsh`）和 Google Antigravity（`agy`）已有驱动，尚无通过验证的版本，当前无法启动。目前仅 CrabCode 插件配置通过了离线校验，插件在真实宿主中的加载仍待验证。[兼容性记录](openmybot/compat/README.md)列出了各项验证范围。
 
 ## OpenMyBot 与 Wrok Bot
 
@@ -112,9 +112,9 @@ python3 tools/repository_guard.py install
 | 个人非商业自用、非商业学习、教学和科研 | 免费，无需登记。 |
 | 首次商用时，当月活跃用户少于 **1,000 人**，且滚动最近 **12 个月**相关营收低于 **人民币 100 万元** | 首次商用前按许可要求发出登记邮件即可免费开始，无需等待回复。适用于内部部署、专业服务和在线服务（含收费 SaaS）。 |
 | 首次商用前已达到任一门槛 | 须先取得书面商业授权。 |
-| 已登记后首次达到任一门槛 | 从达到门槛当天起，可在已登记的业务范围内继续免费运营 **60 个自然日**。如需继续，须在期满前取得书面授权或双方书面确认的延期，否则应在期满时停止商用。 |
+| 已登记后首次达到任一门槛 | 从达到门槛当天起，可在已登记的业务范围内继续免费运营 **60 个自然日**。请在此期间联系权利人。如需继续，须在期满前取得书面授权或双方书面确认的延期，否则应在期满时停止商用。 |
 | 向第三方分发、再许可或出售软件或修改版，包括源码、二进制、容器镜像或安装包 | 无论用户数或营收，均须事先另行取得书面授权。依法可分享且不含本软件的报告、分析结果等成果可以交付。 |
 
-登记、申请授权或协商延期，请发邮件至 <bot@openmybot.com>、<bot@wrokbot.com> 或 <fuwu@acosmi.com>，任选其一。登记邮件所需信息见 [LICENSE 末尾](LICENSE)。
+登记、申请授权或协商延期，请发邮件至 <bot@wrokbot.com>、<bot@openmybot.com> 或 <fuwu@acosmi.com>，任选其一。若收到退信，请核对地址或改投另一邮箱。登记邮件所需信息见 [LICENSE 末尾](LICENSE)。
 
-本项目在产品与技术规划中参考了 Grok Bot 和开源项目 crabcode-tui。第三方代码、字体、图标等资源适用各自的许可，详见 [NOTICE](NOTICE)。
+本项目在产品与技术规划中参考了 Grok Bot 和开源项目 crabcode-tui。第三方代码、字体、图标等资源适用各自的许可，详见 [NOTICE](NOTICE) 和 [SPDX 来源记录](provenance/sources.spdx.json)。本项目与所列第三方无从属、认证或背书关系。
