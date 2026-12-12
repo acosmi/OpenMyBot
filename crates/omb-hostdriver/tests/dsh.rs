@@ -50,7 +50,7 @@ impl Env {
         let suffix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
         let home = std::env::temp_dir().join(format!("omb-dsh-{suffix}"));
         std::fs::create_dir_all(home.join("ws")).unwrap();
-        std::fs::create_dir_all(home.join("hosts")).unwrap();
+        std::fs::create_dir_all(home.join("data/hosts")).unwrap();
         let home = std::fs::canonicalize(home).unwrap();
         Self {
             fixture,
@@ -58,7 +58,7 @@ impl Env {
             store: Arc::new(client),
             store_driver,
             workspace: home.join("ws"),
-            host_dir: home.join("hosts/dsh"),
+            host_dir: home.join("data/hosts/dsh"),
             report: home.join("report.jsonl"),
             home,
         }
@@ -538,7 +538,7 @@ async fn gate_materialization_argv_closed_env_and_forbidden_args() {
         run["env"],
         json!({
             "PATH": format!("/usr/bin:/bin:/usr/sbin:/sbin:{fake_dir}"),
-            "HOME": env.home.to_str().unwrap(),
+            "HOME": env.host_dir.join("home").to_str().unwrap(),
             "LANG": "en_US.UTF-8",
             "TERM": "dumb",
             "TMPDIR": env.host_dir.join("tmp").to_str().unwrap(),

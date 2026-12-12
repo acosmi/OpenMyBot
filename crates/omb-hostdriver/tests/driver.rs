@@ -52,7 +52,7 @@ mod harness {
             let suffix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
             let home = std::env::temp_dir().join(format!("omb-hd-{suffix}"));
             std::fs::create_dir_all(home.join("ws")).unwrap();
-            std::fs::create_dir_all(home.join("hosts")).unwrap();
+            std::fs::create_dir_all(home.join("data/hosts")).unwrap();
             let home = std::fs::canonicalize(home).unwrap();
             Self {
                 fixture,
@@ -113,7 +113,7 @@ mod harness {
                 kind: HostKind::Crabcode,
                 binary: Some(PathBuf::from(FAKE)),
                 home: self.home.clone(),
-                host_dir: self.home.join("hosts/crabcode"),
+                host_dir: self.home.join("data/hosts/crabcode"),
                 roots: WorkspaceRoots::parse(&self.home, std::slice::from_ref(&self.workspace))
                     .unwrap(),
                 window,
@@ -474,7 +474,7 @@ async fn hosts_share_one_live_child_limit() {
     let agy = crabcode.sibling(HostDriverConfig {
         kind: HostKind::Agy,
         binary: Some(PathBuf::from(FAKE_ACP)),
-        host_dir: env.home.join("hosts/agy"),
+        host_dir: env.home.join("data/hosts/agy"),
         ..env.config(agy_window, limits)
     });
     let mut live = start(&crabcode, crab).await.unwrap();
@@ -689,7 +689,7 @@ async fn child_runs_in_own_process_group_with_workspace_cwd_and_closed_environme
             "HOME": env.home.to_str().unwrap(),
             "LANG": "en_US.UTF-8",
             "TERM": "dumb",
-            "TMPDIR": env.home.join("hosts/crabcode/tmp").to_str().unwrap(),
+            "TMPDIR": env.home.join("data/hosts/crabcode/tmp").to_str().unwrap(),
             "OPENMYBOT_HOST_DRIVER_CHILD": "1",
             "FAKE_CRABCODE_SCENARIO": "happy",
             "FAKE_CRABCODE_VERSION": "1.1.16",

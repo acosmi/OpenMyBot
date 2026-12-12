@@ -1,6 +1,6 @@
 //! Closed local command parsing; credentials never enter arguments. Channel kinds are free words
 //! the daemon checks; host names are parsed here, where `wrok` and `wrokcode` name CrabCode.
-use omb_daemon::{DaemonError, ErrorClass, HostKind};
+use omb_daemon::{DaemonError, ErrorClass, HostKind, Sha256Prefix};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
@@ -45,6 +45,7 @@ pub enum Command {
     },
     Approve {
         permission_id: String,
+        expect_sha256: Option<Sha256Prefix>,
     },
     Deny {
         permission_id: String,
@@ -120,6 +121,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Invocation, UsageError> {
         ["bindings", "host", _] => &["--workspace", "--run-deadline"],
         ["mcp"] => &["--host"],
         ["bindings", "reset-thread", _] => &["--ack-unknown"],
+        ["approve", _] => &["--expect-sha256"],
         ["plugins", "add"] => &["--built-in"],
         _ => &[],
     };
@@ -188,6 +190,14 @@ pub fn parse_args(args: &[OsString]) -> Result<Invocation, UsageError> {
         },
         ["approve", id] => Command::Approve {
             permission_id: (*id).into(),
+            expect_sha256: flag("--expect-sha256")
+                .map(|value| {
+                    value
+                        .to_str()
+                        .and_then(Sha256Prefix::parse)
+                        .ok_or(UsageError)
+                })
+                .transpose()?,
         },
         ["deny", id] => Command::Deny {
             permission_id: (*id).into(),
@@ -267,7 +277,16 @@ impl Command {
                     run_deadline,
                 ),
             ),
-            Self::Approve { permission_id } => ("approve", json!({"permission_id": permission_id})),
+            Self::Approve {
+                permission_id,
+                expect_sha256,
+            } => {
+                let mut args = json!({"permission_id": permission_id});
+                if let Some(prefix) = expect_sha256 {
+                    args["expect_sha256"] = json!(prefix.as_str());
+                }
+                ("approve", args)
+            }
             Self::Deny { permission_id } => ("deny", json!({"permission_id": permission_id})),
             Self::Cancel { run_id } => ("cancel", json!({"run_id": run_id})),
             Self::PluginsList => ("plugins_list", json!({})),
@@ -625,7 +644,8 @@ mod tests {
         assert_eq!(
             command(&["approve", "hp1"]),
             Ok(Command::Approve {
-                permission_id: "hp1".into()
+                permission_id: "hp1".into(),
+                expect_sha256: None,
             })
         );
         assert_eq!(
@@ -643,6 +663,34 @@ mod tests {
         for name in ["approve", "deny", "cancel"] {
             assert_eq!(command(&[name]), Err(UsageError));
             assert_eq!(command(&[name, "a", "b"]), Err(UsageError));
+        }
+    }
+    #[test]
+    fn approval_accepts_one_fingerprint_flag_after_the_permission_id() {
+        for prefix in ["abcd".to_owned(), "012ab".to_owned(), "af".repeat(32)] {
+            let approved = command(&["approve", "hp1", "--expect-sha256", &prefix]).unwrap();
+            assert_eq!(
+                approved.control_request(),
+                Some((
+                    "approve",
+                    json!({"permission_id": "hp1", "expect_sha256": prefix})
+                ))
+            );
+        }
+        for args in [
+            vec!["approve", "hp1", "--expect-sha256"],
+            vec!["approve", "--expect-sha256", "abcd", "hp1"],
+            vec![
+                "approve",
+                "hp1",
+                "--expect-sha256",
+                "abcd",
+                "--expect-sha256",
+                "dcba",
+            ],
+            vec!["deny", "hp1", "--expect-sha256", "abcd"],
+        ] {
+            assert_eq!(command(&args), Err(UsageError), "{args:?}");
         }
     }
     #[test]
@@ -676,7 +724,8 @@ mod tests {
                 parse_args(&args(&values)),
                 Ok(Invocation {
                     command: Command::Approve {
-                        permission_id: "hp1".into()
+                        permission_id: "hp1".into(),
+                        expect_sha256: None,
                     },
                     data_dir: Some("/d".into()),
                     json: true
@@ -1035,6 +1084,7 @@ mod tests {
             (DaemonError::InternalError, 5),
             (DaemonError::PermissionNotPending, 4),
             (DaemonError::PermissionExpired, 4),
+            (DaemonError::PermissionHashMismatch, 4),
             (DaemonError::RunNotFound, 4),
             (DaemonError::CredentialRejected, 4),
             (DaemonError::WebhookConflict, 4),

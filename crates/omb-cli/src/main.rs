@@ -16,6 +16,10 @@ async fn main() -> ExitCode {
     };
     let json = invocation.json;
     let serving = matches!(invocation.command, Command::Mcp { .. });
+    let permission_decision = matches!(
+        invocation.command,
+        Command::Approve { .. } | Command::Deny { .. }
+    );
     // Read once at start: a host-driver child's MCP server refuses every tool call.
     let nested = std::env::var_os("OPENMYBOT_HOST_DRIVER_CHILD").is_some_and(|value| value == "1");
     let result: Result<serde_json::Value, DaemonError> = async {
@@ -112,6 +116,15 @@ async fn main() -> ExitCode {
         Ok(data) => {
             if json {
                 println!("{}", serde_json::json!({"ok":true,"data":data}));
+            } else if permission_decision {
+                let digest = data["input_sha256"].as_str().unwrap_or_default();
+                println!(
+                    "Permission {}: {}\nTool: {}\nInput: {}\nInput SHA-256: {digest:.12}",
+                    data["permission_id"],
+                    data["decision"],
+                    data["tool_name"],
+                    data["input_summary"],
+                );
             } else {
                 println!("{data}");
             }

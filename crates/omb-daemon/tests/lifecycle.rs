@@ -1183,6 +1183,156 @@ async fn install_fake(fixture: &Fixture, kind: &str, scenario: &str) {
 
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn daemon_redacts_secrets_from_text_and_run_results_without_channel_frames() {
+    use omb_store::{TerminalKind, record_terminal, testkit};
+    use serde_json::json;
+
+    if child_entry().await {
+        return;
+    }
+    let fixture = Fixture::new();
+    fixture.initialize().await;
+    let mut process =
+        fixture.spawn("daemon_redacts_secrets_from_text_and_run_results_without_channel_frames");
+    let snapshot = fixture.ready().await;
+    assert_eq!(snapshot.pg_server_version_num, 170011);
+    let control_token = fs::read_to_string(fixture.root.join("run/control.token")).unwrap();
+    assert_eq!(control_token.len(), 64);
+    install_fake(&fixture, "telegram", "normal").await;
+    let receiver = op(
+        &fixture,
+        "bindings_receiver",
+        json!({"channel": "telegram", "fields": {"token": "fixture-receiver"}}),
+    )
+    .await
+    .unwrap();
+    let (mut client, driver) = connect_own(&fixture).await;
+    let thread = "T1";
+    let binding = testkit::insert_sender(
+        &client,
+        "telegram",
+        receiver["source_key"].as_str().unwrap(),
+        "telegram:42",
+        thread,
+    )
+    .await;
+    let mut delivery_keys = Vec::new();
+    let mut runs = Vec::new();
+    for (case, body) in [
+        (
+            "private_key",
+            format!("-----BEGIN {}-----", "OPENSSH PRIVATE KEY"),
+        ),
+        ("api_key", format!("sk-{}", "a".repeat(24))),
+        (
+            "bearer",
+            format!("Authorization: Bearer {}", "b".repeat(20)),
+        ),
+        ("control_token", format!("current value {control_token}")),
+    ] {
+        let text_key = format!("control_reply:{case}");
+        testkit::insert_delivery(
+            &client,
+            binding,
+            "control_reply",
+            &text_key,
+            Some(&body),
+            "pending",
+            None,
+        )
+        .await;
+        delivery_keys.push(text_key);
+
+        let run = uuid::Uuid::now_v7().to_string();
+        testkit::insert_ended_session(&client, binding, &run, "result_success", Some(&body), &[])
+            .await;
+        testkit::insert_event_for_run(&client, binding, &run, thread, "dispatched").await;
+        assert!(
+            record_terminal(
+                &mut client,
+                &run,
+                TerminalKind::Succeeded,
+                tokio::time::Instant::now() + Duration::from_secs(10),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .written
+        );
+        delivery_keys.push(format!("result:{run}"));
+        runs.push(run);
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let row = client
+            .query_one(
+                "SELECT count(*), count(*) FILTER (WHERE status='failed' AND last_error_code='secret_redacted' AND body IS NULL AND content_cleared_at IS NOT NULL AND next_attempt_at IS NULL AND platform_message_id IS NULL AND attempts=1) FROM openmybot.deliveries WHERE idempotency_key=ANY($1) AND finished_at IS NOT NULL",
+                &[&delivery_keys],
+            )
+            .await
+            .unwrap();
+        let finished: i64 = row.get(0);
+        if finished == delivery_keys.len() as i64 {
+            assert_eq!(row.get::<_, i64>(1), finished);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "secret deliveries did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // The fake increments its message ID on every send frame. A clean reply still gets the first
+    // ID after all eight blocked attempts, without logging message bodies in the fake.
+    let safe = testkit::insert_delivery(
+        &client,
+        binding,
+        "control_reply",
+        "control_reply:safe-after-redaction",
+        Some("ordinary reply"),
+        "pending",
+        None,
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let id = client
+            .query_one(
+                "SELECT platform_message_id FROM openmybot.deliveries WHERE delivery_id=$1",
+                &[&safe],
+            )
+            .await
+            .unwrap()
+            .get::<_, Option<String>>(0);
+        if let Some(id) = id {
+            assert_eq!(id, "fake-1");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "safe delivery did not reach the fake"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let succeeded: i64 = client
+        .query_one(
+            "SELECT count(*) FROM openmybot.channel_events WHERE run_id=ANY($1) AND terminal_kind='succeeded'",
+            &[&runs],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(succeeded, runs.len() as i64);
+    close_own(client, driver).await;
+    process.stop(Signal::TERM).await;
+    assert!(!process.output().contains(&control_token));
+    assert_runtime_released(&fixture);
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn daemon_serves_status_run_and_refusals_for_approve_deny_cancel_over_the_control_socket() {
     if child_entry().await {
         return;
@@ -1232,6 +1382,100 @@ async fn daemon_serves_status_run_and_refusals_for_approve_deny_cancel_over_the_
     );
     // The status op keeps working beside the refusals.
     fixture.ready().await;
+    process.stop(Signal::TERM).await;
+    assert_runtime_released(&fixture);
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11 and OMB_TEST_OPENMYBOT_BIN; serial"]
+async fn cli_approve_checks_the_input_fingerprint_on_the_running_daemon() {
+    if child_entry().await {
+        return;
+    }
+    let binary = PathBuf::from(
+        std::env::var_os("OMB_TEST_OPENMYBOT_BIN")
+            .expect("OMB_TEST_OPENMYBOT_BIN: absolute path of the test CLI"),
+    );
+    assert!(binary.is_absolute());
+    let fixture = Fixture::new();
+    fixture.initialize().await;
+    let mut process =
+        fixture.spawn("cli_approve_checks_the_input_fingerprint_on_the_running_daemon");
+    fixture.ready().await;
+    let (client, driver) = connect_own(&fixture).await;
+    let binding =
+        omb_store::testkit::insert_host_binding(&client, fixture.root.to_str().unwrap()).await;
+    let id = "hp-cli-sha256";
+    omb_store::testkit::insert_permission_row(&client, binding, "run-cli-sha256", id, 600.0).await;
+    let before = omb_store::testkit::permission_row_json(&client, id).await;
+    let digest = before["input_sha256"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("\\x")
+        .unwrap();
+    let wrong = if digest.starts_with("0000") {
+        "1111"
+    } else {
+        "0000"
+    };
+
+    let approve = |prefix: &str| {
+        let output = Command::new(&binary)
+            .arg("--data-dir")
+            .arg(&fixture.root)
+            .args(["--json", "approve", id, "--expect-sha256", prefix])
+            .env_clear()
+            .env("HOME", &fixture.root)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let data = serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
+        (output.status.code(), data)
+    };
+    assert_eq!(
+        op(
+            &fixture,
+            "approve",
+            serde_json::json!({"permission_id": id, "expect_sha256": null})
+        )
+        .await,
+        Err(DaemonError::InvalidRequest)
+    );
+    assert_eq!(
+        approve("abCD"),
+        (
+            Some(2),
+            serde_json::json!({"ok": false, "code": "invalid_arguments"})
+        )
+    );
+    assert_eq!(
+        approve(wrong),
+        (
+            Some(4),
+            serde_json::json!({"ok": false, "code": "permission_hash_mismatch"})
+        )
+    );
+    assert_eq!(
+        omb_store::testkit::permission_row_json(&client, id).await,
+        before
+    );
+
+    let (code, output) = approve(digest);
+    assert_eq!(code, Some(0), "{output}");
+    assert_eq!(output["ok"], true);
+    let details = &output["data"];
+    assert_eq!(details.as_object().unwrap().len(), 6);
+    assert_eq!(details["permission_id"], id);
+    assert_eq!(details["decision"], "allow");
+    assert_eq!(details["tool_name"], "Write");
+    assert_eq!(details["input_summary"], before["input_summary"]);
+    assert_eq!(details["input_sha256"], digest);
+    assert!(details["expires_at"].as_str().unwrap().ends_with('Z'));
+    let decided = omb_store::testkit::permission_row_json(&client, id).await;
+    assert_eq!(decided["decision"], "allow");
+    assert_eq!(decided["decided_via"], "cli");
+    assert!(decided["decided_by_token"].is_string());
+    close_own(client, driver).await;
     process.stop(Signal::TERM).await;
     assert_runtime_released(&fixture);
 }

@@ -223,6 +223,9 @@ async fn usage_errors_exit_2_with_invalid_arguments_in_json() {
     for args in [
         vec!["--json", "unknown"],
         vec!["--json", "approve"],
+        vec!["--json", "approve", "hp1", "--expect-sha256", "abCD"],
+        vec!["--json", "approve", "hp1", "--expect-sha256", "abc"],
+        vec!["--json", "approve", "hp1", "--expect-sha256", "abcdg"],
         vec!["--json", "status", "--run", "a", "--run", "b"],
         vec!["--json", "mcp"],
         vec!["--json", "bindings", "reset-thread", "b1"],
@@ -385,6 +388,44 @@ async fn remote_rejection_codes_exit_4_and_unknown_code_exits_5() {
     assert_eq!(
         stdout_json(&output),
         json!({"ok": false, "code": "internal_error"})
+    );
+}
+
+#[tokio::test]
+async fn approval_sends_the_fingerprint_and_prints_the_decision_details() {
+    let args = ["approve", "hp1", "--expect-sha256", "abcdef123456"];
+    let digest = "abcdef1234567890".repeat(4);
+    let data = json!({
+        "permission_id": "hp1", "decision": "allow", "tool_name": "Write",
+        "input_summary": "notes.txt", "input_sha256": digest, "expires_at": "2026-12-10T12:34:56Z",
+    });
+    let response = json!({"type": "response", "ok": true, "data": data});
+    let (output, request) = answered(&args, b"", response.clone()).await;
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        request,
+        json!({"type": "request", "op": "approve", "args": {"permission_id": "hp1", "expect_sha256": "abcdef123456"}})
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "Permission \"hp1\": \"allow\"\nTool: \"Write\"\nInput: \"notes.txt\"\nInput SHA-256: abcdef123456\n"
+    );
+
+    let json_args = [&["--json"][..], &args].concat();
+    let (output, _) = answered(&json_args, b"", response).await;
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(stdout_json(&output), json!({"ok": true, "data": data}));
+
+    let (output, _) = answered(
+        &json_args,
+        b"",
+        json!({"type": "response", "ok": false, "code": "permission_hash_mismatch"}),
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(
+        stdout_json(&output),
+        json!({"ok": false, "code": "permission_hash_mismatch"})
     );
 }
 

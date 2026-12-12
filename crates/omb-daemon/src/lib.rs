@@ -31,7 +31,7 @@ pub use control::{call, call_mcp, status};
 pub use daemon::daemon;
 pub use engine::Engine;
 pub use init::init;
-pub use omb_store::HostKind;
+pub use omb_store::{HostKind, Sha256Prefix};
 pub use pairing::{PairRequest, pair};
 pub use pg::Postgres;
 
@@ -176,6 +176,7 @@ errors! {
     AgentRuntimeFailed => ("agent_runtime_failed", Internal),
     PermissionNotPending => ("permission_not_pending", Rejected),
     PermissionExpired => ("permission_expired", Rejected),
+    PermissionHashMismatch => ("permission_hash_mismatch", Rejected),
     RunNotFound => ("run_not_found", Rejected),
     CredentialRejected => ("credential_rejected", Rejected),
     WebhookConflict => ("webhook_conflict", Rejected),
@@ -371,7 +372,7 @@ mod tests {
         for error in DaemonError::ALL {
             assert_eq!(DaemonError::from_code(error.code()), Some(*error));
         }
-        assert_eq!(DaemonError::ALL.len(), 53);
+        assert_eq!(DaemonError::ALL.len(), 54);
         assert_eq!(DaemonError::from_code("channel_not_supported"), None);
         for unknown in ["", "INTERNAL_ERROR", "not_a_code", "internal_error "] {
             assert_eq!(DaemonError::from_code(unknown), None);
@@ -379,6 +380,10 @@ mod tests {
         for (code, error) in [
             ("permission_not_pending", DaemonError::PermissionNotPending),
             ("permission_expired", DaemonError::PermissionExpired),
+            (
+                "permission_hash_mismatch",
+                DaemonError::PermissionHashMismatch,
+            ),
             ("run_not_found", DaemonError::RunNotFound),
             ("credential_rejected", DaemonError::CredentialRejected),
             ("webhook_conflict", DaemonError::WebhookConflict),

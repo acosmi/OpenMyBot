@@ -52,7 +52,7 @@ mod harness {
             let suffix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
             let home = std::env::temp_dir().join(format!("omb-hd-{suffix}"));
             std::fs::create_dir_all(home.join("ws")).unwrap();
-            std::fs::create_dir_all(home.join("hosts")).unwrap();
+            std::fs::create_dir_all(home.join("data/hosts")).unwrap();
             let home = std::fs::canonicalize(home).unwrap();
             Self {
                 fixture,
@@ -113,7 +113,7 @@ mod harness {
                 kind: HostKind::Crabcode,
                 binary: Some(PathBuf::from(FAKE)),
                 home: self.home.clone(),
-                host_dir: self.home.join("hosts/crabcode"),
+                host_dir: self.home.join("data/hosts/crabcode"),
                 roots: WorkspaceRoots::parse(&self.home, std::slice::from_ref(&self.workspace))
                     .unwrap(),
                 window,

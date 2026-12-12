@@ -235,13 +235,32 @@ pub async fn record_readonly_allow(
     input: PermissionNew<'_>,
     deadline: Instant,
 ) -> Result<(), StoreError> {
-    update(client, "INSERT INTO openmybot.host_driver_sessions(record_id,record_kind,run_id,binding_id,permission_id,native_request_id,tool_name,input_summary,input_sha256,requested_at,expires_at,decision,decided_via,decided_at) VALUES ($1,'permission',$2,$3,$4,$5,$6,$7,$8,statement_timestamp(),statement_timestamp()+make_interval(secs=>$9),'allow','readonly_rule',statement_timestamp()) RETURNING record_id", &[&Uuid::now_v7(), &input.run_id, &input.binding_id, &input.permission_id, &input.native_request_id, &input.tool_name, &input.input_summary, &input.input_sha256.as_slice(), &input.ttl.as_secs_f64()], deadline).await
+    record_readonly_decision(client, input, Decision::Allow, deadline).await
+}
+
+/// Writes an automatic permission decision without enqueuing an owner notice.
+pub async fn record_readonly_decision(
+    client: &Client,
+    input: PermissionNew<'_>,
+    decision: Decision,
+    deadline: Instant,
+) -> Result<(), StoreError> {
+    let decision = decision.as_str();
+    update(client, "INSERT INTO openmybot.host_driver_sessions(record_id,record_kind,run_id,binding_id,permission_id,native_request_id,tool_name,input_summary,input_sha256,requested_at,expires_at,decision,decided_via,decided_at) VALUES ($1,'permission',$2,$3,$4,$5,$6,$7,$8,statement_timestamp(),statement_timestamp()+make_interval(secs=>$9),$10,'readonly_rule',statement_timestamp()) RETURNING record_id", &[&Uuid::now_v7(), &input.run_id, &input.binding_id, &input.permission_id, &input.native_request_id, &input.tool_name, &input.input_summary, &input.input_sha256.as_slice(), &input.ttl.as_secs_f64(), &decision], deadline).await
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     Allow,
     Deny,
+}
+impl Decision {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecidedVia {
@@ -266,6 +285,41 @@ pub enum Decided {
     NotPending,
     Expired,
 }
+
+/// An expected input fingerprint of 4 to 64 lowercase hexadecimal digits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sha256Prefix(String);
+
+impl Sha256Prefix {
+    pub fn parse(text: &str) -> Option<Self> {
+        ((4..=64).contains(&text.len())
+            && text
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| Self(text.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PermissionReceipt {
+    pub tool_name: String,
+    pub input_summary: Option<String>,
+    pub input_sha256: String,
+    pub expires_at: OffsetDateTime,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DecisionOutcome {
+    Applied(PermissionReceipt),
+    NotPending,
+    Expired,
+    HashMismatch,
+}
+
 fn decided(row: &tokio_postgres::Row) -> Result<(Decision, DecidedVia), StoreError> {
     let decision = match row.try_get::<_, &str>(0).map_err(|_| ERROR)? {
         "allow" => Decision::Allow,
@@ -289,18 +343,70 @@ pub async fn decide_permission(
     token: Uuid,
     deadline: Instant,
 ) -> Result<Decided, StoreError> {
-    let decision = match decision {
-        Decision::Allow => "allow",
-        Decision::Deny => "deny",
-    };
-    let written = rows(client, "UPDATE openmybot.host_driver_sessions SET decision=$2,decided_via='cli',decided_at=statement_timestamp(),decided_by_token=$3 WHERE record_kind='permission' AND permission_id=$1 AND decision IS NULL AND expires_at>statement_timestamp() RETURNING record_id", &[&permission_id, &decision, &token], deadline, ERROR).await?;
-    if !written.is_empty() {
-        return Ok(Decided::Decided);
+    let outcome =
+        decide_permission_checked(client, permission_id, decision, token, None, deadline).await?;
+    match outcome {
+        DecisionOutcome::Applied(_) => Ok(Decided::Decided),
+        DecisionOutcome::NotPending => Ok(Decided::NotPending),
+        DecisionOutcome::Expired => Ok(Decided::Expired),
+        DecisionOutcome::HashMismatch => Err(ERROR),
     }
-    let found = rows(client, "SELECT decision IS NULL FROM openmybot.host_driver_sessions WHERE record_kind='permission' AND permission_id=$1", &[&permission_id], deadline, ERROR).await?;
-    match found.first() {
-        Some(row) if row.try_get::<_, bool>(0).map_err(|_| ERROR)? => Ok(Decided::Expired),
-        _ => Ok(Decided::NotPending),
+}
+
+/// Decides an unexpired, pending request and returns its input details. The check and
+/// update use the same locked row so a refused fingerprint never records a decision.
+pub async fn decide_permission_checked(
+    client: &Client,
+    permission_id: &str,
+    decision: Decision,
+    token: Uuid,
+    expect_sha256: Option<&Sha256Prefix>,
+    deadline: Instant,
+) -> Result<DecisionOutcome, StoreError> {
+    let found = rows(
+        client,
+        "WITH target AS (
+            SELECT record_id, CASE
+                WHEN expires_at <= statement_timestamp() THEN 'expired'
+                WHEN $4::text IS NULL OR starts_with(encode(input_sha256, 'hex'), $4) THEN 'ready'
+                ELSE 'mismatch'
+            END AS outcome
+            FROM openmybot.host_driver_sessions
+            WHERE record_kind = 'permission' AND permission_id = $1 AND decision IS NULL
+            FOR UPDATE
+        ), applied AS (
+            UPDATE openmybot.host_driver_sessions AS permission
+            SET decision = $2, decided_via = 'cli', decided_at = statement_timestamp(), decided_by_token = $3
+            FROM target
+            WHERE permission.record_id = target.record_id AND target.outcome = 'ready'
+            RETURNING permission.tool_name, permission.input_summary,
+                      encode(permission.input_sha256, 'hex') AS input_sha256, permission.expires_at
+        )
+        SELECT target.outcome, applied.tool_name, applied.input_summary, applied.input_sha256, applied.expires_at
+        FROM target LEFT JOIN applied ON true",
+        &[
+            &permission_id,
+            &decision.as_str(),
+            &token,
+            &expect_sha256.map(Sha256Prefix::as_str),
+        ],
+        deadline,
+        ERROR,
+    )
+    .await?;
+    let Some(row) = found.first() else {
+        return Ok(DecisionOutcome::NotPending);
+    };
+    match row.try_get::<_, &str>(0).map_err(|_| ERROR)? {
+        "ready" => Ok(DecisionOutcome::Applied(PermissionReceipt {
+            tool_name: row.try_get(1).map_err(|_| ERROR)?,
+            input_summary: row.try_get(2).map_err(|_| ERROR)?,
+            input_sha256: row.try_get(3).map_err(|_| ERROR)?,
+            expires_at: row.try_get(4).map_err(|_| ERROR)?,
+        })),
+        "expired" => Ok(DecisionOutcome::Expired),
+        "mismatch" => Ok(DecisionOutcome::HashMismatch),
+        _ => Err(ERROR),
     }
 }
 /// Denies a still-undecided request on expiry or run stop; otherwise returns the decision
@@ -361,6 +467,7 @@ pub struct PermissionFacts {
     pub permission_id: String,
     pub tool_name: String,
     pub input_summary: Option<String>,
+    pub input_sha256: Option<String>,
     pub requested_at: OffsetDateTime,
     pub expires_at: OffsetDateTime,
     pub decision: Option<String>,
@@ -377,7 +484,7 @@ pub async fn run_facts(
         return Ok(None);
     };
     let session = rows(client, "SELECT end_reason,stop_outcome,exit_code,exit_signal,started_at,ended_at FROM openmybot.host_driver_sessions WHERE record_kind='session' AND run_id=$1", &[&run_id], deadline, ERROR).await?;
-    let permissions = rows(client, "SELECT permission_id,tool_name,input_summary,requested_at,expires_at,decision,decided_via FROM openmybot.host_driver_sessions WHERE record_kind='permission' AND run_id=$1 ORDER BY requested_at,record_id", &[&run_id], deadline, ERROR).await?;
+    let permissions = rows(client, "SELECT permission_id,tool_name,input_summary,requested_at,expires_at,decision,decided_via,encode(input_sha256,'hex') FROM openmybot.host_driver_sessions WHERE record_kind='permission' AND run_id=$1 ORDER BY requested_at,record_id", &[&run_id], deadline, ERROR).await?;
     Ok(Some(RunFacts {
         binding_id: event.try_get(0).map_err(|_| ERROR)?,
         kind: if event.try_get::<_, bool>(1).map_err(|_| ERROR)? {
@@ -408,6 +515,7 @@ pub async fn run_facts(
                     permission_id: row.try_get(0).map_err(|_| ERROR)?,
                     tool_name: row.try_get(1).map_err(|_| ERROR)?,
                     input_summary: row.try_get(2).map_err(|_| ERROR)?,
+                    input_sha256: row.try_get(7).map_err(|_| ERROR)?,
                     requested_at: row.try_get(3).map_err(|_| ERROR)?,
                     expires_at: row.try_get(4).map_err(|_| ERROR)?,
                     decision: row.try_get(5).map_err(|_| ERROR)?,

@@ -979,6 +979,7 @@ pub(crate) mod tests {
                 Outbound {
                     terminals: mpsc::channel(TERMINAL_QUEUE).1,
                     binaries: std::collections::BTreeMap::new(),
+                    control_token: crate::config::hex_random(crate::config::TOKEN_BYTES).unwrap(),
                 },
                 Arc::default(),
             )

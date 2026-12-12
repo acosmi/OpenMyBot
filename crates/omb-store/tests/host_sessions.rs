@@ -1,9 +1,11 @@
 //! Host driver session and permission rows against an own PostgreSQL 17.11 cluster.
 use omb_store::{
-    Decided, DecidedVia, Decision, EndReason, GrantKind, PermissionNew, ResumeSession, SessionEnd,
-    SessionStart, StopRecord, StoreError, answer_permission, clear_resumable, decide_permission,
-    end_session, insert_permission, migrate, read_permission, record_readonly_allow, resolve_run,
-    revoke_binding, session_init, session_progress, session_spawned, settle_permission,
+    ControlTokenStart, Decided, DecidedVia, Decision, DecisionOutcome, EndReason, GrantKind,
+    PermissionNew, PermissionReceipt, ResumeSession, SessionEnd, SessionStart, Sha256Prefix,
+    StopRecord, StoreError, answer_permission, clear_resumable, decide_permission,
+    decide_permission_checked, end_session, insert_permission, migrate, read_permission,
+    record_readonly_allow, resolve_run, revoke_binding, session_init, session_progress,
+    session_spawned, settle_permission, start_control_token,
     testkit::{
         Fixture, Session, deadline, decide, insert_event_for_run, insert_host_binding,
         insert_sender_in, read_row, set_terminal,
@@ -782,6 +784,73 @@ async fn decide_permission_writes_cli_token_and_refuses_not_pending_or_expired()
         Decided::Expired
     );
     assert!(env.permission("hp0000000002").await["decision"].is_null());
+    env.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn approval_fingerprint_mismatch_leaves_the_permission_pending_for_an_exact_prefix() {
+    let mut env = Env::new().await;
+    let token = Uuid::now_v7();
+    start_control_token(
+        &mut env.session.client,
+        ControlTokenStart {
+            token_id: token,
+            token_sha256: [0; 32],
+            daemon_pid: 1,
+            engine_pin: "0123456789abcdef0123456789abcdef01234567",
+            omb_version: "0.0.0",
+        },
+        deadline(),
+    )
+    .await
+    .unwrap();
+    let id = "hp-fingerprint";
+    let requested = PermissionNew {
+        input_sha256: [0xab; 32],
+        ..request("r1", env.host, id, "q1", None)
+    };
+    let expires_at = insert_permission(env.client(), requested, deadline())
+        .await
+        .unwrap();
+    let before = env.permission(id).await;
+    let wrong = Sha256Prefix::parse("abab0").unwrap();
+    assert_eq!(
+        decide_permission_checked(
+            env.client(),
+            id,
+            Decision::Allow,
+            token,
+            Some(&wrong),
+            deadline()
+        )
+        .await,
+        Ok(DecisionOutcome::HashMismatch)
+    );
+    assert_eq!(env.permission(id).await, before);
+
+    let prefix = Sha256Prefix::parse("ababa").unwrap();
+    assert_eq!(
+        decide_permission_checked(
+            env.client(),
+            id,
+            Decision::Allow,
+            token,
+            Some(&prefix),
+            deadline()
+        )
+        .await,
+        Ok(DecisionOutcome::Applied(PermissionReceipt {
+            tool_name: "Write".into(),
+            input_summary: Some(r#"{"file_path":"a.txt"}"#.into()),
+            input_sha256: "ab".repeat(32),
+            expires_at,
+        }))
+    );
+    let after = env.permission(id).await;
+    assert_eq!(after["decision"], "allow");
+    assert_eq!(after["decided_via"], "cli");
+    assert_eq!(after["decided_by_token"], token.to_string());
     env.stop().await;
 }
 

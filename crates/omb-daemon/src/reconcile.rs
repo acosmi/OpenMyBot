@@ -305,6 +305,7 @@ pub(crate) mod tests {
             AgentRuntime,
             tests::{self as agent, Run},
         },
+        config,
         delegation::{BOT_ID, fixture::Fixture},
         outbound::{OutboundContext, start_outbound},
         plugins::tests::Logs,
@@ -1405,6 +1406,7 @@ pub(crate) mod tests {
             OutboundContext {
                 processes: Arc::clone(&serving.processes),
                 timings: fast(),
+                control_token: config::hex_random(config::TOKEN_BYTES).unwrap(),
                 wake: Arc::clone(&sent),
             },
             terminals,
@@ -1448,6 +1450,7 @@ pub(crate) mod tests {
             OutboundContext {
                 processes: Arc::clone(&serving.processes),
                 timings: fast(),
+                control_token: config::hex_random(config::TOKEN_BYTES).unwrap(),
                 wake: Arc::new(Notify::new()),
             },
             terminals,

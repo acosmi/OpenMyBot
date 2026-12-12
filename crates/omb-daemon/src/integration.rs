@@ -336,6 +336,7 @@ impl Rig {
                     omb_store::HostKind::Crabcode,
                     agent::fake(),
                 )]),
+                control_token: config::hex_random(config::TOKEN_BYTES).unwrap(),
             },
             Arc::clone(&gate),
         )
@@ -702,11 +703,45 @@ async fn permission_line_notice_cli_approve_then_one_result() {
     let notice = until(LIMIT, async || rig.sent().into_iter().nth(1)).await;
     assert!(body(&notice).contains(&id), "{notice}");
     assert!(body(&notice).contains("openmybot approve"), "{notice}");
+
+    let pending = rig
+        .call("status_run", json!({"run_id": run}))
+        .await
+        .unwrap();
+    let details = &pending["permissions"][0];
+    let digest = details["input_sha256"].as_str().unwrap();
+    assert_eq!(details["permission_id"], id.as_str());
+    assert_eq!(digest.len(), 64);
+    assert!(crate::Sha256Prefix::parse(digest).is_some());
+    assert!(!body(&notice).contains(&digest[..12]));
+    let before = testkit::permission_row_json(&rig.client, &id).await;
+    let wrong = if digest.starts_with("0000") {
+        "1111"
+    } else {
+        "0000"
+    };
     assert_eq!(
-        rig.call("approve", json!({"permission_id": id}))
-            .await
-            .unwrap(),
-        json!({"permission_id": id, "decision": "allow"})
+        rig.call(
+            "approve",
+            json!({"permission_id": id, "expect_sha256": wrong})
+        )
+        .await,
+        Err(DaemonError::PermissionHashMismatch)
+    );
+    assert_eq!(testkit::permission_row_json(&rig.client, &id).await, before);
+    assert!(!rig.fixture.root.join("home/ws/approved.txt").exists());
+    assert_eq!(
+        rig.call(
+            "approve",
+            json!({"permission_id": id, "expect_sha256": &digest[..12]})
+        )
+        .await
+        .unwrap(),
+        json!({
+            "permission_id": id, "decision": "allow", "tool_name": details["tool_name"],
+            "input_summary": details["input_summary"], "input_sha256": digest,
+            "expires_at": details["expires_at"],
+        })
     );
     assert_eq!(rig.terminal_of(&run).await, "succeeded");
     assert_eq!(
