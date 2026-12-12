@@ -32,6 +32,34 @@ Use `--at` for a one-time RFC 3339 timestamp with an offset, or quote a five-fie
 
 After downtime or a pause, `coalesce_latest` runs at most the most recent due slot. If the stored due time is more than 60 seconds late, `skip` advances past the missed slots. Use `--max-runs` to cap a recurring timer's total executions.
 
+Choose `--notify always` to receive every successful timer result, or `--notify silent` to suppress successful results. The default, `--notify on_signal`, sends actionable results and suppresses a blank summary, the exact summary `NO_SIGNAL`, or a summary containing `[OMB_NO_SIGNAL]`. For a periodic check, tell the host to return `[OMB_NO_SIGNAL]` when it finds nothing actionable.
+
+## Quiet hours and notification spacing
+
+Get the ID of an active sender binding with `openmybot bindings list` and use it as `binding_id` below. Set a quiet window in 24-hour local time with an IANA time zone. This example spans midnight and spaces successful results at least 900 seconds after the most recent run result sent to that binding.
+
+```sh
+openmybot bindings notify-policy "$binding_id" --quiet-hours 22:00-07:00 \
+  --tz America/Los_Angeles --min-interval 900
+openmybot bindings notify-policy "$binding_id" --clear-quiet-hours --clear-min-interval
+```
+
+You can set or clear either setting independently. The minimum interval accepts 1 to 86,400 seconds. A successful result due during quiet hours or the minimum interval waits until both allow delivery. Failures, results that require reconciliation, and approval requests remain eligible for immediate delivery.
+
+## Connectors
+
+To make an existing connectors account available to CrabCode, DeepSeek Harness, or Google Antigravity, add a top-level section to the OpenMyBot data directory's `config.toml` and restart the daemon. Use absolute paths to the connectors binary, its configuration file, and its LocalVault state directory.
+
+```toml
+[connectors]
+binary = "/opt/connectors/bin/connectors"
+config = "/Users/me/connectors/config.toml"
+state_dir = "/Users/me/connectors/state"
+accounts = ["work", "archive"]
+```
+
+For one account, use `account = "work"` in place of `accounts`. Each configured account appears as a stdio MCP server named `omb_conn_<account>`. Use account IDs that stay distinct when dots are replaced with underscores, since CrabCode applies that normalization to MCP tool names. OpenMyBot passes paths and account names to the hosts. The connectors process uses its vault to access credentials. Tool calls require approval before execution.
+
 ## macOS LaunchAgent
 
 After initializing the data directory, run `openmybot service install` to configure automatic startup at sign-in. `openmybot service status` reports whether the file is installed, and `openmybot service uninstall` removes it. All three commands accept `--launch-agents-dir <dir>`. The default file is `$HOME/Library/LaunchAgents/com.acosmi.openmybot.plist`. Run `openmybot status` for daemon health. The service logs go to `logs/launchd.out.log` and `logs/launchd.err.log` under the data directory.

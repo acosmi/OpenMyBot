@@ -24,7 +24,11 @@ pub(crate) fn permission_id() -> String {
     id
 }
 
-pub(crate) fn sensitive_roots(data_dir: &Path, owner_home: &Path) -> [PathBuf; 5] {
+pub(crate) fn sensitive_roots(
+    data_dir: &Path,
+    owner_home: &Path,
+    connector_state_dir: Option<&Path>,
+) -> impl Iterator<Item = PathBuf> {
     [
         data_dir.to_path_buf(),
         owner_home.join(".ssh"),
@@ -32,6 +36,8 @@ pub(crate) fn sensitive_roots(data_dir: &Path, owner_home: &Path) -> [PathBuf; 5
         owner_home.join(".gnupg"),
         owner_home.join("Library/Keychains"),
     ]
+    .into_iter()
+    .chain(connector_state_dir.map(Path::to_path_buf))
 }
 
 /// Resolve existing components in filesystem order, then normalize the missing suffix. A
@@ -120,21 +126,24 @@ pub(crate) fn touches_sensitive_path(
     data_dir: &Path,
     owner_home: &Path,
     child_home: &Path,
+    connector_state_dir: Option<&Path>,
 ) -> bool {
-    let roots = sensitive_roots(data_dir, owner_home);
-    let resolved_roots = roots
-        .each_ref()
-        .map(|root| resolve_existing_prefix(root, workspace));
+    let roots = sensitive_roots(data_dir, owner_home, connector_state_dir)
+        .map(|root| {
+            let resolved = resolve_existing_prefix(&root, workspace);
+            (root, resolved)
+        })
+        .collect::<Vec<_>>();
     let blocked = |path: &Path, recursive: bool| {
-        (roots.iter().any(|root| path.starts_with(root))
+        (roots.iter().any(|(root, _)| path.starts_with(root))
             && !path
                 .components()
                 .any(|component| component == Component::ParentDir))
             || {
                 let real = resolve_existing_prefix(path, workspace);
-                resolved_roots
-                    .iter()
-                    .any(|root| real.starts_with(root) || (recursive && root.starts_with(&real)))
+                roots.iter().any(|(_, root)| {
+                    real.starts_with(root) || (recursive && root.starts_with(&real))
+                })
             }
     };
     if blocked(workspace, false) {
@@ -453,7 +462,15 @@ mod tests {
         ] {
             for home in [&owner_home, &isolated_home] {
                 assert!(
-                    touches_sensitive_path(tool, &input, &workspace, &data_dir, &owner_home, home),
+                    touches_sensitive_path(
+                        tool,
+                        &input,
+                        &workspace,
+                        &data_dir,
+                        &owner_home,
+                        home,
+                        None
+                    ),
                     "{tool}: {input}"
                 );
             }
@@ -466,6 +483,7 @@ mod tests {
                 &data_dir,
                 &owner_home,
                 &owner_home,
+                None,
             ));
         }
         assert!(touches_sensitive_path(
@@ -475,6 +493,7 @@ mod tests {
             &data_dir,
             &owner_home,
             &owner_home,
+            None,
         ));
         assert!(touches_sensitive_path(
             "write_file",
@@ -483,6 +502,7 @@ mod tests {
             &data_dir,
             &owner_home,
             &isolated_home,
+            None,
         ));
         for (tool, input) in [
             ("Read", json!("src/missing.txt")),
@@ -504,7 +524,8 @@ mod tests {
                     &workspace,
                     &data_dir,
                     &owner_home,
-                    &owner_home
+                    &owner_home,
+                    None,
                 ),
                 "{tool}: {input}"
             );
@@ -534,7 +555,9 @@ mod tests {
                 json!({"path": "settings", "pattern": "**/*"}),
             ] {
                 assert!(
-                    touches_sensitive_path(tool, &input, &workspace, &data_dir, &owner, &owner),
+                    touches_sensitive_path(
+                        tool, &input, &workspace, &data_dir, &owner, &owner, None
+                    ),
                     "{tool}: {input}"
                 );
             }
@@ -545,6 +568,7 @@ mod tests {
                 &other_data,
                 &owner,
                 &owner,
+                None,
             ));
             let safe_input = json!({"path": "src", "pattern": "**/*"});
             assert!(!touches_sensitive_path(
@@ -554,6 +578,7 @@ mod tests {
                 &data_dir,
                 &owner,
                 &owner,
+                None,
             ));
             assert!(readonly(
                 profile(HostKind::Crabcode),
@@ -569,6 +594,7 @@ mod tests {
             &data_dir,
             &owner,
             &owner,
+            None,
         ));
         std::fs::remove_dir_all(owner).unwrap();
     }

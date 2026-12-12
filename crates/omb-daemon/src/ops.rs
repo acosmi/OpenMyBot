@@ -12,10 +12,10 @@ use omb_channel_sdk::protocol::VerifyFailure;
 use omb_hostdriver::WorkspaceRoots;
 use omb_store::{
     ChannelKind, Decision, DecisionOutcome, EventCancel, GrantKind, HostAccept, HostBinding,
-    HostBindingState, HostKind, HostMessage, IdentityKey, MCP_LIST_MAX, NewReceiver, NewTimer,
-    OperationId, ReceiverRow, RunDeadline, Settled, Sha256Prefix, StoreError, TIMER_LIST_PAGE_SIZE,
-    TimerSchedule, accept_host_begin, binding_run, binding_runs, cancel_pending, cancel_state,
-    host_binding_state,
+    HostBindingState, HostKind, HostMessage, IdentityKey, MCP_LIST_MAX, MinNotifyInterval,
+    NewReceiver, NewTimer, NotifyPolicyChange, OperationId, QuietHours, ReceiverRow, RunDeadline,
+    Settled, Sha256Prefix, StoreError, TIMER_LIST_PAGE_SIZE, TimerSchedule, accept_host_begin,
+    binding_run, binding_runs, cancel_pending, cancel_state, host_binding_state,
 };
 use openbot_application::ApplicationService;
 use openbot_contracts::{
@@ -52,6 +52,7 @@ pub(crate) enum Op {
     BindingsRevoke,
     BindingsReconfirm,
     BindingsResetThread,
+    BindingsNotifyPolicy,
     BindingsReceiver,
     BindingsHost,
     Approve,
@@ -75,6 +76,7 @@ impl Op {
             "bindings_revoke" => Self::BindingsRevoke,
             "bindings_reconfirm" => Self::BindingsReconfirm,
             "bindings_reset_thread" => Self::BindingsResetThread,
+            "bindings_notify_policy" => Self::BindingsNotifyPolicy,
             "bindings_receiver" => Self::BindingsReceiver,
             "bindings_host" => Self::BindingsHost,
             "approve" => Self::Approve,
@@ -119,6 +121,18 @@ struct BindingArgs {
 struct ResetArgs {
     binding_id: String,
     ack_unknown: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotifyPolicyArgs {
+    binding_id: String,
+    quiet_hours: Option<String>,
+    timezone: Option<String>,
+    #[serde(default)]
+    clear_quiet_hours: bool,
+    min_interval: Option<u32>,
+    #[serde(default)]
+    clear_min_interval: bool,
 }
 /// One value per credential field the channel's plugin declares.
 #[derive(Deserialize)]
@@ -197,6 +211,11 @@ enum Request {
     BindingsRevoke(Uuid),
     BindingsReconfirm(Uuid),
     BindingsResetThread(Uuid, IdentityKey),
+    BindingsNotifyPolicy(
+        Uuid,
+        NotifyPolicyChange<QuietHours>,
+        NotifyPolicyChange<MinNotifyInterval>,
+    ),
     BindingsReceiver(ChannelKind, BTreeMap<String, String>),
     BindingsHost(HostKind, PathBuf, Option<RunDeadline>),
     Decide(IdentityKey, Decision, Option<Sha256Prefix>),
@@ -261,6 +280,29 @@ fn parse(op: Op, args: Value) -> Result<Request, DaemonError> {
         Op::BindingsResetThread => {
             let args: ResetArgs = decode(args)?;
             Request::BindingsResetThread(uuid(&args.binding_id)?, key(&args.ack_unknown)?)
+        }
+        Op::BindingsNotifyPolicy => {
+            let args: NotifyPolicyArgs = decode(args)?;
+            let quiet = match (args.quiet_hours, args.timezone, args.clear_quiet_hours) {
+                (Some(window), Some(timezone), false) => NotifyPolicyChange::Set(
+                    QuietHours::parse(&window, &timezone).ok_or(DaemonError::InvalidRequest)?,
+                ),
+                (None, None, true) => NotifyPolicyChange::Clear,
+                (None, None, false) => NotifyPolicyChange::Keep,
+                _ => return Err(DaemonError::InvalidRequest),
+            };
+            let interval = match (args.min_interval, args.clear_min_interval) {
+                (Some(seconds), false) => NotifyPolicyChange::Set(
+                    MinNotifyInterval::parse(seconds).ok_or(DaemonError::InvalidRequest)?,
+                ),
+                (None, true) => NotifyPolicyChange::Clear,
+                (None, false) if matches!(quiet, NotifyPolicyChange::Keep) => {
+                    return Err(DaemonError::InvalidRequest);
+                }
+                (None, false) => NotifyPolicyChange::Keep,
+                (Some(_), true) => return Err(DaemonError::InvalidRequest),
+            };
+            Request::BindingsNotifyPolicy(uuid(&args.binding_id)?, quiet, interval)
         }
         Op::BindingsReceiver => {
             let args: ReceiverArgs = decode(args)?;
@@ -608,6 +650,18 @@ impl Ops {
                 Ok(
                     json!({"binding_id": binding_id.to_string(), "thread_generation": done.thread_generation, "revision": done.revision}),
                 )
+            }
+            Request::BindingsNotifyPolicy(binding_id, quiet, interval) => {
+                omb_store::set_binding_notify_policy(
+                    &*self.control.lock().await,
+                    binding_id,
+                    quiet,
+                    interval,
+                    deadline,
+                )
+                .await
+                .map_err(failed)?;
+                Ok(json!({"binding_id": binding_id}))
             }
             Request::BindingsReceiver(kind, fields) => {
                 let plugin = self

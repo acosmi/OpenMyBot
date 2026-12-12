@@ -59,6 +59,7 @@ pub async fn init(options: InitOptions) -> Result<InitResult, DaemonError> {
         workspace_roots: Vec::new(),
         hosts: Hosts::default(),
         plugins: PluginsConfig::default(),
+        connectors: None,
     };
     let pwfile = root.join("pg/initdb-password");
     config::write_private(&pwfile, password.as_bytes(), true)

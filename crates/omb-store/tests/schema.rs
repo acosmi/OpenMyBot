@@ -41,6 +41,10 @@ const EXPECTED_CHECKS: &[(&str, &[&str])] = &[
             "status_reason IN ('superseded','pairing_expired','owner_revoked','receiver_replaced','restore_detected','credential_rejected','webhook_conflict','grant_stale')",
             "host_kind IN ('crabcode','dsh','agy') OR (host_kind IN ('claude','pi') AND status IN ('revoked','expired'))",
             "(binding_kind = 'receiver') = (host_kind IS NULL) AND (binding_kind <> 'host' OR host_kind = source_key)",
+            "quiet_hours_start BETWEEN 0 AND 1439",
+            "quiet_hours_end BETWEEN 0 AND 1439",
+            "min_notify_interval_seconds BETWEEN 1 AND 86400",
+            "num_nonnulls(quiet_hours_start,quiet_hours_end,quiet_timezone) IN (0,3)",
         ],
     ),
     (
@@ -69,6 +73,7 @@ const EXPECTED_CHECKS: &[(&str, &[&str])] = &[
             "gap_reason IN ('daemon_down','daemon_suspended','connect_failed','stream_broken','receiver_suspended','plugin_missing')",
             "batch_run_id IS NULL OR octet_length(batch_run_id) <= 128",
             "(dispatch_status = 'coalesced') = (batch_run_id IS NOT NULL AND batch_run_id <> run_id)",
+            "notify_policy IS NULL OR notify_policy IN ('always','on_signal','silent')",
         ],
     ),
     (
@@ -322,6 +327,17 @@ async fn catalog_matches_seven_tables_all_columns_types_nullability_and_defaults
         ("channel_bindings".to_owned(), "ended_at".to_owned()),
         ("timestamp with time zone".to_owned(), false, None),
     );
+    for (column, ty) in [
+        ("quiet_hours_start", "smallint"),
+        ("quiet_hours_end", "smallint"),
+        ("quiet_timezone", "text"),
+        ("min_notify_interval_seconds", "integer"),
+    ] {
+        expected.insert(
+            ("channel_bindings".to_owned(), column.to_owned()),
+            (ty.to_owned(), false, None),
+        );
+    }
     expected.insert(
         ("channel_events".to_owned(), "record_id".to_owned()),
         ("uuid".to_owned(), true, None),
@@ -344,6 +360,10 @@ async fn catalog_matches_seven_tables_all_columns_types_nullability_and_defaults
     );
     expected.insert(
         ("channel_events".to_owned(), "event_type".to_owned()),
+        ("text".to_owned(), false, None),
+    );
+    expected.insert(
+        ("channel_events".to_owned(), "notify_policy".to_owned()),
         ("text".to_owned(), false, None),
     );
     expected.insert(
@@ -726,7 +746,7 @@ async fn catalog_matches_seven_tables_all_columns_types_nullability_and_defaults
         .iter()
         .map(|r| ((r.get(0), r.get(1)), (r.get(2), r.get(3), r.get(4))))
         .collect();
-    assert_eq!(actual.len(), 140);
+    assert_eq!(actual.len(), 145);
     assert_eq!(actual, expected);
     session.close().await;
     fixture.stop().await;
@@ -930,6 +950,7 @@ async fn b32_text_byte_lengths_and_closed_enums_are_enforced() {
         ("channel_events", "dispatch_status"),
         ("channel_events", "terminal_kind"),
         ("channel_events", "gap_reason"),
+        ("channel_events", "notify_policy"),
     ];
     session
         .client
@@ -942,6 +963,55 @@ async fn b32_text_byte_lengths_and_closed_enums_are_enforced() {
             &format!("UPDATE openmybot.{table} SET {column}='other'"),
         )
         .await;
+    }
+    for policy in ["always", "on_signal", "silent"] {
+        session
+            .client
+            .batch_execute(&format!(
+                "UPDATE openmybot.channel_events SET notify_policy='{policy}'"
+            ))
+            .await
+            .unwrap();
+    }
+    let binding = omb_store::testkit::insert_sender(
+        &session.client,
+        "telegram",
+        "1",
+        "telegram:42",
+        "policy",
+    )
+    .await;
+    let set_policy = "UPDATE openmybot.channel_bindings SET quiet_hours_start=$1, quiet_hours_end=$2, quiet_timezone=$3, min_notify_interval_seconds=$4 WHERE binding_id=$5";
+    let zone = Some("UTC");
+    for (start, end, timezone, interval) in [
+        (Some(-1i16), Some(1i16), zone, Some(1i32)),
+        (Some(0), Some(1440), zone, Some(1)),
+        (Some(0), Some(1439), None, Some(1)),
+        (Some(0), None, zone, Some(1)),
+        (None, Some(0), zone, Some(1)),
+        (None, None, None, Some(0)),
+        (None, None, None, Some(86401)),
+    ] {
+        let error = session
+            .client
+            .execute(set_policy, &[&start, &end, &timezone, &interval, &binding])
+            .await
+            .unwrap_err();
+        assert_eq!(error.code().unwrap().code(), "23514");
+    }
+    for (start, end, timezone, interval) in [
+        (Some(0i16), Some(1439i16), zone, Some(1i32)),
+        (Some(1439), Some(0), zone, Some(86400)),
+        (None, None, None, None),
+    ] {
+        assert_eq!(
+            session
+                .client
+                .execute(set_policy, &[&start, &end, &timezone, &interval, &binding])
+                .await
+                .unwrap(),
+            1,
+        );
     }
     for kind in ["Other", "1x"] {
         rejected(

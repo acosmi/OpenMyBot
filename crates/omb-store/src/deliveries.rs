@@ -1,6 +1,9 @@
 //! Outbound delivery rows: the atomic claim, the send target, the run result facts and the end of
 //! one attempt.
-use crate::{ChannelKind, ReceiverRow, StoreError, TerminalKind, rows};
+use crate::{
+    ChannelKind, ReceiverRow, StoreError, TerminalKind, command, finish,
+    notifications::notification_schedule, rows,
+};
 use std::time::Duration;
 use tokio::time::Instant;
 use tokio_postgres::Client;
@@ -68,12 +71,56 @@ pub struct Claimed {
     pub attempts: u32,
     pub content: DeliveryContent,
 }
-/// Claims the oldest due pending row of either channel as `sending` in one statement.
+/// Claims the oldest eligible pending row. Successful results due during a quiet window or
+/// within the binding's minimum interval are postponed without counting an attempt.
 pub async fn claim_delivery(
-    client: &Client,
+    client: &mut Client,
     deadline: Instant,
 ) -> Result<Option<Claimed>, StoreError> {
-    let claimed = rows(client, "UPDATE openmybot.deliveries SET status='sending', attempts=attempts+1, first_attempt_at=COALESCE(first_attempt_at, now()) WHERE delivery_id = (SELECT delivery_id FROM openmybot.deliveries WHERE status='pending' AND channel_kind <> 'host' AND (next_attempt_at IS NULL OR next_attempt_at <= now()) ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING delivery_id, binding_id, chat_key, kind, idempotency_key, body, attempts, channel_kind", &[], deadline, ERROR).await?;
+    let result = async {
+        command(client, "BEGIN", deadline, ERROR).await?;
+        loop {
+            let due = rows(client,
+                "SELECT d.delivery_id,d.binding_id,e.terminal_kind IS NOT DISTINCT FROM 'succeeded'
+                 FROM openmybot.deliveries d
+                 JOIN openmybot.channel_bindings b USING (binding_id)
+                 LEFT JOIN openmybot.channel_events e ON d.kind='run_result'
+                     AND e.run_id=substr(d.idempotency_key,8)
+                 WHERE d.status='pending' AND d.channel_kind<>'host'
+                   AND (d.next_attempt_at IS NULL OR d.next_attempt_at<=statement_timestamp())
+                   AND NOT (e.terminal_kind IS NOT DISTINCT FROM 'succeeded'
+                       AND b.status='active' AND b.min_notify_interval_seconds IS NOT NULL AND EXISTS (
+                           SELECT 1 FROM openmybot.deliveries sending
+                           WHERE sending.binding_id=b.binding_id AND sending.kind='run_result'
+                             AND sending.status='sending'))
+                 ORDER BY d.created_at,d.delivery_id LIMIT 1
+                 FOR UPDATE OF d SKIP LOCKED FOR NO KEY UPDATE OF b SKIP LOCKED",
+                &[], deadline, ERROR,
+            ).await?;
+            let Some(row) = due.first() else { return Ok(Vec::new()) };
+            let id: Uuid = row.try_get(0).map_err(|_| ERROR)?;
+            if row.try_get::<_, bool>(2).map_err(|_| ERROR)? {
+                let binding = row.try_get(1).map_err(|_| ERROR)?;
+                // A fresh snapshot after locking the binding sees earlier claims or send results.
+                let (next, in_flight) = notification_schedule(client, binding, Duration::ZERO, deadline).await?;
+                if in_flight {
+                    continue;
+                }
+                if let Some(next) = next {
+                    rows(client, "UPDATE openmybot.deliveries SET next_attempt_at=$2 WHERE delivery_id=$1",
+                        &[&id, &next], deadline, ERROR).await?;
+                    continue;
+                }
+            }
+            return rows(client,
+                "UPDATE openmybot.deliveries SET status='sending',attempts=attempts+1,
+                     first_attempt_at=COALESCE(first_attempt_at,statement_timestamp())
+                 WHERE delivery_id=$1 RETURNING delivery_id,binding_id,chat_key,kind,idempotency_key,body,attempts,channel_kind",
+                &[&id], deadline, ERROR,
+            ).await;
+        }
+    }.await;
+    let claimed = finish(client, deadline, result, ERROR).await?;
     let Some(row) = claimed.first() else {
         return Ok(None);
     };
@@ -192,7 +239,25 @@ pub async fn finish_delivery(
 ) -> Result<(), StoreError> {
     let changed = match finish {
         Finish::Sent { platform_message_id } => rows(client, "UPDATE openmybot.deliveries SET status='sent',platform_message_id=$2,finished_at=now(),next_attempt_at=NULL WHERE delivery_id=$1 AND status='sending' RETURNING delivery_id", &[&delivery_id, &platform_message_id], deadline, ERROR).await?,
-        Finish::Retry { after, code } => rows(client, "UPDATE openmybot.deliveries SET status='pending',next_attempt_at=now()+make_interval(secs=>$2),last_error_code=$3 WHERE delivery_id=$1 AND status='sending' RETURNING delivery_id", &[&delivery_id, &after.as_secs_f64(), &code.as_str()], deadline, ERROR).await?,
+        Finish::Retry { after, code } => {
+            let succeeded = rows(client,
+                "SELECT d.binding_id FROM openmybot.deliveries d
+                 JOIN openmybot.channel_events e ON e.run_id=substr(d.idempotency_key,8)
+                 WHERE d.delivery_id=$1 AND d.status='sending' AND d.kind='run_result'
+                   AND e.terminal_kind='succeeded'",
+                &[&delivery_id], deadline, ERROR,
+            ).await?;
+            let next = match succeeded.first() {
+                Some(row) => notification_schedule(client, row.try_get(0).map_err(|_| ERROR)?, after, deadline).await?.0,
+                None => None,
+            };
+            rows(client,
+                "UPDATE openmybot.deliveries SET status='pending',
+                     next_attempt_at=GREATEST(statement_timestamp()+make_interval(secs=>$2),$4),last_error_code=$3
+                 WHERE delivery_id=$1 AND status='sending' RETURNING delivery_id",
+                &[&delivery_id, &after.as_secs_f64(), &code.as_str(), &next], deadline, ERROR,
+            ).await?
+        }
         Finish::Failed { code } => rows(client, "UPDATE openmybot.deliveries SET status='failed',finished_at=now(),next_attempt_at=NULL,last_error_code=$2,body=CASE WHEN $2='secret_redacted' THEN NULL ELSE body END,content_cleared_at=CASE WHEN $2='secret_redacted' THEN now() ELSE content_cleared_at END WHERE delivery_id=$1 AND status='sending' RETURNING delivery_id", &[&delivery_id, &code.as_str()], deadline, ERROR).await?,
         Finish::Unknown { code } => rows(client, "UPDATE openmybot.deliveries SET status='unknown',finished_at=now(),next_attempt_at=NULL,last_error_code=$2 WHERE delivery_id=$1 AND status='sending' RETURNING delivery_id", &[&delivery_id, &code.as_str()], deadline, ERROR).await?,
     };

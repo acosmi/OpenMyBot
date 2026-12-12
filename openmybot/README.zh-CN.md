@@ -32,6 +32,34 @@ openmybot timers remove <timer-id>
 
 停机或暂停后，`coalesce_latest` 最多补跑最近一次到期时刻。若记录的到期时刻已超过 60 秒，`skip` 会跳过积压的时刻。用 `--max-runs` 限制重复定时器的总执行次数。
 
+用 `--notify always` 接收所有定时任务的成功结果，用 `--notify silent` 静默处理成功结果。默认的 `--notify on_signal` 只通知有信号的成功结果。摘要为空白、恰为 `NO_SIGNAL` 或含有 `[OMB_NO_SIGNAL]` 时视为无信号。设置巡检任务时，可以在提示词中要求宿主在没有发现可处理的问题时返回 `[OMB_NO_SIGNAL]`。
+
+## 免打扰时段与通知间隔
+
+用 `openmybot bindings list` 查询已启用的发送者绑定 ID，把所得 ID 用作下面的 `binding_id`。免打扰窗口使用 24 小时制和 IANA 时区。下面的例子跨越午夜，并让成功结果至少在该绑定上一条运行结果发出 900 秒后发送。
+
+```sh
+openmybot bindings notify-policy "$binding_id" --quiet-hours 22:00-07:00 \
+  --tz Asia/Shanghai --min-interval 900
+openmybot bindings notify-policy "$binding_id" --clear-quiet-hours --clear-min-interval
+```
+
+两项设置可以单独更新或清除。最小间隔的范围为 1 至 86,400 秒。成功结果同时受到免打扰时段和间隔限制时，等两项限制都解除后再投递。失败、需要对账的结果及许可请求仍可立即投递。
+
+## 连接器
+
+要在 CrabCode、DeepSeek Harness 或 Google Antigravity 中使用已配置的 connectors 账号，在 OpenMyBot 数据目录的 `config.toml` 添加顶层配置节，然后重启守护进程。为 connectors 可执行文件、配置文件与 LocalVault 状态目录填写绝对路径。
+
+```toml
+[connectors]
+binary = "/opt/connectors/bin/connectors"
+config = "/Users/me/connectors/config.toml"
+state_dir = "/Users/me/connectors/state"
+accounts = ["work", "archive"]
+```
+
+配置单个账号时，改用 `account = "work"`。每个账号会挂载为名为 `omb_conn_<account>` 的 stdio MCP 服务。CrabCode 会把 MCP 工具名中的点替换成下划线，请使用替换后仍互不相同的账号 ID。OpenMyBot 向宿主传入路径和账号名。凭据由 connectors 进程通过自己的保管库使用。工具调用在执行前须获得许可。
+
 ## macOS LaunchAgent
 
 初始化数据目录后，运行 `openmybot service install` 配置下次登录时自动启动。`openmybot service status` 查看安装状态，`openmybot service uninstall` 移除配置。三条命令均支持 `--launch-agents-dir <目录>`，默认配置文件为 `$HOME/Library/LaunchAgents/com.acosmi.openmybot.plist`。使用 `openmybot status` 查看守护进程状态。日志位于数据目录下的 `logs/launchd.out.log` 和 `logs/launchd.err.log`。

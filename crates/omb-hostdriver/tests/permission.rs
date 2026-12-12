@@ -502,6 +502,273 @@ async fn ao_t01_sensitive_paths_are_denied_for_all_three_hosts_without_notice() 
     env.stop().await;
 }
 
+fn connectors_replay_host(
+    env: &Env,
+    kind: HostKind,
+    session: &str,
+    tool: &str,
+    inputs: [Value; 2],
+) -> HostDriverConfig {
+    let acp = env!("CARGO_BIN_EXE_fake-dsh-acp");
+    let (version, binary, prefix) = match kind {
+        HostKind::Crabcode => ("1.1.16", FAKE, "FAKE_CRABCODE"),
+        HostKind::Dsh => ("0.2.2-rc.2", acp, "FAKE_DSH"),
+        HostKind::Agy => ("1.5.28", acp, "FAKE_DSH"),
+    };
+    let name = kind.as_str();
+    let settings = json!({
+        "permissions": {"ask": ["Write"], "allow": ["mcp__omb_conn_work__list_folders"]},
+        "sandbox": {"autoAllowBashIfSandboxed": false},
+    });
+    let mut entry = json!({
+        "version": version,
+        "extra_args": if kind == HostKind::Crabcode {
+            json!(["--verbose", "--settings", settings.to_string()])
+        } else { json!([]) },
+        "extra_env": {
+            (format!("{prefix}_SCENARIO")): "two_permissions",
+            (format!("{prefix}_VERSION")): version,
+            (format!("{prefix}_REPORT")): env.report,
+            (format!("{prefix}_SESSION")): session,
+            (format!("{prefix}_TOOL")): tool,
+            (format!("{prefix}_INPUT")): inputs[0].to_string(),
+            (format!("{prefix}_INPUT2")): inputs[1].to_string(),
+        },
+        "gates": {"G1": "pass", "G2": "pass", "G3": "pass", "G4": "pass", "G5": "pass", "G6": "pass"},
+        "verified_at": "2026-12-10T00:00:00Z",
+        "engine_commit": "0123456789abcdef0123456789abcdef01234567",
+        "record": format!("compat/{name}/{version}.md"),
+    });
+    if let Some(digest) = omb_hostdriver::profile(kind).gate_sha256() {
+        entry["gate_sha256"] = json!(digest);
+    }
+    HostDriverConfig {
+        kind,
+        binary: Some(binary.into()),
+        home: env.home.clone(),
+        host_dir: env.home.join("data/hosts").join(name),
+        roots: WorkspaceRoots::parse(&env.home, std::slice::from_ref(&env.workspace)).unwrap(),
+        window: VersionWindow::for_host(kind, &json!({"accepted": [entry]}).to_string()).unwrap(),
+        limits: quick(),
+    }
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn conn_007_mounts_three_hosts_on_new_and_resume_with_d08_and_vault_denial() {
+    let env = Env::new().await;
+    let state_dir = env.workspace.join("connector state");
+    let gateway_config = env.home.join("gateway config.toml");
+    let gateway_binary = env.home.join("bin/connectors");
+    let sentinel = "fixture-vault-content-omitted-from-host";
+    std::fs::create_dir(&state_dir).unwrap();
+    std::fs::write(state_dir.join("vault"), sentinel).unwrap();
+    std::fs::write(&gateway_config, format!("# {sentinel}\n")).unwrap();
+    std::fs::write(env.workspace.join("ordinary.txt"), "safe read").unwrap();
+    std::os::unix::fs::symlink(&state_dir, env.workspace.join("vault-link")).unwrap();
+    let accounts = ["work", "archive.mail"];
+    let args = |account| {
+        json!([
+            "mcp-stdio",
+            "--config",
+            gateway_config,
+            "--state-dir",
+            state_dir,
+            "--account",
+            account
+        ])
+    };
+    let expected_acp = accounts.map(|account| json!({
+        "name": format!("omb_conn_{account}"), "command": gateway_binary, "args": args(account), "env": [],
+    }));
+    let expected_sdk: serde_json::Map<String, Value> = accounts.into_iter().map(|account| (
+        format!("omb_conn_{account}"), json!({"type": "stdio", "command": gateway_binary, "args": args(account), "env": {}}),
+    )).collect();
+    let mcp_tool = "mcp__omb_conn_work__list_folders";
+
+    for kind in HostKind::ALL {
+        let name = kind.as_str();
+        let channel = format!("conn_{name}");
+        let thread = format!("conn-thread-{name}");
+        let native_id = format!("conn-session-{name}");
+        let binding = omb_store::testkit::insert_sender_in_for(
+            env.client(),
+            kind,
+            &channel,
+            "1001",
+            &format!("{channel}:42"),
+            &thread,
+            env.workspace.to_str().unwrap(),
+        )
+        .await;
+        let local_tool = match kind {
+            HostKind::Crabcode => "Read",
+            HostKind::Dsh => "Write",
+            HostKind::Agy => "read_file",
+        };
+        for (resuming, tool, inputs) in [
+            (
+                false,
+                mcp_tool,
+                [
+                    json!({"file_path":"ordinary.txt"}),
+                    json!({"file_path":"ordinary.txt"}),
+                ],
+            ),
+            (
+                true,
+                local_tool,
+                [
+                    json!({"file_path": "vault-link/vault", "content": "must not write"}),
+                    json!({"file_path": state_dir.join("new"), "content": "must not write"}),
+                ],
+            ),
+        ] {
+            let run = format!("conn-{name}-{resuming}");
+            let event = env.event(binding, &run, &thread).await;
+            let config = connectors_replay_host(&env, kind, &native_id, tool, inputs);
+            let mounts = omb_hostdriver::ConnectorsConfig::new(
+                gateway_binary.to_str().unwrap().into(),
+                gateway_config.to_str().unwrap().into(),
+                state_dir.to_str().unwrap().into(),
+                accounts.map(str::to_owned).to_vec(),
+            )
+            .unwrap();
+            let driver = HostDriver::with_connectors(config, Arc::clone(&env.store), Some(mounts));
+            let mut req = request(binding);
+            req.route = ProviderRoute::Extension(ProviderExtensionKey::new(name).unwrap());
+            let mut session = driver.adapter().start(req).await.unwrap();
+            let rows = env.requested(&run, 2).await;
+            assert_eq!(rows.len(), 2, "{run}");
+            assert!(rows.iter().all(|row| row["tool_name"] == tool));
+            if resuming {
+                assert!(
+                    rows.iter()
+                        .all(|row| row["decision"] == "deny"
+                            && row["decided_via"] == "readonly_rule")
+                );
+            } else {
+                assert!(
+                    rows.iter()
+                        .all(|row| row["decision"].is_null() && row["answered_at"].is_null())
+                );
+                let first = rows[0]["permission_id"].as_str().unwrap();
+                let second = rows[1]["permission_id"].as_str().unwrap();
+                assert_eq!(
+                    decide(env.client(), first, Decision::Allow).await,
+                    Decided::Decided
+                );
+                eventually(async || {
+                    env.permissions(&run)
+                        .await
+                        .iter()
+                        .any(|row| row["permission_id"] == first && row["answered_at"].is_string())
+                        .then_some(())
+                })
+                .await;
+                assert!(
+                    env.permissions(&run)
+                        .await
+                        .iter()
+                        .any(|row| row["permission_id"] == second && row["decision"].is_null())
+                );
+                assert_eq!(
+                    decide(env.client(), second, Decision::Deny).await,
+                    Decided::Decided
+                );
+            }
+            assert_eq!(
+                terminal(&mut session).await.last(),
+                Some(&ProviderEvent::Completed),
+                "{run}"
+            );
+            let row = env.row(&run).await;
+            assert_eq!(row["native_session_id"], native_id);
+            assert_eq!(
+                row["resumed_from"],
+                if resuming {
+                    json!(native_id)
+                } else {
+                    Value::Null
+                }
+            );
+            assert!(!row.to_string().contains(sentinel));
+            let observations = env.observed();
+            assert!(!json!(observations).to_string().contains(sentinel));
+            let starts = of(&observations, "start");
+            assert_eq!(starts[0]["argv"][1], "--version");
+            assert_eq!(starts[0]["env"], starts[1]["env"]);
+            let argv = starts[1]["argv"].as_array().unwrap();
+            let flag = |name: &str| {
+                argv.iter()
+                    .position(|arg| arg == name)
+                    .and_then(|i| argv.get(i + 1)?.as_str())
+            };
+            if kind == HostKind::Crabcode {
+                assert_eq!(flag("--resume"), resuming.then_some(native_id.as_str()));
+                assert_eq!(
+                    serde_json::from_str::<Value>(flag("--mcp-config").unwrap()).unwrap(),
+                    json!({"mcpServers": expected_sdk})
+                );
+                let settings: Value = serde_json::from_str(flag("--settings").unwrap()).unwrap();
+                assert_eq!(argv.iter().filter(|arg| **arg == "--settings").count(), 1);
+                assert_eq!(
+                    settings["permissions"]["ask"],
+                    json!([
+                        "Write",
+                        "mcp__omb_conn_work__*",
+                        "mcp__omb_conn_archive_mail__*"
+                    ])
+                );
+                assert_eq!(settings["sandbox"]["autoAllowBashIfSandboxed"], false);
+            } else {
+                assert_eq!(flag("--mcp-config"), None);
+                assert_eq!(flag("--resume"), None);
+                let frames = stdin(&observations);
+                assert_eq!(
+                    frames[1]["method"],
+                    if resuming {
+                        "session/resume"
+                    } else {
+                        "session/new"
+                    }
+                );
+                assert_eq!(frames[1]["params"]["mcpServers"], json!(expected_acp));
+                if kind == HostKind::Agy {
+                    let settings: Value =
+                        serde_json::from_str(starts[1]["agy_settings_body"].as_str().unwrap())
+                            .unwrap();
+                    let denied = settings["permissions"]["deny"].as_array().unwrap();
+                    for tool in ["read_file", "write_file"] {
+                        assert!(
+                            denied.contains(&json!(format!("{tool}({}/**)", state_dir.display())))
+                        );
+                    }
+                }
+            }
+            set_terminal(env.client(), event, "succeeded").await;
+            driver.shutdown().await;
+            std::fs::remove_file(&env.report).unwrap();
+        }
+    }
+    let notices: i64 = env
+        .client()
+        .query_one(
+            "SELECT count(*) FROM openmybot.deliveries WHERE kind='permission_notice'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(notices, 6);
+    assert_eq!(
+        std::fs::read_to_string(state_dir.join("vault")).unwrap(),
+        sentinel
+    );
+    assert!(!state_dir.join("new").exists());
+    env.stop().await;
+}
+
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn recursive_workspace_search_denies_custom_data_and_allows_safe_subdirectory() {

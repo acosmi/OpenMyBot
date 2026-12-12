@@ -36,6 +36,11 @@ const MIGRATIONS: &[(i32, &str, &[u8])] = &[
         "omb_0006_timers.sql",
         include_bytes!("../migrations/omb_0006_timers.sql"),
     ),
+    (
+        7,
+        "omb_0007_outbox_policy.sql",
+        include_bytes!("../migrations/omb_0007_outbox_policy.sql"),
+    ),
 ];
 
 async fn seed_version(client: &tokio_postgres::Client, version: usize) {
@@ -61,10 +66,10 @@ async fn bootstrap_creates_exact_version_records() {
     let mut fixture = Fixture::new().await;
     let mut session = fixture.connect().await;
     let result = migrate(&mut session.client, deadline()).await.unwrap();
-    assert_eq!(result.applied_count, 6);
-    assert_eq!(result.current_version, 6);
+    assert_eq!(result.applied_count, 7);
+    assert_eq!(result.current_version, 7);
     let rows=session.client.query("SELECT version,name,sha256,applied_at<=statement_timestamp() FROM openmybot.omb_migrations ORDER BY version",&[]).await.unwrap();
-    assert_eq!(rows.len(), 6);
+    assert_eq!(rows.len(), 7);
     for (row, &(version, name, sql)) in rows.iter().zip(MIGRATIONS) {
         assert_eq!(row.get::<_, i32>(0), version);
         assert_eq!(row.get::<_, String>(1), name);
@@ -152,7 +157,7 @@ async fn unknown_database_version_is_rejected_without_mutation() {
     let mut fixture = Fixture::new().await;
     let mut session = fixture.connect().await;
     migrate(&mut session.client, deadline()).await.unwrap();
-    session.client.batch_execute("INSERT INTO openmybot.omb_migrations VALUES(7,'fixture-newer',decode(repeat('11',32),'hex'),statement_timestamp())").await.unwrap();
+    session.client.batch_execute("INSERT INTO openmybot.omb_migrations VALUES(8,'fixture-newer',decode(repeat('11',32),'hex'),statement_timestamp())").await.unwrap();
     assert_eq!(
         migrate(&mut session.client, deadline()).await.unwrap_err(),
         StoreError::SchemaNewer
@@ -164,7 +169,7 @@ async fn unknown_database_version_is_rejected_without_mutation() {
             .await
             .unwrap()
             .get::<_, i64>(0),
-        7
+        8
     );
     session.close().await;
     fixture.stop().await;
@@ -216,7 +221,7 @@ async fn failed_migration_rolls_back_ddl_and_version_record() {
             .await
             .unwrap()
             .applied_count,
-        6
+        7
     );
     session.close().await;
     fixture.stop().await;
@@ -256,7 +261,7 @@ async fn concurrent_migrators_apply_once_under_transaction_lock() {
             .await
             .unwrap()
             .applied_count,
-        6
+        7
     );
     candidate.close().await;
     holder.close().await;
@@ -270,14 +275,14 @@ async fn concurrent_migrators_apply_once_under_transaction_lock() {
             migrate(&mut a.client, deadline()),
             migrate(&mut b.client, deadline())
         );
-        assert_eq!(x.unwrap().applied_count + y.unwrap().applied_count, 6);
+        assert_eq!(x.unwrap().applied_count + y.unwrap().applied_count, 7);
         assert_eq!(
             a.client
                 .query_one("SELECT count(*)::bigint FROM openmybot.omb_migrations", &[])
                 .await
                 .unwrap()
                 .get::<_, i64>(0),
-            6
+            7
         );
         a.close().await;
         b.close().await;
@@ -293,8 +298,8 @@ async fn upgrade_from_version_two_applies_the_third_and_fills_host_kind() {
     // One binding of each kind as version 2 holds them.
     session.client.batch_execute("INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,credential_envelope,status,created_at) VALUES('00000000-0000-0000-0000-000000000001','receiver','telegram','1','envelope','active',statement_timestamp()); INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,sender_key,workspace_dir,granted_generation,status,created_at) VALUES('00000000-0000-0000-0000-000000000002','host','host','crabcode','host:crabcode','/workspace',1,'active',statement_timestamp()); INSERT INTO openmybot.channel_bindings(binding_id,binding_kind,channel_kind,source_key,pairing_code_hash,pairing_expires_at,workspace_dir,thread_id,granted_generation,status,created_at) VALUES('00000000-0000-0000-0000-000000000003','sender','telegram','1',decode(repeat('aa',32),'hex'),statement_timestamp(),'/workspace','thread',1,'pending',statement_timestamp())").await.unwrap();
     let result = migrate(&mut session.client, deadline()).await.unwrap();
-    assert_eq!(result.applied_count, 4);
-    assert_eq!(result.current_version, 6);
+    assert_eq!(result.applied_count, 5);
+    assert_eq!(result.current_version, 7);
     let kinds: Vec<(String, Option<String>)> = session
         .client
         .query(
@@ -353,8 +358,8 @@ async fn upgrade_from_version_three_settles_live_claude_and_pi_and_preserves_ter
     ).await.unwrap();
 
     let result = migrate(&mut session.client, deadline()).await.unwrap();
-    assert_eq!(result.applied_count, 3);
-    assert_eq!(result.current_version, 6);
+    assert_eq!(result.applied_count, 4);
+    assert_eq!(result.current_version, 7);
 
     // Every formerly live claude/pi binding is now revoked/owner_revoked with secrets cleared and revision incremented.
     for (id, expected_rev) in [
@@ -462,7 +467,7 @@ async fn upgrade_from_version_four_preserves_history_and_replays_only_the_sender
          INSERT INTO openmybot.channel_events(record_id,record_kind,channel_kind,source_key,event_key,accepted_at,binding_id,disposition,command) VALUES
          ('00000000-0000-0000-0000-000000000013','event','telegram','1','13',statement_timestamp(),'00000000-0000-0000-0000-000000000001','control_command','status');",
     ).await.unwrap();
-    let snapshot = "SELECT jsonb_agg(to_jsonb(e) - 'batch_run_id' ORDER BY record_id)::text FROM openmybot.channel_events e";
+    let snapshot = "SELECT jsonb_agg(to_jsonb(e) - 'batch_run_id' - 'notify_policy' ORDER BY record_id)::text FROM openmybot.channel_events e";
     let before: String = session
         .client
         .query_one(snapshot, &[])
@@ -473,8 +478,8 @@ async fn upgrade_from_version_four_preserves_history_and_replays_only_the_sender
     assert_eq!(
         migrate(&mut session.client, deadline()).await.unwrap(),
         MigrationReport {
-            applied_count: 2,
-            current_version: 6
+            applied_count: 3,
+            current_version: 7
         },
     );
     let after: String = session
@@ -530,14 +535,14 @@ async fn upgrade_from_version_five_adds_empty_timers_without_touching_live_rows(
     seed_version(&session.client, 5).await;
     let binding = insert_sender(&session.client, "telegram", "1", "telegram:42", "thread").await;
     insert_event_for_run(&session.client, binding, "run-5", "thread", "pending").await;
-    let snapshot = "SELECT (SELECT row_to_json(b) FROM openmybot.channel_bindings b)::text,
-                           (SELECT row_to_json(e) FROM openmybot.channel_events e)::text";
+    let snapshot = "SELECT (SELECT to_jsonb(b) - '{quiet_hours_start,quiet_hours_end,quiet_timezone,min_notify_interval_seconds}'::text[] FROM openmybot.channel_bindings b)::text,
+                           (SELECT to_jsonb(e) - 'notify_policy' FROM openmybot.channel_events e)::text";
     let before = session.client.query_one(snapshot, &[]).await.unwrap();
     assert_eq!(
         migrate(&mut session.client, deadline()).await.unwrap(),
         MigrationReport {
-            applied_count: 1,
-            current_version: 6
+            applied_count: 2,
+            current_version: 7
         },
     );
     let after = session.client.query_one(snapshot, &[]).await.unwrap();
@@ -549,6 +554,44 @@ async fn upgrade_from_version_five_adds_empty_timers_without_touching_live_rows(
         .await
         .unwrap();
     assert_eq!(count.get::<_, i64>(0), 0);
+    session.close().await;
+    fixture.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn upgrade_from_version_six_preserves_timer_and_leaves_legacy_policy_unset() {
+    let mut fixture = Fixture::new().await;
+    let mut session = fixture.connect().await;
+    seed_version(&session.client, 6).await;
+    let binding = insert_sender(&session.client, "telegram", "1", "telegram:42", "thread").await;
+    insert_event_for_run(&session.client, binding, "run-6", "thread", "dispatched").await;
+    session.client.batch_execute(
+        "INSERT INTO openmybot.timers(timer_id,binding_id,name,kind,cron_expr,timezone,next_fire_at,prompt,notify_policy,misfire_policy,fired_count,status,last_fired_at,created_at,updated_at)
+         SELECT '00000000-0000-0000-0000-000000000006',binding_id,'watch','cron','0 0 * * *','UTC','2099-01-01T00:00:00Z','Look for alerts','on_signal','skip',1,'active','2026-01-01T00:00:00Z',now(),now()
+         FROM openmybot.channel_bindings;
+         UPDATE openmybot.channel_events SET event_type='timer.fired', event_key='timer:00000000-0000-0000-0000-000000000006:1767225600' WHERE run_id='run-6';",
+    ).await.unwrap();
+    let snapshot = "SELECT (SELECT to_jsonb(b) - '{quiet_hours_start,quiet_hours_end,quiet_timezone,min_notify_interval_seconds}'::text[] FROM openmybot.channel_bindings b)::text,
+                           (SELECT to_jsonb(e) - 'notify_policy' FROM openmybot.channel_events e)::text,
+                           (SELECT row_to_json(t) FROM openmybot.timers t)::text";
+    let before = session.client.query_one(snapshot, &[]).await.unwrap();
+    assert_eq!(
+        migrate(&mut session.client, deadline()).await.unwrap(),
+        MigrationReport {
+            applied_count: 1,
+            current_version: 7
+        },
+    );
+    let after = session.client.query_one(snapshot, &[]).await.unwrap();
+    for i in 0..3 {
+        assert_eq!(after.get::<_, String>(i), before.get::<_, String>(i));
+    }
+    assert!(session.client.query_one(
+        "SELECT num_nonnulls(b.quiet_hours_start,b.quiet_hours_end,b.quiet_timezone,b.min_notify_interval_seconds,e.notify_policy)=0
+         FROM openmybot.channel_bindings b JOIN openmybot.channel_events e USING (binding_id)",
+        &[],
+    ).await.unwrap().get::<_, bool>(0));
     session.close().await;
     fixture.stop().await;
 }

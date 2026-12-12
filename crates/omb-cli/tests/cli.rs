@@ -171,6 +171,10 @@ fn control_forms() -> Vec<(Vec<&'static str>, &'static [u8])> {
         (vec!["bindings", "revoke", "b1"], b""),
         (vec!["bindings", "reconfirm", "b1"], b""),
         (
+            vec!["bindings", "notify-policy", "b1", "--clear-quiet-hours"],
+            b"",
+        ),
+        (
             vec!["bindings", "reset-thread", "b1", "--ack-unknown", "r1"],
             b"",
         ),
@@ -873,6 +877,74 @@ async fn request_frame_carries_op_and_args_and_the_secret_only_in_args_and_never
     // The child inherits this environment, which carries no secret; its arguments are checked
     // in `answered`.
     assert!(std::env::vars_os().all(|(_, value)| !value.to_string_lossy().contains("SENTINEL")));
+}
+
+#[tokio::test]
+async fn binding_notify_policy_sets_and_clears_through_the_control_socket() {
+    let id = "00000000-0000-0000-0000-000000000025";
+    for (flags, expected) in [
+        (
+            vec![
+                "--quiet-hours",
+                "22:00-07:30",
+                "--tz",
+                "Asia/Shanghai",
+                "--min-interval",
+                "900",
+            ],
+            json!({"binding_id": id, "quiet_hours": "22:00-07:30", "timezone": "Asia/Shanghai", "min_interval": 900}),
+        ),
+        (
+            vec!["--clear-quiet-hours", "--clear-min-interval"],
+            json!({"binding_id": id, "clear_quiet_hours": true, "clear_min_interval": true}),
+        ),
+        (
+            vec!["--min-interval", "1", "--clear-quiet-hours"],
+            json!({"binding_id": id, "min_interval": 1, "clear_quiet_hours": true}),
+        ),
+    ] {
+        let mut args = vec!["--json", "bindings", "notify-policy", id];
+        args.extend(flags);
+        let data = json!({"binding_id": id});
+        let (output, request) = answered(
+            &args,
+            b"",
+            json!({"type": "response", "ok": true, "data": data}),
+        )
+        .await;
+        assert!(output.status.success(), "{args:?}");
+        assert_eq!(stdout_json(&output), json!({"ok": true, "data": data}));
+        assert_eq!(
+            request,
+            json!({"type": "request", "op": "bindings_notify_policy", "args": expected}),
+        );
+    }
+
+    for flags in [
+        &[][..],
+        &["--tz", "UTC"],
+        &["--quiet-hours", "22:00-07:00"],
+        &[
+            "--quiet-hours",
+            "22:00-07:00",
+            "--tz",
+            "UTC",
+            "--clear-quiet-hours",
+        ],
+        &["--min-interval", "900", "--clear-min-interval"],
+        &["--min-interval", "one"],
+        &["--clear-quiet-hours", "--clear-quiet-hours"],
+        &["--clear-min-interval", "true"],
+    ] {
+        let mut args = vec!["--json", "bindings", "notify-policy", id];
+        args.extend_from_slice(flags);
+        let output = run(strings(&args), b"").await;
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(
+            stdout_json(&output),
+            json!({"ok": false, "code": "invalid_arguments"}),
+        );
+    }
 }
 
 #[tokio::test]

@@ -87,7 +87,7 @@ async fn send(
                 context.wake.notify_one();
             }
         }
-        if let Some(claimed) = claim_delivery(&client, Instant::now() + STORE_BUDGET)
+        if let Some(claimed) = claim_delivery(&mut client, Instant::now() + STORE_BUDGET)
             .await
             .map_err(store)?
         {

@@ -209,13 +209,22 @@ impl HostDriverAdapter {
             config.limits.version_timeout,
         )
         .await?;
+        let connectors = self.shared.connectors.as_deref();
+        let sdk_args = match (profile.surface, connectors) {
+            (DriverSurface::Sdk, Some(connectors)) => Some(
+                connectors
+                    .sdk_args(&accepted.extra_args)
+                    .ok_or(EndReason::SpawnFailed)?,
+            ),
+            _ => None,
+        };
         let spec = SpawnSpec {
             profile,
             binary,
             cwd: &workspace,
             home: &config.home,
             host_dir: &config.host_dir,
-            extra_args: &accepted.extra_args,
+            extra_args: sdk_args.as_deref().unwrap_or(&accepted.extra_args),
             extra_env: &accepted.extra_env,
             resume: target
                 .resume
@@ -226,7 +235,13 @@ impl HostDriverAdapter {
             return Err(EndReason::SpawnFailed);
         }
         profile
-            .prepare_runtime(&config.host_dir, &workspace, data_dir, &config.home)
+            .prepare_runtime(
+                &config.host_dir,
+                &workspace,
+                data_dir,
+                &config.home,
+                connectors.map(crate::ConnectorsConfig::state_dir),
+            )
             .map_err(|_| EndReason::SpawnFailed)?;
         let child = spec
             .command(false)
@@ -626,9 +641,16 @@ impl Run {
                 let Some(cwd) = self.workspace.to_str().map(str::to_owned) else {
                     return End::Reason(EndReason::SpawnFailed);
                 };
+                let mcp_servers = self
+                    .shared
+                    .connectors
+                    .as_deref()
+                    .map_or_else(Vec::new, crate::ConnectorsConfig::acp_servers);
                 let frame = match &self.target.resume {
-                    Some(resume) => acp::session_resume(&resume.native_session_id, &cwd),
-                    None => acp::session_new(&cwd),
+                    Some(resume) => {
+                        acp::session_resume(&resume.native_session_id, &cwd, &mcp_servers)
+                    }
+                    None => acp::session_new(&cwd, &mcp_servers),
                 };
                 self.write(&frame).await;
                 if let Some(end) = self.drain_buffered_lines(&prompt).await {
@@ -848,6 +870,10 @@ impl Run {
             &self.data_dir,
             &config.home,
             &child_home,
+            self.shared
+                .connectors
+                .as_deref()
+                .map(crate::ConnectorsConfig::state_dir),
         ) {
             Some(Decision::Deny)
         } else if permission::readonly(profile, &request.tool_name, &request.input, &self.workspace)

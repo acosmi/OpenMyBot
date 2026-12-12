@@ -751,7 +751,7 @@ async fn daemon_runs_store_migrations_before_control_token_publication() {
         fixture.spawn("daemon_runs_store_migrations_before_control_token_publication");
     wait_for_token(&fixture).await;
     let rows=query_own(&fixture,"SELECT (SELECT array_agg(version ORDER BY version) FROM openmybot.omb_migrations),(SELECT count(*)::bigint FROM information_schema.tables WHERE table_schema='openmybot')").await;
-    assert_eq!(rows[0].get::<_, Vec<i32>>(0), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(rows[0].get::<_, Vec<i32>>(0), [1, 2, 3, 4, 5, 6, 7]);
     assert_eq!(rows[0].get::<_, i64>(1), 7);
     fixture.ready().await;
     let token = fs::read(fixture.root.join("run/control.token")).unwrap();
@@ -1303,6 +1303,167 @@ async fn daemon_serves_timers_over_control_and_stops_with_future_timer() {
                 .map(|_| &expected[expected.len() - 1]["timer_id"])
         );
         cursor = next.map_or_else(|| json!({}), |after| json!({"after": after}));
+    }
+    close_own(client, driver).await;
+    process.stop(Signal::TERM).await;
+    assert_runtime_released(&fixture);
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn sender_notify_policy_from_the_control_socket_defers_and_clears() {
+    use omb_store::{TerminalKind, record_terminal, testkit};
+    use serde_json::json;
+
+    if child_entry().await {
+        return;
+    }
+    let fixture = Fixture::new();
+    fixture.initialize().await;
+    let mut process =
+        fixture.spawn("sender_notify_policy_from_the_control_socket_defers_and_clears");
+    fixture.ready().await;
+    install_fake(&fixture, "telegram", "normal").await;
+    let receiver = op(
+        &fixture,
+        "bindings_receiver",
+        json!({"channel": "telegram", "fields": {"token": "fixture-receiver"}}),
+    )
+    .await
+    .unwrap();
+    let (mut client, driver) = connect_own(&fixture).await;
+    let binding = testkit::insert_sender(
+        &client,
+        "telegram",
+        receiver["source_key"].as_str().unwrap(),
+        "telegram:42",
+        "T1",
+    )
+    .await;
+    let name = "bindings_notify_policy";
+    let hour = time::OffsetDateTime::now_utc().hour();
+    let start = (hour + 23) % 24;
+    let end = (hour + 2) % 24;
+    let valid = json!({
+        "binding_id": binding,
+        "quiet_hours": format!("{start:02}:00-{end:02}:00"),
+        "timezone": "UTC",
+        "min_interval": 900,
+    });
+    for (field, invalid) in [
+        ("binding_id", json!("invalid-uuid")),
+        ("quiet_hours", json!("24:00-07:00")),
+        ("timezone", json!("UTC+8")),
+        ("timezone", json!(null)),
+        ("clear_quiet_hours", json!(true)),
+        ("min_interval", json!(0)),
+        ("min_interval", json!(86401)),
+        ("clear_min_interval", json!(true)),
+        ("unknown_key", json!(true)),
+    ] {
+        let mut args = valid.clone();
+        args[field] = invalid;
+        assert_eq!(
+            op(&fixture, name, args).await,
+            Err(DaemonError::InvalidRequest),
+            "{field}",
+        );
+    }
+    assert_eq!(
+        op(&fixture, name, json!({"binding_id": binding})).await,
+        Err(DaemonError::InvalidRequest),
+    );
+    assert_eq!(
+        op(
+            &fixture,
+            name,
+            json!({"binding_id": uuid::Uuid::now_v7(), "min_interval": 1}),
+        )
+        .await,
+        Err(DaemonError::BindingNotFound),
+    );
+    assert_eq!(
+        op(
+            &fixture,
+            name,
+            json!({"binding_id": receiver["binding_id"], "min_interval": 1}),
+        )
+        .await,
+        Err(DaemonError::BindingStateInvalid),
+    );
+    assert_eq!(
+        omb_daemon::call_mcp(CallOptions {
+            data_dir: fixture.root.clone(),
+            op: name.into(),
+            args: valid.clone(),
+        })
+        .await,
+        Err(DaemonError::OpNotAllowed),
+    );
+
+    testkit::insert_delivery(
+        &client,
+        binding,
+        "run_result",
+        "result:earlier",
+        None,
+        "sent",
+        None,
+    )
+    .await;
+    for (run, change, delay) in [
+        ("notify-policy-quiet", valid, Some((1800.0, 10801.0))),
+        (
+            "notify-policy-interval",
+            json!({"binding_id": binding, "clear_quiet_hours": true}),
+            Some((600.0, 901.0)),
+        ),
+        (
+            "notify-policy-cleared",
+            json!({"binding_id": binding, "clear_min_interval": true}),
+            None,
+        ),
+    ] {
+        assert_eq!(
+            op(&fixture, name, change).await.unwrap(),
+            json!({"binding_id": binding})
+        );
+        testkit::insert_event_for_run(&client, binding, run, "T1", "dispatched").await;
+        testkit::insert_ended_session(
+            &client,
+            binding,
+            run,
+            "result_success",
+            Some("Run completed"),
+            &[],
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        record_terminal(&mut client, run, TerminalKind::Succeeded, deadline)
+            .await
+            .unwrap()
+            .unwrap();
+        let key = format!("result:{run}");
+        loop {
+            let row = client.query_one(
+                "SELECT status,extract(epoch FROM next_attempt_at - statement_timestamp())::double precision
+                 FROM openmybot.deliveries WHERE idempotency_key=$1",
+                &[&key],
+            ).await.unwrap();
+            let status: &str = row.get(0);
+            if let Some((minimum, maximum)) = delay {
+                assert_eq!(status, "pending");
+                let seconds: f64 = row.get(1);
+                assert!((minimum..maximum).contains(&seconds), "{run}: {seconds}");
+                break;
+            }
+            if status == "sent" {
+                assert_eq!(row.get::<_, Option<f64>>(1), None);
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{run}: {status}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
     close_own(client, driver).await;
     process.stop(Signal::TERM).await;

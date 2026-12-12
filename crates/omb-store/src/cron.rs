@@ -24,7 +24,7 @@ pub(crate) fn validate_timezone(name: &str) -> Result<(), StoreError> {
     timezone(name).map(|_| ())
 }
 
-fn timezone(name: &str) -> Result<TimeZone, StoreError> {
+pub(crate) fn timezone(name: &str) -> Result<TimeZone, StoreError> {
     let error = StoreError::TimerTimezoneInvalid;
     let (name, data) = jiff_tzdb::get(name).ok_or(error)?;
     TimeZone::tzif(name, data).map_err(|_| error)

@@ -37,6 +37,13 @@ pub enum Command {
         binding_id: String,
         ack_unknown: String,
     },
+    BindingsNotifyPolicy {
+        binding_id: String,
+        quiet_hours: Option<(String, String)>,
+        clear_quiet_hours: bool,
+        min_interval: Option<u32>,
+        clear_min_interval: bool,
+    },
     /// Reads one line of standard input per credential field the channel's plugin declares.
     BindingsReceiver {
         channel: String,
@@ -122,21 +129,29 @@ pub fn parse_args(args: &[OsString]) -> Result<Invocation, UsageError> {
     let mut json = false;
     let mut words = Vec::new();
     // Each subcommand flag remembers how many command words preceded it.
-    let mut flags: Vec<(&str, &OsString, usize)> = Vec::new();
+    let mut flags: Vec<(&str, Option<&OsString>, usize)> = Vec::new();
     let mut index = 0;
     while index < args.len() {
         match args[index].to_str().ok_or(UsageError)? {
             "--json" if !json => json = true,
             "--json" => return Err(UsageError),
             flag if flag.starts_with("--") => {
-                index += 1;
-                let value = args.get(index).ok_or(UsageError)?;
-                if value.as_encoded_bytes().starts_with(b"--") {
+                if flags.iter().any(|(name, ..)| *name == flag) {
                     return Err(UsageError);
                 }
+                let value = if matches!(flag, "--clear-quiet-hours" | "--clear-min-interval") {
+                    None
+                } else {
+                    index += 1;
+                    let value = args.get(index).ok_or(UsageError)?;
+                    if value.as_encoded_bytes().starts_with(b"--") {
+                        return Err(UsageError);
+                    }
+                    Some(value)
+                };
                 if flag == "--data-dir" && data_dir.is_none() {
-                    data_dir = Some(absolute(value)?);
-                } else if flag == "--data-dir" || flags.iter().any(|(name, ..)| *name == flag) {
+                    data_dir = Some(absolute(value.ok_or(UsageError)?)?);
+                } else if flag == "--data-dir" {
                     return Err(UsageError);
                 } else {
                     flags.push((flag, value, words.len()));
@@ -153,6 +168,13 @@ pub fn parse_args(args: &[OsString]) -> Result<Invocation, UsageError> {
         ["bindings", "host", _] => &["--workspace", "--run-deadline"],
         ["mcp"] => &["--host"],
         ["bindings", "reset-thread", _] => &["--ack-unknown"],
+        ["bindings", "notify-policy", _] => &[
+            "--quiet-hours",
+            "--tz",
+            "--clear-quiet-hours",
+            "--min-interval",
+            "--clear-min-interval",
+        ],
         ["approve", _] => &["--expect-sha256"],
         ["plugins", "add"] => &["--built-in"],
         ["timers", "add"] => &[
@@ -176,12 +198,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Invocation, UsageError> {
     {
         return Err(UsageError);
     }
-    let flag = |name: &str| {
-        flags
-            .iter()
-            .find(|(flag, ..)| *flag == name)
-            .map(|(_, value, _)| *value)
-    };
+    let argument = |name: &str| flags.iter().find(|(flag, ..)| *flag == name);
+    let flag = |name: &str| argument(name).and_then(|(_, value, _)| *value);
     let text = |name: &str| {
         flag(name)
             .map(|value| value.to_str().map(str::to_owned).ok_or(UsageError))
@@ -224,6 +242,28 @@ pub fn parse_args(args: &[OsString]) -> Result<Invocation, UsageError> {
             binding_id: (*id).into(),
             ack_unknown: text("--ack-unknown")?.ok_or(UsageError)?,
         },
+        ["bindings", "notify-policy", id] => {
+            let clear_quiet_hours = argument("--clear-quiet-hours").is_some();
+            let quiet_hours = match (text("--quiet-hours")?, text("--tz")?, clear_quiet_hours) {
+                (Some(window), Some(timezone), false) => Some((window, timezone)),
+                (None, None, _) => None,
+                _ => return Err(UsageError),
+            };
+            let clear_min_interval = argument("--clear-min-interval").is_some();
+            let min_interval = text("--min-interval")?
+                .map(|seconds| seconds.parse::<u32>().map_err(|_| UsageError))
+                .transpose()?;
+            if (min_interval.is_some() && clear_min_interval) || flags.is_empty() {
+                return Err(UsageError);
+            }
+            Command::BindingsNotifyPolicy {
+                binding_id: (*id).into(),
+                quiet_hours,
+                clear_quiet_hours,
+                min_interval,
+                clear_min_interval,
+            }
+        }
         ["bindings", "receiver", channel] if !channel.is_empty() => Command::BindingsReceiver {
             channel: (*channel).into(),
         },
@@ -361,6 +401,27 @@ impl Command {
                 "bindings_reset_thread",
                 json!({"binding_id": binding_id, "ack_unknown": ack_unknown}),
             ),
+            Self::BindingsNotifyPolicy {
+                binding_id,
+                quiet_hours,
+                clear_quiet_hours,
+                min_interval,
+                clear_min_interval,
+            } => {
+                let mut args = json!({"binding_id": binding_id});
+                if let Some((window, timezone)) = quiet_hours {
+                    args["quiet_hours"] = json!(window);
+                    args["timezone"] = json!(timezone);
+                } else if *clear_quiet_hours {
+                    args["clear_quiet_hours"] = json!(true);
+                }
+                if let Some(seconds) = min_interval {
+                    args["min_interval"] = json!(seconds);
+                } else if *clear_min_interval {
+                    args["clear_min_interval"] = json!(true);
+                }
+                ("bindings_notify_policy", args)
+            }
             Self::BindingsHost {
                 host,
                 workspace,
