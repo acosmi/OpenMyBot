@@ -208,7 +208,7 @@ impl VerifiedOrdinaryStartupIntent {
     }
 
     /// The below-latest head a shared-lock branch handed this intent back for.
-    #[cfg(all(test, feature = "desktop-local"))]
+    #[cfg(all(test, feature = "desktop-local", target_os = "macos"))]
     pub(super) fn expected_head(&self) -> Option<&ExpectedHead> {
         self.expected_head.as_ref()
     }
