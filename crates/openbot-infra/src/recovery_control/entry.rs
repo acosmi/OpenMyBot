@@ -1939,6 +1939,7 @@ impl RestoreStageIntent {
 }
 
 impl RestoreStages {
+    #[cfg(all(feature = "server-runtime", target_os = "macos"))]
     pub(crate) fn check_capacity_before(
         &self,
         deadline: Instant,
@@ -2225,6 +2226,7 @@ impl RestoreStages {
         RecoveryControlError::with_owner(fault, &self.owner)
     }
 
+    #[cfg(all(feature = "server-runtime", target_os = "macos"))]
     pub(crate) fn original_native_clock(
         &self,
     ) -> Result<(u32, u64, u64, u64), RecoveryControlError> {
@@ -2698,7 +2700,10 @@ pub(super) fn claim_restore(
             candidate: None,
             isolation_intent: None,
             target_slots: [None, None],
+            #[cfg(all(feature = "server-runtime", target_os = "macos"))]
             generation_root: None,
+            #[cfg(not(all(feature = "server-runtime", target_os = "macos")))]
+            _reserved_generation_root: None,
         })
     })();
     result.map_err(|mut error: RecoveryControlError| {
@@ -2882,7 +2887,11 @@ pub struct RestoreControlSession {
     isolation_intent: Option<RestoreStageIntent>,
     target_slots: [Option<RestoreTargetSlotJournal>; 2],
     /// The held generation root's identity at bind; publication names it.
+    #[cfg(all(feature = "server-runtime", target_os = "macos"))]
     generation_root: Option<RecoveryFileIdentity>,
+    // claim_restore prepays the same identity slot on hosts without binding.
+    #[cfg(not(all(feature = "server-runtime", target_os = "macos")))]
+    _reserved_generation_root: Option<RecoveryFileIdentity>,
 }
 
 /// The candidate stages borrow the session's stages and its separately held

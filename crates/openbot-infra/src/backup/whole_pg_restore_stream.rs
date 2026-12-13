@@ -5,7 +5,9 @@ use std::fs::File;
 use std::path::PathBuf;
 
 use crate::db::pool::{DatabasePool, GuardedClient};
-use crate::recovery_control::{RecoveryControlError, RestoreStages};
+use crate::recovery_control::RecoveryControlError;
+#[cfg(all(feature = "server-runtime", target_os = "macos"))]
+use crate::recovery_control::RestoreStages;
 
 #[cfg(all(feature = "server-runtime", target_os = "macos"))]
 pub use candidate_sql::{RestoreClosedHistoryObservation, RestoredClosedHistoryRequest};
@@ -16,34 +18,63 @@ pub(crate) use candidate_sql::{
     verify_target_installation_before,
 };
 
-/// The same operation's expected candidate identity. The session fills it
-/// from its verified request and journal; the database must then match it.
-pub(crate) struct RestoreCandidateBinding {
-    pub(crate) operation_id: uuid::Uuid,
-    pub(crate) epoch: [u8; 32],
-    pub(crate) candidate_generation: uuid::Uuid,
-    pub(crate) source_bundle_id: uuid::Uuid,
-    pub(crate) deployment_id: String,
-    pub(crate) tenant_id: String,
-    pub(crate) dataset_id: String,
-    pub(crate) source_installation_id: String,
-    pub(crate) target_installation_id: String,
-    pub(crate) candidate_database_oid: u32,
-    pub(crate) pg_system_identifier: String,
-    pub(crate) profile_binding: [u8; 32],
-    pub(crate) native_version: u32,
-    pub(crate) max_batches: u64,
-    pub(crate) max_requirements: u64,
+// A session and its control book prepay their complete inline storage even
+// on hosts without candidate SQL. Keep one field list for each custody type:
+// macOS consumes the named fields; elsewhere the private slot reserves the
+// same owned types in declaration (and drop) order, with no SQL constructor.
+macro_rules! candidate_storage {
+    (
+        $(#[$doc:meta])*
+        $vis:vis struct $name:ident {
+            $($access:vis $field:ident: $ty:ty,)+
+            $(#[cfg($platform:meta)] $native:ident: $state:ty,)?
+        }
+    ) => {
+        $(#[$doc])*
+        $vis struct $name {
+            $(
+                #[cfg(all(feature = "server-runtime", target_os = "macos"))]
+                $access $field: $ty,
+            )+
+            $(#[cfg($platform)] $native: $state,)?
+            #[cfg(not(all(feature = "server-runtime", target_os = "macos")))]
+            _reserved_storage: ($($ty,)+),
+        }
+    };
 }
 
-/// Public slot DATA from the authenticated original configuration inventory.
-/// No public constructor, arbitrary path or secret-derived digest is accepted.
-struct RestoreConfigurationSlot {
-    source_ref: String,
-    binding_generation: i64,
-    public_binding: [u8; 32],
-    owner_kind: String,
-    owner_id: String,
+candidate_storage! {
+    /// The same operation's expected candidate identity. The session fills it
+    /// from its verified request and journal; the database must then match it.
+    pub(crate) struct RestoreCandidateBinding {
+        pub(crate) operation_id: uuid::Uuid,
+        pub(crate) epoch: [u8; 32],
+        pub(crate) candidate_generation: uuid::Uuid,
+        pub(crate) source_bundle_id: uuid::Uuid,
+        pub(crate) deployment_id: String,
+        pub(crate) tenant_id: String,
+        pub(crate) dataset_id: String,
+        pub(crate) source_installation_id: String,
+        pub(crate) target_installation_id: String,
+        pub(crate) candidate_database_oid: u32,
+        pub(crate) pg_system_identifier: String,
+        pub(crate) profile_binding: [u8; 32],
+        pub(crate) native_version: u32,
+        pub(crate) max_batches: u64,
+        pub(crate) max_requirements: u64,
+    }
+}
+
+candidate_storage! {
+    /// Public slot DATA from the authenticated original configuration inventory.
+    /// No public constructor, arbitrary path or secret-derived digest is accepted.
+    struct RestoreConfigurationSlot {
+        source_ref: String,
+        binding_generation: i64,
+        public_binding: [u8; 32],
+        owner_kind: String,
+        owner_id: String,
+    }
 }
 
 /// Once-verified source DATA; it grants no ordinary root-rebinding authority.
@@ -53,29 +84,31 @@ pub(crate) struct RestoreArtifactSource {
     root: crate::recovery_control::RecoveryFileIdentity,
 }
 
-/// Only the same session's verified Child/UDS/PG binding creates this owner.
-/// All SQL stages borrow its original connection custody and bound pool.
-pub(crate) struct PendingRestoreCandidateAuthority {
-    original_process: wrok_bot_macos_process::ProcessIdentity,
-    // Held for the authority's lifetime. The program FD is the same file object
-    // the policy admitted; program identity itself is bound at spawn by the
-    // policy's process-exec literal and checked command. A held FD does not
-    // stop a path rename; the UDS and data directory FDs pin those inodes.
-    _program: File,
-    _socket_directory: File,
-    _data_directory: File,
-    data_path: PathBuf,
-    // The runner's startup evidence of the bound Child, checked at bind; its
-    // exit observation must name the same pid and birth.
-    startup: [u8; 32],
-    socket_path: PathBuf,
-    pool: DatabasePool,
-    original_client: Option<GuardedClient>,
-    binding: RestoreCandidateBinding,
-    configuration_inventory: Vec<RestoreConfigurationSlot>,
-    audit_key: openbot_domain::vault::SecretBytes,
-    #[cfg(all(feature = "server-runtime", target_os = "macos"))]
-    sql: candidate_sql::CandidateSqlState,
+candidate_storage! {
+    /// Only the same session's verified Child/UDS/PG binding creates this owner.
+    /// All SQL stages borrow its original connection custody and bound pool.
+    pub(crate) struct PendingRestoreCandidateAuthority {
+        original_process: wrok_bot_macos_process::ProcessIdentity,
+        // Held for the authority's lifetime. The program FD is the same file object
+        // the policy admitted; program identity itself is bound at spawn by the
+        // policy's process-exec literal and checked command. A held FD does not
+        // stop a path rename; the UDS and data directory FDs pin those inodes.
+        _program: File,
+        _socket_directory: File,
+        _data_directory: File,
+        data_path: PathBuf,
+        // The runner's startup evidence of the bound Child, checked at bind; its
+        // exit observation must name the same pid and birth.
+        startup: [u8; 32],
+        socket_path: PathBuf,
+        pool: DatabasePool,
+        original_client: Option<GuardedClient>,
+        binding: RestoreCandidateBinding,
+        configuration_inventory: Vec<RestoreConfigurationSlot>,
+        audit_key: openbot_domain::vault::SecretBytes,
+        #[cfg(all(feature = "server-runtime", target_os = "macos"))]
+        sql: candidate_sql::CandidateSqlState,
+    }
 }
 
 /// The original candidate program facts held by the Desktop process owner:
@@ -971,8 +1004,13 @@ pub(crate) mod input {
     struct RestoreStagingWork {
         import_intent: Option<crate::recovery_control::RestoreStageIntent>,
         artifact_source: Option<super::RestoreArtifactSource>,
+        #[cfg(all(feature = "server-runtime", target_os = "macos"))]
         artifact_placed: bool,
+        #[cfg(all(feature = "server-runtime", target_os = "macos"))]
         artifact_fault: Option<WholePgCarrierFault>,
+        // Kept in the prepaid input slot even when placement is unavailable.
+        #[cfg(not(all(feature = "server-runtime", target_os = "macos")))]
+        _reserved_placement: (bool, Option<WholePgCarrierFault>),
         plan: Option<OwnedRestoreCandidatePlan>,
         directories: Vec<StagingDirectory>,
         materials: Vec<StagingMaterial>,
@@ -992,8 +1030,12 @@ pub(crate) mod input {
             Self {
                 import_intent: None,
                 artifact_source: None,
+                #[cfg(all(feature = "server-runtime", target_os = "macos"))]
                 artifact_placed: false,
+                #[cfg(all(feature = "server-runtime", target_os = "macos"))]
                 artifact_fault: None,
+                #[cfg(not(all(feature = "server-runtime", target_os = "macos")))]
+                _reserved_placement: (false, None),
                 plan: None,
                 directories: Vec::new(),
                 materials: Vec::new(),
@@ -1199,10 +1241,12 @@ pub(crate) mod input {
         pub fn authenticated_secrets(&self) -> &AuthenticatedRestoreSecrets {
             &self.carrier.secrets
         }
+        #[cfg(all(feature = "server-runtime", target_os = "macos"))]
         pub(crate) fn artifact_source(&self) -> Option<super::RestoreArtifactSource> {
             self.work().artifact_source
         }
 
+        #[cfg(all(feature = "server-runtime", target_os = "macos"))]
         pub(crate) fn placed_artifact_root(&self) -> Option<&File> {
             let work = self.work();
             if !work.artifact_placed {
@@ -1219,6 +1263,7 @@ pub(crate) mod input {
         /// Staging already lives in this generation, so its original directory
         /// moves on the same volume without replacing any existing entry
         /// (spec revision R484 ¶4054, ¶7280 and ¶8002).
+        #[cfg(all(feature = "server-runtime", target_os = "macos"))]
         pub(crate) fn place_artifact_spool_before(
             &mut self,
             session: &mut RestoreControlSession,
@@ -2707,7 +2752,7 @@ pub(crate) mod input {
         };
         let length =
             staged_metadata_prefix(input, "installation", false, session, deadline, error)?;
-        let (installation_root, store_id) = {
+        let (installation_root, artifact_source) = {
             let installation: CapturedInstallation<'_> =
                 match serde_json::from_slice(&input.buffer[..length]) {
                     Ok(value) => value,
@@ -2736,8 +2781,15 @@ pub(crate) mod input {
                     .parse::<u32>()
                     .map_err(|_| WholePgCarrierFault::ManifestInvalid)?,
             );
-            let store_id = uuid::Uuid::parse_str(installation.store_id)
-                .map_err(|_| WholePgCarrierFault::ManifestInvalid)?;
+            let artifact_source = super::RestoreArtifactSource {
+                store_id: uuid::Uuid::parse_str(installation.store_id)
+                    .map_err(|_| WholePgCarrierFault::ManifestInvalid)?,
+                root: RecoveryFileIdentity {
+                    device: artifact.0,
+                    inode: artifact.1,
+                    uid: artifact.2,
+                },
+            };
             let mut canonical = [0u8; 36];
             if installation.schema != "wrokbot-capture-installation"
                 || installation.version != 1
@@ -2753,14 +2805,23 @@ pub(crate) mod input {
                     installation.installation_root.inode,
                     installation.installation_root.uid,
                 ) != root
-                || actual_artifact != artifact
-                || store_id.get_version_num() != 7
-                || store_id.get_variant() != uuid::Variant::RFC4122
-                || store_id.hyphenated().encode_lower(&mut canonical) != installation.store_id
+                || actual_artifact
+                    != (
+                        artifact_source.root.device,
+                        artifact_source.root.inode,
+                        artifact_source.root.uid,
+                    )
+                || artifact_source.store_id.get_version_num() != 7
+                || artifact_source.store_id.get_variant() != uuid::Variant::RFC4122
+                || artifact_source
+                    .store_id
+                    .hyphenated()
+                    .encode_lower(&mut canonical)
+                    != installation.store_id
             {
                 return Err(WholePgCarrierFault::IntentMismatch);
             }
-            (installation.installation_root, store_id)
+            (installation.installation_root, artifact_source)
         };
         for (id, schema, projection) in [
             (
@@ -2863,7 +2924,11 @@ pub(crate) mod input {
             || marker.deployment_id != source.deployment_id
             || marker.tenant_id != source.tenant_id
             || marker.dataset_id != source.dataset_id
-            || marker.store_id != store_id.hyphenated().encode_lower(&mut canonical)
+            || marker.store_id
+                != artifact_source
+                    .store_id
+                    .hyphenated()
+                    .encode_lower(&mut canonical)
         {
             return Err(WholePgCarrierFault::IntentMismatch);
         }
@@ -2871,14 +2936,7 @@ pub(crate) mod input {
             .staging
             .as_mut()
             .expect("staging owner")
-            .artifact_source = Some(super::RestoreArtifactSource {
-            store_id,
-            root: crate::recovery_control::RecoveryFileIdentity {
-                device: artifact.0,
-                inode: artifact.1,
-                uid: artifact.2,
-            },
-        });
+            .artifact_source = Some(artifact_source);
         input.buffer.as_mut_slice().zeroize();
         input.buffer.clear();
         stage_effect(session, deadline, error)
