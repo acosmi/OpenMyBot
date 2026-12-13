@@ -9,14 +9,11 @@ fail() {
   exit 1
 }
 
+# The source guard checks the scoped Server call, both wrappers and the single
+# shared typed boundary before printing the production constructor owners.
 owners=$(python3 -B tools/application_assembly_guard.py)
 [[ "$owners" == "crates/openbot-infra/src/application_assembly.rs" ]] || \
   fail "production OpenBotApplication constructor owners drift: ${owners:-none}"
-
-[[ $(rg -c 'assemble_postgres_application\(' crates/openbot-server/src/main.rs) == 1 ]] || \
-  fail "Server must consume shared assembly exactly once"
-[[ $(rg -c 'Arc<dyn ApplicationService> = Arc::new\(application\)' crates/openbot-infra/src/application_assembly.rs) == 1 ]] || \
-  fail "shared typed application boundary count drift"
 
 source=$(awk '/^#\[cfg\(test\)\]/{exit} {print}' crates/openbot-infra/src/application_assembly.rs)
 if rg -n 'std::env|axum::|tauri::|Webview|TcpListener|ServerBuilder' <<<"$source" >/dev/null; then
@@ -39,4 +36,4 @@ if rg -n 'DatabaseConfig|to_pg_config' \
   fail "Desktop must not reconstruct the Server database config"
 fi
 
-echo "Application assembly guard: ok (one OpenBotApplication owner; Server consumer=1; Desktop listener=1; env/Axum/Tauri/String-secret=0)"
+echo "Application assembly guard: ok (one OpenBotApplication owner; scoped Server consumer=1; generic Server consumer=0; shared typed boundary=1; Desktop listener=1; env/Axum/Tauri/String-secret=0)"
