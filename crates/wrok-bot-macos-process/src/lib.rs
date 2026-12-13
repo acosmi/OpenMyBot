@@ -84,7 +84,7 @@ impl ProcessIdentity {
     /// Revalidation is unavailable off macOS.
     #[cfg(not(target_os = "macos"))]
     pub fn revalidate(&self) -> Result<(), ProcessObservationError> {
-        let _ = self.unsupported;
+        let () = self.unsupported;
         Err(ProcessObservationError::UnsupportedPlatform)
     }
 
@@ -105,7 +105,7 @@ impl ProcessIdentity {
 
     #[cfg(not(target_os = "macos"))]
     pub fn same_as(&self, _other: &Self) -> bool {
-        let _ = self.unsupported;
+        let () = self.unsupported;
         false
     }
 }
