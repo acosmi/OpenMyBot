@@ -1,5 +1,7 @@
 # OpenMyBot
 
+快速开始: [日本語](QUICKSTART.ja.md) · [한국어](QUICKSTART.ko.md) · [Español (Latinoamérica)](QUICKSTART.es-419.md) · [Português (Brasil)](QUICKSTART.pt-BR.md)
+
 OpenMyBot 通过本地守护进程、CLI 和 MCP 接口管理智能体任务，与 Wrok Bot 共用同一套 Rust 引擎。
 
 **wrok Code（原 CrabCode）** 是当前支持的宿主。可在[官方发版仓库](https://github.com/acosmi/wrokcode)查看[全部版本](https://github.com/acosmi/wrokcode/releases)。首次使用 OpenMyBot，建议下载 [v1.1.32 终端版](https://github.com/acosmi/wrokcode/releases/tag/v1.1.32)。
@@ -19,6 +21,19 @@ OpenMyBot 通过本地守护进程、CLI 和 MCP 接口管理智能体任务，�
 数据目录的 `config.toml` 以顶层 `workspace_roots` 数组列出允许的工作区目录，每个宿主各用一节 `[hosts.<宿主>]` 配置，其 `binary` 为该宿主可执行文件的绝对路径。未配置 `binary` 的宿主，其 run 的每次启动均以 `spawn_failed` 拒绝，对它的 `pair --host` 与 `bindings host` 回 `host_not_configured`。`workspace_roots` 写在 `[hosts.crabcode]` 内的旧布局以 `config_invalid` 拒绝。
 
 总览报告进程、PostgreSQL、版本、部署、认证失败计数、渠道段与已安装的渠道插件。渠道以进程外渠道插件运行，由 `openmybot plugins add` 安装到数据目录，守护进程监管其进程。派发器、经渠道插件的成果外发、wrok Code、DeepSeek Harness（`dsh`，经 ACP stdio 与内嵌门控件）与 Google Antigravity（`agy`，经 ACP stdio 与隔离 `HOME` 启动前配置/钩子约束）的宿主驱动、`openmybot mcp` 以及 wrok Code 的插件配置已交付。每个宿主只运行其兼容窗口接受的版本；DeepSeek Harness 与 Google Antigravity 窗口在真机复验记录前为空。嵌入的装配包不代表模型可用。
+
+## 渠道回复语言
+
+先用 `openmybot bindings list` 找到对应的 `binding_id`。停止守护进程，在数据目录的 `config.toml` 中增加以下表，把示例 UUID 换成实际的小写、带连字符的绑定 ID，再重启守护进程。
+
+```toml
+[binding_locales]
+"00000000-0000-4000-8000-000000000001" = "ja"
+```
+
+优先使用 `sender` 的明确设置，其次使用对应 `receiver` 的设置。要让配对成功消息也使用指定语言，请在配对前设置接收端。可选值：简体中文 `zh-CN`、英语 `en`、日语 `ja`、韩语 `ko`、拉美西语 `es-419`、巴西葡语 `pt-BR`。未设置时渠道仍使用简体中文，非法 ID 或语言值会阻止启动。终端可使用 `export OPENMYBOT_LOCALE=ja` 切换 `approve` 和 `deny` 人读回执的字段名，默认仍为英语。权限通知保持中文；不翻译模型回答、命令、JSON 或错误码。
+
+更换语言并重启后，已经入队的结果及重试仍按首次入队语言发送。回退旧版前先排空队列，再移除新增配置表；旧程序会把尚未发送的运行结果按中文渲染，已生成的普通正文不变。
 
 ## 定时器
 

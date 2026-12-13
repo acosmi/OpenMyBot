@@ -1,5 +1,7 @@
 # OpenMyBot
 
+Quick start: [日本語](QUICKSTART.ja.md) · [한국어](QUICKSTART.ko.md) · [Español (Latinoamérica)](QUICKSTART.es-419.md) · [Português (Brasil)](QUICKSTART.pt-BR.md)
+
 OpenMyBot manages agent tasks through a local daemon, CLI and MCP interface. It shares a Rust engine with Wrok Bot.
 
 **wrok Code (formerly CrabCode)** is the supported host. The [official release repository](https://github.com/acosmi/wrokcode) lists [all releases](https://github.com/acosmi/wrokcode/releases). For a new OpenMyBot installation, download the [v1.1.32 terminal build](https://github.com/acosmi/wrokcode/releases/tag/v1.1.32).
@@ -19,6 +21,19 @@ Provide PostgreSQL 17 binaries, including `postgres` and `initdb`, in the explic
 The data directory's `config.toml` lists the allowed workspace directories in a top-level `workspace_roots` array and configures each host in its own `[hosts.<host>]` section, whose `binary` is the absolute path of that host's executable. A host without a `binary` refuses every start of its runs with `spawn_failed`, and `pair --host` and `bindings host` for it answer `host_not_configured`. The earlier layout with `workspace_roots` inside `[hosts.crabcode]` is refused with `config_invalid`.
 
 Status reports process, PostgreSQL, version, deployment and authentication-failure facts, a channel segment and the installed channel plugins. Channels run as out-of-process channel plugins that `openmybot plugins add` installs into the data directory; the daemon supervises their processes. The dispatcher, outcome delivery through the channel plugins, the host driver for wrok Code, DeepSeek Harness (`dsh`, over ACP stdio with a compiled-in gate) and Google Antigravity (`agy`, over ACP stdio with isolated `HOME` and pre-spawn settings/hooks enforcement), `openmybot mcp` and the plugin configuration for wrok Code are delivered. Each host runs only the versions its compatibility window accepts; the DeepSeek Harness and Google Antigravity windows are empty until a real-machine recheck is recorded. The embedded composition package does not establish model availability.
+
+## Channel reply language
+
+With the daemon stopped, add a `[binding_locales]` table to the data directory's `config.toml`. Replace the example UUID with a lowercase, hyphenated `binding_id` from `openmybot bindings list`, then restart the daemon.
+
+```toml
+[binding_locales]
+"00000000-0000-4000-8000-000000000001" = "ja"
+```
+
+An explicit `sender` language wins over its `receiver` language. For the pairing confirmation, set the receiver preference before pairing. Supported tags: `zh-CN`, `en`, `ja`, `ko`, `es-419` and `pt-BR`. Unset bindings keep Simplified Chinese. An invalid key or tag prevents startup. For the labels on human-readable `approve` and `deny` receipts, use `export OPENMYBOT_LOCALE=ja` in your shell. The default CLI receipt is English. Permission notices remain in Chinese. This setting does not translate model output, command names, JSON or error codes.
+
+Queued results retain their language across restarts and retries. To downgrade, drain the queue first and remove the optional table before starting the old binary. An older binary treats pending run results as Chinese. Already rendered message bodies are unchanged.
 
 ## Timers
 
