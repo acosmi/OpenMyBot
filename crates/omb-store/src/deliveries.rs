@@ -70,6 +70,8 @@ pub struct Claimed {
     /// The count after this claim; the first claim is 1.
     pub attempts: u32,
     pub content: DeliveryContent,
+    /// Only read for run_result; never forwarded as text or chosen at send time.
+    pub result_locale: crate::ChannelLocale,
 }
 /// Claims the oldest eligible pending row. Successful results due during a quiet window or
 /// within the binding's minimum interval are postponed without counting an attempt.
@@ -124,7 +126,13 @@ pub async fn claim_delivery(
     let Some(row) = claimed.first() else {
         return Ok(None);
     };
-    let content = match row.try_get::<_, &str>(3).map_err(|_| ERROR)? {
+    let kind = row.try_get::<_, &str>(3).map_err(|_| ERROR)?;
+    let result_locale = if kind == "run_result" {
+        crate::ChannelLocale::from_snapshot(row.try_get::<_, Option<&str>>(5).map_err(|_| ERROR)?)
+    } else {
+        crate::ChannelLocale::ZhCn
+    };
+    let content = match kind {
         "run_result" => DeliveryContent::RunResult {
             run_id: row
                 .try_get::<_, &str>(4)
@@ -147,6 +155,7 @@ pub async fn claim_delivery(
         idempotency_key: row.try_get(4).map_err(|_| ERROR)?,
         attempts: u32::try_from(row.try_get::<_, i32>(6).map_err(|_| ERROR)?).map_err(|_| ERROR)?,
         content,
+        result_locale,
     }))
 }
 

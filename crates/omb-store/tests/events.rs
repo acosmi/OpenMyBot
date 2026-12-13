@@ -1405,3 +1405,124 @@ async fn receiver_rows_carry_the_channel_of_their_channel_kind() {
     assert!(!rendered.contains("feishu-envelope"), "{rendered}");
     env.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn localized_pairing_commands_and_rejections_are_frozen_per_binding() {
+    use omb_store::{BindingLocales, ChannelLocale, accept_event_localized};
+    let mut env = Env::new().await;
+    let started = pending_pair(&mut env.session.client).await;
+    let locales =
+        BindingLocales::parse(&[(env.receiver.to_string(), "ja".to_string())].into()).unwrap();
+    let input = pair("pair-ja", &started.code.display());
+    assert_eq!(
+        accept_event_localized(
+            &mut env.session.client,
+            env.receiver,
+            &input,
+            &REPLIES,
+            &locales,
+            deadline()
+        )
+        .await
+        .unwrap(),
+        AcceptOutcome::Recorded(Disposition::PairingSucceeded)
+    );
+    let paired = &replies(&env.session.client).await[0].2;
+    assert_eq!(
+        *paired,
+        ChannelLocale::Ja
+            .messages()
+            .unwrap()
+            .paired
+            .replace("{name}", "project")
+    );
+    for tag in ["en", "ja", "ko", "es-419", "pt-BR"] {
+        let locales = BindingLocales::parse(
+            &[
+                (env.receiver.to_string(), "ja".to_string()),
+                (started.binding_id.to_string(), tag.to_string()),
+            ]
+            .into(),
+        )
+        .unwrap();
+        let strings = &ChannelLocale::parse(tag)
+            .unwrap()
+            .messages()
+            .unwrap()
+            .replies;
+        for (cmd, body, expected) in [
+            (Command::Help, "/help", strings.help),
+            (Command::Start, "/start", strings.help),
+            (Command::Cancel, "/cancel", strings.cancel_none),
+            (Command::Unknown, "/language zh-CN", strings.unknown_command),
+            (Command::Pair, "/pair", strings.already_bound),
+        ] {
+            let input = command(&format!("{tag}-{cmd:?}"), body, cmd);
+            let result = accept_event_localized(
+                &mut env.session.client,
+                env.receiver,
+                &input,
+                &REPLIES,
+                &locales,
+                deadline(),
+            )
+            .await
+            .unwrap();
+            let expected_outcome = if cmd == Command::Cancel {
+                AcceptOutcome::Cancel(started.binding_id)
+            } else {
+                AcceptOutcome::Recorded(Disposition::ControlCommand)
+            };
+            assert_eq!(result, expected_outcome);
+            assert_eq!(
+                replies(&env.session.client).await.last().unwrap().2,
+                expected
+            );
+            assert_eq!(env.accept(&input).await, AcceptOutcome::Duplicate);
+            assert_eq!(
+                replies(&env.session.client).await.last().unwrap().2,
+                expected
+            );
+        }
+        let input = command(&format!("{tag}-status"), "/status", Command::Status);
+        accept_event_localized(
+            &mut env.session.client,
+            env.receiver,
+            &input,
+            &REPLIES,
+            &locales,
+            deadline(),
+        )
+        .await
+        .unwrap();
+        let status = &replies(&env.session.client).await.last().unwrap().2.clone();
+        assert!(
+            status.contains("project")
+                && status.contains("telegram")
+                && status.contains(strings.states.none)
+        );
+        assert!(!status.contains('{'));
+        let input = text(&format!("{tag}-long"), &"連".repeat(2000));
+        assert_eq!(
+            accept_event_localized(
+                &mut env.session.client,
+                env.receiver,
+                &input,
+                &REPLIES,
+                &locales,
+                deadline()
+            )
+            .await
+            .unwrap(),
+            AcceptOutcome::Recorded(Disposition::RejectedTooLong)
+        );
+        assert_eq!(
+            replies(&env.session.client).await.last().unwrap().2,
+            strings.too_long
+        );
+    }
+    let oldest = replies(&env.session.client).await;
+    assert_eq!(oldest.first().unwrap().2, *paired);
+    env.stop().await;
+}

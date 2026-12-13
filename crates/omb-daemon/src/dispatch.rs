@@ -1,8 +1,8 @@
 //! Turns pending accepted messages into delegated runs through the engine's single entry.
 use crate::{ChannelError, Connection, OMB_EXPIRY_NOTICE_V1, STORE_BUDGET, Task, Timings};
 use omb_store::{
-    Claim, DispatchCoalescing, DispatchItem, DispatchOutcome, claim_dispatch, expire_pending,
-    lock_dispatch, record_dispatch,
+    Claim, DispatchCoalescing, DispatchItem, DispatchOutcome, claim_dispatch,
+    expire_pending_localized, lock_dispatch, record_dispatch,
 };
 use openbot_application::{BeginDelegatedThreadRun, DelegatedRunEntry, DelegatedUntrustedMaterial};
 use openbot_contracts::{
@@ -77,13 +77,7 @@ fn outcome(
     }
 }
 
-/// Starts the dispatcher; it wakes on `wake`, at the nearest debounce, retry, or expiry time, or
-/// on stop.
-/// Each dispatch holds `gate`, which the daemon's run canceller shares, from before its event lock
-/// until `record_dispatch` returns. A COMMIT already sent can still land after this client gives
-/// up; the canceller asks the engine first, so the begun run is still stopped, and at worst its
-/// store update waits up to 2 s on the event's row lock and answers `internal_error`. The gate
-/// also holds the run ids whose begin outcome is unknown.
+#[cfg(test)]
 pub(crate) fn start_dispatcher(
     connection: Connection,
     entry: DelegatedRunEntry,
@@ -91,8 +85,26 @@ pub(crate) fn start_dispatcher(
     wake: Arc<Notify>,
     gate: Arc<Mutex<HashSet<String>>>,
 ) -> Task {
+    start_localized_dispatcher(connection, entry, timings, wake, gate, Arc::default())
+}
+
+/// Starts the dispatcher; it wakes on `wake`, at the nearest debounce, retry, or expiry time, or
+/// on stop.
+/// Each dispatch holds `gate`, which the daemon's run canceller shares, from before its event lock
+/// until `record_dispatch` returns. A COMMIT already sent can still land after this client gives
+/// up; the canceller asks the engine first, so the begun run is still stopped, and at worst its
+/// store update waits up to 2 s on the event's row lock and answers `internal_error`. The gate
+/// also holds the run ids whose begin outcome is unknown.
+pub(crate) fn start_localized_dispatcher(
+    connection: Connection,
+    entry: DelegatedRunEntry,
+    timings: Timings,
+    wake: Arc<Notify>,
+    gate: Arc<Mutex<HashSet<String>>>,
+    locales: Arc<omb_store::BindingLocales>,
+) -> Task {
     Task::spawn(connection, move |client, stop| {
-        dispatch(client, entry, timings, wake, gate, stop)
+        dispatch(client, entry, timings, wake, gate, locales, stop)
     })
 }
 async fn dispatch(
@@ -101,6 +113,7 @@ async fn dispatch(
     timings: Timings,
     wake: Arc<Notify>,
     gate: Arc<Mutex<HashSet<String>>>,
+    locales: Arc<omb_store::BindingLocales>,
     mut stop: oneshot::Receiver<()>,
 ) -> Result<(), ChannelError> {
     let store = |_| ChannelError::StoreFailed;
@@ -110,10 +123,11 @@ async fn dispatch(
         max_events: timings.coalesce_max_events,
     };
     while matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
-        let expired = expire_pending(
+        let expired = expire_pending_localized(
             &mut client,
             timings.pending_ttl,
             OMB_EXPIRY_NOTICE_V1,
+            &locales,
             Instant::now() + STORE_BUDGET,
         )
         .await

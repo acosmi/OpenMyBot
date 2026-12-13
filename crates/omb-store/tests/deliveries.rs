@@ -1645,3 +1645,181 @@ async fn run_result_facts_return_kind_summary_and_artifacts_of_the_session() {
     );
     env.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn localized_result_snapshot_survives_config_changes_and_retries() {
+    use omb_store::{BindingLocales, ChannelLocale, record_terminal_localized};
+    let mut env = Env::new().await;
+    let receiver = omb_store::testkit::insert_receiver(env.client(), "telegram", "1001").await;
+    for locale in ChannelLocale::ALL {
+        let run = format!("run-{}", locale.tag());
+        env.event(&run, "dispatched").await;
+        let by_receiver = [(receiver.to_string(), locale.tag().to_owned())].into();
+        let prefs = BindingLocales::parse(&by_receiver).unwrap();
+        assert!(
+            record_terminal_localized(
+                &mut env.session.client,
+                &run,
+                TerminalKind::Succeeded,
+                &prefs,
+                deadline()
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .written
+        );
+        let first = env.claim().await.unwrap();
+        assert_eq!(first.idempotency_key, format!("result:{run}"));
+        assert_eq!(
+            first.content,
+            DeliveryContent::RunResult {
+                run_id: run.clone()
+            }
+        );
+        assert_eq!(first.result_locale, locale);
+        let row = env.row(first.delivery_id).await;
+        if locale == ChannelLocale::ZhCn {
+            assert!(row["body"].is_null());
+        } else {
+            assert_eq!(
+                row["body"],
+                format!("omb:run-result:locale:v1:{}", locale.tag())
+            );
+        }
+        finish_delivery(
+            env.client(),
+            first.delivery_id,
+            Finish::Retry {
+                after: Duration::ZERO,
+                code: ErrorCode::ServerError,
+            },
+            deadline(),
+        )
+        .await
+        .unwrap();
+        let other =
+            BindingLocales::parse(&[(env.sender.to_string(), "ko".to_string())].into()).unwrap();
+        assert!(
+            !record_terminal_localized(
+                &mut env.session.client,
+                &run,
+                TerminalKind::Succeeded,
+                &other,
+                deadline()
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .written
+        );
+        let retry = env.claim().await.unwrap();
+        assert_eq!(retry.result_locale, locale);
+        assert_eq!(retry.delivery_id, first.delivery_id);
+        assert_eq!(retry.idempotency_key, first.idempotency_key);
+        assert_eq!(retry.attempts, 2);
+        finish_delivery(
+            env.client(),
+            retry.delivery_id,
+            Finish::Sent {
+                platform_message_id: "test",
+            },
+            deadline(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(results(env.client(), &run).await, 1);
+    }
+    env.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn localized_legacy_and_corrupt_result_metadata_never_become_user_text() {
+    use omb_store::ChannelLocale;
+    let mut env = Env::new().await;
+    for (i, body) in [
+        None,
+        Some(""),
+        Some("unknown metadata"),
+        Some("omb:run-result:locale:v2:ja"),
+        Some("omb:run-result:locale:v1:ja\nignored"),
+        Some("omb:run-result:locale:v1:pt"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = format!("old-{i}");
+        env.delivery("run_result", &format!("result:{run}"), body, "pending")
+            .await;
+        let claimed = env.claim().await.unwrap();
+        assert_eq!(claimed.result_locale, ChannelLocale::ZhCn);
+        assert_eq!(claimed.content, DeliveryContent::RunResult { run_id: run });
+    }
+    let human_body = "ordinary control text";
+    env.delivery(
+        "control_reply",
+        "control_reply:legacy",
+        Some(human_body),
+        "pending",
+    )
+    .await;
+    assert_eq!(
+        env.claim().await.unwrap().content,
+        DeliveryContent::Text(human_body.to_string())
+    );
+    env.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn localized_expiry_uses_exact_sender_then_same_source_receiver_for_each_row() {
+    use omb_store::{
+        BindingLocales, ChannelLocale, expire_pending_localized, testkit::insert_receiver,
+    };
+    let mut env = Env::new().await;
+    let main_receiver = insert_receiver(env.client(), "telegram", "1001").await;
+    let other_receiver = insert_receiver(env.client(), "feishu", "team2").await;
+    let unrelated_receiver = insert_receiver(env.client(), "other", "unrelated").await;
+    let other = insert_sender(env.client(), "feishu", "team2", "feishu:42", "T2").await;
+    let foreign = insert_sender(env.client(), "other", "different", "other:42", "T3").await;
+    for (binding, run, thread) in [
+        (env.sender, "run-t", "T1"),
+        (other, "run-f", "T2"),
+        (foreign, "run-o", "T3"),
+    ] {
+        insert_event_for_run(env.client(), binding, run, thread, "pending").await;
+    }
+    let prefs = BindingLocales::parse(
+        &[
+            (main_receiver.to_string(), "ja".into()),
+            (env.sender.to_string(), "es-419".into()),
+            (other_receiver.to_string(), "pt-BR".into()),
+            (unrelated_receiver.to_string(), "ko".into()),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let ttl = Duration::from_secs(86400);
+    env.client().execute("UPDATE openmybot.channel_events SET accepted_at=statement_timestamp()-interval '25 hours'",&[]).await.unwrap();
+    let expired = expire_pending_localized(
+        &mut env.session.client,
+        ttl,
+        "old-default",
+        &prefs,
+        deadline(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(expired.count, 3);
+    for (binding, expected) in [
+        (env.sender, ChannelLocale::Es419.messages().unwrap().expired),
+        (other, ChannelLocale::PtBr.messages().unwrap().expired),
+        (foreign, "old-default"),
+    ] {
+        let body:String=env.client().query_one("SELECT body FROM openmybot.deliveries WHERE kind='expiry_notice' AND binding_id=$1",&[&binding]).await.unwrap().get(0);
+        assert_eq!(body, expected);
+    }
+    env.stop().await;
+}

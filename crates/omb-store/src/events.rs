@@ -2,7 +2,7 @@ use crate::{
     ACCEPT_TX_BUDGET, AcceptedEvent, ChannelKind, DISPATCH_QUEUE_MAX, EVENT_FUTURE_WINDOW,
     EVENT_PAST_WINDOW, GAP_DISPLAY, GrantKind, IdentityKey, KEY_MAX, MSG_TEXT_MAX, OpenRun,
     PairAttempt, PairOutcome, READ_BUDGET, StoreError, command, finish,
-    notifications::notification_schedule, pair_attempt, rows, timely,
+    notifications::notification_schedule, pairing::pair_attempt_localized, rows, timely,
 };
 use sha2::{Digest, Sha256};
 use std::time::Duration;
@@ -185,6 +185,26 @@ pub async fn accept_event(
     replies: &ReplyTexts<'_>,
     deadline: Instant,
 ) -> Result<AcceptOutcome, StoreError> {
+    accept_event_localized(
+        client,
+        receiver_binding_id,
+        event,
+        replies,
+        &crate::BindingLocales::default(),
+        deadline,
+    )
+    .await
+}
+
+/// Resolve the sender inside the same transaction, never from the event text.
+pub async fn accept_event_localized(
+    client: &mut Client,
+    receiver_binding_id: Uuid,
+    event: &NormalizedEvent,
+    replies: &ReplyTexts<'_>,
+    locales: &crate::BindingLocales,
+    deadline: Instant,
+) -> Result<AcceptOutcome, StoreError> {
     let error = StoreError::EventFailed;
     let channel = event.channel.as_str();
     timely(deadline, Ok(()), error)?;
@@ -241,7 +261,7 @@ pub async fn accept_event(
                 let Content::Text { pair_code: Some(code), .. } = content else {
                     break 'decide bare(Disposition::DroppedUnbound);
                 };
-                let outcome = pair_attempt(&tx, PairAttempt { channel: event.channel.clone(), receiver_source_key: &receiver_source_key, sender_key: sender, chat_key: chat, code_text: code, event: AcceptedEvent { event_key: &event.event_key, source_key: &event.source_key, fingerprint, occurred_at: event.occurred_at, event_type: Some(&event.event_type) } }, deadline).await?;
+                let outcome = pair_attempt_localized(&tx, PairAttempt { channel: event.channel.clone(), receiver_source_key: &receiver_source_key, sender_key: sender, chat_key: chat, code_text: code, event: AcceptedEvent { event_key: &event.event_key, source_key: &event.source_key, fingerprint, occurred_at: event.occurred_at, event_type: Some(&event.event_type) } }, Some((locales, receiver_binding_id)), deadline).await?;
                 return Ok(AcceptOutcome::Recorded(match outcome {
                     PairOutcome::Succeeded { .. } => Disposition::PairingSucceeded,
                     PairOutcome::Failed => Disposition::PairingFailed,
@@ -249,6 +269,8 @@ pub async fn accept_event(
                 }));
             };
             let binding_id: Uuid = binding.try_get(0).map_err(|_| error)?;
+            let replies = locales.resolve(binding_id, Some(receiver_binding_id))
+                .messages().map_or(replies, |catalog| &catalog.replies);
             let bound = |disposition| Record { binding: Some(binding_id), identity: true, ..bare(disposition) };
             if !binding.try_get::<_, bool>(1).map_err(|_| error)? {
                 break 'decide bound(Disposition::DroppedInactive);
@@ -309,10 +331,10 @@ pub async fn accept_event(
                         replies
                             .status
                             .replace("{channel}", channel)
-                            .replace("{dir}", workspace.rsplit('/').next().unwrap_or_default())
                             .replace("{state}", state)
                             .replace("{pending}", &pending.to_string())
                             .replace("{gap}", &gap)
+                            .replace("{dir}", workspace.rsplit('/').next().unwrap_or_default())
                     }
                 };
                 break 'decide Record { command: Some(command), reply: Some(("control_reply", body, chat_key.clone())), ..bound(Disposition::ControlCommand) };
@@ -789,6 +811,24 @@ pub async fn expire_pending(
     notice: &str,
     deadline: Instant,
 ) -> Result<Expired, StoreError> {
+    expire_pending_localized(
+        client,
+        ttl,
+        notice,
+        &crate::BindingLocales::default(),
+        deadline,
+    )
+    .await
+}
+
+/// Different bindings can expire in one batch; persist each localized notice atomically.
+pub async fn expire_pending_localized(
+    client: &mut Client,
+    ttl: Duration,
+    notice: &str,
+    locales: &crate::BindingLocales,
+    deadline: Instant,
+) -> Result<Expired, StoreError> {
     let error = StoreError::DispatchFailed;
     let found = rows(
         client,
@@ -809,13 +849,18 @@ pub async fn expire_pending(
          ), d AS (
              INSERT INTO openmybot.deliveries(delivery_id,binding_id,channel_kind,chat_key,kind,idempotency_key,body,status,created_at)
              SELECT gen_random_uuid(),x.binding_id,x.channel_kind,b.chat_key,'expiry_notice',
-                    'expiry_notice:'||x.record_id,$2,'pending',statement_timestamp()
+                    'expiry_notice:'||x.record_id,
+                    COALESCE($3::jsonb->>b.binding_id::text, $3::jsonb->>r.binding_id::text, $2),
+                    'pending',statement_timestamp()
              FROM x JOIN openmybot.channel_bindings b ON b.binding_id=x.binding_id
+             LEFT JOIN openmybot.channel_bindings r ON r.binding_kind='receiver'
+                  AND r.channel_kind=b.channel_kind AND r.source_key=b.source_key
+                  AND r.status IN ('active','suspended')
              WHERE x.channel_kind<>'host'
          ) SELECT (SELECT count(*) FROM x),
              (SELECT min(e.accepted_at)+make_interval(secs=>$1) FROM openmybot.channel_events e
               WHERE e.dispatch_status='pending' AND NOT EXISTS (SELECT 1 FROM x WHERE x.record_id=e.record_id))",
-        &[&ttl.as_secs_f64(), &notice],
+        &[&ttl.as_secs_f64(), &notice, &locales.expiry_notices(notice)],
         deadline,
         error,
     )
@@ -990,13 +1035,34 @@ pub async fn record_terminal(
     kind: TerminalKind,
     deadline: Instant,
 ) -> Result<Option<TerminalWrite>, StoreError> {
+    record_terminal_localized(
+        client,
+        run_id,
+        kind,
+        &crate::BindingLocales::default(),
+        deadline,
+    )
+    .await
+}
+
+/// Freeze only the selected language, not the summary or any new copy of the artifacts.
+pub async fn record_terminal_localized(
+    client: &mut Client,
+    run_id: &str,
+    kind: TerminalKind,
+    locales: &crate::BindingLocales,
+    deadline: Instant,
+) -> Result<Option<TerminalWrite>, StoreError> {
     let error = StoreError::DeliveryFailed;
     let result = async {
         command(client, "BEGIN", deadline, error).await?;
         // Lock the leader first. The subsequent statement sees followers committed while waiting.
         let found = rows(client, "SELECT b.binding_id,b.binding_kind='host',b.chat_key,b.channel_kind,e.terminal_kind,
-                 e.record_id,e.dispatch_status='pending' AND e.batch_run_id IS NOT NULL,e.notify_policy
+                 e.record_id,e.dispatch_status='pending' AND e.batch_run_id IS NOT NULL,e.notify_policy,r.binding_id
              FROM openmybot.channel_events e JOIN openmybot.channel_bindings b ON b.binding_id=e.binding_id
+             LEFT JOIN openmybot.channel_bindings r ON r.binding_kind='receiver'
+                  AND r.channel_kind=b.channel_kind AND r.source_key=b.source_key
+                  AND r.status IN ('active','suspended')
              WHERE e.run_id=$1 AND e.dispatch_status IS DISTINCT FROM 'coalesced'
                AND (e.dispatch_status IS DISTINCT FROM 'pending' OR e.batch_run_id IS NULL OR NOT EXISTS (
                    SELECT 1 FROM openmybot.channel_events p
@@ -1050,7 +1116,14 @@ pub async fn record_terminal(
                 }
                 next_attempt = notification_schedule(client, terminal.binding_id, Duration::ZERO, deadline).await?.0;
             }
-            rows(client, "INSERT INTO openmybot.deliveries(delivery_id,binding_id,channel_kind,chat_key,kind,idempotency_key,status,created_at,next_attempt_at) SELECT gen_random_uuid(), b.binding_id, b.channel_kind, b.chat_key, 'run_result', 'result:'||$1, 'pending', statement_timestamp(), $3 FROM openmybot.channel_bindings b WHERE b.binding_id=$2 ON CONFLICT (idempotency_key) DO NOTHING", &[&run_id, &terminal.binding_id, &next_attempt], deadline, error).await?;
+            // Only run_result has no pre-rendered body. NULL retains the historical encoding.
+            // A retry, restart or repeated terminal never reselects or overwrites this snapshot.
+            let receiver = row.try_get::<_, Option<Uuid>>(8).map_err(|_| error)?;
+            let snapshot = locales.resolve(terminal.binding_id, receiver).snapshot();
+            rows(client, "INSERT INTO openmybot.deliveries(delivery_id,binding_id,channel_kind,chat_key,kind,idempotency_key,status,created_at,next_attempt_at,body)
+                SELECT gen_random_uuid(), b.binding_id, b.channel_kind, b.chat_key, 'run_result', 'result:'||$1, 'pending', statement_timestamp(), $3, $4
+                FROM openmybot.channel_bindings b WHERE b.binding_id=$2 ON CONFLICT (idempotency_key) DO NOTHING",
+                &[&run_id, &terminal.binding_id, &next_attempt, &snapshot], deadline, error).await?;
         }
         timely(deadline, Ok(Some(terminal)), error)
     }
