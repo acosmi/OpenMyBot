@@ -20,9 +20,10 @@ En el archivo `config.toml` generado, especifica las carpetas autorizadas en `wo
 
 ## 2. Conecta un canal
 
-Inicia `openmybot daemon` en primer plano y abre otra terminal con el mismo directorio de datos. Este ejemplo usa Telegram:
+Inicia `openmybot daemon` en primer plano y abre otra terminal con el mismo directorio de datos. Si compilaste desde el código fuente, ve a la raíz del repositorio en la nueva terminal y vuelve a configurar `PATH` con la primera línea del ejemplo. Si ya instalaste la CLI, omite esa línea. Este ejemplo usa Telegram:
 
 ```sh
+export PATH="$PWD/target/release:$PATH"
 openmybot plugins add --built-in telegram
 openmybot bindings receiver telegram
 openmybot bindings list
@@ -46,5 +47,6 @@ openmybot pair telegram --workspace /absolute/path/to/workspace
 Usa la ruta de un espacio de trabajo autorizado. En el chat privado con el bot, envía `/pair <code>` con el código que recibiste. Envía `/help` y `/status` para comprobar que las respuestas estén en español. `/cancel` solicita la cancelación de la tarea actual.
 
 - El idioma de `sender` tiene prioridad sobre el de `receiver`. Si no especificas ninguno, se conserva el chino simplificado. Valores válidos: `zh-CN`, `en`, `ja`, `ko`, `es-419` y `pt-BR`.
-- En la terminal, usa `export OPENMYBOT_LOCALE=es-419` para mostrar en español las etiquetas de los comprobantes de `approve` y `deny`. Ni la salida de `--json` ni los códigos de error cambian. Los avisos de permisos siguen en chino. Responder por chat no otorga permisos. Antes de aprobar, revisa la solicitud en tu equipo con `openmybot --json status --run <run-id>`.
+- En la terminal, usa `export OPENMYBOT_LOCALE=es-419` para mostrar en español las etiquetas de los comprobantes de `approve` y `deny`. Ni la salida de `--json` ni los códigos de error cambian. Los avisos de permisos siguen en chino. Responder por chat no otorga permisos.
+- Antes de aprobar, revisa la solicitud en tu equipo con `openmybot --json status --run <run-id>`. Usa el ID de ejecución completo en `<run-id>`. El aviso de permiso solo muestra los primeros 8 caracteres. Si solo tienes el ID abreviado o no puedes verificar la solicitud por tu cuenta, no la apruebes.
 - El cambio se aplica a las notificaciones nuevas. Las que ya están en la cola conservan su idioma, incluso en los reintentos. Antes de volver a una versión anterior, espera a que se vacíe la cola y elimina la tabla de configuración que agregaste. Una versión anterior mostrará en chino los resultados de ejecuciones que sigan pendientes de envío.

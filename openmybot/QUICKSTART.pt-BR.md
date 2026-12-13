@@ -20,9 +20,10 @@ No arquivo `config.toml` gerado, indique as pastas permitidas em `workspace_root
 
 ## 2. Conecte um canal
 
-Execute `openmybot daemon` em primeiro plano e abra outro terminal com o mesmo diretório de dados. O exemplo a seguir usa o Telegram:
+Execute `openmybot daemon` em primeiro plano e abra outro terminal com o mesmo diretório de dados. Se você compilou a partir do código-fonte, acesse a raiz do repositório no novo terminal e configure `PATH` novamente com a primeira linha do exemplo. Se a CLI já estiver instalada, pule essa linha. O exemplo a seguir usa o Telegram:
 
 ```sh
+export PATH="$PWD/target/release:$PATH"
 openmybot plugins add --built-in telegram
 openmybot bindings receiver telegram
 openmybot bindings list
@@ -46,5 +47,6 @@ openmybot pair telegram --workspace /absolute/path/to/workspace
 Use o caminho de um espaço de trabalho autorizado. Na conversa privada com o bot, envie `/pair <code>` com o código gerado. Envie `/help` e `/status` para verificar se as respostas aparecem em português. O comando `/cancel` solicita o cancelamento da tarefa atual.
 
 - O idioma de `sender` tem prioridade sobre o de `receiver`. Se nenhum estiver configurado, o sistema mantém o chinês simplificado. Valores aceitos: `zh-CN`, `en`, `ja`, `ko`, `es-419` e `pt-BR`.
-- No terminal, use `export OPENMYBOT_LOCALE=pt-BR` para exibir em português os rótulos dos comprovantes de `approve` e `deny`. A saída de `--json` e os códigos de erro não mudam. Os avisos de permissão continuam em chinês. Uma resposta pelo chat não concede permissão. Antes de aprovar, confira a solicitação localmente com `openmybot --json status --run <run-id>`.
+- No terminal, use `export OPENMYBOT_LOCALE=pt-BR` para exibir em português os rótulos dos comprovantes de `approve` e `deny`. A saída de `--json` e os códigos de erro não mudam. Os avisos de permissão continuam em chinês. Uma resposta pelo chat não concede permissão.
+- Antes de aprovar, confira a solicitação localmente com `openmybot --json status --run <run-id>`. Informe o ID completo da execução em `<run-id>`. O aviso de permissão mostra apenas os 8 primeiros caracteres. Se você só tiver o ID abreviado ou não puder verificar a solicitação por conta própria, não a aprove.
 - A mudança vale para novas notificações. As que já estão na fila mantêm o idioma, inclusive em novas tentativas de envio. Antes de voltar a uma versão anterior, aguarde até que a fila esteja vazia e remova a tabela de configuração adicionada. A versão anterior vai exibir em chinês os resultados de execuções que ainda não foram enviados.

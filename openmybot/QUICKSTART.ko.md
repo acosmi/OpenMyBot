@@ -20,9 +20,10 @@ openmybot init --pg-bin-dir /absolute/path/to/postgresql/bin
 
 ## 2. 채널 연결
 
-`openmybot daemon`을 포그라운드로 실행하고 다른 터미널에서 같은 데이터 디렉터리를 사용하세요. 다음은 Telegram 예시입니다.
+`openmybot daemon`을 포그라운드로 실행하고 다른 터미널에서 같은 데이터 디렉터리를 사용하세요. 소스에서 빌드했다면 새 터미널에서 저장소의 루트 디렉터리로 이동한 뒤 아래 첫 번째 줄을 실행해 `PATH`를 다시 설정하세요. CLI가 이미 설치되어 있다면 첫 번째 줄은 건너뛰세요. 다음은 Telegram 예시입니다.
 
 ```sh
+export PATH="$PWD/target/release:$PATH"
 openmybot plugins add --built-in telegram
 openmybot bindings receiver telegram
 openmybot bindings list
@@ -46,5 +47,6 @@ openmybot pair telegram --workspace /absolute/path/to/workspace
 허용된 디렉터리의 실제 경로를 사용하세요. 발급된 코드를 넣어 봇과의 개인 채팅에 `/pair <code>`를 보내세요. `/help`와 `/status`를 보내 한국어로 안내되는지 확인하세요. `/cancel`은 진행 중인 작업의 취소를 요청합니다.
 
 - `sender`에 지정한 언어가 `receiver`의 언어보다 우선합니다. 둘 다 설정하지 않으면 기존과 같이 중국어 간체를 사용합니다. 지원값은 `zh-CN`, `en`, `ja`, `ko`, `es-419`, `pt-BR`입니다.
-- 터미널에서 `export OPENMYBOT_LOCALE=ko`를 설정하면 `approve`와 `deny` 처리 결과의 항목명이 한국어로 표시됩니다. `--json` 출력과 오류 코드는 바뀌지 않습니다. 권한 요청 알림은 기존 중국어로 유지됩니다. 채팅 답장으로는 승인할 수 없습니다. 승인하기 전에 로컬에서 `openmybot --json status --run <run-id>`를 실행해 요청을 확인하세요.
+- 터미널에서 `export OPENMYBOT_LOCALE=ko`를 설정하면 `approve`와 `deny` 처리 결과의 항목명이 한국어로 표시됩니다. `--json` 출력과 오류 코드는 바뀌지 않습니다. 권한 요청 알림은 기존 중국어로 유지됩니다. 채팅 답장으로는 승인할 수 없습니다.
+- 승인하기 전에 로컬에서 `openmybot --json status --run <run-id>`를 실행해 요청을 확인하세요. `<run-id>`에는 전체 실행 ID를 입력해야 합니다. 권한 요청 알림에는 앞 8자만 표시됩니다. 축약된 ID만 알고 있거나 요청 내용을 직접 확인할 수 없다면 승인하지 마세요.
 - 새 언어는 설정을 바꾼 후 대기열에 추가된 알림에 적용됩니다. 기존 알림과 재시도 언어는 그대로 유지됩니다. 이전 버전으로 돌아가려면 대기열이 비워진 후 추가한 설정 표를 삭제하세요. 이전 버전에서는 아직 보내지 않은 실행 결과가 중국어로 표시됩니다.
