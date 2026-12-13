@@ -95,7 +95,13 @@ impl EventQueueBudget {
         }
     }
 
-    #[cfg(any(feature = "tauri-host", test))]
+    #[cfg(any(
+        test,
+        all(
+            feature = "tauri-host",
+            any(target_os = "macos", target_os = "windows")
+        )
+    ))]
     pub(crate) fn remaining(&self) -> usize {
         self.capacity
             .saturating_sub(self.in_use.load(Ordering::Acquire))
