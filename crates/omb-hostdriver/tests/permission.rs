@@ -99,7 +99,7 @@ mod harness {
                     "gates": {"G1": "pass", "G2": "pass", "G3": "pass", "G4": "pass", "G5": "pass", "G6": "pass"},
                     "verified_at": "2026-10-28T00:00:00Z",
                     "engine_commit": "0123456789abcdef0123456789abcdef01234567",
-                    "record": "compat/crabcode/1.1.16.md"
+                    "record": "compat/wrokcode/1.1.16.md"
                 }]})
                 .to_string(),
             )
@@ -516,6 +516,11 @@ fn connectors_replay_host(
         HostKind::Agy => ("1.5.28", acp, "FAKE_DSH"),
     };
     let name = kind.as_str();
+    let compat_dir = if kind == HostKind::Crabcode {
+        "wrokcode"
+    } else {
+        name
+    };
     let settings = json!({
         "permissions": {"ask": ["Write"], "allow": ["mcp__omb_conn_work__list_folders"]},
         "sandbox": {"autoAllowBashIfSandboxed": false},
@@ -537,7 +542,7 @@ fn connectors_replay_host(
         "gates": {"G1": "pass", "G2": "pass", "G3": "pass", "G4": "pass", "G5": "pass", "G6": "pass"},
         "verified_at": "2026-12-10T00:00:00Z",
         "engine_commit": "0123456789abcdef0123456789abcdef01234567",
-        "record": format!("compat/{name}/{version}.md"),
+        "record": format!("compat/{compat_dir}/{version}.md"),
     });
     if let Some(digest) = omb_hostdriver::profile(kind).gate_sha256() {
         entry["gate_sha256"] = json!(digest);

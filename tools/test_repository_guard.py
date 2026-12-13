@@ -30,6 +30,17 @@ class PublicationGuardTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIsNotNone(guard.forbidden(path))
 
+    def test_wrokcode_rename_keeps_only_reviewed_documents_in_history(self):
+        for host in ('crabcode', 'wrokcode'):
+            for version in ('1.1.16', '1.1.27', '1.1.32'):
+                path = f'openmybot/compat/{host}/{version}.md'
+                with self.subTest(path=path):
+                    self.assertIsNone(guard.forbidden(path))
+            for name in ('99.99.99.md', '1.1.32-copy.md', 'internal.md'):
+                path = f'openmybot/compat/{host}/{name}'
+                with self.subTest(path=path):
+                    self.assertIsNotNone(guard.forbidden(path))
+
     def test_ui_rename_history_allowlist_is_exact_and_does_not_open_adjacent_docs(self):
         reviewed_suffixes = [
             'assets/fonts/LICENSE.txt',

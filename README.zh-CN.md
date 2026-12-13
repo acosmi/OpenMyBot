@@ -31,7 +31,7 @@ OpenMyBot 让你通过命令行或 MCP 插件，把任务交给本机已有的�
 
 ## 从本机开始
 
-1. **安装 wrok Code（原 CrabCode）。** 从[官方发版仓库](https://github.com/acosmi/wrokcode)下载适合你系统的 [v1.1.32 终端版](https://github.com/acosmi/wrokcode/releases/tag/v1.1.32)。OpenMyBot 当前仅支持已通过真机验证的 [1.1.27](openmybot/compat/crabcode/1.1.27.md) 和 [1.1.32](openmybot/compat/crabcode/1.1.32.md)。
+1. **安装 wrok Code（原 CrabCode）。** 从[官方发版仓库](https://github.com/acosmi/wrokcode)下载适合你系统的 [v1.1.32 终端版](https://github.com/acosmi/wrokcode/releases/tag/v1.1.32)。OpenMyBot 当前仅支持已通过真机验证的 [1.1.27](openmybot/compat/wrokcode/1.1.27.md) 和 [1.1.32](openmybot/compat/wrokcode/1.1.32.md)。
 2. **配置本地服务。** 按照[配置指南](openmybot/README.zh-CN.md)准备 PostgreSQL 17 和宿主程序。守护进程在本机管理任务和运行记录。调用外部模型或连接器时，请留意发往相应服务的数据。
 3. **安排任务。** 启动守护进程后，用 `openmybot bindings list` 找到已启用的发送者绑定，再用[定时器](openmybot/README.zh-CN.md#定时器)创建单次或周期任务。用 `openmybot status --run <run-id>` 查看进度和待审批的操作。
 

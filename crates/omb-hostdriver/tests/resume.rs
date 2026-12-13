@@ -99,7 +99,7 @@ mod harness {
                     "gates": {"G1": "pass", "G2": "pass", "G3": "pass", "G4": "pass", "G5": "pass", "G6": "pass"},
                     "verified_at": "2026-10-28T00:00:00Z",
                     "engine_commit": "0123456789abcdef0123456789abcdef01234567",
-                    "record": "compat/crabcode/1.1.16.md"
+                    "record": "compat/wrokcode/1.1.16.md"
                 }]})
                 .to_string(),
             )

@@ -2014,7 +2014,7 @@ async fn plugin_telegram_real_binary_happy_line_through_daemon_process() {
         .unwrap();
     // The fake host reports the version the embedded window accepts.
     let window: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../openmybot/compat/crabcode/accepted.json"
+        "../../../openmybot/compat/wrokcode/accepted.json"
     ))
     .unwrap();
     let fake_host = PathBuf::from(

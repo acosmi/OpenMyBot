@@ -557,7 +557,7 @@ async fn real_crabcode_recheck() {
             "gates": {"G1": "pass", "G2": "pass", "G3": "pass", "G4": "pass", "G5": "pass", "G6": "pass"},
             "verified_at": "1970-01-01T00:00:00Z",
             "engine_commit": engine_commit,
-            "record": format!("compat/crabcode/{}.md", version.clone().unwrap_or_default()),
+            "record": format!("compat/wrokcode/{}.md", version.clone().unwrap_or_default()),
         }]}),
         "embedded" => {
             // The compiled-in manifest with this run's arguments and the isolation environment
@@ -565,7 +565,7 @@ async fn real_crabcode_recheck() {
             // already present, its environment with the isolation keys inserted or overwritten.
             // Version, gates and record stay as committed.
             let mut manifest: Value = serde_json::from_str(include_str!(
-                "../../../openmybot/compat/crabcode/accepted.json"
+                "../../../openmybot/compat/wrokcode/accepted.json"
             ))
             .unwrap();
             let probed = version.clone().unwrap_or_default();

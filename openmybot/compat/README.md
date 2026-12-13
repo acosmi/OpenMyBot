@@ -2,15 +2,15 @@
 
 ## wrok Code (formerly CrabCode)
 
-OpenMyBot accepts the versions in the [host compatibility list](crabcode/accepted.json). For a new installation, download the [v1.1.32 terminal build](https://github.com/acosmi/wrokcode/releases/tag/v1.1.32) from the [official release repository](https://github.com/acosmi/wrokcode). Check this list before upgrading to a [newer release](https://github.com/acosmi/wrokcode/releases).
+OpenMyBot accepts the versions in the [host compatibility list](wrokcode/accepted.json). For a new installation, download the [v1.1.32 terminal build](https://github.com/acosmi/wrokcode/releases/tag/v1.1.32) from the [official release repository](https://github.com/acosmi/wrokcode). Check this list before upgrading to a [newer release](https://github.com/acosmi/wrokcode/releases).
 
 | Version | Real-machine verification |
 | --- | --- |
-| [1.1.32](crabcode/1.1.32.md) | Passed and currently accepted |
-| [1.1.27](crabcode/1.1.27.md) | Passed and currently accepted |
-| [1.1.16](crabcode/1.1.16.md) | Historical record only. Another successful recheck is required before this version can run again. |
+| [1.1.32](wrokcode/1.1.32.md) | Passed and currently accepted |
+| [1.1.27](wrokcode/1.1.27.md) | Passed and currently accepted |
+| [1.1.16](wrokcode/1.1.16.md) | Historical record only. Another successful recheck is required before this version can run again. |
 
-Use `--host wrokcode` in the CLI. The compatibility directory, configuration key and recorded CLI output retain the identifier `crabcode`. The [host plugin](../plugin/README.md) has passed offline validation for wrok Code only. Loading the plugin in a live host still needs verification.
+Use `--host wrokcode` in the CLI. Compatibility records are stored in `wrokcode/`. The configuration section remains `[hosts.crabcode]`, and historical CLI output retains the name `crabcode`. The [host plugin](../plugin/README.md) has passed offline validation for wrok Code only. Loading the plugin in a live host still needs verification.
 
 ## Other hosts and channels
 

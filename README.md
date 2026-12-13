@@ -31,7 +31,7 @@ OpenMyBot connects the agents you already run on your computer to a CLI and an M
 
 ## Get started locally
 
-1. **Install wrok Code (formerly CrabCode).** Download the [v1.1.32 terminal build](https://github.com/acosmi/wrokcode/releases/tag/v1.1.32) for your platform from the [official release repository](https://github.com/acosmi/wrokcode). OpenMyBot currently accepts only [1.1.27](openmybot/compat/crabcode/1.1.27.md) and [1.1.32](openmybot/compat/crabcode/1.1.32.md). Both passed real-machine checks.
+1. **Install wrok Code (formerly CrabCode).** Download the [v1.1.32 terminal build](https://github.com/acosmi/wrokcode/releases/tag/v1.1.32) for your platform from the [official release repository](https://github.com/acosmi/wrokcode). OpenMyBot currently accepts only [1.1.27](openmybot/compat/wrokcode/1.1.27.md) and [1.1.32](openmybot/compat/wrokcode/1.1.32.md). Both passed real-machine checks.
 2. **Set up the local service.** Follow the [setup guide](openmybot/README.md) to configure PostgreSQL 17 and the host executable. The daemon manages tasks and run history locally. Check what data your models and connectors send to external services.
 3. **Schedule a task.** With the daemon running, use `openmybot bindings list` to find an active sender binding for your [one-time or recurring timer](openmybot/README.md#timers). Run `openmybot status --run <run-id>` to check progress and review pending requests.
 

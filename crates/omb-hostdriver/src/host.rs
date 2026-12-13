@@ -348,7 +348,7 @@ const CRABCODE: HostProfile = HostProfile {
     readonly_tools: &crate::CC_READONLY_TOOLS,
     subdirs: &["tmp"],
     gate: None,
-    window: include_str!("../../../openmybot/compat/crabcode/accepted.json"),
+    window: include_str!("../../../openmybot/compat/wrokcode/accepted.json"),
 };
 const DSH: HostProfile = HostProfile {
     display_name: "DeepSeek Harness",

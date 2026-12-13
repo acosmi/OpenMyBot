@@ -254,7 +254,7 @@ mod tests {
     const GATE_SHA: &str = "2365055bbdf2fc8ab78a3ed38b0114f08ea0d002f9ac6d49b663e2043335580e";
     fn entry(commit: &str, gate: &str, extra: &str) -> String {
         format!(
-            r#"{{"version":"1.1.16","extra_args":["--x"],"extra_env":{{"K":"V"}},"gates":{{"G1":"pass","G2":"pass","G3":"pass","G4":"pass","G5":"{gate}","G6":"pass"}},"verified_at":"2026-10-28T00:00:00Z","engine_commit":"{commit}","record":"compat/crabcode/1.1.16.md"{extra}}}"#
+            r#"{{"version":"1.1.16","extra_args":["--x"],"extra_env":{{"K":"V"}},"gates":{{"G1":"pass","G2":"pass","G3":"pass","G4":"pass","G5":"{gate}","G6":"pass"}},"verified_at":"2026-10-28T00:00:00Z","engine_commit":"{commit}","record":"compat/wrokcode/1.1.16.md"{extra}}}"#
         )
     }
     fn dsh_entry(version: &str, gate_sha: &str, env: &str, extra: &str) -> String {
@@ -302,7 +302,7 @@ mod tests {
             manifest(&entry(&format!("{COMMIT}0"), "pass", "")),
             manifest(&entry(&upper, "pass", "")),
             manifest(
-                &entry(COMMIT, "pass", "").replace(r#","record":"compat/crabcode/1.1.16.md""#, ""),
+                &entry(COMMIT, "pass", "").replace(r#","record":"compat/wrokcode/1.1.16.md""#, ""),
             ),
             manifest(
                 &entry(COMMIT, "pass", "").replace(r#""G6":"pass""#, r#""G6":"pass","G7":"pass""#),
