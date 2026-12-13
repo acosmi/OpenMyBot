@@ -21,10 +21,18 @@ use openbot_infra::db::desktop_local::{
     DesktopLocalDatabase, DesktopLocalDatabaseError, DesktopLocalDatabaseOrigin,
     connect_for_attestation,
 };
-use openbot_infra::db::desktop_vault_canary::VerifiedDesktopVaultCanary;
-use openbot_infra::db::initialization::DatabaseOrigin;
 use openbot_infra::db::pool::DatabasePool;
 use openbot_infra::db::pool::{ConnectionDestruction, ConnectionObservation};
+#[cfg(any(
+    all(test, unix, feature = "desktop-vault"),
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
+use openbot_infra::db::{
+    desktop_vault_canary::VerifiedDesktopVaultCanary, initialization::DatabaseOrigin,
+};
 use openbot_infra::thread_listener::ThreadListenerDatabase;
 
 use crate::postgres_sidecar::{
@@ -185,9 +193,71 @@ pub struct RunningDesktopLocalDataPlane {
 /// Its site is an installation, or a restored generation that has not yet passed its Current gate
 /// and therefore has no installation authority at all (spec revision R484 ¶8023).
 pub struct PreparedDesktopLocalDataPlane<S = DesktopLocalInstallation> {
+    // The public prepare path also exists without a Vault consumer. In that graph
+    // the same resources stay in custody, in the same drop order, until the owner drops.
+    #[cfg(not(any(
+        all(test, unix, feature = "desktop-vault"),
+        all(
+            feature = "desktop-local-runtime",
+            any(target_os = "macos", target_os = "windows")
+        )
+    )))]
+    _held_initialization_deadlines: Option<(std::time::Instant, std::time::Instant)>,
+    #[cfg(any(
+        all(test, unix, feature = "desktop-vault"),
+        all(
+            feature = "desktop-local-runtime",
+            any(target_os = "macos", target_os = "windows")
+        )
+    ))]
     initialization_deadlines: Option<(std::time::Instant, std::time::Instant)>,
+    #[cfg(not(any(
+        all(test, unix, feature = "desktop-vault"),
+        all(
+            feature = "desktop-local-runtime",
+            any(target_os = "macos", target_os = "windows")
+        )
+    )))]
+    _held_database: DesktopLocalDatabase,
+    #[cfg(any(
+        all(test, unix, feature = "desktop-vault"),
+        all(
+            feature = "desktop-local-runtime",
+            any(target_os = "macos", target_os = "windows")
+        )
+    ))]
     database: DesktopLocalDatabase,
+    #[cfg(not(any(
+        all(test, unix, feature = "desktop-vault"),
+        all(
+            feature = "desktop-local-runtime",
+            any(target_os = "macos", target_os = "windows")
+        )
+    )))]
+    _held_sidecar: Option<RunningPostgresSidecar>,
+    #[cfg(any(
+        all(test, unix, feature = "desktop-vault"),
+        all(
+            feature = "desktop-local-runtime",
+            any(target_os = "macos", target_os = "windows")
+        )
+    ))]
     sidecar: Option<RunningPostgresSidecar>,
+    #[cfg(not(any(
+        all(test, unix, feature = "desktop-vault"),
+        all(
+            feature = "desktop-local-runtime",
+            any(target_os = "macos", target_os = "windows")
+        )
+    )))]
+    _held_installation: S,
+    #[cfg(any(
+        all(test, unix, feature = "desktop-vault"),
+        all(
+            feature = "desktop-local-runtime",
+            any(target_os = "macos", target_os = "windows")
+        )
+    ))]
     installation: S,
     #[cfg(all(
         feature = "desktop-launcher",
@@ -195,7 +265,24 @@ pub struct PreparedDesktopLocalDataPlane<S = DesktopLocalInstallation> {
         target_os = "macos"
     ))]
     capture_custody: Option<DesktopLocalDriverCustody>,
-    #[cfg(feature = "desktop-vault")]
+    #[cfg(all(
+        feature = "desktop-vault",
+        not(any(
+            all(test, unix),
+            all(
+                feature = "desktop-local-runtime",
+                any(target_os = "macos", target_os = "windows")
+            )
+        ))
+    ))]
+    pub(crate) _held_vault_creation_attempted: std::sync::atomic::AtomicBool,
+    #[cfg(any(
+        all(test, unix, feature = "desktop-vault"),
+        all(
+            feature = "desktop-local-runtime",
+            any(target_os = "macos", target_os = "windows")
+        )
+    ))]
     pub(crate) vault_creation_attempted: std::sync::atomic::AtomicBool,
 }
 
@@ -247,17 +334,14 @@ impl RunningDesktopLocalDataPlane {
     /// Retain this exact live registry owner for the trusted local store composition.
     #[cfg(all(
         feature = "desktop-local-runtime",
-        any(target_os = "macos", target_os = "linux")
+        any(target_os = "macos", target_os = "windows")
     ))]
     pub(crate) fn artifact_dataset_owner(&self) -> std::sync::Arc<ArtifactDatasetRegistry> {
         std::sync::Arc::clone(&self.artifact_datasets)
     }
 
     /// Adopt only the fixed artifacts child of this current installation and sidecar owner.
-    #[cfg(all(
-        feature = "desktop-local-runtime",
-        any(target_os = "macos", target_os = "linux")
-    ))]
+    #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
     pub(crate) async fn open_artifact_store(
         &self,
         policy: openbot_domain::artifact::ArtifactQuotaPolicy,
@@ -411,6 +495,13 @@ impl RunningDesktopLocalDataPlane {
     }
 }
 
+#[cfg(any(
+    all(test, unix, feature = "desktop-vault"),
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 impl PreparedDesktopLocalDataPlane {
     pub(crate) fn authority(&self) -> &DesktopLocalAuthority {
         self.installation.authority()
@@ -450,6 +541,13 @@ impl PreparedDesktopLocalDataPlane<RestoredLocalSite> {
     }
 }
 
+#[cfg(any(
+    all(test, unix, feature = "desktop-vault"),
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 impl<S> PreparedDesktopLocalDataPlane<S> {
     pub(crate) fn pool(&self) -> &DatabasePool {
         self.database.pool()
@@ -482,6 +580,13 @@ impl<S> PreparedDesktopLocalDataPlane<S> {
     }
 }
 
+#[cfg(any(
+    all(test, unix, feature = "desktop-vault"),
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 impl PreparedDesktopLocalDataPlane {
     pub(crate) async fn initialize_fresh_schema(
         &self,
@@ -528,7 +633,8 @@ impl PreparedDesktopLocalDataPlane {
         package: &LoadedTenantPackage,
         database_origin: DatabaseOrigin,
         proof: &VerifiedDesktopVaultCanary,
-        audit_checkpoint_key: &[u8],
+        #[cfg(not(target_os = "macos"))] _: &[u8],
+        #[cfg(target_os = "macos")] audit_checkpoint_key: &[u8],
     ) -> Result<
         RunningDesktopLocalDataPlane,
         (
@@ -715,6 +821,13 @@ impl PreparedDesktopLocalDataPlane {
     }
 }
 
+#[cfg(any(
+    all(test, unix, feature = "desktop-vault"),
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 impl<S> PreparedDesktopLocalDataPlane<S> {
     #[expect(
         clippy::result_large_err,
@@ -1373,7 +1486,29 @@ async fn prepare_running_sidecar_inner<S: DataPlaneSite>(
             },
         ));
     }
-    Ok(PreparedDesktopLocalDataPlane {
+    #[cfg(not(any(
+        all(test, unix, feature = "desktop-vault"),
+        all(
+            feature = "desktop-local-runtime",
+            any(target_os = "macos", target_os = "windows")
+        )
+    )))]
+    let prepared = PreparedDesktopLocalDataPlane {
+        _held_initialization_deadlines: initialization_deadlines,
+        _held_database: database,
+        _held_sidecar: Some(sidecar),
+        _held_installation: installation,
+        #[cfg(feature = "desktop-vault")]
+        _held_vault_creation_attempted: std::sync::atomic::AtomicBool::new(false),
+    };
+    #[cfg(any(
+        all(test, unix, feature = "desktop-vault"),
+        all(
+            feature = "desktop-local-runtime",
+            any(target_os = "macos", target_os = "windows")
+        )
+    ))]
+    let prepared = PreparedDesktopLocalDataPlane {
         initialization_deadlines,
         database,
         sidecar: Some(sidecar),
@@ -1389,7 +1524,8 @@ async fn prepare_running_sidecar_inner<S: DataPlaneSite>(
         },
         #[cfg(feature = "desktop-vault")]
         vault_creation_attempted: std::sync::atomic::AtomicBool::new(false),
-    })
+    };
+    Ok(prepared)
 }
 
 async fn cleanup_after_failure_with_custody(

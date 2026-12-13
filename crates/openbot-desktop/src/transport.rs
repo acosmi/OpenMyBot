@@ -807,7 +807,10 @@ impl InProcessTransport {
     }
 
     /// Open an internal route that shares the caller's aggregate event-ref budget.
-    #[cfg(feature = "tauri-host")]
+    #[cfg(all(
+        feature = "tauri-host",
+        any(target_os = "macos", target_os = "windows")
+    ))]
     pub(crate) async fn open_session_with_budget(
         &self,
         label: WindowLabel,
