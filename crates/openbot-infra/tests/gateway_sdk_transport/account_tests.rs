@@ -518,6 +518,26 @@ async fn account_profile_does_not_follow_redirect_and_cancellation_closes_exact_
         client.fetch_profile(&metadata, &token, child_cancel).await
     });
     fixture.wait_count(2).await;
+    // The fixture records receipt before writing headers. Cancel only after the
+    // client has released its permit and is waiting on the gated profile body.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let [metadata, profile] = outcomes.snapshots().as_slice()
+                && metadata.complete()
+                && profile.response_status() == Some(200)
+                && profile.permit_released()
+            {
+                assert!(!profile.complete());
+                assert_eq!(profile.failure(), None);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("profile headers and permit release before body cancellation");
+    assert!(!task.is_finished());
+    assert_eq!(fixture.closed.load(Ordering::SeqCst), 0);
     cancel.cancel();
     assert_eq!(
         task.await.unwrap().unwrap_err(),
@@ -530,10 +550,12 @@ async fn account_profile_does_not_follow_redirect_and_cancellation_closes_exact_
     })
     .await
     .unwrap();
+    assert_eq!(fixture.closed.load(Ordering::SeqCst), 1);
     assert_eq!(fence.calls.load(Ordering::SeqCst), 2);
     assert_eq!(fence.releases.load(Ordering::SeqCst), 2);
     assert_eq!(fence.permits.load(Ordering::SeqCst), 0);
     let snapshots = outcomes.snapshots();
+    assert_eq!(snapshots.len(), 2);
     assert!(snapshots[0].complete());
     assert_eq!(snapshots[1].response_status(), Some(200));
     assert!(snapshots[1].permit_released());

@@ -2169,7 +2169,14 @@ mod tests {
             .enable_time()
             .build()
             .expect("构建当前线程运行时");
+        // Keep a second dispatch alive, never installed. Its OFF hint avoids
+        // enabling spans before the thread-local collector is registered; the
+        // shared callsite must consult the active subscriber on each thread.
+        let companion = tracing::Dispatch::new(
+            Registry::default().with(tracing_subscriber::filter::LevelFilter::OFF),
+        );
         let out = tracing::subscriber::with_default(subscriber, || runtime.block_on(work));
+        drop(companion);
         let captured = sink.lock().expect("捕获锁不会中毒").clone();
         (out, captured)
     }
