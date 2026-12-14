@@ -14,9 +14,9 @@ default = []
 testkit = []
 
 [dependencies]
-omb-channel-sdk = { path = "../omb-channel-sdk" }
+omb-channel-sdk.workspace = true
 openbot-infra = { path = "../openbot-infra" }
-openbot-domain = { path = "../openbot-domain" }
+openbot-domain.workspace = true
 serde.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
 serde_json.workspace = true
@@ -28,7 +28,7 @@ futures-util.workspace = true
 http.workspace = true
 
 [dev-dependencies]
-omb-channel-sdk = { path = "../omb-channel-sdk", features = ["testkit"] }
+omb-channel-sdk = { workspace = true, features = ["testkit"] }
 
 [[bin]]
 name = "openmybot-channel-telegram"

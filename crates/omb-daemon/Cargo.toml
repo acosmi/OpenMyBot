@@ -11,12 +11,12 @@ workspace = true
 
 [dependencies]
 openbot-infra = { path = "../openbot-infra" }
-openbot-server = { path = "../openbot-server" }
-openbot-application = { path = "../openbot-application" }
-openbot-contracts = { path = "../openbot-contracts" }
-openbot-domain = { path = "../openbot-domain" }
-openbot-computer = { path = "../openbot-computer" }
-openbot-agent = { path = "../openbot-agent" }
+openbot-server.workspace = true
+openbot-application.workspace = true
+openbot-contracts.workspace = true
+openbot-domain.workspace = true
+openbot-computer.workspace = true
+openbot-agent.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -32,13 +32,13 @@ semver = "=1.0.28"
 chrono.workspace = true
 time.workspace = true
 
-omb-store = { path = "../omb-store" }
-omb-channel-sdk = { path = "../omb-channel-sdk" }
+omb-store.workspace = true
+omb-channel-sdk.workspace = true
 omb-hostdriver = { path = "../omb-hostdriver" }
 sha2.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-openbot-contracts = { path = "../openbot-contracts", features = ["testkit"] }
-omb-channel-sdk = { path = "../omb-channel-sdk", features = ["testkit"] }
-omb-store = { path = "../omb-store", features = ["testkit"] }
+openbot-contracts = { workspace = true, features = ["testkit"] }
+omb-channel-sdk = { workspace = true, features = ["testkit"] }
+omb-store = { workspace = true, features = ["testkit"] }

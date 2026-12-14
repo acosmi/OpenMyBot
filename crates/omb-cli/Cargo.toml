@@ -14,7 +14,7 @@ name = "openmybot"
 path = "src/main.rs"
 
 [dependencies]
-omb-daemon = { path = "../omb-daemon" }
+omb-daemon.workspace = true
 omb-mcp = { path = "../omb-mcp" }
 rustix = { workspace = true, features = ["termios"] }
 serde_json.workspace = true

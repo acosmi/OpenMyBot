@@ -14,8 +14,8 @@ default = []
 testkit = []
 
 [dependencies]
-omb-store = { path = "../omb-store" }
-openbot-application = { path = "../openbot-application" }
+omb-store.workspace = true
+openbot-application.workspace = true
 tokio = { workspace = true, features = ["process"] }
 tokio-postgres.workspace = true
 serde_json.workspace = true
@@ -29,7 +29,7 @@ rustix.workspace = true
 ryu = "1.0.23"
 
 [dev-dependencies]
-omb-store = { path = "../omb-store", features = ["testkit"] }
+omb-store = { workspace = true, features = ["testkit"] }
 
 [[bin]]
 name = "fake-crabcode"
