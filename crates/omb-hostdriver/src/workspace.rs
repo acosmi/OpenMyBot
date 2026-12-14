@@ -84,22 +84,33 @@ pub(crate) mod tests {
 
     #[test]
     fn symlink_root_is_stored_by_realpath_and_symlink_into_library_is_refused() {
-        let home = temp("home");
-        std::fs::create_dir_all(home.join("code")).unwrap();
-        std::fs::create_dir_all(home.join("Library/Data")).unwrap();
-        std::os::unix::fs::symlink(home.join("code"), home.join("link")).unwrap();
-        std::os::unix::fs::symlink(home.join("Library/Data"), home.join("sneaky")).unwrap();
+        // Make the home alias explicit instead of depending on the host's temporary directory.
+        let parent = std::fs::canonicalize(temp("home")).unwrap();
+        let real_home = parent.join("real-home");
+        let home = parent.join("home-link");
+        let code = real_home.join("code");
+        let data = real_home.join("Library/Data");
+        std::fs::create_dir_all(&code).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::os::unix::fs::symlink(&real_home, &home).unwrap();
+        std::os::unix::fs::symlink(&code, home.join("link")).unwrap();
+        std::os::unix::fs::symlink(&data, home.join("sneaky")).unwrap();
+
+        assert!(home.is_symlink());
+        let resolved_home = std::fs::canonicalize(&home).unwrap();
+        assert_ne!(home, resolved_home);
+        assert_eq!(resolved_home, real_home);
         let parsed = WorkspaceRoots::parse(&home, &[home.join("link")]).unwrap();
         let real = std::fs::canonicalize(home.join("code")).unwrap();
+        assert_eq!(real, code);
         assert_eq!(parsed.0, vec![real.clone()]);
-        // The temporary directory itself sits behind a symlink on macOS (/var -> /private/var).
-        assert_ne!(home, std::fs::canonicalize(&home).unwrap());
-        assert!(real.starts_with(std::fs::canonicalize(&home).unwrap()));
+        assert!(real.starts_with(&resolved_home));
+        assert_eq!(std::fs::canonicalize(home.join("sneaky")).unwrap(), data);
         assert_eq!(
             WorkspaceRoots::parse(&home, &[home.join("sneaky")]).unwrap_err(),
             WorkspaceRootError::Invalid
         );
-        std::fs::remove_dir_all(home).unwrap();
+        std::fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]
