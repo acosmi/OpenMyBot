@@ -166,16 +166,23 @@ def memory_report(initial, current):
     return current
 
 
-def elf_outputs(directory):
+def outputs(directory):
     # Sample executable-mode ET_EXEC/ET_DYN outputs in this profile's deps directory.
     # No recursive scans, symbol reads or content export. One record per hard-linked inode.
-    found, partial = {}, False
+    found, dwo, partial = {}, {}, False
     try:
         with os.scandir(directory) as entries:
             for entry in entries:
                 try:
                     s = entry.stat(follow_symlinks=False)
-                    if not stat.S_ISREG(s.st_mode) or not s.st_mode & 0o111:
+                    if not stat.S_ISREG(s.st_mode):
+                        continue
+                    # Split DWARF sidecars are not executable. Count their allocation
+                    # by suffix and inode, without opening a large set of debug files.
+                    if entry.name.endswith(".dwo"):
+                        dwo[s.st_dev, s.st_ino] = (s.st_size, s.st_blocks * 512)
+                        continue
+                    if not s.st_mode & 0o111:
                         continue
                     fd = os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                     try:
@@ -187,17 +194,26 @@ def elf_outputs(directory):
                 except OSError:
                     partial = True
     except FileNotFoundError:
-        return {}, False
+        return {}, {}, False
     except OSError:
-        return {}, True
-    return found, partial
+        return {}, {}, True
+    return found, dwo, partial
 
 
-def elf_report(before, live, partial):
+def allocation_report(before, live, partial):
     added = {i: size for i, size in live.items() if i not in before}
     return dict(live=len(live), new_live=len(added), allocated=sum(x[1] for x in live.values()),
                 new_bytes=sum(x[0] for x in added.values()), new_allocated=sum(x[1] for x in added.values()),
                 partial=partial)
+
+
+def allocation_peaks(previous, elapsed, elf, dwo):
+    # Combined means the same scan, not the sum of two independent maxima.
+    peaks = previous.copy()
+    for key, size in (("elf", elf), ("dwo", dwo), ("combined", elf + dwo)):
+        if key not in peaks or size > peaks[key]["allocated"]:
+            peaks[key] = dict(allocated=size, at_ms=elapsed)
+    return peaks
 
 
 def rust_lld():
@@ -288,7 +304,10 @@ class Recorder:
         self.paths = {"workspace": Path.cwd(), "target": Path("target"), "deps": Path("target/debug/deps"),
                       "tmp": Path(os.environ.get("TMPDIR") or "/tmp"),
                       "cargo": Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")}
-        self.base, self.uncertain = elf_outputs(self.paths["deps"])
+        self.base, self.dwo_base, self.uncertain = outputs(self.paths["deps"])
+        self.peaks = {}
+        split = os.environ.get("CARGO_PROFILE_TEST_SPLIT_DEBUGINFO")
+        self.split = "unset" if split is None else "unpacked" if split == "unpacked" else "unexpected"
         self.aliases, self.low, self.warned = {}, {}, set()
         self.matched, self.names, self.io, self.high = False, set(), {}, None
         self.missing, self.samples = set(), 0
@@ -311,8 +330,10 @@ class Recorder:
             if not group["partial"] or group["count"]:
                 self.high = max(self.high or 0, group["count"])
         if limits or final or elapsed >= self.next_elf:
-            live, partial = elf_outputs(self.paths["deps"])
-            self.elf = dict(at_ms=elapsed, **elf_report(self.base, live, self.uncertain or partial))
+            live, dwo, partial = outputs(self.paths["deps"])
+            self.elf = dict(at_ms=elapsed, **allocation_report(self.base, live, self.uncertain or partial))
+            self.dwo = dict(at_ms=elapsed, **allocation_report(self.dwo_base, dwo, self.uncertain or partial))
+            self.peaks = allocation_peaks(self.peaks, elapsed, self.elf["allocated"], self.dwo["allocated"])
             self.next_elf = elapsed + 5000
         totals = Counter()
         for io in self.io.values():
@@ -331,15 +352,20 @@ class Recorder:
         if group and (group["partial"] or group["same_cgroup"] is not True):
             self.missing.add("process_scope")
         if self.elf["partial"]:
-            self.missing.add("elf_scan")
+            self.missing.add("elf_dwo_scan")
         if final:
+            if self.split != ("unpacked" if self.phase == "test" else "unset"):
+                self.missing.add("split_setting")
+            if self.phase == "test" and not self.dwo["new_allocated"]:
+                self.missing.add("new_dwo")
             if not self.matched or not self.version:
                 self.missing.add("linker_version")
             if not totals:
                 self.missing.add("linker_io")
             if disk["roles"]["deps"] is None:
                 self.missing.add("deps_volume")
-        row = dict(ms=elapsed, linker_sample=group, names_seen=sorted(self.names),
+        row = dict(ms=elapsed, final=final, linker_sample=group, names_seen=sorted(self.names),
+                   test_split_debuginfo=self.split, deps_dwo=self.dwo, deps_sampled_peaks=self.peaks,
                    rust_lld_version=self.version if self.matched else None, peak_linkers=self.high,
                    sampled_linker_io=dict(totals) or None, mem_available_bytes=available,
                    cgroup_v2_leaf_first=levels,

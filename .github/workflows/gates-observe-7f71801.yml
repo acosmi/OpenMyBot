@@ -1,9 +1,9 @@
 # One new branch only. Observe unmodified gates; do not publish artifacts.
-name: Linux gates observation 7f71801
+name: Linux gates split debug 20261214
 
 on:
   push:
-    branches: [dot/omb-gates-observe-7f71801-20261214]
+    branches: [dot/omb-gates-split-debug-20261214]
     paths:
       - .github/workflows/gates-observe-7f71801.yml
       - tools/gates_observe_7f71801.py
@@ -19,7 +19,7 @@ jobs:
     name: gates（fmt / clippy / test / native guards / fixtures only）
     if: >-
       github.repository == 'acosmi/OpenMyBot' &&
-      github.ref == 'refs/heads/dot/omb-gates-observe-7f71801-20261214' &&
+      github.ref == 'refs/heads/dot/omb-gates-split-debug-20261214' &&
       github.event.created && !github.event.deleted && !github.event.forced &&
       github.run_attempt == '1'
     runs-on: ubuntu-latest
@@ -35,9 +35,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git show -s --format=%P HEAD)" = 7f71801cac4c6a91fdb983e18f8f4d9795a205bb
+          test "$(git show -s --format=%P HEAD)" = 2fb5decfe27fe8dbe1363a1f1aac2cb40d206cff
           test "$(git diff --name-status HEAD^ HEAD)" = \
-            "$(printf 'A\t.github/workflows/gates-observe-7f71801.yml\nA\ttools/gates_observe_7f71801.py')"
+            "$(printf 'M\t.github/workflows/gates-observe-7f71801.yml\nM\ttools/gates_observe_7f71801.py')"
           test -z "$(git status --porcelain)"
 
       - name: 安装 SAML xmlsec 原生闭包
@@ -85,6 +85,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: cargo test --locked
+        env:
+          CARGO_PROFILE_TEST_SPLIT_DEBUGINFO: unpacked
         shell: python3 -I -B tools/gates_observe_7f71801.py {0}
         run: cargo test --workspace --all-features --locked
 
