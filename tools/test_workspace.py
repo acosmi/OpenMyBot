@@ -109,11 +109,22 @@ def main():
             status = build.returncode
             if status == 0:
                 plugin = checked_plugin(build.stdout, target, original)
+                # Temporary diagnostic only. The wrapper and fixture build
+                # inherit no split setting. The full test command below is intact.
+                from runpy import run_path
+                focused = run_path(str(ROOT / "tools/gates_four_tests_0114d173.py"))
+                original_exe = executable(Path(plugin))
+                focused["before_workspace"](
+                    {**os.environ, KEY: plugin, "CARGO_PROFILE_TEST_SPLIT_DEBUGINFO": "unpacked"}
+                )
+                verify_alias(Path(plugin), original_exe)
+                if checked_plugin(build.stdout, target, original) != plugin:
+                    raise ValueError("unexpected SDK fixture after focused diagnostics")
                 # Restore the caller's target settings (notably xtask's child
                 # target). Only the test process tree receives the fixture path.
                 status = subprocess.run(
-                    ["cargo", "test", "--workspace", "--all-features", "--locked"],
-                    cwd=ROOT, env={**os.environ, KEY: plugin},
+                    ["cargo", "test", "--workspace", "--all-features", "--locked", "--no-fail-fast"],
+                    cwd=ROOT, env={**os.environ, KEY: plugin, "CARGO_PROFILE_TEST_SPLIT_DEBUGINFO": "unpacked"},
                 ).returncode
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"workspace test fixture: {error}", file=sys.stderr)
