@@ -3818,6 +3818,7 @@ mod tests {
             }
         }
 
+        #[cfg(all(feature = "postgres-supervisor", target_os = "macos"))]
         pub(super) fn write_count(&self) -> usize {
             self.writes.load(Ordering::Relaxed)
         }
