@@ -872,6 +872,7 @@ impl SharedPgReadPhases {
             *slot = Some(gate);
         }
     }
+    #[cfg(target_os = "macos")]
     fn counts(&self) -> (usize, usize, usize) {
         (
             self.io.load(Ordering::SeqCst),
@@ -930,6 +931,7 @@ impl tracing::Subscriber for SharedPgPhaseSubscriber {
     }
 }
 
+#[cfg(target_os = "macos")]
 async fn shared_pg_original_probe(
     f: &Fixture,
     controller_pid: i32,
@@ -1002,6 +1004,7 @@ async fn shared_pg_original_probe(
     Ok((held, probe, pid, observation))
 }
 
+#[cfg(target_os = "macos")]
 async fn shared_pg_final_lock(
     observer: &tokio_postgres::Client,
     controller_pid: i32,
@@ -1026,6 +1029,7 @@ async fn shared_pg_final_lock(
     }).await.map_err(|_| "actual shared final statement Lock/PID was not observed".to_owned())?
 }
 
+#[cfg(target_os = "macos")]
 async fn shared_pg_destroy_pool(pool: &Pool) -> Result<(), String> {
     let observations = pool.connection_observations();
     pool.close();
@@ -1043,6 +1047,7 @@ async fn shared_pg_destroy_pool(pool: &Pool) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 async fn shared_pg_other_key_remains_readable(f: &Fixture, id: &str) -> Result<(), String> {
     let auth = f.auth();
     let bytes = f
@@ -1060,6 +1065,7 @@ async fn shared_pg_other_key_remains_readable(f: &Fixture, id: &str) -> Result<(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 async fn shared_pg_closed_read_is_denied(
     f: &Fixture,
     id: &str,
@@ -1079,6 +1085,7 @@ async fn shared_pg_closed_read_is_denied(
     )
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug)]
 enum SharedPgFinalLeg {
     ReleasedAck,
