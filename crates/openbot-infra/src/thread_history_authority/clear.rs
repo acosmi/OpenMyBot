@@ -446,10 +446,10 @@ impl ClearAuthority<'_> {
         &mut self,
         bytes: usize,
     ) -> Result<Option<[crate::recovery_control::RestoreCapacityReservation; 2]>, Error> {
-        match self {
-            Self::Ordinary(_) => Ok(None),
+        match (self, bytes) {
+            (Self::Ordinary(_), _) => Ok(None),
             #[cfg(all(feature = "server-runtime", target_os = "macos"))]
-            Self::Pending { stages, .. } => {
+            (Self::Pending { stages, .. }, bytes) => {
                 use crate::recovery_control::RestoreCapacityResource as Resource;
                 let bytes = u64::try_from(bytes).map_err(|_| Error::Unavailable)?;
                 let metadata = stages

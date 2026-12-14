@@ -20,6 +20,9 @@ pub use activation::{ActivationBinding, ActivationPhase, OrdinaryStartupBounds};
 pub(crate) use activation::{Hex32, ServerDatabaseSite};
 #[cfg(feature = "desktop-local")]
 pub use entry::ReadOnlyRestoreOwner;
+pub(crate) use entry::RestoreStageIntent;
+#[cfg(all(feature = "server-runtime", target_os = "macos"))]
+pub(crate) use entry::RestoreStages;
 pub use entry::{
     OwnedRecoveryRequestFile, OwnedRestoreCandidatePlan, RecoveryRequestExpected,
     RecoveryRequestPurpose, RestoreCandidateIsolationInput, RestoreControlSession,
@@ -27,11 +30,9 @@ pub use entry::{
     VerifiedRecoveryHostIntent, VerifiedServiceRecoveryHost,
     load_service_recovery_host_from_config,
 };
-pub(crate) use entry::{RestoreStageIntent, RestoreStages};
-pub(crate) use journal::{
-    CommitAck as RestoreCommitAck, Disposition as RestoreDisposition,
-    RollbackAck as RestoreRollbackAck, Stage as RestoreStage,
-};
+#[cfg(all(feature = "server-runtime", target_os = "macos"))]
+pub(crate) use journal::{CommitAck as RestoreCommitAck, RollbackAck as RestoreRollbackAck};
+pub(crate) use journal::{Disposition as RestoreDisposition, Stage as RestoreStage};
 pub use journal::{NativeExit, PipeJoin, ProcessStart};
 #[cfg(feature = "desktop-local")]
 pub use ordinary::LocalFreshProof;

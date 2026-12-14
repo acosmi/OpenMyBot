@@ -458,6 +458,7 @@ impl ActivationBinding {
     /// The restored Local site of one restore operation: its generation and
     /// actual PostgreSQL tuple, the restored business IDs, the operation's
     /// epoch and its two target-slot key references (spec revision R484 ¶8134).
+    #[cfg(all(feature = "server-runtime", target_os = "macos"))]
     pub(super) fn restored(
         [
             dataset_id,
