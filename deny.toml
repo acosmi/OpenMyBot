@@ -471,7 +471,7 @@ crate = "windows_x86_64_msvc@0.52.6"
 allow-globs = ["lib/windows.0.52.0.lib"]
 
 [[bans.build.bypass]]
-crate = "cookie@0.18.2"
+crate = "cookie@0.18.3"
 # 上游 CI 维护脚本，只被 crate 自己的 .travis.yml 引用；build.rs/src/Cargo.toml 零引用，
 # 依赖构建不会执行。完整内容与 SHA 由 UI dependency guard 锁定。
 allow-globs = ["scripts/test.sh"]

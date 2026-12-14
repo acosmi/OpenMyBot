@@ -85,7 +85,7 @@ grep -qF 'pub fn open_with_protocol(url: &str, protocol: &str)' \
 # Every build script that Batch 15 added. Hash equality is intentionally stronger than a keyword
 # scan: any new side effect, even without a familiar network/process spelling, requires re-review.
 check_hash camino-1.2.5 build.rs 5bc29910c9644c320a7cceed121474915f7e832f484f1bf694dec80a45182aa0
-check_hash cookie-0.18.2 build.rs 75c45e6b8566ca721dd5759b6ef16e365d5cb201660eee5ec04e278f9d1eefe2
+check_hash cookie-0.18.3 build.rs 75c45e6b8566ca721dd5759b6ef16e365d5cb201660eee5ec04e278f9d1eefe2
 check_hash crossbeam-deque-0.8.7 build.rs e40cf96d7d7b1650f9f53a3f578633a178324dbea1d905b3f71a75b45d3982a1
 check_hash erased-serde-0.4.10 build.rs cc81259cd7861fc7c4b054656fc50bc381b5e96f22501e1c77f045ca93d41f77
 check_hash icu_calendar_data-2.2.0 build.rs c2d446772e3d766a804963dbf36e51729f910920f91f4b68c0c199fe6ca0853e
@@ -120,7 +120,7 @@ check_hash base16-0.2.1 LICENSE-CC0 a2010f343487d3f7618affe54f789f5487602331c0a8
 check_hash xxhash-rust-0.8.18 LICENSE c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566
 check_hash windows_x86_64_gnu-0.52.6 lib/libwindows.0.52.0.a 33f0f658b3d2108a4b7ba7809e2dcb5ad0431d9c474be5adc5efa2944f24f665
 check_hash windows_x86_64_msvc-0.52.6 lib/windows.0.52.0.lib 24d8cbc445955b0d48041948a3c71ce2cddb948c089b25ec7106fadd9f3efde0
-check_hash cookie-0.18.2 scripts/test.sh a76191d56d96c32efcb6883e0983e86beb4c6842e6e5c5a8bfded4c8183ff6f6
+check_hash cookie-0.18.3 scripts/test.sh a76191d56d96c32efcb6883e0983e86beb4c6842e6e5c5a8bfded4c8183ff6f6
 check_hash leptos-use-0.18.3 template/createfn.sh b5cc498eca3f1bc4d9cf75e6ce30b37c59788e9030fb030c72184178097c820b
 
 grep -qxF '    "CC0-1.0",' deny.toml || fail 'CC0-1.0 license decision missing'
