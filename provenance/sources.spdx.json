@@ -437,18 +437,24 @@
     {
       "SPDXID": "SPDXRef-Package-crate-pulldown-cmark",
       "name": "pulldown-cmark",
-      "versionInfo": "0.13.4",
-      "downloadLocation": "https://crates.io/api/v1/crates/pulldown-cmark/0.13.4/download",
+      "versionInfo": "0.13.6",
+      "downloadLocation": "https://crates.io/api/v1/crates/pulldown-cmark/0.13.6/download",
       "filesAnalyzed": false,
+      "checksums": [
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+        }
+      ],
       "licenseConcluded": "MIT",
       "licenseDeclared": "MIT",
       "copyrightText": "NOASSERTION",
-      "sourceInfo": "无 SHA256：本条只钉版本号，`.crate` 文件的摘要由 Cargo.lock 的 checksum 字段承担（本仓 Cargo.lock 当前尚未引入该依赖，见 provenance 的 status 说明）。",
+      "sourceInfo": "crates.io 原始 .crate 文件的 SHA-256 与 Cargo.lock 中 pulldown-cmark 0.13.6 的 checksum 一致。",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:cargo/pulldown-cmark@0.13.4"
+          "referenceLocator": "pkg:cargo/pulldown-cmark@0.13.6"
         }
       ],
       "primaryPackagePurpose": "LIBRARY"

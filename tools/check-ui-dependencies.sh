@@ -104,7 +104,7 @@ check_hash paste-1.0.15 build.rs dba46ae4291317fb644ba2143f44eaf54a8ab946ba1367a
 check_hash proc-macro2-diagnostics-0.10.1 build.rs 66fcc487972086f42011c84a1949861799dc7cfde1e56201d22cf8e71b59b8b1
 check_hash rayon-core-1.13.0 build.rs fa31cb198b772600d100a7c403ddedccef637d2e6b2da431fa7f02ca41307fc6
 check_hash reactive_graph-0.2.14 build.rs 11ccc42a6266f3bb42677ff796dd8f456a72460f0a20a83cce22bb29dfec534e
-check_hash rustix-1.1.4 build.rs 74cb32e64aa6fe99c2496a425b016e22f4e43c438a8237966b8acae04a98eaf9
+check_hash rustix-1.1.6 build.rs f7609b919173e7121493266d0f89db724a1e47bb105ebd05397f869639603eec
 check_hash server_fn-0.8.13 build.rs 11ccc42a6266f3bb42677ff796dd8f456a72460f0a20a83cce22bb29dfec534e
 check_hash server_fn_macro-0.8.10 build.rs 11ccc42a6266f3bb42677ff796dd8f456a72460f0a20a83cce22bb29dfec534e
 check_hash slotmap-1.1.1 build.rs fa4b3bd978b8f9c9a619b6fd61b4471a9b0a386335dd3b1fc8997daa8a16c4ff
