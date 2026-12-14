@@ -1,5 +1,7 @@
 # OpenMyBot
 
+**快速入门（仅文档翻译）：** [日本語](README.md#quickstart-ja) · [한국어](README.md#quickstart-ko) · [Español (Latinoamérica)](README.md#quickstart-es-419) · [Português (Brasil)](README.md#quickstart-pt-br)
+
 OpenMyBot 通过本地守护进程、CLI 和 MCP 接口管理智能体任务，与 Wrok Bot 共用同一套 Rust 引擎。
 
 **wrok Code（原 CrabCode）** 是当前支持的宿主。可在[官方发版仓库](https://github.com/acosmi/wrokcode)查看[全部版本](https://github.com/acosmi/wrokcode/releases)。首次使用 OpenMyBot，建议下载 [v1.1.32 终端版](https://github.com/acosmi/wrokcode/releases/tag/v1.1.32)。
