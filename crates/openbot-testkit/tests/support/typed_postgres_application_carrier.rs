@@ -27,7 +27,9 @@ use openbot_contracts::{
     request_binding::HostRequestBindingError,
     runtime_capabilities::{RuntimeCapabilitiesResponse, RuntimeCapabilityHostMode},
 };
-use openbot_desktop::{DesktopTauriProtocol, InProcessTransport};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use openbot_desktop::DesktopTauriProtocol;
+use openbot_desktop::InProcessTransport;
 use openbot_domain::{
     identity::session::{SessionHashKey, SessionToken, SessionTokenHash},
     policy::{ActionPolicy, PolicyMode},
@@ -57,7 +59,6 @@ use openbot_server::{
 use serde_json::{Value, json};
 use std::{
     future::Future,
-    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -86,6 +87,7 @@ pub(crate) enum Case {
     WindowGeneration,
     SessionCapabilities,
 }
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 impl Case {
     fn id(self) -> &'static str {
         match self {
@@ -151,10 +153,12 @@ pub(crate) async fn run(case: Case) {
         let mut host = Host {
             pool,
             vault,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             assets: std::env::temp_dir().join(format!("openbot-typedcarrier-{}", Uuid::new_v4())),
             assembly: None,
             auth: None,
             transport: None,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             protocol: None,
             router: None,
             capability_replies: None,
@@ -173,10 +177,14 @@ pub(crate) async fn run(case: Case) {
         outcome
     })
     .await;
+    // Only the full, bound-window run qualifies as acceptance evidence.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     println!(
         "C8_EVIDENCE {}",
         json!({"caseId":case.id(),"sourceHead":head,"specSha256":spec,"sharedApplication":true,"positiveChecksPassed":true,"negativeChecksPassed":true,"ownedResourcesClosed":true})
     );
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    eprintln!("Non-window checks only. Bound windows were not verified; not acceptance evidence.");
 }
 
 struct ClosedRemote(Arc<AtomicUsize>);
@@ -240,10 +248,12 @@ impl openbot_application::ApplicationService for CapabilityReplyObserver {
 struct Host {
     pool: DatabasePool,
     vault: CredentialRecordVault,
-    assets: PathBuf,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    assets: std::path::PathBuf,
     assembly: Option<PostgresApplicationAssembly>,
     auth: Option<Arc<PostgresSessionAuthResolver>>,
     transport: Option<Arc<InProcessTransport>>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     protocol: Option<DesktopTauriProtocol>,
     router: Option<Router>,
     capability_replies: Option<Arc<CapabilityReplyObserver>>,
@@ -407,18 +417,22 @@ impl Host {
             "http_application_allocation",
         )?;
         self.router = Some(router(server)); // No listener/server task is started.
-        std::fs::create_dir(&self.assets).map_err(|_| "owned_assets_create")?;
-        std::fs::write(self.assets.join("index.html"), "<!doctype html><html lang=\"en\"><head><script type=\"module\" src=\"/openbot-bootstrap.mjs\"></script></head><body></body></html>").map_err(|_| "owned_index_write")?;
-        std::fs::write(self.assets.join("openbot-bootstrap.mjs"), "export {};")
-            .map_err(|_| "owned_bootstrap_write")?;
-        self.protocol = Some(
-            DesktopTauriProtocol::open(&self.assets, transport.clone())
-                .map_err(|_| "production_window_protocol")?,
-        );
-        let protocol = self.protocol.as_ref().ok_or("protocol_missing")?;
-        for (label, resolved) in ["main", "other"].into_iter().zip(&self.identities) {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let protocol = {
+            std::fs::create_dir(&self.assets).map_err(|_| "owned_assets_create")?;
+            std::fs::write(self.assets.join("index.html"), "<!doctype html><html lang=\"en\"><head><script type=\"module\" src=\"/openbot-bootstrap.mjs\"></script></head><body></body></html>").map_err(|_| "owned_index_write")?;
+            std::fs::write(self.assets.join("openbot-bootstrap.mjs"), "export {};")
+                .map_err(|_| "owned_bootstrap_write")?;
+            self.protocol = Some(
+                DesktopTauriProtocol::open(&self.assets, transport.clone())
+                    .map_err(|_| "production_window_protocol")?,
+            );
+            self.protocol.as_ref().ok_or("protocol_missing")?
+        };
+        for (_label, resolved) in ["main", "other"].into_iter().zip(&self.identities) {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             protocol
-                .bind_window(label, resolved.context().clone(), None)
+                .bind_window(_label, resolved.context().clone(), None)
                 .map_err(|_| "verified_window_bind")?;
             resolved
                 .context()
@@ -434,6 +448,7 @@ impl Host {
 
     async fn exercise(&self, case: Case) -> Result<(), String> {
         let transport = self.transport.as_ref().ok_or("transport_missing")?;
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         let protocol = self.protocol.as_ref().ok_or("protocol_missing")?;
         let router = self.router.as_ref().ok_or("router_missing")?;
         let auth = self.auth.as_ref().ok_or("resolver_missing")?;
@@ -461,20 +476,24 @@ impl Host {
                         status == StatusCode::OK && http_user.user == user,
                         "typed_http_current_user_parity",
                     )?;
-                    let (status, body) = window(
-                        protocol,
-                        ["main", "other"][index],
-                        TOKENS[1 - index],
-                        "/api/me",
-                    )
-                    .await?;
-                    let window_user: CurrentUserResponse =
-                        serde_json::from_slice(&body).map_err(|_| "window_current_user_dto")?;
-                    require(
-                        status == StatusCode::OK && window_user.user == user,
-                        "renderer_cookie_cannot_change_actor",
-                    )?;
+                    #[cfg(any(target_os = "macos", target_os = "windows"))]
+                    {
+                        let (status, body) = window(
+                            protocol,
+                            ["main", "other"][index],
+                            TOKENS[1 - index],
+                            "/api/me",
+                        )
+                        .await?;
+                        let window_user: CurrentUserResponse =
+                            serde_json::from_slice(&body).map_err(|_| "window_current_user_dto")?;
+                        require(
+                            status == StatusCode::OK && window_user.user == user,
+                            "renderer_cookie_cannot_change_actor",
+                        )?;
+                    }
                 }
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
                 require(
                     window(protocol, "unknown", TOKENS[0], "/api/me").await?.0
                         == StatusCode::UNAUTHORIZED,
@@ -497,13 +516,16 @@ impl Host {
                     status == StatusCode::OK && http_model == model,
                     "typed_http_model_parity",
                 )?;
-                let (status, body) = window(protocol, "main", TOKENS[1], &path).await?;
-                let window_model: ModelConnection =
-                    serde_json::from_slice(&body).map_err(|_| "window_model_dto")?;
-                require(
-                    status == StatusCode::OK && window_model == model,
-                    "typed_window_model_parity",
-                )?;
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                {
+                    let (status, body) = window(protocol, "main", TOKENS[1], &path).await?;
+                    let window_model: ModelConnection =
+                        serde_json::from_slice(&body).map_err(|_| "window_model_dto")?;
+                    require(
+                        status == StatusCode::OK && window_model == model,
+                        "typed_window_model_parity",
+                    )?;
+                }
                 match case {
                     Case::ModelStorage => {
                         let mut invalid = model_input()?;
@@ -537,10 +559,14 @@ impl Host {
                             "typed_other_owner_refused",
                         )?;
                         require(
-                            http(router, TOKENS[1], &path).await?.0 == StatusCode::NOT_FOUND
-                                && window(protocol, "other", TOKENS[0], &path).await?.0
-                                    == StatusCode::NOT_FOUND,
-                            "http_window_other_owner_refused",
+                            http(router, TOKENS[1], &path).await?.0 == StatusCode::NOT_FOUND,
+                            "http_other_owner_refused",
+                        )?;
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
+                        require(
+                            window(protocol, "other", TOKENS[0], &path).await?.0
+                                == StatusCode::NOT_FOUND,
+                            "window_other_owner_refused",
                         )?;
                         let AppReply::ModelConnections(page) = transport
                             .execute(
@@ -557,41 +583,45 @@ impl Host {
                         require(page.connections.is_empty(), "other_owner_inventory_empty")?;
                     }
                     Case::WindowGeneration => {
-                        require(
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
+                        {
+                            require(
+                                protocol
+                                    .bind_window("main", b.context().clone(), None)
+                                    .is_err(),
+                                "bound_label_replacement_refused",
+                            )?;
+                            require(
+                                protocol
+                                    .unbind_window("main")
+                                    .map_err(|_| "window_unbind")?,
+                                "window_removed",
+                            )?;
+                            require(
+                                window(protocol, "main", TOKENS[0], &path).await?.0
+                                    == StatusCode::UNAUTHORIZED,
+                                "closed_window_refused",
+                            )?;
                             protocol
                                 .bind_window("main", b.context().clone(), None)
-                                .is_err(),
-                            "bound_label_replacement_refused",
-                        )?;
-                        require(
+                                .map_err(|_| "same_label_new_binding")?;
+                            require(
+                                window(protocol, "main", TOKENS[0], &path).await?.0
+                                    == StatusCode::NOT_FOUND,
+                                "rebound_label_new_principal",
+                            )?;
                             protocol
                                 .unbind_window("main")
-                                .map_err(|_| "window_unbind")?,
-                            "window_removed",
-                        )?;
-                        require(
-                            window(protocol, "main", TOKENS[0], &path).await?.0
-                                == StatusCode::UNAUTHORIZED,
-                            "closed_window_refused",
-                        )?;
-                        protocol
-                            .bind_window("main", b.context().clone(), None)
-                            .map_err(|_| "same_label_new_binding")?;
-                        require(
-                            window(protocol, "main", TOKENS[0], &path).await?.0
-                                == StatusCode::NOT_FOUND,
-                            "rebound_label_new_principal",
-                        )?;
-                        protocol
-                            .unbind_window("main")
-                            .map_err(|_| "rebound_unbind")?;
-                        protocol
-                            .bind_window("main", a.context().clone(), None)
-                            .map_err(|_| "verified_a_rebind")?;
-                        require(
-                            window(protocol, "main", TOKENS[0], &path).await?.0 == StatusCode::OK,
-                            "rebound_positive_before_generation",
-                        )?;
+                                .map_err(|_| "rebound_unbind")?;
+                            protocol
+                                .bind_window("main", a.context().clone(), None)
+                                .map_err(|_| "verified_a_rebind")?;
+                            require(
+                                window(protocol, "main", TOKENS[0], &path).await?.0
+                                    == StatusCode::OK,
+                                "rebound_positive_before_generation",
+                            )?;
+                        }
                         let client = self.pool.get().await.map_err(|_| "generation_connection")?;
                         require(client.execute("UPDATE public.users SET auth_generation=auth_generation+1 WHERE id=$1 AND auth_generation=0", &[&ACTORS[0]]).await.map_err(|_| "owned_generation_update")? == 1, "one_actor_generation_advanced")?;
                         drop(client);
@@ -613,12 +643,15 @@ impl Host {
                             ),
                             "typed_stale_generation_refused",
                         )?;
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
                         require(
                             window(protocol, "main", TOKENS[0], &path).await?.0
-                                == StatusCode::NOT_FOUND
-                                && http(router, TOKENS[0], &path).await?.0
-                                    == StatusCode::UNAUTHORIZED,
-                            "window_http_stale_generation_refused",
+                                == StatusCode::NOT_FOUND,
+                            "window_stale_generation_refused",
+                        )?;
+                        require(
+                            http(router, TOKENS[0], &path).await?.0 == StatusCode::UNAUTHORIZED,
+                            "http_stale_generation_refused",
                         )?;
                         require(
                             a.context()
@@ -680,17 +713,20 @@ impl Host {
                         && from_http.revision() != typed.revision(),
                     "typed_http_actual_server_capabilities",
                 )?;
-                require(
-                    window(protocol, "main", TOKENS[0], "/api/me").await?.0 == StatusCode::OK,
-                    "bound_window_positive_control",
-                )?;
-                require(
-                    window(protocol, "main", TOKENS[0], "/api/me/capabilities")
-                        .await?
-                        .0
-                        == StatusCode::UNAUTHORIZED,
-                    "server_collector_window_issuer_refused",
-                )?;
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                {
+                    require(
+                        window(protocol, "main", TOKENS[0], "/api/me").await?.0 == StatusCode::OK,
+                        "bound_window_positive_control",
+                    )?;
+                    require(
+                        window(protocol, "main", TOKENS[0], "/api/me/capabilities")
+                            .await?
+                            .0
+                            == StatusCode::UNAUTHORIZED,
+                        "server_collector_window_issuer_refused",
+                    )?;
+                }
                 require(
                     snapshot(&self.pool).await? == before,
                     "capability_positive_and_source_denial_read_only",
@@ -741,6 +777,7 @@ impl Host {
                     "other_session_capability_positive",
                 )?;
                 // Models check actor/generation, not sessions; this is intentionally still readable.
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
                 require(
                     window(protocol, "main", TOKENS[0], "/api/me/model-connections")
                         .await?
@@ -862,6 +899,7 @@ impl Host {
         if let Some(auth) = &self.auth {
             auth.close_request_bindings();
         }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         if let Some(protocol) = self.protocol.take() {
             for label in ["main", "other"] {
                 clean &= protocol.unbind_window(label).is_ok();
@@ -880,13 +918,16 @@ impl Host {
         self.identities.clear();
         self.auth.take();
         self.pool.close();
-        for file in ["index.html", "openbot-bootstrap.mjs"] {
-            if let Err(error) = std::fs::remove_file(self.assets.join(file)) {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            for file in ["index.html", "openbot-bootstrap.mjs"] {
+                if let Err(error) = std::fs::remove_file(self.assets.join(file)) {
+                    clean &= error.kind() == std::io::ErrorKind::NotFound;
+                }
+            }
+            if let Err(error) = std::fs::remove_dir(&self.assets) {
                 clean &= error.kind() == std::io::ErrorKind::NotFound;
             }
-        }
-        if let Err(error) = std::fs::remove_dir(&self.assets) {
-            clean &= error.kind() == std::io::ErrorKind::NotFound;
         }
         require(
             clean && self.wire.load(Ordering::SeqCst) == 0,
@@ -948,6 +989,7 @@ async fn http(router: &Router, token: &str, path: &str) -> Result<(StatusCode, V
     safe_body(&body)?;
     Ok((status, body))
 }
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 async fn window(
     protocol: &DesktopTauriProtocol,
     label: &str,
