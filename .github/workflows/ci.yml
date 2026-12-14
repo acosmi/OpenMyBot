@@ -59,7 +59,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: cargo test --locked
-        run: cargo test --workspace --all-features --locked
+        run: python3 -I -B tools/test_workspace.py
 
       - name: W-7 safe dialer dependency / C-FFI guard
         run: bash tools/check-safe-dialer-dependencies.sh
