@@ -112,8 +112,8 @@ def main():
                 # Restore the caller's target settings (notably xtask's child
                 # target). Only the test process tree receives the fixture path.
                 status = subprocess.run(
-                    ["cargo", "test", "--workspace", "--all-features", "--locked"],
-                    cwd=ROOT, env={**os.environ, KEY: plugin},
+                    ["cargo", "test", "--workspace", "--all-features", "--locked", "--no-fail-fast"],
+                    cwd=ROOT, env={**os.environ, KEY: plugin, "CARGO_PROFILE_TEST_SPLIT_DEBUGINFO": "unpacked"},
                 ).returncode
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"workspace test fixture: {error}", file=sys.stderr)

@@ -1,0 +1,327 @@
+# One-shot diagnostic only, not formal CI. No artifact publishing.
+# Only the workspace test child requests split DWARF and --no-fail-fast.
+# Every gate retains its exit status. Diagnostic completeness is a separate verdict.
+name: Linux consolidated ACK diagnostic 3840f509
+
+on:
+  push:
+    branches: [dot/omb-gates-consolidated-ack-20261214]
+    paths:
+      - .github/workflows/gates-consolidated-ack-3840f509.yml
+      - tools/gates_consolidated_ack_3840f509.py
+      - tools/test_workspace.py
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gates:
+    name: gates（fmt / clippy / test / native guards / fixtures only）
+    if: >-
+      github.repository == 'acosmi/OpenMyBot' &&
+      github.ref == 'refs/heads/dot/omb-gates-consolidated-ack-20261214' &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Verify parent and bounded diagnostic diff
+        id: identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = 3840f509e6198753c4de74db401f156373279234
+          test "$(git diff --name-status HEAD^ HEAD)" = \
+            "$(printf 'A\t.github/workflows/gates-consolidated-ack-3840f509.yml\nA\ttools/gates_consolidated_ack_3840f509.py\nM\ttools/test_workspace.py')"
+          test "$(git show HEAD^:tools/test_workspace.py | sha256sum)" = 'e2ff98b9e7f1545406ad8c16d5826aec836ed007eecd2dd4200ad7f438dd30cc  -'
+          printf '%s\n' '096a9a4e8d3dcd6993abee9abcc89e60189fdd72737cedec99fe688da66af294  tools/test_workspace.py' \
+            '92895df2d785e6f7afbd06feaafd445ce5abc081bf9cf4cf6aef7770daf89028  tools/gates_consolidated_ack_3840f509.py' | sha256sum -c -
+          test -z "$(git status --porcelain)"
+
+      - name: 安装 SAML xmlsec 原生闭包
+        id: native
+        run: |
+          sudo apt-get update
+          # libxmlsec1-dev selects the OpenSSL backend for the runner's ABI.
+          sudo apt-get install -y libxml2-dev libxmlsec1-dev libclang-dev pkg-config libssl-dev ripgrep
+          xmlsec1-config --version
+          pkg-config --modversion libxml-2.0 openssl xmlsec1-openssl
+          rg --version
+
+      - name: 安装 rust-toolchain.toml 钉住的工具链
+        id: toolchain
+        run: rustup show
+
+      - name: 记录版本（判红时的第一手证据）
+        id: versions
+        run: |
+          rustc --version
+          cargo --version
+          cargo fmt --version
+          cargo clippy --version
+
+      - name: Verify a cold default target; reproduce the original cache-miss environment
+        id: cold
+        run: |
+          set -euo pipefail
+          test "$(rustc --version)" = 'rustc 1.98.0 (88d9e12ae 2026-08-18)'
+          test "$(cargo --version)" = 'cargo 1.98.0 (797e8a9bc 2026-08-05)'
+          test ! -e target
+          test ! -L target
+          for key in CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR CARGO_BUILD_JOBS \
+            CARGO_MAKEFLAGS MAKEFLAGS RUST_TEST_THREADS RUSTFLAGS CARGO_ENCODED_RUSTFLAGS \
+            RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER \
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS; do
+            if [[ -v $key ]]; then echo 'Unexpected build environment override'; exit 2; fi
+          done
+          if compgen -A variable CARGO_PROFILE_ >/dev/null; then
+            echo 'Unexpected profile override'; exit 2
+          fi
+          printf '%s\n' 'CARGO_INCREMENTAL=0' 'CACHE_ON_FAILURE=false' >> "$GITHUB_ENV"
+
+      - name: cargo fmt --check
+        id: fmt
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy --all-targets --all-features -D warnings
+        id: clippy
+        shell: python3 -I -B tools/gates_consolidated_ack_3840f509.py {0}
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: cargo test --locked
+        id: workspace
+        shell: python3 -I -B tools/gates_consolidated_ack_3840f509.py {0}
+        run: python3 -I -B tools/test_workspace.py
+
+      # Keep the original ordered fmt / Clippy / test prefix. Below it, unrelated
+      # checks can still provide evidence after a failure; no step waives failure.
+      - name: Check available volumes before independent guards
+        id: space
+        if: >-
+          ${{ !cancelled() &&
+              steps.checkout.outcome == 'success' &&
+              steps.identity.outcome == 'success' &&
+              steps.native.outcome == 'success' &&
+              steps.toolchain.outcome == 'success' &&
+              steps.versions.outcome == 'success' &&
+              steps.cold.outcome == 'success' }}
+        run: |
+          python3 -I -B - <<'PY'
+          import os
+          from pathlib import Path
+          dirs = {"workspace": Path.cwd(), "tmp": Path(os.environ.get("TMPDIR") or "/tmp"),
+                  "runner": Path(os.environ["RUNNER_TEMP"]),
+                  "cargo": Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")}
+          for name in ("target", "target-xtask"):
+              path = Path.cwd() / name
+              try:
+                  path.lstat()
+              except FileNotFoundError:
+                  continue  # Not yet created: its parent is the workspace.
+              if path.resolve(strict=True) != path:
+                  raise SystemExit("blocked: redirected target")
+              dirs[name] = path
+          for name, path in dirs.items():
+              if not path.is_dir():
+                  raise SystemExit("blocked: unknown volume for " + name)
+              v = os.statvfs(path)
+              print(name, "available blocks", v.f_bavail, "inodes", v.f_favail, "quota unknown")
+              if min(v.f_blocks, v.f_files, v.f_bavail, v.f_favail) <= 0:
+                  raise SystemExit("blocked: exhausted or unknown capacity for " + name)
+          PY
+
+      - name: W-7 safe dialer dependency / C-FFI guard
+        id: w7
+        if: ${{ !cancelled() && steps.space.outcome == 'success' }}
+        run: bash tools/check-safe-dialer-dependencies.sh
+
+      - name: Require this run’s generated SAML bindings before W-7b
+        id: bindings
+        if: ${{ !cancelled() && steps.space.outcome == 'success' }}
+        run: |
+          python3 -I -B - <<'PY'
+          import os, re
+          from pathlib import Path
+          root = Path.cwd() / "target/debug/build"
+          if not root.is_dir() or root.resolve(strict=True) != root:
+              raise SystemExit("blocked: missing or redirected build root")
+          def stop(error):
+              raise SystemExit("blocked: incomplete bindings scan")
+          seen = 0
+          for directory, dirs, files in os.walk(root, onerror=stop):
+              here = Path(directory)
+              for name in dirs:
+                  if (name == "xmlsec_bindings.rs" or
+                          ((name.startswith("samael-") or here.name.startswith("samael-"))
+                           and (here / name).is_symlink())):
+                      raise SystemExit("blocked: redirected or invalid bindings directory")
+              if "xmlsec_bindings.rs" not in files:
+                  continue
+              p = here / "xmlsec_bindings.rs"
+              if (not re.fullmatch(r"samael-[0-9a-f]+/out/xmlsec_bindings\.rs", str(p.relative_to(root)))
+                      or p.resolve(strict=True) != p or not p.is_file()):
+                  raise SystemExit("blocked: misplaced or redirected bindings")
+              with p.open("rb") as source:
+                  lines = sum(line.endswith(b"\n") for line in source)
+              if lines < 40000:
+                  raise SystemExit("blocked: incomplete generated bindings")
+              seen += 1
+              print("SAML bindings", seen, "lines", lines)
+          if not seen:
+              raise SystemExit("blocked: no generated SAML bindings in this cold target")
+          PY
+
+      - name: W-7b SAML / xmlsec / OpenSSL / libxml2 FFI guard
+        id: w7b
+        if: ${{ !cancelled() && steps.space.outcome == 'success' && steps.bindings.outcome == 'success' }}
+        run: bash tools/check-saml-dependencies.sh
+
+      - name: G3 WebSocket dependency / unsafe delta guard
+        id: websocket
+        if: ${{ !cancelled() && steps.space.outcome == 'success' }}
+        run: bash tools/check-websocket-dependencies.sh
+
+      - name: G3/G8 Intelligence importer crypto / runtime-exclusion guard
+        id: importer
+        if: ${{ !cancelled() && steps.space.outcome == 'success' }}
+        run: bash tools/check-intelligence-import-dependencies.sh
+
+      - name: Shared Application ownership guard mutation tests
+        id: assembly_tests
+        if: ${{ !cancelled() && steps.space.outcome == 'success' }}
+        run: python3 -B tools/test_application_assembly_guard.py
+
+      - name: Shared Application constructor ownership guard
+        id: assembly_guard
+        if: ${{ !cancelled() && steps.space.outcome == 'success' }}
+        run: bash tools/check-application-assembly.sh
+
+      # Only the public fixtures, not a parity or release certification.
+      - name: Check available volumes before xtask parity
+        id: parity_space
+        if: ${{ !cancelled() && steps.space.outcome == 'success' }}
+        run: |
+          python3 -I -B - <<'PY'
+          import os
+          from pathlib import Path
+          dirs = {"workspace": Path.cwd(), "tmp": Path(os.environ.get("TMPDIR") or "/tmp"),
+                  "runner": Path(os.environ["RUNNER_TEMP"]),
+                  "cargo": Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")}
+          for name in ("target", "target-xtask"):
+              path = Path.cwd() / name
+              try:
+                  path.lstat()
+              except FileNotFoundError:
+                  continue  # Not yet created: its parent is the workspace.
+              if path.resolve(strict=True) != path:
+                  raise SystemExit("blocked: redirected target")
+              dirs[name] = path
+          for name, path in dirs.items():
+              if not path.is_dir():
+                  raise SystemExit("blocked: unknown volume for " + name)
+              v = os.statvfs(path)
+              print(name, "available blocks", v.f_bavail, "inodes", v.f_favail, "quota unknown")
+              if min(v.f_blocks, v.f_files, v.f_bavail, v.f_favail) <= 0:
+                  raise SystemExit("blocked: exhausted or unknown capacity for " + name)
+          PY
+
+      - name: xtask fixture structure (fixtures only)
+        id: parity
+        if: ${{ !cancelled() && steps.parity_space.outcome == 'success' }}
+        run: cargo xtask parity-check --fixtures-only
+
+      - name: Check available volumes before xtask recount
+        id: recount_space
+        if: ${{ !cancelled() && steps.parity_space.outcome == 'success' }}
+        run: |
+          python3 -I -B - <<'PY'
+          import os
+          from pathlib import Path
+          dirs = {"workspace": Path.cwd(), "tmp": Path(os.environ.get("TMPDIR") or "/tmp"),
+                  "runner": Path(os.environ["RUNNER_TEMP"]),
+                  "cargo": Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")}
+          for name in ("target", "target-xtask"):
+              path = Path.cwd() / name
+              try:
+                  path.lstat()
+              except FileNotFoundError:
+                  continue  # Not yet created: its parent is the workspace.
+              if path.resolve(strict=True) != path:
+                  raise SystemExit("blocked: redirected target")
+              dirs[name] = path
+          for name, path in dirs.items():
+              if not path.is_dir():
+                  raise SystemExit("blocked: unknown volume for " + name)
+              v = os.statvfs(path)
+              print(name, "available blocks", v.f_bavail, "inodes", v.f_favail, "quota unknown")
+              if min(v.f_blocks, v.f_files, v.f_bavail, v.f_favail) <= 0:
+                  raise SystemExit("blocked: exhausted or unknown capacity for " + name)
+          PY
+
+      - name: xtask Rust recount (fixtures only)
+        id: recount
+        if: ${{ !cancelled() && steps.recount_space.outcome == 'success' }}
+        run: cargo xtask recount --fixtures-only
+
+      - name: Classify every result and require all gates and both observations
+        id: verdict
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          R_CHECKOUT: ${{ steps.checkout.outcome }}
+          R_IDENTITY: ${{ steps.identity.outcome }}
+          R_NATIVE: ${{ steps.native.outcome }}
+          R_TOOLCHAIN: ${{ steps.toolchain.outcome }}
+          R_VERSIONS: ${{ steps.versions.outcome }}
+          R_COLD: ${{ steps.cold.outcome }}
+          R_FMT: ${{ steps.fmt.outcome }}
+          R_CLIPPY: ${{ steps.clippy.outcome }}
+          R_WORKSPACE: ${{ steps.workspace.outcome }}
+          R_SPACE: ${{ steps.space.outcome }}
+          R_W7: ${{ steps.w7.outcome }}
+          R_BINDINGS: ${{ steps.bindings.outcome }}
+          R_W7B: ${{ steps.w7b.outcome }}
+          R_WEBSOCKET: ${{ steps.websocket.outcome }}
+          R_IMPORTER: ${{ steps.importer.outcome }}
+          R_ASSEMBLY_TESTS: ${{ steps.assembly_tests.outcome }}
+          R_ASSEMBLY_GUARD: ${{ steps.assembly_guard.outcome }}
+          R_PARITY_SPACE: ${{ steps.parity_space.outcome }}
+          R_PARITY: ${{ steps.parity.outcome }}
+          R_RECOUNT_SPACE: ${{ steps.recount_space.outcome }}
+          R_RECOUNT: ${{ steps.recount.outcome }}
+          CLIPPY_OBSERVED: ${{ steps.clippy.outputs.observed }}
+          WORKSPACE_OBSERVED: ${{ steps.workspace.outputs.observed }}
+        run: |
+          set -euo pipefail
+          status=0
+          for key in R_CHECKOUT R_IDENTITY R_NATIVE R_TOOLCHAIN R_VERSIONS R_COLD \
+            R_FMT R_CLIPPY R_WORKSPACE R_SPACE R_W7 R_BINDINGS R_W7B R_WEBSOCKET R_IMPORTER \
+            R_ASSEMBLY_TESTS R_ASSEMBLY_GUARD R_PARITY_SPACE R_PARITY R_RECOUNT_SPACE R_RECOUNT; do
+            value=${!key-}
+            case "$value" in
+              success) ;;
+              failure) status=1 ;;
+              skipped|cancelled) value="blocked:$value"; status=1 ;;
+              *) value=blocked:missing_or_unknown; status=1 ;;
+            esac
+            printf '%s=%s\n' "$key" "$value"
+          done
+          for key in CLIPPY_OBSERVED WORKSPACE_OBSERVED; do
+            if [[ "${!key-}" == 1 ]]; then
+              printf '%s=terminal_evidence_present\n' "$key"
+            else
+              printf '%s=blocked:incomplete_or_missing\n' "$key"
+              status=1
+            fi
+          done
+          exit "$status"
