@@ -19,6 +19,15 @@ class PublicationGuardTests(unittest.TestCase):
         for path in ['README.md', 'IMPLEMENTATION_LEDGER.md', 'Cargo.lock', 'crates/wrokbot-ui/assets/brand/wrok-bot-motion.gif', 'openmybot/README.md', 'openmybot/README.zh-CN.md', 'openmybot/compat/README.md', 'openmybot/hosts/README.md']:
             self.assertIsNone(guard.forbidden(path))
 
+    def test_localized_quickstarts_are_exact_paths_only(self):
+        for tag in ('ja', 'ko', 'es-419', 'pt-BR'):
+            name = f'QUICKSTART.{tag}.md'
+            self.assertIsNone(guard.forbidden(f'openmybot/{name}'))
+            for other in (name, f'openmybot/internal/{name}', f'openmybot/QUICKSTART.{tag}-copy.md'):
+                self.assertIsNotNone(guard.forbidden(other))
+        for tag in ('es', 'pt', 'fr'):
+            self.assertIsNotNone(guard.forbidden(f'openmybot/QUICKSTART.{tag}.md'))
+
     def test_implementation_ledger_allowlist_is_exact(self):
         for path in [
             'IMPLEMENTATION-LEDGER.md',

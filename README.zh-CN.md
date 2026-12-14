@@ -25,6 +25,8 @@
 
 <p align="center"><a href="README.md">English</a> | <strong>简体中文</strong></p>
 
+快速开始: [日本語](openmybot/QUICKSTART.ja.md) · [한국어](openmybot/QUICKSTART.ko.md) · [Español (Latinoamérica)](openmybot/QUICKSTART.es-419.md) · [Português (Brasil)](openmybot/QUICKSTART.pt-BR.md)
+
 OpenMyBot 让你通过命令行或 MCP 插件，把任务交给本机已有的智能体。你可以安排它每个工作日早上整理消息，设置免打扰时段，在它请求权限时查看操作内容并决定是否批准。
 
 [命令与配置](openmybot/README.zh-CN.md) · [宿主兼容性](openmybot/compat/README.md) · [MCP 插件](openmybot/plugin/README.md) · [许可与声明](#许可与声明)

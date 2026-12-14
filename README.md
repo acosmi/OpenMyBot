@@ -25,6 +25,8 @@
 
 <p align="center"><strong>English</strong> | <a href="README.zh-CN.md">简体中文</a></p>
 
+Quick start: [日本語](openmybot/QUICKSTART.ja.md) · [한국어](openmybot/QUICKSTART.ko.md) · [Español (Latinoamérica)](openmybot/QUICKSTART.es-419.md) · [Português (Brasil)](openmybot/QUICKSTART.pt-BR.md)
+
 OpenMyBot connects the agents you already run on your computer to a CLI and an MCP plugin. You can schedule a weekday morning digest, set quiet hours for notifications, and review what an agent wants to do before approving a permission request.
 
 [Commands and setup](openmybot/README.md) · [Host compatibility](openmybot/compat/README.md) · [MCP plugin](openmybot/plugin/README.md) · [License](#license-and-acknowledgements)
