@@ -491,7 +491,7 @@ impl ServiceOwnedInput {
             .as_ref()
             .and_then(|r| r.as_ref().ok())
             .ok_or_else(service_invalid)?;
-        if named.st_dev as u64 != current.identity.device
+        if RecoveryFileIdentity::stat_device(named.st_dev) != current.identity.device
             || named.st_ino != current.identity.inode
             || named.st_uid != uid
             || named.st_nlink != 1
@@ -559,7 +559,7 @@ impl ServiceOwnedInput {
             .as_ref()
             .and_then(|r| r.as_ref().ok())
             .ok_or_else(service_invalid)?;
-        if named.st_dev as u64 != self.stamp.identity.device
+        if RecoveryFileIdentity::stat_device(named.st_dev) != self.stamp.identity.device
             || named.st_ino != self.stamp.identity.inode
             || named.st_uid != uid
             || named.st_nlink != 1
@@ -623,7 +623,7 @@ impl ServiceControlSelection {
                 );
                 before(deadline)?;
                 let actual = service_directory(&file.metadata().map_err(service_io)?, uid)?;
-                if actual.device != named.st_dev as u64
+                if actual.device != RecoveryFileIdentity::stat_device(named.st_dev)
                     || actual.inode != named.st_ino
                     || actual.uid != uid
                 {
@@ -1538,10 +1538,10 @@ impl VerifiedRecoveryHost {
                             RecoveryControlError::new(RecoveryControlFault::IoFailure)
                         })?;
                     let h = held[index];
-                    if n.st_dev as u64 != h.dev()
+                    if RecoveryFileIdentity::stat_device(n.st_dev) != h.dev()
                         || n.st_ino != h.ino()
                         || n.st_uid != h.uid()
-                        || u32::from(n.st_mode) != h.mode()
+                        || RecoveryFileIdentity::stat_mode(n.st_mode) != h.mode()
                         || rustix::fs::FileType::from_raw_mode(n.st_mode) != kind
                     {
                         return Err(RecoveryControlError::new(RecoveryControlFault::OwnerLost));
@@ -1661,7 +1661,7 @@ impl OwnedRecoveryRequestFile {
                 .as_ref()
                 .and_then(|r| r.as_ref().ok())
                 .ok_or_else(|| RecoveryControlError::new(RecoveryControlFault::IoFailure))?;
-            if named.st_dev as u64 != stamp.identity.device
+            if RecoveryFileIdentity::stat_device(named.st_dev) != stamp.identity.device
                 || named.st_ino != stamp.identity.inode
                 || named.st_uid != uid
                 || named.st_mode & 0o7777 != 0o600
@@ -3991,7 +3991,7 @@ impl RestoreControlSession {
                     .as_ref()
                     .and_then(|r| r.as_ref().ok())
                     .ok_or_else(service_invalid)?;
-                if named.st_dev as u64 != original.identity.device
+                if RecoveryFileIdentity::stat_device(named.st_dev) != original.identity.device
                     || named.st_ino != original.identity.inode
                     || named.st_uid != original.identity.uid
                     || named.st_size as u64 != original.length
@@ -4324,10 +4324,10 @@ impl RestoreControlSession {
                 .as_ref()
                 .and_then(|r| r.as_ref().ok())
                 .ok_or_else(service_invalid)?;
-            if named.st_dev as u64 != actual.device
+            if RecoveryFileIdentity::stat_device(named.st_dev) != actual.device
                 || named.st_ino != actual.inode
                 || named.st_uid != actual.uid
-                || u32::from(named.st_mode) != metadata.mode()
+                || RecoveryFileIdentity::stat_mode(named.st_mode) != metadata.mode()
             {
                 return Err(RecoveryControlError::new(RecoveryControlFault::OwnerLost));
             }
@@ -5032,6 +5032,30 @@ fn static_io_fee() -> u64 {
         + 2 * std::mem::size_of::<(u32, u64, u32, [u8; 32])>()) as u64
 }
 
+impl RecoveryFileIdentity {
+    // Match MetadataExt without narrowing Linux values. In particular, cast a
+    // signed macOS dev_t directly to u64, never through u32 (zero extension).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn stat_device(device: rustix::fs::Dev) -> u64 {
+        device
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn stat_device(device: rustix::fs::Dev) -> u64 {
+        device as u64
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn stat_mode(mode: rustix::fs::RawMode) -> u32 {
+        mode
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn stat_mode(mode: rustix::fs::RawMode) -> u32 {
+        u32::from(mode)
+    }
+}
+
 pub(super) fn identity(meta: &Metadata) -> RecoveryFileIdentity {
     RecoveryFileIdentity {
         device: meta.dev(),
@@ -5180,7 +5204,7 @@ impl ControlFiles {
             .as_ref()
             .and_then(|r| r.as_ref().ok())
             .ok_or_else(service_invalid)?;
-        if named.st_dev as u64 != expected.device
+        if RecoveryFileIdentity::stat_device(named.st_dev) != expected.device
             || named.st_ino != expected.inode
             || named.st_uid != expected.uid
             || named.st_mode & 0o7777 != 0o700
@@ -6001,7 +6025,7 @@ impl ControlFiles {
             .as_ref()
             .and_then(|r| r.as_ref().ok())
             .ok_or_else(|| RecoveryControlError::new(RecoveryControlFault::IoFailure))?;
-        if s.st_dev as u64 != expected.device
+        if RecoveryFileIdentity::stat_device(s.st_dev) != expected.device
             || s.st_ino != expected.inode
             || s.st_uid != expected.uid
         {
@@ -6255,7 +6279,7 @@ impl ControlFiles {
             .as_ref()
             .and_then(|r| r.as_ref().ok())
             .ok_or_else(|| RecoveryControlError::new(RecoveryControlFault::IoFailure))?;
-        if named.st_dev as u64 != held.device
+        if RecoveryFileIdentity::stat_device(named.st_dev) != held.device
             || named.st_ino != held.inode
             || named.st_uid != held.uid
             || named.st_mode & 0o7777 != 0o700
@@ -6587,7 +6611,7 @@ impl ControlFiles {
                     != rustix::fs::FileType::Directory
                     || stat.st_mode & 0o7777 != 0o700
                     || stat.st_uid != self.uid
-                    || stat.st_dev as u64 != source.device
+                    || RecoveryFileIdentity::stat_device(stat.st_dev) != source.device
                 {
                     return Err(RecoveryControlError::new(
                         RecoveryControlFault::ControlInvalid,
@@ -7310,7 +7334,7 @@ impl ControlFiles {
                 .as_ref()
                 .and_then(|r| r.as_ref().ok())
                 .ok_or_else(service_invalid)?;
-            if named.st_dev as u64 != actual.device
+            if RecoveryFileIdentity::stat_device(named.st_dev) != actual.device
                 || named.st_ino != actual.inode
                 || named.st_uid != actual.uid
                 || rustix::fs::FileType::from_raw_mode(named.st_mode)
@@ -7404,7 +7428,7 @@ impl ControlFiles {
                 .as_ref()
                 .and_then(|r| r.as_ref().ok())
                 .ok_or_else(service_invalid)?;
-            if named.st_dev as u64 != stamp.identity.device
+            if RecoveryFileIdentity::stat_device(named.st_dev) != stamp.identity.device
                 || named.st_ino != stamp.identity.inode
                 || named.st_uid != self.uid
                 || named.st_size as u64 != stamp.length
@@ -7803,7 +7827,7 @@ impl ControlFiles {
             .as_ref()
             .and_then(|r| r.as_ref().ok())
             .ok_or_else(|| RecoveryControlError::new(RecoveryControlFault::IoFailure))?;
-        if named.st_dev as u64 != original.identity.device
+        if RecoveryFileIdentity::stat_device(named.st_dev) != original.identity.device
             || named.st_ino != original.identity.inode
             || named.st_uid != original.identity.uid
             || named.st_size as u64 != original.bytes.len() as u64
@@ -8266,7 +8290,7 @@ pub(super) fn recheck_legacy_request_before(
         .as_ref()
         .and_then(|r| r.as_ref().ok())
         .ok_or_else(service_invalid)?;
-    if named.st_dev as u64 != stamp.identity.device
+    if RecoveryFileIdentity::stat_device(named.st_dev) != stamp.identity.device
         || named.st_ino != stamp.identity.inode
         || named.st_size as u64 != stamp.length
         || named.st_nlink != 1
@@ -9051,7 +9075,8 @@ fn open_control_inner(
                         == rustix::fs::FileType::Directory
                         && s.st_uid == state.uid
                         && s.st_mode & 0o7777 == 0o700
-                        && (s.st_dev as u64 != root.device || s.st_ino != root.inode) => {}
+                        && (RecoveryFileIdentity::stat_device(s.st_dev) != root.device
+                            || s.st_ino != root.inode) => {}
                 Some(Err(e)) if *e == rustix::io::Errno::NOENT => (),
                 _ => {
                     return Err(RecoveryControlError::new(
@@ -9358,7 +9383,7 @@ pub(super) fn verify_intent(
             .as_ref()
             .and_then(|r| r.as_ref().ok())
             .ok_or_else(|| RecoveryControlError::new(RecoveryControlFault::IoFailure))?;
-        if named.st_dev as u64 != original_identity.device
+        if RecoveryFileIdentity::stat_device(named.st_dev) != original_identity.device
             || named.st_ino != original_identity.inode
             || named.st_uid != original_identity.uid
             || named.st_size as u64 != length

@@ -950,8 +950,8 @@ pub(crate) mod input {
     }
 
     use crate::recovery_control::{
-        OwnedRestoreCandidatePlan, RestoreCapacityResource as Capacity, RestoreControlSession,
-        RestoreNewChildKind, RestoreStorageKind,
+        OwnedRestoreCandidatePlan, RecoveryFileIdentity, RestoreCapacityResource as Capacity,
+        RestoreControlSession, RestoreNewChildKind, RestoreStorageKind,
     };
     use rustix::fs::{AtFlags, Mode, OFlags};
     use std::ffi::OsStr;
@@ -2247,10 +2247,10 @@ pub(crate) mod input {
                 .and_then(|r| r.as_ref().ok())
                 .ok_or(WholePgCarrierFault::IoFailure)?;
             if Some((
-                named.st_dev as u64,
+                RecoveryFileIdentity::stat_device(named.st_dev),
                 named.st_ino,
                 named.st_uid,
-                u32::from(named.st_mode),
+                RecoveryFileIdentity::stat_mode(named.st_mode),
             )) != work.directories[index].identity
             {
                 return Err(WholePgCarrierFault::SourceChanged);
@@ -2330,10 +2330,10 @@ pub(crate) mod input {
                     .and_then(|r| r.as_ref().ok())
                     .ok_or(WholePgCarrierFault::IoFailure)?;
                 if (
-                    named.st_dev as u64,
+                    RecoveryFileIdentity::stat_device(named.st_dev),
                     named.st_ino,
                     named.st_uid,
-                    u32::from(named.st_mode),
+                    RecoveryFileIdentity::stat_mode(named.st_mode),
                 ) != expected
                     || (material.is_some() && named.st_nlink != 1)
                 {
