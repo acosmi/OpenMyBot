@@ -23,7 +23,7 @@ use omb_channel_sdk::{
 use omb_hostdriver::{CC_KILL_GRACE, CC_TERM_GRACE};
 use omb_store::{
     ACCEPT_TX_BUDGET, AcceptOutcome, ChannelKind, IdentityKey, KEY_MAX, PollGapReason, ReceiverRow,
-    StoreError, Suspension, accept_event, close_poll_gaps, latest_event, open_poll_gap,
+    StoreError, Suspension, accept_event_localized, close_poll_gaps, latest_event, open_poll_gap,
     suspend_receiver,
 };
 use openbot_contracts::ids::ActorId;
@@ -51,6 +51,7 @@ const PROBE: Duration = Duration::from_millis(20);
 
 /// What every supervisor shares.
 pub(crate) struct Context {
+    pub(crate) locales: Arc<omb_store::BindingLocales>,
     pub(crate) plugins: Plugins,
     pub(crate) vault: CredentialRecordVault,
     pub(crate) owner: ActorId,
@@ -753,11 +754,12 @@ impl Supervisor {
         let Some(event) = normalize(&self.kind, &receiver.row.source_key, frame) else {
             return self.crashed(true).await;
         };
-        let accepted = accept_event(
+        let accepted = accept_event_localized(
             &mut receiver.connection.client,
             receiver.row.binding_id,
             &event,
             &OMB_REPLY_TEXTS_V1,
+            &self.context.locales,
             Instant::now() + ACCEPT_TX_BUDGET,
         )
         .await;
@@ -870,6 +872,7 @@ pub(crate) mod tests {
         pub(crate) async fn start(fixture: &Fixture, kind: &str, logs: &Logs) -> Self {
             let kind = ChannelKind::parse(kind).unwrap();
             let context = Arc::new(Context {
+                locales: Arc::default(),
                 plugins: installed(&fixture.root, kind.as_str(), logs, "normal"),
                 vault: fixture.engine().vault.clone(),
                 owner: ActorId::new(SINGLE_USER_ACTOR_ID),

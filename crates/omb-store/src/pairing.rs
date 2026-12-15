@@ -165,6 +165,16 @@ pub async fn pair_attempt(
     input: PairAttempt<'_>,
     deadline: Instant,
 ) -> Result<PairOutcome, StoreError> {
+    pair_attempt_localized(client, input, None, deadline).await
+}
+
+/// A new sender inherits only this exact receiver unless explicitly configured.
+pub(crate) async fn pair_attempt_localized(
+    client: &tokio_postgres::Transaction<'_>,
+    input: PairAttempt<'_>,
+    locale: Option<(&crate::BindingLocales, Uuid)>,
+    deadline: Instant,
+) -> Result<PairOutcome, StoreError> {
     let error = StoreError::BindingFailed;
     let channel = input.channel.as_str();
     let sender = input.sender_key.as_str();
@@ -193,7 +203,9 @@ pub async fn pair_attempt(
                     ) {
                         rows(client, "UPDATE openmybot.channel_bindings SET status='active',sender_key=$2,chat_key=$3,activated_at=statement_timestamp(),revision=1,pairing_code_hash=NULL WHERE binding_id=$1 RETURNING binding_id", &[&binding_id, &sender, &input.chat_key.as_str()], deadline, error).await?;
                         let name = workspace.rsplit('/').next().unwrap_or_default();
-                        let body = format!("绑定成功，工作区 {name}；发送 /help 查看命令");
+                        let body = locale.and_then(|(map, receiver)| map.resolve(binding_id, Some(receiver)).messages())
+                            .map_or_else(|| format!("绑定成功，工作区 {name}；发送 /help 查看命令"),
+                                |message| message.paired.replace("{name}", name));
                         rows(client, "INSERT INTO openmybot.deliveries(delivery_id,binding_id,channel_kind,chat_key,kind,idempotency_key,body,status,created_at) VALUES ($1,$2,$3,$4,'pairing_reply',$5,$6,'pending',statement_timestamp()) RETURNING delivery_id", &[&Uuid::now_v7(), &binding_id, &channel, &input.chat_key.as_str(), &format!("pair:{binding_id}"), &body], deadline, error).await?;
                         (PairOutcome::Succeeded { binding_id }, Some(binding_id))
                     } else {

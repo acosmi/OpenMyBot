@@ -4,7 +4,7 @@ use crate::{ChannelError, Connection, Task, Timings};
 use omb_store::{
     EndReason, HostKind, OpenRun, SessionEnd, StopRecord, StoreError, TerminalKind, clear_content,
     confirm_prepared_run, delete_expired, deny_undecided_permissions, end_session,
-    list_orphan_sessions, mark_sending_unknown, record_terminal, unfinished_runs,
+    list_orphan_sessions, mark_sending_unknown, record_terminal_localized, unfinished_runs,
 };
 use openbot_application::ApplicationService;
 use openbot_contracts::{
@@ -39,6 +39,7 @@ pub(crate) const REPLAY_DEADLINE: Duration = Duration::from_secs(10);
 /// What reconciliation reads and signals besides the store.
 #[derive(Clone)]
 pub(crate) struct Reconciler {
+    pub(crate) locales: Arc<omb_store::BindingLocales>,
     pub(crate) application: Arc<dyn ApplicationService>,
     pub(crate) resolver: SingleUserAuthResolver,
     /// The configured binary of each host; a session of a host without one never has its
@@ -139,11 +140,15 @@ async fn backfill(client: &mut Client, reconciler: &Reconciler) -> Result<(), St
             Some(EngineRun::Active) => {
                 confirm_prepared_run(client, &open.run_id, deadline()).await?
             }
-            Some(EngineRun::Terminal(kind)) => {
-                record_terminal(client, &open.run_id, kind, deadline())
-                    .await?
-                    .is_some_and(|terminal| terminal.written)
-            }
+            Some(EngineRun::Terminal(kind)) => record_terminal_localized(
+                client,
+                &open.run_id,
+                kind,
+                &reconciler.locales,
+                deadline(),
+            )
+            .await?
+            .is_some_and(|terminal| terminal.written),
             None => false,
         };
         if written {
@@ -371,6 +376,7 @@ pub(crate) mod tests {
     pub(crate) fn reconciler(fixture: &Fixture) -> Reconciler {
         let engine = fixture.engine();
         Reconciler {
+            locales: Arc::default(),
             application: engine.assembly.application.clone(),
             resolver: engine.resolver.clone(),
             binaries: BTreeMap::new(),
@@ -1522,6 +1528,7 @@ pub(crate) mod tests {
         let sender = start_outbound(
             connection(&mut fixture, "openmybot-delivery").await,
             OutboundContext {
+                locales: Arc::default(),
                 processes: Arc::clone(&serving.processes),
                 timings: fast(),
                 control_token: config::hex_random(config::TOKEN_BYTES).unwrap(),
@@ -1566,6 +1573,7 @@ pub(crate) mod tests {
         let sender = start_outbound(
             connection(&mut fixture, "openmybot-delivery").await,
             OutboundContext {
+                locales: Arc::default(),
                 processes: Arc::clone(&serving.processes),
                 timings: fast(),
                 control_token: config::hex_random(config::TOKEN_BYTES).unwrap(),

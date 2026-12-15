@@ -1944,6 +1944,7 @@ mod tests {
                 counters: Arc::new(Counters::default()),
             };
             let context = Arc::new(Context {
+                locales: Arc::default(),
                 plugins: ops.plugins.clone(),
                 vault: engine.vault.clone(),
                 owner: ActorId::new(SINGLE_USER_ACTOR_ID),

@@ -4,7 +4,6 @@ use crate::reconcile::{self, REPLAY_DEADLINE, Reconciler};
 use crate::{
     CancelRequests, ChannelCounters, ChannelError, ChannelStatus, Connection, Counters,
     DaemonError, GapStatus, PluginStatus, STORE_BUDGET, Task, Timings,
-    dispatch::start_dispatcher,
     engine::Engine,
     outbound::{OutboundContext, start_outbound},
     pg::{AuthorityConnection, Postgres, map_store_error},
@@ -315,10 +314,7 @@ pub(crate) struct Channels {
     status_driver: JoinHandle<Result<(), tokio_postgres::Error>>,
 }
 impl Channels {
-    /// Records startup gaps and reconciles the store, then starts the heartbeat, the dispatcher on
-    /// `gate`, the plugin of every active receiver, the outbound task, the sweeper and the timers,
-    /// each on its own connection. An active receiver whose channel has no installed plugin gets a
-    /// `plugin_missing` gap.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn start(
         postgres: &mut Postgres,
@@ -329,6 +325,36 @@ impl Channels {
         cancel: CancelRequests,
         outbound: Outbound,
         gate: Arc<Mutex<HashSet<String>>>,
+    ) -> Result<Self, DaemonError> {
+        Self::start_localized(
+            postgres,
+            engine,
+            token_id,
+            timings,
+            plugins,
+            cancel,
+            outbound,
+            gate,
+            Arc::default(),
+        )
+        .await
+    }
+
+    /// Records startup gaps and reconciles the store, then starts the heartbeat, the dispatcher on
+    /// `gate`, the plugin of every active receiver, the outbound task, the sweeper and the timers,
+    /// each on its own connection. An active receiver whose channel has no installed plugin gets a
+    /// `plugin_missing` gap.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn start_localized(
+        postgres: &mut Postgres,
+        engine: &Engine,
+        token_id: Uuid,
+        timings: Timings,
+        plugins: Plugins,
+        cancel: CancelRequests,
+        outbound: Outbound,
+        gate: Arc<Mutex<HashSet<String>>>,
+        locales: Arc<omb_store::BindingLocales>,
     ) -> Result<Self, DaemonError> {
         postgres.record_startup_gaps(token_id).await?;
         let entry = engine
@@ -397,6 +423,7 @@ impl Channels {
         );
         let wake = Arc::new(Notify::new());
         let reconciler = Reconciler {
+            locales: Arc::clone(&locales),
             application: engine.assembly.application.clone(),
             resolver: engine.resolver.clone(),
             binaries: outbound.binaries,
@@ -409,6 +436,7 @@ impl Channels {
             .await
             .map_err(map_store_error)?;
         let context = Arc::new(Context {
+            locales: Arc::clone(&locales),
             plugins,
             vault: engine.vault.clone(),
             owner: ActorId::new(SINGLE_USER_ACTOR_ID),
@@ -419,7 +447,14 @@ impl Channels {
             slots: Arc::new(Semaphore::new(PLUGIN_MAX)),
         });
         let heartbeat = start_heartbeat(heartbeat, token_id, timings);
-        let dispatcher = start_dispatcher(dispatcher, entry, timings, Arc::clone(&wake), gate);
+        let dispatcher = crate::dispatch::start_localized_dispatcher(
+            dispatcher,
+            entry,
+            timings,
+            Arc::clone(&wake),
+            gate,
+            Arc::clone(&locales),
+        );
         let timer_wake = Arc::new(Notify::new());
         let timers = timers::start(timer_connection, Arc::clone(&timer_wake), Arc::clone(&wake));
         let processes = Processes::default();
@@ -435,6 +470,7 @@ impl Channels {
         let outbound = start_outbound(
             delivery,
             OutboundContext {
+                locales,
                 processes: Arc::clone(&processes),
                 timings,
                 control_token: outbound.control_token,
@@ -863,7 +899,7 @@ mod tests {
     async fn dispatcher(fixture: &mut Fixture) -> (Task, Arc<Notify>) {
         let entry = fixture.engine().assembly.delegated_entry.clone().unwrap();
         let wake = Arc::new(Notify::new());
-        let task = start_dispatcher(
+        let task = crate::dispatch::start_dispatcher(
             connection(fixture, "test-dispatcher").await,
             entry,
             quick(),

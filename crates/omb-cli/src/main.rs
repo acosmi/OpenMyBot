@@ -146,14 +146,8 @@ async fn main() -> ExitCode {
             if json {
                 println!("{}", serde_json::json!({"ok":true,"data":data}));
             } else if permission_decision {
-                let digest = data["input_sha256"].as_str().unwrap_or_default();
-                println!(
-                    "Permission {}: {}\nTool: {}\nInput: {}\nInput SHA-256: {digest:.12}",
-                    data["permission_id"],
-                    data["decision"],
-                    data["tool_name"],
-                    data["input_summary"],
-                );
+                let language = std::env::var("OPENMYBOT_LOCALE").ok();
+                println!("{}", permission_receipt(&data, language.as_deref()));
             } else {
                 println!("{data}");
             }
@@ -170,5 +164,64 @@ fn output_error(code: &str, json: bool) {
         println!("{}", serde_json::json!({"ok":false,"code":code}));
     } else {
         eprintln!("{code}");
+    }
+}
+
+/// Only the existing human-readable receipt is localized. Raw values keep exactly the same
+/// JSON quoting, decision, tool, input and digest prefix. Machine output bypasses this code.
+fn permission_receipt(data: &serde_json::Value, language: Option<&str>) -> String {
+    use omb_daemon::ChannelLocale;
+    let [permission, tool, input, digest_label] = match language.and_then(ChannelLocale::parse) {
+        Some(ChannelLocale::ZhCn) => ["权限请求", "工具", "输入", "输入 SHA-256"],
+        Some(ChannelLocale::Ja) => ["権限リクエスト", "ツール", "入力", "入力の SHA-256"],
+        Some(ChannelLocale::Ko) => ["권한 요청", "도구", "입력", "입력 SHA-256"],
+        Some(ChannelLocale::Es419) => [
+            "Solicitud de permiso",
+            "Herramienta",
+            "Entrada",
+            "SHA-256 de la entrada",
+        ],
+        Some(ChannelLocale::PtBr) => [
+            "Solicitação de permissão",
+            "Ferramenta",
+            "Entrada",
+            "SHA-256 da entrada",
+        ],
+        Some(ChannelLocale::En) | None => ["Permission", "Tool", "Input", "Input SHA-256"],
+    };
+    let digest = data["input_sha256"].as_str().unwrap_or_default();
+    format!(
+        "{permission} {}: {}\n{tool}: {}\n{input}: {}\n{digest_label}: {digest:.12}",
+        data["permission_id"], data["decision"], data["tool_name"], data["input_summary"]
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn localized_receipt_keeps_permission_id_decision_and_input_intact() {
+        let data = serde_json::json!({"permission_id":"p-23", "decision":"denied", "tool_name":"Read",
+            "input_summary":"test: 資料/{input}", "input_sha256":"abcdef123456abcd"});
+        let original = data.clone();
+        let legacy = "Permission \"p-23\": \"denied\"\nTool: \"Read\"\nInput: \"test: 資料/{input}\"\nInput SHA-256: abcdef123456";
+        for lang in [None, Some("en"), Some("es"), Some("invalid")] {
+            assert_eq!(permission_receipt(&data, lang), legacy);
+        }
+        for (tag, label) in [
+            ("zh-CN", "权限请求"),
+            ("ja", "権限リクエスト"),
+            ("ko", "권한 요청"),
+            ("es-419", "Solicitud de permiso"),
+            ("pt-BR", "Solicitação de permissão"),
+        ] {
+            let line = permission_receipt(&data, Some(tag));
+            assert!(line.starts_with(&format!("{label} \"p-23\": \"denied\"\n")));
+            assert!(line.contains(": \"Read\"\n"));
+            assert!(line.contains(": \"test: 資料/{input}\"\n"));
+            assert!(line.ends_with(": abcdef123456"));
+        }
+        assert_eq!(data, original);
     }
 }
