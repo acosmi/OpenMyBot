@@ -1,0 +1,111 @@
+name: OpenMyBot three localization checks
+
+on:
+  push:
+    branches: ['dot/openmybot-four-language-three-2de555d8-20261215']
+    paths: ['.github/workflows/omb-four-language-three-2de555d8.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  locale:
+    if: >-
+      github.repository == 'acosmi/OpenMyBot' &&
+      github.ref == 'refs/heads/dot/openmybot-four-language-three-2de555d8-20261215' &&
+      github.event.created == true && github.event.deleted == false &&
+      github.event.forced == false &&
+      github.event.before == '0000000000000000000000000000000000000000' &&
+      github.sha == github.event.after && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Check out the exact source commit, not the diagnostic overlay
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: '2de555d80ab8faef690b581c75ac9bf8aee2acfe'
+          fetch-depth: 2
+          persist-credentials: false
+          submodules: false
+          lfs: false
+
+      - name: Verify source, parent, tree and dependency lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = '2de555d80ab8faef690b581c75ac9bf8aee2acfe'
+          test "$(git rev-parse 'HEAD^{tree}')" = '39eb9eb6cb3e51cbf1f48b1a46fcd61853e9570b'
+          test "$(git show -s --format=%P HEAD)" = 'cea361ee40a15d8733df3cf086315464d2553918'
+          test "$(git diff --name-only HEAD^ HEAD | LC_ALL=C sort | sha256sum | cut -d' ' -f1)" = '5496c228200021ccd5dd0f48ddca2b38c9f7cb28e6cabdb949fcbcdac4436cea'
+          test "$(git diff --name-only HEAD^ HEAD | wc -l)" -eq 19
+          test ! -e '.github/workflows/omb-four-language-three-2de555d8.yml'
+          echo '84399950bfbcb0dfb51ec2d296c36adb24b202f10cb3538586c32e3d12d988f5  Cargo.lock' | sha256sum -c -
+          test -z "$(git status --porcelain)"
+          git show -s --format='source=%H tree=%T parent=%P' HEAD
+
+      - name: Install Linux dependencies as in CI
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libxml2-dev libxmlsec1-dev libclang-dev pkg-config libssl-dev ripgrep
+          xmlsec1-config --version
+          pkg-config --modversion libxml-2.0 openssl xmlsec1-openssl
+          rg --version
+
+      - name: Verify the pinned compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show
+          rustc -Vv
+          cargo --version
+          test "$(rustc --version | cut -d' ' -f2)" = 1.98.0
+          test "$(cargo --version | cut -d' ' -f2)" = 1.98.0
+          rustc -Vv | grep -Fx 'host: x86_64-unknown-linux-gnu'
+
+      - name: Run only the named CLI and daemon tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_HOME="$RUNNER_TEMP/locale-cargo-home"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/locale-target"
+          mkdir -m 700 "$CARGO_HOME" "$CARGO_TARGET_DIR"
+          cargo +1.98.0 fetch --locked --target x86_64-unknown-linux-gnu
+          python3 -I -B - <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          runs = [
+              ("omb-cli", ["--bin", "openmybot"], [
+                  "tests::localized_receipt_keeps_permission_id_decision_and_input_intact",
+              ]),
+              ("omb-daemon", ["--lib"], [
+                  "config::tests::binding_locales_are_optional_and_absent_from_existing_configuration",
+                  "outbound::tests::localized_results_keep_summary_paths_commands_and_byte_limit",
+              ]),
+          ]
+          failure = 0
+          for package, target, names in runs:
+              argv = ["nice", "-n", "15", "cargo", "+1.98.0", "test", "--offline",
+                      "--locked", "-j1", "-p", package, *target, "--", *names, "--exact"]
+              print("+", *argv, flush=True)
+              result = subprocess.run(argv, stdout=subprocess.PIPE, text=True)
+              print(result.stdout, end="", flush=True)
+              lines = result.stdout.splitlines()
+              observed = [line for line in lines if line.startswith("test ") and not line.startswith("test result:")]
+              summaries = [line for line in lines if line.startswith("test result:")]
+              expected = [f"test {name} ... ok" for name in names]
+              summary = rf"test result: ok\. {len(names)} passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; .+"
+              good = (result.returncode == 0 and sorted(observed) == sorted(expected)
+                      and len(summaries) == 1 and re.fullmatch(summary, summaries[0]) is not None)
+              print(f"{package}: exit={result.returncode} observed={len(observed)} expected={len(names)} exact={good}", flush=True)
+              if not good and not failure:
+                  failure = result.returncode if result.returncode > 0 else 1
+          sys.exit(failure)
+          PY
+          git diff --exit-code HEAD
+          test -z "$(git status --porcelain)"
