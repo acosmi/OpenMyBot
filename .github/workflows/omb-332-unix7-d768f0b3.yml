@@ -1,0 +1,168 @@
+name: OpenMyBot seven Unix control checks
+on:
+  push:
+    branches: ['dot/openmybot-332-unix7-d768f0b3-20261215']
+    paths: ['.github/workflows/omb-332-unix7-d768f0b3.yml']
+permissions:
+  contents: read
+jobs:
+  unix-control:
+    if: >-
+      github.repository == 'acosmi/OpenMyBot' &&
+      github.ref == 'refs/heads/dot/openmybot-332-unix7-d768f0b3-20261215' &&
+      github.event.created == true && github.event.deleted == false &&
+      github.event.forced == false &&
+      github.event.before == '0000000000000000000000000000000000000000' &&
+      github.sha == github.event.after && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Read the exact diagnostic commit and its two ancestors
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+          submodules: false
+          lfs: false
+      - name: Verify scope and detach to the exact source candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = 'd768f0b3caf050e5a0b798c169266a8be93075bc'
+          test "$(git diff --no-renames --name-status HEAD^ HEAD)" = "$(printf 'A\t%s' '.github/workflows/omb-332-unix7-d768f0b3.yml')"
+          test "$(git ls-tree HEAD -- '.github/workflows/omb-332-unix7-d768f0b3.yml' | cut -d' ' -f1)" = '100644'
+          git switch --detach 'd768f0b3caf050e5a0b798c169266a8be93075bc'
+          test "$(git rev-parse HEAD)" = 'd768f0b3caf050e5a0b798c169266a8be93075bc'
+          test "$(git rev-parse 'HEAD^{tree}')" = '91873a23fa11d3c62d2879a5a5fafa88228718b0'
+          test "$(git show -s --format=%P HEAD)" = '4dae8d2097dc3d40f15aad0791fc7d991d4af7af'
+          test ! -e '.github/workflows/omb-332-unix7-d768f0b3.yml'
+          test "$(git diff --name-only HEAD^ HEAD | LC_ALL=C sort | sha256sum | cut -d' ' -f1)" = '5496c228200021ccd5dd0f48ddca2b38c9f7cb28e6cabdb949fcbcdac4436cea'
+          test "$(git diff --name-only HEAD^ HEAD | wc -l)" -eq 19
+          test "$(git diff --no-ext-diff --no-textconv --no-renames --binary --full-index HEAD^ HEAD | sha256sum | cut -d' ' -f1)" = '2dc5bf82679ec7e05d3f1a0dcfb574fc0823f8390dc24f9507c92ead83470ce9'
+          test "$(git hash-object crates/omb-daemon/src/control.rs)" = '80c34e5cc5b2b890f485990a286af1f072b4e062'
+          echo '84399950bfbcb0dfb51ec2d296c36adb24b202f10cb3538586c32e3d12d988f5  Cargo.lock' | sha256sum -c -
+          test -z "$(git status --porcelain)"
+          git show -s --format='source=%H tree=%T parent=%P' HEAD
+      - name: Install only the original Linux native prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libxml2-dev libxmlsec1-dev libclang-dev pkg-config libssl-dev ripgrep
+          xmlsec1-config --version
+          pkg-config --modversion libxml-2.0 openssl xmlsec1-openssl
+          rg --version
+      - name: Verify pinned toolchain, local socket and isolated cache before seven tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show
+          rustc -Vv
+          cargo --version
+          test "$(rustc --version | cut -d' ' -f2)" = 1.98.0
+          test "$(cargo --version | cut -d' ' -f2)" = 1.98.0
+          rustc -Vv | grep -Fx 'host: x86_64-unknown-linux-gnu'
+          umask 077
+          private="$(mktemp -d "$RUNNER_TEMP/omb-332-seven.XXXXXX")"
+          trap 'if [[ "$private" == "$RUNNER_TEMP"/omb-332-seven.* ]]; then rm -rf -- "$private"; fi' EXIT
+          export TMPDIR="$private/t"
+          export CARGO_HOME="$private/ch"
+          export CARGO_TARGET_DIR="$private/td"
+          mkdir -m 700 "$TMPDIR" "$CARGO_HOME" "$CARGO_TARGET_DIR"
+          df -h "$RUNNER_TEMP" .
+          grep -E '^(MemAvailable|SwapFree):' /proc/meminfo
+          python3 -I -B - <<'PROBE'
+          import os
+          import pathlib
+          import socket
+          import struct
+          import tempfile
+          base = pathlib.Path(os.environ["TMPDIR"])
+          assert base.is_dir() and not base.is_symlink()
+          with tempfile.TemporaryDirectory(prefix="omb-", dir=base) as private:
+              path = pathlib.Path(private) / "run" / "control.sock"
+              path.parent.mkdir(mode=0o700)
+              assert len(os.fsencode(path)) < 108
+              with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                  listener.settimeout(3)
+                  listener.bind(str(path))
+                  path.chmod(0o600)
+                  listener.listen(1)
+                  with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                      client.settimeout(3)
+                      client.connect(str(path))
+                      accepted, _ = listener.accept()
+                      with accepted:
+                          credential = accepted.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+                          assert struct.unpack("3i", credential)[1] == os.getuid()
+              assert path.is_socket()
+          assert not pathlib.Path(private).exists() and not path.exists()
+          print("Native pathname AF_UNIX bind/listen/connect and same-UID peer credential OK; probe removed.")
+          PROBE
+          cargo +1.98.0 fetch --locked --target x86_64-unknown-linux-gnu
+          export CARGO_NET_OFFLINE=true
+          python3 -I -B - <<'TESTS'
+          import collections
+          import re
+          import subprocess
+          import sys
+
+          CASES = [
+            "control::tests::accepts_same_uid_current_token_and_one_status_request",
+            "control::tests::call_maps_remote_codes_back_to_daemon_errors",
+            "control::tests::call_mcp_reaches_the_mcp_arm_and_call_does_not",
+            "control::tests::call_mcp_reports_not_running_in_all_three_situations",
+            "control::tests::call_rejects_malformed_hello_and_response_shapes",
+            "control::tests::status_wrapper_still_checks_engine_pin_and_daemon_version",
+            "control::tests::t10_missing_token_file_prevents_connection"
+          ]
+
+          def check(output: str, returncode: int):
+              if returncode != 0:
+                  return "original cargo test exit was nonzero"
+              lines = [s.strip() for s in output.splitlines()]
+              harness = [i for i, s in enumerate(lines) if s.startswith("Running ")]
+              if len(harness) != 1 or not re.fullmatch(
+                  r"Running unittests src/lib\.rs \(.*/omb_daemon-[0-9a-f]+\)", lines[harness[0]]
+              ):
+                  return "expected exactly the daemon lib harness"
+              start = harness[0]
+              relevant = [s for s in lines[start + 1:] if s.startswith(("running ", "test "))]
+              if len(relevant) != 9 or relevant[0] != "running 7 tests":
+                  return "seven original cases did not run exactly once"
+              observed = collections.Counter(relevant[1:-1])
+              expected = collections.Counter(f"test {name} ... ok" for name in CASES)
+              if observed != expected:
+                  return "case names, results or counts did not match"
+              if not re.fullmatch(
+                  r"test result: ok\. 7 passed; 0 failed; 0 ignored; 0 measured; [1-9][0-9]* filtered out; finished in [0-9.]+s", relevant[-1]
+              ):
+                  return "expected seven passing and nonzero filtered (out-of-scope) cases"
+              return None
+
+          def main():
+              cmd = [
+                  "nice", "-n", "15", "cargo", "+1.98.0", "test",
+                  "--offline", "--locked", "-j1", "-p", "omb-daemon", "--lib",
+                  "--", *CASES, "--exact",
+              ]
+              print("+", *cmd, flush=True)
+              proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+              print(proc.stdout, end="", flush=True)
+              print(f"original cargo test exit={proc.returncode}", flush=True)
+              if proc.returncode != 0:
+                  sys.exit(proc.returncode if proc.returncode > 0 else 128 - proc.returncode)
+              error = check(proc.stdout, proc.returncode)
+              if error:
+                  sys.exit(error)
+              print("7 named Unix control tests passed; this is not full CI or new-language acceptance.")
+
+          if __name__ == "__main__":
+              main()
+          TESTS
+          git diff --exit-code HEAD
+          test -z "$(git status --porcelain)"
