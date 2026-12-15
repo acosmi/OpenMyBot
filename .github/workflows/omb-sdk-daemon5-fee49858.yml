@@ -1,0 +1,223 @@
+name: OpenMyBot five SDK-fixture daemon checks
+on:
+  push:
+    branches: ['dot/openmybot-sdk-daemon5-fee49858-20261215']
+    paths: ['.github/workflows/omb-sdk-daemon5-fee49858.yml']
+permissions:
+  contents: read
+jobs:
+  daemon-fixture:
+    if: >-
+      github.repository == 'acosmi/OpenMyBot' &&
+      github.ref == 'refs/heads/dot/openmybot-sdk-daemon5-fee49858-20261215' &&
+      github.event.created == true && github.event.deleted == false &&
+      github.event.forced == false &&
+      github.event.before == '0000000000000000000000000000000000000000' &&
+      github.sha == github.event.after && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Read the exact diagnostic commit and two ancestors
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+          submodules: false
+          lfs: false
+      - name: Verify scope and detach to the exact SDK candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = 'fee4985880f940c05534711c2c27d9f48a42150a'
+          test "$(git diff --no-renames --name-status HEAD^ HEAD)" = "$(printf 'A\t%s' '.github/workflows/omb-sdk-daemon5-fee49858.yml')"
+          test "$(git ls-tree HEAD -- '.github/workflows/omb-sdk-daemon5-fee49858.yml' | cut -d' ' -f1)" = '100644'
+          git switch --detach 'fee4985880f940c05534711c2c27d9f48a42150a'
+          test "$(git rev-parse HEAD)" = 'fee4985880f940c05534711c2c27d9f48a42150a'
+          test "$(git rev-parse 'HEAD^{tree}')" = '77825cb56eb958232b3f3bcc386cb9ced9682d4f'
+          test "$(git show -s --format=%P HEAD)" = '4dae8d2097dc3d40f15aad0791fc7d991d4af7af'
+          test ! -e '.github/workflows/omb-sdk-daemon5-fee49858.yml'
+          test "$(git diff --name-only HEAD^ HEAD | wc -l)" -eq 3
+          test "$(git diff --no-ext-diff --no-textconv --no-renames --binary --full-index HEAD^ HEAD | sha256sum | cut -d' ' -f1)" = 'bddd6ae069a4d96fb84b70076bdfb9600bb9162b1bf02e4a0999bc47aa480e29'
+          test "$(git hash-object crates/omb-daemon/src/plugins.rs)" = 'cdacc699c0e2c189c93b579f6392d7be0c52a45c'
+          echo 'e2ff98b9e7f1545406ad8c16d5826aec836ed007eecd2dd4200ad7f438dd30cc  tools/test_workspace.py' | sha256sum -c -
+          echo '84399950bfbcb0dfb51ec2d296c36adb24b202f10cb3538586c32e3d12d988f5  Cargo.lock' | sha256sum -c -
+          test -z "$(git status --porcelain)"
+          git show -s --format='source=%H tree=%T parent=%P' HEAD
+      - name: Install only the original Linux native prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libxml2-dev libxmlsec1-dev libclang-dev pkg-config libssl-dev ripgrep
+          xmlsec1-config --version
+          pkg-config --modversion libxml-2.0 openssl xmlsec1-openssl
+          rg --version
+      - name: Run five selected daemon cases through the exact fixture launcher boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show
+          rustc -Vv
+          cargo --version
+          test "$(rustc --version | cut -d' ' -f2)" = 1.98.0
+          test "$(cargo --version | cut -d' ' -f2)" = 1.98.0
+          rustc -Vv | grep -Fx 'host: x86_64-unknown-linux-gnu'
+          test -z "${OMB_TEST_CHANNEL_PLUGIN+x}"
+          umask 077
+          private="$(mktemp -d "$RUNNER_TEMP/sdk-daemon-five.XXXXXX")"
+          trap 'if [[ "$private" == "$RUNNER_TEMP"/sdk-daemon-five.* ]]; then rm -rf -- "$private"; fi' EXIT
+          export TMPDIR="$private/t"
+          export CARGO_HOME="$private/ch"
+          export CARGO_TARGET_DIR="$private/td"
+          export OMB_REAL_CARGO="$(command -v cargo)"
+          export OMB_SCOPE_STATE="$private/state"
+          mkdir -m 700 "$TMPDIR" "$CARGO_HOME" "$CARGO_TARGET_DIR" "$OMB_SCOPE_STATE" "$private/shim"
+          df -h "$RUNNER_TEMP" .
+          grep -E '^(MemAvailable|SwapFree):' /proc/meminfo
+          cargo +1.98.0 fetch --locked --target x86_64-unknown-linux-gnu
+          export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1
+          cat > "$private/shim/cargo" <<'BRIDGE'
+          #!/usr/bin/env -S python3 -IB
+          import collections
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import stat
+          import subprocess
+          import sys
+
+          CASES = [
+            "plugins::tests::built_in_plugins_install_from_the_embedded_manifest_and_the_binary_beside_the_daemon",
+            "plugins::tests::plugins_add_copies_the_package_with_private_modes_and_records_the_lock",
+            "plugins::tests::plugins_add_rejects_bad_name_and_taken_kind",
+            "plugins::tests::plugins_add_rejects_command_outside_package",
+            "plugins::tests::plugins_remove_refuses_in_use"
+          ]
+          KEY = "OMB_TEST_CHANNEL_PLUGIN"
+          PROBE_STOP = 86
+          P = pathlib.Path
+
+          def check(output, code):
+              if code != 0:
+                  return "nonzero original cargo test"
+              lines = [s.strip() for s in output.splitlines()]
+              harness = [i for i, s in enumerate(lines) if s.startswith("Running ")]
+              if len(harness) != 1 or not re.fullmatch(
+                  r"Running unittests src/lib\.rs \(.*/omb_daemon-[0-9a-f]+\)", lines[harness[0]]
+              ):
+                  return "expected exactly one daemon lib harness"
+              evidence = [s for s in lines[harness[0] + 1:] if s.startswith(("running ", "test "))]
+              if len(evidence) != 7 or evidence[0] != "running 5 tests":
+                  return "unexpected number of daemon tests"
+              if collections.Counter(evidence[1:-1]) != collections.Counter(f"test {n} ... ok" for n in CASES):
+                  return "wrong test names, duplicates or verdicts"
+              if not re.fullmatch(
+                  r"test result: ok\. 5 passed; 0 failed; 0 ignored; 0 measured; [1-9][0-9]* filtered out; finished in [0-9.]+s", evidence[-1]
+              ):
+                  return "missing successful exact-five harness summary"
+              return None
+
+          def write(path, value):
+              encoded = (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
+              with path.open("xb") as out:
+                  out.write(encoded)
+                  out.flush()
+                  os.fsync(out.fileno())
+
+          def main():
+              real = P(os.environ["OMB_REAL_CARGO"])
+              state = P(os.environ["OMB_SCOPE_STATE"])
+              tmp = P(os.environ["TMPDIR"])
+              assert real.is_absolute() and os.access(real, os.X_OK)
+              assert state.is_dir() and not state.is_symlink() and state.parent == tmp.parent
+              args = sys.argv[1:]
+              target = None
+              if (len(args) == 11 and args[:9] == [
+                  "build", "--locked", "-p", "omb-channel-sdk", "--features", "testkit", "--bin", "fake-channel-plugin", "--target-dir"
+              ] and args[10] == "--message-format=json-render-diagnostics"):
+                  target = P(args[9])
+                  assert KEY not in os.environ and not (state / "sdk-build.json").exists()
+                  assert target.parent == tmp and target.name.startswith("omb-channel-fixture-")
+                  assert target.is_dir() and not target.is_symlink() and not any(target.iterdir())
+                  assert os.environ["CARGO_TARGET_DIR"] == os.environ["CARGO_BUILD_BUILD_DIR"] == str(target)
+                  proc = subprocess.run([str(real), *args], stdout=subprocess.PIPE)
+                  print(f"original SDK cargo build exit={proc.returncode}", file=sys.stderr, flush=True)
+                  js = []
+                  if proc.returncode == 0:
+                      js = [r for r in map(json.loads, proc.stdout.splitlines()) if r["reason"] == "compiler-artifact" and r.get("executable")]
+                      assert len(js) == 1
+                  else:
+                      sys.stderr.buffer.write(proc.stdout)
+                  write(state / "sdk-build.json", {"rc": proc.returncode, "target": str(target), "artifacts": [x["executable"] for x in js], "cargo_build_argv": args})
+                  sys.stdout.buffer.write(proc.stdout)
+                  # The unchanged launcher receives the real Cargo output and is still responsible for verifying the artifact.
+                  return proc.returncode
+              if args != ["test", "--workspace", "--all-features", "--locked"]:
+                  sys.exit("unexpected cargo call; no workspace tests started")
+              receipt = json.loads((state / "sdk-build.json").read_text())
+              assert receipt["rc"] == 0 and not (state / "targeted-result.json").exists()
+              elf = P(os.environ[KEY])
+              target = P(receipt["target"])
+              assert target.parent == tmp and target.is_dir() and not target.is_symlink()
+              assert [str(elf)] == receipt["artifacts"] and elf.is_absolute() and elf.resolve(strict=True) == elf and os.access(elf, os.X_OK)
+              assert elf.relative_to(target).parts in [("debug", "fake-channel-plugin"), ("x86_64-unknown-linux-gnu", "debug", "fake-channel-plugin")]
+              before = elf.stat()
+              assert stat.S_ISREG(before.st_mode) and before.st_size > 0 and before.st_nlink in (1, 2)
+              artifact_hash = hashlib.sha256(elf.read_bytes()).hexdigest()
+              # Carry the verified, genuine fixture only into these five original daemon lib cases. Do not invoke the workspace command.
+              print(f"verified launcher test-child fixture sha256={artifact_hash}; full workspace command deliberately not invoked", flush=True)
+              cmd = ["nice", "-n", "15", str(real), "+1.98.0", "test", "--offline", "--locked", "-j1", "-p", "omb-daemon", "--lib", "--", *CASES, "--exact"]
+              print("+", *cmd, flush=True)
+              result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+              print(result.stdout, end="", flush=True)
+              print(f"original five-case cargo exit={result.returncode}", flush=True)
+              error = check(result.stdout, result.returncode)
+              if result.returncode == 0 and hashlib.sha256(elf.read_bytes()).hexdigest() != artifact_hash:
+                  error = "verified fixture was replaced"
+              write(state / "targeted-result.json", {
+                  "actual_cargo_exit": result.returncode, "actual_pass_validated": error is None, "error": error,
+                  "source": "fee4985880f940c05534711c2c27d9f48a42150a", "verified_names": CASES if error is None else [],
+                  "fixture_target": str(target), "fixture_sha256": artifact_hash, "original_workspace_gate_executed": False,
+              })
+              if result.returncode != 0:
+                  return result.returncode
+              if error:
+                  print(error, file=sys.stderr, flush=True)
+                  return 87
+              # Unambiguous: five scoped cases succeeded; this is NOT success of the original full launcher.
+              return PROBE_STOP
+
+          if __name__ == "__main__":
+              rc = main()
+              if rc < 0 and os.name == "posix":
+                  import signal
+                  if -rc != signal.SIGKILL:
+                      signal.signal(-rc, signal.SIG_DFL)
+                  os.kill(os.getpid(), -rc)
+              sys.exit(rc)
+          BRIDGE
+          chmod 700 "$private/shim/cargo"
+          launcher_status=0
+          PATH="$private/shim:$PATH" python3 -I -B tools/test_workspace.py || launcher_status=$?
+          printf 'original launcher status=%s; scoped-success marker is 86, never whole-workspace success\n' "$launcher_status"
+          if [[ "$launcher_status" -ne 86 ]]; then
+            if [[ "$launcher_status" -eq 0 ]]; then exit 90; else exit "$launcher_status"; fi
+          fi
+          python3 -I -B - <<'RECEIPT'
+          import json, os, pathlib
+          state = pathlib.Path(os.environ["OMB_SCOPE_STATE"])
+          r = json.loads((state / "targeted-result.json").read_text())
+          assert r["actual_pass_validated"] and r["actual_cargo_exit"] == 0 and r["error"] is None
+          assert r["source"] == "fee4985880f940c05534711c2c27d9f48a42150a" and r["original_workspace_gate_executed"] is False
+          assert r["verified_names"] == ["plugins::tests::built_in_plugins_install_from_the_embedded_manifest_and_the_binary_beside_the_daemon","plugins::tests::plugins_add_copies_the_package_with_private_modes_and_records_the_lock","plugins::tests::plugins_add_rejects_bad_name_and_taken_kind","plugins::tests::plugins_add_rejects_command_outside_package","plugins::tests::plugins_remove_refuses_in_use"]
+          assert not pathlib.Path(r["fixture_target"]).exists()
+          print("Five exact daemon plugin tests passed using the unchanged launcher's verified fixture; original workspace gate and xtask not run; fixture cleaned.")
+          RECEIPT
+          git diff --exit-code HEAD
+          test -z "$(git status --porcelain)"
