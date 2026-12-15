@@ -534,12 +534,12 @@ async fn completed_ack_retry_keeps_original_tail_and_performs_zero_io() {
         .unwrap();
     let block = handoff_data(&registry, &scenario.auth, &opened.handle_id).await;
     drop(block);
-    // The actual first ACK creates this tighter synthetic witness once. Its real short
-    // monotonic window must not be refreshed by a response-loss retry; production stays 5s.
-    scenario
-        .counts
-        .witness_window_millis
-        .store(120, Ordering::SeqCst);
+    // The first ACK wipes and releases the real allocation within this synthetic window.
+    // Leave room for that work, but expire the witness before the original 5s control budget.
+    scenario.counts.witness_window_millis.store(
+        usize::try_from(TEST_WAIT.as_millis()).unwrap(),
+        Ordering::SeqCst,
+    );
     let input = AcknowledgeArtifactReadBlock {
         handle_id: opened.handle_id.clone(),
         sequence: 0,
@@ -548,6 +548,9 @@ async fn completed_ack_retry_keeps_original_tail_and_performs_zero_io() {
         .acknowledge(&scenario.auth, input.clone())
         .await
         .unwrap();
+    let drops_before_retry = scenario.counts.lease_drops.load(Ordering::SeqCst);
+    assert_eq!(drops_before_retry, 1);
+    assert_eq!(scenario.counts.live_allocations.load(Ordering::SeqCst), 0);
     let short_original_deadline = scenario
         .counts
         .last_witness_deadline
@@ -563,13 +566,14 @@ async fn completed_ack_retry_keeps_original_tail_and_performs_zero_io() {
             data.sequence,
         )
     };
+    assert!(short_original_deadline < original_valid_before);
     consume_control(
         &registry,
         &scenario.auth,
         AppReply::ArtifactReadAcknowledged(original.clone()),
     );
     let io_before_retry = scenario.counts.observation_counts();
-    let drops_before_retry = scenario.counts.lease_drops.load(Ordering::SeqCst);
+    assert!(Instant::now() < short_original_deadline);
     let retried = registry
         .acknowledge(&scenario.auth, input.clone())
         .await
@@ -597,11 +601,22 @@ async fn completed_ack_retry_keeps_original_tail_and_performs_zero_io() {
         scenario.counts.lease_drops.load(Ordering::SeqCst),
         drops_before_retry
     );
+    assert_eq!(scenario.counts.live_allocations.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        *scenario.counts.last_witness_deadline.lock().unwrap(),
+        Some(short_original_deadline)
+    );
     tokio::time::sleep_until(tokio::time::Instant::from_std(short_original_deadline)).await;
+    let expired_at = Instant::now();
+    assert!(short_original_deadline <= expired_at);
+    assert!(expired_at < original_valid_before);
     assert!(matches!(
         registry.acknowledge(&scenario.auth, input).await,
-        Err(AppError::DependencyUnavailable { .. })
+        Err(AppError::DependencyUnavailable {
+            dependency: "host_request_binding"
+        })
     ));
+    assert!(Instant::now() < original_valid_before);
     assert_eq!(scenario.counts.observation_counts(), io_before_retry);
     assert_eq!(
         scenario.counts.lease_drops.load(Ordering::SeqCst),
