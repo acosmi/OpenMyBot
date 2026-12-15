@@ -2,35 +2,125 @@
 //!
 //! v4 §6.4 requires the Desktop master key to live in Keychain / Credential Manager / Secret
 //! Service, never an environment variable or app-data file. The only production entry point is a
-//! [`PreparedDesktopLocalDataPlane`] that still owns the single-instance PostgreSQL start lock and
-//! asynchronously verifies the durable master journal plus PG canary before it can become Running.
+//! [`crate::desktop_local_bootstrap::PreparedDesktopLocalDataPlane`] that still owns the
+//! single-instance PostgreSQL start lock and asynchronously verifies the durable master journal
+//! plus PG canary before it can become Running.
 //! Platform calls are blocking; the Desktop runtime calls this module from its Tauri runtime worker
 //! before creating any window.
 
 use std::sync::Arc;
 
+#[cfg(any(
+    test,
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 use openbot_contracts::ids::TenantId;
 use openbot_domain::remote_callback::RemoteRunAssertionSigner;
+use openbot_domain::vault::SecretBytes;
+#[cfg(any(
+    test,
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 use openbot_domain::vault::{
-    ApplicationKeyPurpose, DesktopVaultCanaryBinding, KeyVersion, NONCE_BYTES, Nonce, SecretBytes,
-    WrappingKey, derive_application_key, seal_desktop_vault_canary,
+    ApplicationKeyPurpose, KeyVersion, WrappingKey, derive_application_key,
 };
-use openbot_infra::db::desktop_local::DesktopLocalDatabaseOrigin;
-use openbot_infra::db::desktop_vault_canary::{
-    self, DesktopVaultCanaryRow, VerifiedDesktopVaultCanary,
+#[cfg(any(
+    all(test, unix),
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
+use openbot_domain::vault::{
+    DesktopVaultCanaryBinding, NONCE_BYTES, Nonce, seal_desktop_vault_canary,
 };
-use openbot_infra::db::initialization::DatabaseOrigin;
+#[cfg(any(
+    all(test, unix),
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
+use openbot_infra::db::{
+    desktop_local::DesktopLocalDatabaseOrigin,
+    desktop_vault_canary::{self, DesktopVaultCanaryRow, VerifiedDesktopVaultCanary},
+    initialization::DatabaseOrigin,
+};
 use openbot_infra::vault::CredentialRecordVault;
 
+#[cfg(any(
+    all(test, unix),
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 use crate::desktop_local_bootstrap::PreparedDesktopLocalDataPlane;
-use crate::os_secret_store::{OsSecretStore, OsSecretStoreError};
+#[cfg(any(
+    test,
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
+use crate::os_secret_store::OsSecretStore;
+use crate::os_secret_store::OsSecretStoreError;
 
+// Only the native runtime and Unix Vault tests can advance an attested owner.
+#[cfg(any(
+    all(test, unix),
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 mod initialization_journal;
+#[cfg(any(
+    all(test, unix),
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 use initialization_journal::{JournalError, MasterInitializationJournal, MasterJournalPhase};
 
+#[cfg(any(
+    test,
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 const STORED_FORMAT_VERSION: u8 = 1;
+#[cfg(any(
+    test,
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 const MASTER_KEY_BYTES: usize = 32;
+#[cfg(any(
+    test,
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 const STORED_BYTES: usize = 1 + MASTER_KEY_BYTES;
+#[cfg(any(
+    test,
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 const ACCOUNT_PREFIX: &str = "desktop-vault-master-v1-";
 
 /// Stable master-key failures; service/account/key bytes and platform prose never enter the error.
@@ -89,6 +179,13 @@ impl ReviewedDesktopVaultKeyStoreService {
         Ok(Self(Arc::from(value)))
     }
 
+    #[cfg(any(
+        test,
+        all(
+            feature = "desktop-local-runtime",
+            any(target_os = "macos", target_os = "windows")
+        )
+    ))]
     pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
@@ -101,14 +198,29 @@ impl core::fmt::Debug for ReviewedDesktopVaultKeyStoreService {
 }
 
 /// Unique current-version Desktop master key. It is neither Clone nor serializable.
+#[cfg(any(
+    test,
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 pub(crate) struct DesktopVaultMasterKey(SecretBytes);
 
+#[cfg(any(test, all(feature = "desktop-launcher", target_os = "macos")))]
 impl DesktopVaultMasterKey {
     pub(crate) fn secret_bytes(&self) -> &SecretBytes {
         &self.0
     }
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 impl core::fmt::Debug for DesktopVaultMasterKey {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter.write_str("DesktopVaultMasterKey([REDACTED])")
@@ -148,7 +260,10 @@ impl DesktopApplicationKeyMaterial {
         self.mcp_oauth_state_key.expose()
     }
 
-    #[cfg(feature = "desktop-local-runtime")]
+    #[cfg(all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    ))]
     pub(crate) fn into_assembly_parts(
         self,
     ) -> (
@@ -179,6 +294,13 @@ impl core::fmt::Debug for DesktopApplicationKeyMaterial {
 }
 
 /// Private proof bundle consumed by the bootstrap completion typestate.
+#[cfg(any(
+    all(test, unix),
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 pub(crate) struct VaultReadyDesktopMaterial {
     material: DesktopApplicationKeyMaterial,
     proof: VerifiedDesktopVaultCanary,
@@ -324,6 +446,13 @@ impl ArmedCaptureVault {
     }
 }
 
+#[cfg(any(
+    all(test, unix),
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 enum MasterRetention {
     Ordinary,
     #[cfg(all(
@@ -334,6 +463,13 @@ enum MasterRetention {
     Armed,
 }
 
+#[cfg(any(
+    all(test, unix),
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 impl VaultReadyDesktopMaterial {
     #[cfg(all(feature = "desktop-launcher", target_os = "macos"))]
     pub(crate) fn canary(&self) -> &VerifiedDesktopVaultCanary {
@@ -466,6 +602,13 @@ impl
     }
 }
 
+#[cfg(any(
+    all(test, unix),
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 impl PreparedDesktopLocalDataPlane {
     /// Establish or verify the durable master+dataset canary before business bootstrap.
     pub(crate) async fn verify_application_key_material<S: OsSecretStore + ?Sized>(
@@ -694,6 +837,13 @@ impl PreparedDesktopLocalDataPlane {
     }
 }
 
+#[cfg(any(
+    all(test, unix),
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 fn create_master<S: OsSecretStore + ?Sized>(
     store: &S,
     service: &ReviewedDesktopVaultKeyStoreService,
@@ -733,6 +883,13 @@ fn create_master<S: OsSecretStore + ?Sized>(
     Ok(persisted)
 }
 
+#[cfg(any(
+    all(test, unix),
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 fn new_canary_row(
     master: &DesktopVaultMasterKey,
     journal: &MasterInitializationJournal,
@@ -759,6 +916,13 @@ fn new_canary_row(
     .map_err(|_| DesktopVaultKeyError::MaterialInvalid)
 }
 
+#[cfg(any(
+    all(test, unix),
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 async fn verify_canary(
     owner: &PreparedDesktopLocalDataPlane,
     journal: &MasterInitializationJournal,
@@ -786,6 +950,13 @@ async fn verify_canary(
     Ok(proof)
 }
 
+#[cfg(any(
+    all(test, unix),
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 fn map_journal(error: JournalError) -> DesktopVaultKeyError {
     match error {
         JournalError::Unavailable => DesktopVaultKeyError::Unavailable,
@@ -848,6 +1019,13 @@ fn load_or_create_master_key<S: OsSecretStore + ?Sized>(
     Ok(persisted)
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 pub(crate) fn frame_stored(master: &SecretBytes) -> SecretBytes {
     let mut framed = Vec::with_capacity(STORED_BYTES);
     framed.push(STORED_FORMAT_VERSION);
@@ -855,6 +1033,13 @@ pub(crate) fn frame_stored(master: &SecretBytes) -> SecretBytes {
     SecretBytes::new(framed)
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 pub(crate) fn decode_stored(
     stored: SecretBytes,
 ) -> Result<DesktopVaultMasterKey, DesktopVaultKeyError> {
@@ -867,6 +1052,13 @@ pub(crate) fn decode_stored(
     Ok(DesktopVaultMasterKey(SecretBytes::new(key)))
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    )
+))]
 fn derive_application_material(
     tenant: TenantId,
     master: &DesktopVaultMasterKey,

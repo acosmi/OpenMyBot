@@ -1095,6 +1095,10 @@ pub struct PostgresScramSecret(Arc<SecretBytes>);
 
 #[cfg(feature = "postgres-key-store")]
 impl PostgresScramSecret {
+    #[cfg(any(
+        all(test, feature = "desktop-vault"),
+        all(feature = "desktop-launcher", target_os = "macos")
+    ))]
     pub(crate) fn secret_bytes(&self) -> &SecretBytes {
         &self.0
     }
@@ -1289,13 +1293,27 @@ pub struct RunningPostgresSidecar {
 
 /// The original PostgreSQL child's observed exit and successful stop helper.
 #[cfg(feature = "postgres-supervisor")]
-#[derive(Debug)]
 pub struct SidecarExit {
     start_evidence: Option<[u8; 32]>,
     stop_status: ExitStatus,
     status: ExitStatus,
     observed: Instant,
     observed_ns: Option<u64>,
+}
+
+#[cfg(feature = "postgres-supervisor")]
+impl core::fmt::Debug for SidecarExit {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (start_evidence, status, stop_status, observed, observed_ns) = self.original_wait();
+        formatter
+            .debug_struct("SidecarExit")
+            .field("start_evidence", &start_evidence)
+            .field("stop_status", &stop_status)
+            .field("status", &status)
+            .field("observed", &observed)
+            .field("observed_ns", &observed_ns)
+            .finish()
+    }
 }
 
 #[cfg(feature = "postgres-supervisor")]
@@ -1475,6 +1493,7 @@ impl RunningPostgresSidecar {
     }
 
     /// Retire this original child within the initialization owner's original convergence cap.
+    #[cfg(feature = "desktop-local-bootstrap")]
     pub(crate) async fn shutdown_before(
         self,
         convergence: Instant,
@@ -2033,6 +2052,7 @@ impl PostgresSidecarSupervisor {
             (app_data_root, instance_id, data_dir),
             store,
             service,
+            #[cfg(target_os = "macos")]
             StartControlInspection::Ordinary,
             None,
             PostgresGeneration::Ordinary,
@@ -2109,7 +2129,7 @@ impl PostgresSidecarSupervisor {
         (app_data_root, instance_id, data_dir): (&Path, &str, &Path),
         store: &S,
         service: &ReviewedPostgresKeyStoreService,
-        control_inspection: StartControlInspection,
+        #[cfg(target_os = "macos")] control_inspection: StartControlInspection,
         legacy: Option<(std::time::Instant, std::time::Instant)>,
         generation: PostgresGeneration<'_>,
         held: Option<KernelStartLock>,
@@ -3345,7 +3365,7 @@ pub(crate) use tests::{
 #[cfg(test)]
 mod tests {
     use std::fs;
-    #[cfg(all(feature = "desktop-local-runtime", unix))]
+    #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
     use std::os::unix::fs::PermissionsExt as _;
     #[cfg(feature = "postgres-key-store")]
     use std::sync::Mutex;
@@ -3357,17 +3377,17 @@ mod tests {
     use openbot_application::tenant::package::{
         LoadedTenantPackage, TenantPackageFiles, validate_tenant_package,
     };
-    #[cfg(all(feature = "desktop-local-runtime", unix))]
+    #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
     use openbot_contracts::command::{AppCommand, AppReply, BeginThreadRun, ThreadRunAnchor};
-    #[cfg(all(feature = "desktop-local-runtime", unix))]
+    #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
     use openbot_contracts::error::AppError;
-    #[cfg(all(feature = "desktop-local-runtime", unix))]
+    #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
     use openbot_contracts::ids::{BotId, ComputerGeneration, ComputerId, RunId, TabId};
-    #[cfg(all(feature = "desktop-local-runtime", unix))]
+    #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
     use openbot_contracts::screen::{
         ScreenSessionRequest, ScreenSessionTarget, ScreenViewerBindingRequest,
     };
-    #[cfg(all(feature = "desktop-local-runtime", unix))]
+    #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
     use openbot_contracts::ui::{UiTheme, UpdateUiPreferences};
     #[cfg(all(feature = "desktop-vault", unix))]
     use openbot_domain::vault::{SecretKind, SecretPrincipal};
@@ -3393,15 +3413,60 @@ mod tests {
     use crate::desktop_vault::ReviewedDesktopVaultKeyStoreService;
     #[cfg(all(feature = "desktop-vault", unix))]
     use crate::os_secret_store::{OsSecretStore, OsSecretStoreError};
-    #[cfg(all(feature = "desktop-local-runtime", unix))]
+    #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
     use crate::tauri_background::{
         DesktopLocalApplicationInput, DesktopLocalReleaseInput, DesktopLocalRuntimeConfig,
         DesktopLocalRuntimeError, prepare_desktop_local_runtime,
     };
-    #[cfg(all(feature = "desktop-local-runtime", unix))]
+    #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
     use crate::{DesktopAgentBudgets, DesktopOpenAiProviderInput};
 
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(all(feature = "postgres-supervisor", any(unix, windows)))]
+    #[test]
+    fn sidecar_exit_keeps_wait_and_debug_field_order() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt as _;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt as _;
+
+        // Mirror the original derived output, including its order, in both styles.
+        #[derive(Debug)]
+        struct SidecarExit {
+            start_evidence: Option<[u8; 32]>,
+            stop_status: ExitStatus,
+            status: ExitStatus,
+            observed: Instant,
+            observed_ns: Option<u64>,
+        }
+        let original = SidecarExit {
+            start_evidence: Some([7; 32]),
+            stop_status: ExitStatus::from_raw(0),
+            status: ExitStatus::from_raw(3 << 8),
+            observed: Instant::now(),
+            observed_ns: Some(17),
+        };
+        let exit = super::SidecarExit {
+            start_evidence: original.start_evidence,
+            stop_status: original.stop_status,
+            status: original.status,
+            observed: original.observed,
+            observed_ns: original.observed_ns,
+        };
+        assert_eq!(
+            exit.original_wait(),
+            (
+                original.start_evidence,
+                original.status,
+                original.stop_status,
+                original.observed,
+                original.observed_ns
+            )
+        );
+        assert_eq!(format!("{exit:?}"), format!("{original:?}"));
+        assert_eq!(format!("{exit:#?}"), format!("{original:#?}"));
+    }
 
     pub(crate) fn root(name: &str) -> PathBuf {
         // Resolve the OS temp-dir alias (such as macOS /var) that trusted-root opens reject.
@@ -3753,6 +3818,7 @@ mod tests {
             }
         }
 
+        #[cfg(all(feature = "postgres-supervisor", target_os = "macos"))]
         pub(super) fn write_count(&self) -> usize {
             self.writes.load(Ordering::Relaxed)
         }
@@ -3845,13 +3911,13 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "desktop-local-runtime", unix))]
+    #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
     pub(crate) struct RuntimeMemorySecretStore {
         values: Mutex<std::collections::BTreeMap<(String, String), Vec<u8>>>,
         writes: AtomicUsize,
     }
 
-    #[cfg(all(feature = "desktop-local-runtime", unix))]
+    #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
     impl RuntimeMemorySecretStore {
         pub(crate) fn empty() -> Self {
             Self {
@@ -3861,7 +3927,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "desktop-local-runtime", unix))]
+    #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
     impl OsSecretStore for RuntimeMemorySecretStore {
         fn read(
             &self,
@@ -5219,7 +5285,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "desktop-local-runtime", unix))]
+    #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
     pub(crate) fn materialize_desktop_dist() -> PathBuf {
         let dist = root("tauri-background-dist");
         fs::create_dir_all(&dist).unwrap();
@@ -5650,14 +5716,14 @@ mod tests {
         fs::remove_dir_all(dist).unwrap();
     }
 
-    #[cfg(all(feature = "desktop-local-runtime", unix))]
+    #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
     #[test]
     #[ignore = "需要本机PostgreSQL 17.11 binaries；设置OPENBOT_TEST_POSTGRES_BIN_DIR后运行"]
     fn existing_cluster_without_business_database_maps_recovery_and_writes_nothing_new() {
         crate::testing::on_large_stack(existing_cluster_without_business_database_run);
     }
 
-    #[cfg(all(feature = "desktop-local-runtime", unix))]
+    #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
     async fn existing_cluster_without_business_database_run() {
         let bin_dir = PathBuf::from(std::env::var_os("OPENBOT_TEST_POSTGRES_BIN_DIR").unwrap());
         let (bundle_root, digest) = materialize_host_postgres_bundle(&bin_dir);
@@ -5973,14 +6039,14 @@ mod tests {
         fs::remove_dir_all(dist).unwrap();
     }
 
-    #[cfg(all(feature = "desktop-local-runtime", unix))]
+    #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
     #[test]
     #[ignore = "需要本机PostgreSQL 17.11 binaries；设置OPENBOT_TEST_POSTGRES_BIN_DIR后运行"]
     fn tauri_background_prepares_one_real_application_and_cleans_every_owner() {
         crate::testing::on_large_stack(tauri_background_prepares_run);
     }
 
-    #[cfg(all(feature = "desktop-local-runtime", unix))]
+    #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
     async fn tauri_background_prepares_run() {
         let bin_dir = PathBuf::from(std::env::var_os("OPENBOT_TEST_POSTGRES_BIN_DIR").unwrap());
         let (bundle_root, digest) = materialize_host_postgres_bundle(&bin_dir);
