@@ -32,7 +32,7 @@ pub use control::{call, call_mcp, status};
 pub use daemon::daemon;
 pub use engine::Engine;
 pub use init::init;
-pub use omb_store::{HostKind, Sha256Prefix};
+pub use omb_store::{ChannelLocale, HostKind, Sha256Prefix};
 pub use pairing::{PairRequest, pair};
 pub use pg::Postgres;
 

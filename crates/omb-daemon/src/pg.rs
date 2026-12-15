@@ -1126,6 +1126,7 @@ mod tests {
             deployment_id: String::new(),
             pg_bin_dir: PathBuf::from("/unavailable-pg"),
             workspace_roots: Vec::new(),
+            binding_locales: Default::default(),
             hosts: Default::default(),
             plugins: Default::default(),
             connectors: None,

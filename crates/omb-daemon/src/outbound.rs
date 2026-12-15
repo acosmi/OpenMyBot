@@ -12,7 +12,7 @@ use omb_channel_sdk::{
 };
 use omb_store::{
     Claimed, DeliveryContent, ErrorCode, Finish, RunResultFacts, TerminalKind, claim_delivery,
-    finish_delivery, record_terminal, run_result_facts, send_target,
+    finish_delivery, record_terminal_localized, run_result_facts, send_target,
 };
 use openbot_application::{RunTerminalKind, RunTerminalNotice, RunTerminalSubscriber};
 use std::{sync::Arc, time::Duration};
@@ -36,6 +36,7 @@ impl RunTerminalSubscriber for TerminalQueue {
 
 /// What the outbound task sends through and wakes.
 pub(crate) struct OutboundContext {
+    pub(crate) locales: Arc<omb_store::BindingLocales>,
     pub(crate) processes: Processes,
     pub(crate) timings: Timings,
     pub(crate) control_token: String,
@@ -75,10 +76,11 @@ async fn send(
                 },
                 None => break,
             };
-            let written = record_terminal(
+            let written = record_terminal_localized(
                 &mut client,
                 notice.run_id.as_str(),
                 terminal_kind(notice.terminal),
+                &context.locales,
                 Instant::now() + STORE_BUDGET,
             )
             .await
@@ -122,7 +124,7 @@ async fn deliver(
                 let facts = run_result_facts(client, &run_id, Instant::now() + STORE_BUDGET)
                     .await
                     .map_err(store)?;
-                compose_result(&run_id, &facts)
+                compose_result_localized(&run_id, &facts, claimed.result_locale)
             }
         };
         if contains_secret(&body, &context.control_token) {
@@ -290,13 +292,26 @@ fn contains_secret(body: &str, current_control_token: &str) -> bool {
 /// `[OpenMyBot] <state> · run <first 8 of the run id>`, the summary, then the artifact paths; over
 /// `DELIVERY_BODY_MAX` the paths are dropped from the end first, then the summary is cut on a
 /// character boundary.
-pub(crate) fn compose_result(run_id: &str, facts: &RunResultFacts) -> String {
+fn compose_result_localized(
+    run_id: &str,
+    facts: &RunResultFacts,
+    locale: omb_store::ChannelLocale,
+) -> String {
+    let messages = locale.messages();
+    let states = messages.map(|m| &m.replies.states);
     let state = match facts.terminal {
-        TerminalKind::Succeeded => OMB_RESULT_SUCCEEDED_V1.to_owned(),
-        TerminalKind::Failed => OMB_RESULT_FAILED_V1.to_owned(),
-        TerminalKind::Cancelled => OMB_RESULT_CANCELLED_V1.to_owned(),
-        TerminalKind::ReconciliationRequired => OMB_RESULT_UNKNOWN_V1.replace("{run_id}", run_id),
+        TerminalKind::Succeeded => states
+            .map_or(OMB_RESULT_SUCCEEDED_V1, |s| s.succeeded)
+            .to_owned(),
+        TerminalKind::Failed => states.map_or(OMB_RESULT_FAILED_V1, |s| s.failed).to_owned(),
+        TerminalKind::Cancelled => states
+            .map_or(OMB_RESULT_CANCELLED_V1, |s| s.cancelled)
+            .to_owned(),
+        TerminalKind::ReconciliationRequired => messages
+            .map_or(OMB_RESULT_UNKNOWN_V1, |m| m.result_unknown)
+            .replace("{run_id}", run_id),
     };
+    let artifacts = messages.map_or("\n成果：", |m| m.artifacts);
     let short: String = run_id.chars().take(8).collect();
     let mut text = format!("[OpenMyBot] {state} · run {short}");
     let mut summary = facts.result_summary.as_deref().unwrap_or_default();
@@ -307,7 +322,7 @@ pub(crate) fn compose_result(run_id: &str, facts: &RunResultFacts) -> String {
     let mut paths = facts.artifact_paths.as_slice();
     let paths_len = |paths: &[String]| match paths.len() {
         0 => 0,
-        count => "\n成果：".len() + paths.iter().map(String::len).sum::<usize>() + count - 1,
+        count => artifacts.len() + paths.iter().map(String::len).sum::<usize>() + count - 1,
     };
     while !paths.is_empty()
         && text.len() + summary_len(summary) + paths_len(paths) > DELIVERY_BODY_MAX
@@ -326,11 +341,16 @@ pub(crate) fn compose_result(run_id: &str, facts: &RunResultFacts) -> String {
         text.push_str(summary);
     }
     if !paths.is_empty() {
-        text.push_str("\n成果：");
+        text.push_str(artifacts);
         text.push_str(&paths.join("\n"));
     }
     text
 }
+#[cfg(test)]
+pub(crate) fn compose_result(run_id: &str, facts: &RunResultFacts) -> String {
+    compose_result_localized(run_id, facts, omb_store::ChannelLocale::ZhCn)
+}
+
 /// A definite failure of the `attempts`-th claim: retried after the planned wait, or after the
 /// platform's longer wait, until the sixth claim fails as exhausted.
 pub(crate) fn after_failure(
@@ -470,6 +490,44 @@ mod tests {
             format!("someBearer {}", "t".repeat(20)),
         ] {
             assert!(!contains_secret(&body, &control_token));
+        }
+    }
+
+    #[test]
+    fn localized_results_keep_summary_paths_commands_and_byte_limit() {
+        use omb_store::ChannelLocale;
+        for lang in ChannelLocale::ALL {
+            let summary = "Mixto 日本語 한글 {pending} [OMB_NO_SIGNAL]";
+            let path = "files/relatório 你好.txt";
+            for terminal in [
+                TerminalKind::Succeeded,
+                TerminalKind::Failed,
+                TerminalKind::Cancelled,
+                TerminalKind::ReconciliationRequired,
+            ] {
+                let facts = facts(terminal, Some(summary), &[path]);
+                let text = compose_result_localized(RUN, &facts, lang);
+                assert!(text.contains(summary));
+                assert!(text.ends_with(path));
+                assert!(!text.contains("omb:run-result:locale:"));
+                if terminal == TerminalKind::ReconciliationRequired {
+                    assert!(text.contains(&format!("openmybot status --run {RUN}")));
+                }
+                if lang == ChannelLocale::ZhCn {
+                    assert_eq!(text, compose_result(RUN, &facts));
+                } else {
+                    assert!(text.contains(lang.messages().unwrap().artifacts));
+                }
+            }
+            let long = "🙂한文".repeat(1000);
+            let text = compose_result_localized(
+                RUN,
+                &facts(TerminalKind::Succeeded, Some(&long), &[path]),
+                lang,
+            );
+            assert!(text.len() <= DELIVERY_BODY_MAX && text.len() > DELIVERY_BODY_MAX - 4);
+            assert!(!text.contains(path));
+            assert!(long.starts_with(text.split_once('\n').unwrap().1));
         }
     }
 

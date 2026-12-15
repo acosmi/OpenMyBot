@@ -21,6 +21,9 @@ pub(crate) struct Config {
     pub(crate) pg_bin_dir: PathBuf,
     /// One list for every host.
     pub(crate) workspace_roots: Vec<PathBuf>,
+    /// Local owner preferences only. No channel message can choose a language.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) binding_locales: BTreeMap<String, String>,
     #[serde(default)]
     pub(crate) hosts: Hosts,
     /// Absent in instances initialized before channel plugins.
@@ -502,6 +505,7 @@ mod tests {
             deployment_id: "omb-local-00000000000000000000000000000000".into(),
             pg_bin_dir: "/pg".into(),
             workspace_roots: roots.to_vec(),
+            binding_locales: Default::default(),
             hosts: Hosts {
                 crabcode: section(crabcode),
                 dsh: section(dsh),
@@ -509,6 +513,19 @@ mod tests {
             },
             plugins: PluginsConfig::default(),
             connectors: None,
+        }
+    }
+    #[test]
+    fn binding_locales_are_optional_and_absent_from_existing_configuration() {
+        let old = toml::to_string(&hosts(None, None, None, &[])).unwrap();
+        assert!(!old.contains("binding_locales"));
+        assert!(parse_config(&old).unwrap().binding_locales.is_empty());
+        let id = uuid::Uuid::now_v7();
+        for tag in ["ja", "ko", "es-419", "pt-BR", "en", "zh-CN"] {
+            let configured =
+                parse_config(&format!("{old}\n[binding_locales]\n\"{id}\" = \"{tag}\"\n")).unwrap();
+            let locales = omb_store::BindingLocales::parse(&configured.binding_locales).unwrap();
+            assert_eq!(locales.resolve(id, None).tag(), tag);
         }
     }
     #[test]

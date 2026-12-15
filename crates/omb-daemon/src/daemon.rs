@@ -30,6 +30,10 @@ pub async fn daemon(options: DaemonOptions) -> Result<(), DaemonError> {
             eprintln!("Move workspace_roots to the top level of config.toml.");
         }
     })?;
+    let locales = Arc::new(
+        omb_store::BindingLocales::parse(&config.binding_locales)
+            .ok_or(DaemonError::ConfigInvalid)?,
+    );
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|home| home.is_absolute())
@@ -80,7 +84,7 @@ pub async fn daemon(options: DaemonOptions) -> Result<(), DaemonError> {
         // The one dispatch gate of the daemon, shared by the dispatcher and the run canceller, and
         // the runs whose begin outcome is unknown.
         let gate=Arc::default();
-        let started=channels.insert(Channels::start(&mut postgres,assembled,current_token_id,Timings::default(),plugins.clone(),cancel,Outbound{terminals,binaries:hosts.binaries.clone(),control_token:token.clone()},Arc::clone(&gate)).await?);
+        let started=channels.insert(Channels::start_localized(&mut postgres,assembled,current_token_id,Timings::default(),plugins.clone(),cancel,Outbound{terminals,binaries:hosts.binaries.clone(),control_token:token.clone()},Arc::clone(&gate),locales).await?);
         let run_canceller=BindingRunCanceller::new(assembled.assembly.application.clone(),assembled.resolver.clone(),Arc::new(canceller_connection.client),gate);
         canceller=Some(CancelQueue::start(run_canceller.clone(),canceller_connection.driver,requests));
         let ops=Ops{control:Mutex::new(control_connection.client),application:assembled.assembly.application.clone(),resolver:assembled.resolver.clone(),vault:assembled.vault.clone(),owner:ActorId::new(SINGLE_USER_ACTOR_ID),roots:hosts.roots,binaries:hosts.binaries,plugins,receiver,wake:started.wake(),timer_wake:started.timer_wake(),minter:ThreadMinter::new(assembled.assembly.application.clone(),assembled.resolver.clone()),canceller:run_canceller,counters:started.status_source().counters};
