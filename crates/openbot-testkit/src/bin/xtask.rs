@@ -130,10 +130,25 @@ const OWNERS: [&str; 10] = [
     "openbot-testkit",
 ];
 
-/// R127's sole workspace member outside the parity-owner domain. It contains no migrated product
-/// behavior and exists only because Win32 unsafe FFI is an independent security/feature boundary.
+/// Workspace members outside the ten parity owners. Name every reviewed role;
+/// a shared package prefix does not grant ownership of migrated behavior.
 #[cfg(test)]
-const NON_PARITY_WORKSPACE_MEMBERS: [&str; 1] = ["openbot-windows-sandbox"];
+const NON_PARITY_WORKSPACE_MEMBERS: [&str; 11] = [
+    // Narrow OS boundaries: R127, R228 and R282.
+    "openbot-windows-sandbox",
+    "wrok-bot-macos-local-auth",
+    "wrok-bot-macos-process",
+    // Standalone account protocol bridge.
+    "openbot-account-bridge",
+    // Independent OMB packages.
+    "omb-store",
+    "omb-daemon",
+    "omb-cli",
+    "omb-channels",
+    "omb-channel-sdk",
+    "omb-hostdriver",
+    "omb-mcp",
+];
 
 /// repository contract §4〈parity 与新增必须分开标注〉：三值封闭域，中文原样（规则 2）。
 ///
@@ -2486,9 +2501,18 @@ mod tests {
 
     #[test]
     fn owners_match_workspace_members() {
-        // 十个 parity OWNERS + R127 唯一窄化安全边界必须恰好覆盖 workspace；新增第二个
-        // 例外或把安全边界误列成产品迁移 owner 都会判红。
-        let manifest = include_str!("../../../../Cargo.toml");
+        let manifest: toml::Value =
+            toml::from_str(include_str!("../../../../Cargo.toml")).expect("parse root Cargo.toml");
+        let members = manifest["workspace"]["members"]
+            .as_array()
+            .expect("workspace.members must be an array");
+        let mut actual = BTreeSet::new();
+        for member in members {
+            let path = member.as_str().expect("workspace member path");
+            assert!(actual.insert(path.to_owned()), "duplicate member: {path}");
+        }
+
+        let mut expected = BTreeSet::new();
         for owner in OWNERS {
             // The UI directory was renamed; the Cargo package and parity owner stay stable.
             let directory = if owner == "openbot-ui" {
@@ -2497,29 +2521,21 @@ mod tests {
                 owner
             };
             assert!(
-                manifest.contains(&format!("\"crates/{directory}\"")),
-                "OWNERS 里的 {owner} 不在 workspace members 里"
+                expected.insert(format!("crates/{directory}")),
+                "duplicate parity owner: {owner}"
             );
         }
         for member in NON_PARITY_WORKSPACE_MEMBERS {
             assert!(
-                manifest.contains(&format!("\"crates/{member}\"")),
-                "R127 安全边界 {member} 不在 workspace members 里"
+                !OWNERS.contains(&member),
+                "unexpected parity owner: {member}"
             );
-            assert!(!OWNERS.contains(&member));
+            assert!(
+                expected.insert(format!("crates/{member}")),
+                "overlapping member: {member}"
+            );
         }
-        let member_count = manifest
-            .lines()
-            .filter(|l| {
-                let line = l.trim_start();
-                line.starts_with("\"crates/openbot-") || line.starts_with("\"crates/wrokbot-ui\"")
-            })
-            .count();
-        assert_eq!(
-            member_count,
-            OWNERS.len() + NON_PARITY_WORKSPACE_MEMBERS.len(),
-            "workspace 必须恰为十个 parity owner + R127 一个安全边界"
-        );
+        assert_eq!(actual, expected, "workspace membership or role drift");
     }
 
     // -----------------------------------------------------------------------
