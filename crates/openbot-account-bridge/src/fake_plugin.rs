@@ -20,7 +20,7 @@
 //! proxy's status line.
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -172,9 +172,16 @@ where
     Ok(())
 }
 
+/// Only the host's numeric HTTP listener can be a direct peer. The CONNECT target
+/// stays in the request for the gateway to resolve and approve.
+fn loopback_proxy(url: &str) -> Option<SocketAddrV4> {
+    let address: SocketAddrV4 = url.strip_prefix("http://")?.parse().ok()?;
+    (*address.ip() == Ipv4Addr::LOCALHOST && address.port() != 0).then_some(address)
+}
+
 /// One CONNECT through the proxy; `Err` carries the proxy's status line or the I/O failure.
 fn connect_probe(proxy: &EgressProxy, target: &str) -> Result<(), String> {
-    let address = proxy.url.trim_start_matches("http://");
+    let address = loopback_proxy(&proxy.url).ok_or("invalid loopback proxy")?;
     let mut stream = TcpStream::connect(address).map_err(|error| error.to_string())?;
     let authorization = base64(format!("{}:{}", proxy.username, proxy.credential.0).as_bytes());
     write!(
@@ -210,4 +217,43 @@ fn base64(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_address_accepts_only_the_gateway_listener() {
+        for port in [1, 43129, u16::MAX] {
+            assert_eq!(
+                loopback_proxy(&format!("http://127.0.0.1:{port}")),
+                Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_address_rejects_non_listener_inputs_without_io() {
+        for url in [
+            "127.0.0.1:80",
+            "https://127.0.0.1:80",
+            "http://http://127.0.0.1:80",
+            "http://localhost:80",
+            "http://127.0.0.2:80",
+            "http://192.0.2.1:80",
+            "http://[::1]:80",
+            "http://user@127.0.0.1:80",
+            "http://127.0.0.1",
+            "http://127.0.0.1:",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:+1",
+            "http://127.0.0.1:65536",
+            "http://127.0.0.1:80/",
+            "http://127.0.0.1:80?x",
+            "http://127.0.0.1:80#x",
+        ] {
+            assert_eq!(loopback_proxy(url), None, "{url}");
+        }
+    }
 }
