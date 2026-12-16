@@ -8,6 +8,7 @@ mod host_sessions;
 mod migration;
 mod notifications;
 mod pairing;
+mod reply_locale;
 mod sweep;
 #[cfg(feature = "testkit")]
 pub mod testkit;
@@ -37,6 +38,7 @@ pub use pairing::{
     AcceptedEvent, ChannelKind, PairAttempt, PairCode, PairOutcome, PairStart, PairStarted,
     pair_attempt, pair_start,
 };
+pub use reply_locale::{BindingLocales, ChannelLocale, Messages};
 pub use sweep::{clear_content, delete_expired};
 pub use timers::{
     MisfirePolicy, NewTimer, NotifyPolicy, TIMER_LIST_PAGE_SIZE, TimerAdvance, TimerKind,

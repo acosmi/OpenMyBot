@@ -57,6 +57,7 @@ pub async fn init(options: InitOptions) -> Result<InitResult, DaemonError> {
         deployment_id: format!("omb-local-{}", config::hex_random(16)?),
         pg_bin_dir: options.pg_bin_dir.clone(),
         workspace_roots: Vec::new(),
+        binding_locales: Default::default(),
         hosts: Hosts::default(),
         plugins: PluginsConfig::default(),
         connectors: None,
