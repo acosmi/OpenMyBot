@@ -1942,8 +1942,8 @@ fn run_ci_steps(root: &Path, child_target: &Path) -> Result<()> {
         ),
         (
             "cargo test --locked",
-            "cargo",
-            &["test", "--workspace", "--all-features", "--locked"],
+            "python3",
+            &["-I", "-B", "tools/test_workspace.py"],
         ),
         (
             "safe dialer dependency guard",
