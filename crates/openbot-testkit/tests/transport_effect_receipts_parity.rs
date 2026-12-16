@@ -1,6 +1,7 @@
-//! R401/R402: both host framings reach the exact same real Application allocation.
+//! R401/R402: HTTP and in-process share one Application; bound-window parity on macOS/Windows.
 //! The deterministic read port proves authority/framing/projection parity, not PG commit facts.
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -20,7 +21,9 @@ use openbot_contracts::reconciliation::{
     RunEffectReceipt, RunEffectReceiptFact, RunEffectReceiptsSnapshot, RunReconciliationCursor,
     RunReconciliationStatus,
 };
-use openbot_desktop::{DesktopTauriProtocol, InProcessTransport};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use openbot_desktop::DesktopTauriProtocol;
+use openbot_desktop::InProcessTransport;
 use openbot_server::auth::FixedAuthResolver;
 use openbot_server::http::{ServerBuilder, router};
 use serde_json::{Value, json};
@@ -142,7 +145,9 @@ struct Fixture {
     service: Arc<dyn ApplicationService>,
     port: ReceiptDirectory,
     transport: Arc<InProcessTransport>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     protocol: DesktopTauriProtocol,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     assets: PathBuf,
 }
 
@@ -152,24 +157,30 @@ impl Fixture {
         let service: Arc<dyn ApplicationService> =
             Arc::new(OpenBotApplication::new(port.clone()).with_threads(port.clone()));
         let transport = Arc::new(InProcessTransport::new(service.clone()));
-        let assets = std::env::temp_dir().join(format!(
-            "openbot-receipt-host-parity-{}",
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir(&assets).unwrap();
-        std::fs::write(
-            assets.join("index.html"),
-            "<!doctype html><html lang=\"en\"><head><script type=\"module\" src=\"/openbot-bootstrap.mjs\"></script></head><body></body></html>",
-        )
-        .unwrap();
-        std::fs::write(assets.join("openbot-bootstrap.mjs"), "export {};").unwrap();
-        let protocol = DesktopTauriProtocol::open(&assets, transport.clone()).unwrap();
-        protocol.bind_window("main", authority(), None).unwrap();
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let (protocol, assets) = {
+            let assets = std::env::temp_dir().join(format!(
+                "openbot-receipt-host-parity-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir(&assets).unwrap();
+            std::fs::write(
+                assets.join("index.html"),
+                "<!doctype html><html lang=\"en\"><head><script type=\"module\" src=\"/openbot-bootstrap.mjs\"></script></head><body></body></html>",
+            )
+            .unwrap();
+            std::fs::write(assets.join("openbot-bootstrap.mjs"), "export {};").unwrap();
+            let protocol = DesktopTauriProtocol::open(&assets, transport.clone()).unwrap();
+            protocol.bind_window("main", authority(), None).unwrap();
+            (protocol, assets)
+        };
         Self {
             service,
             port,
             transport,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             protocol,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             assets,
         }
     }
@@ -196,13 +207,19 @@ impl Fixture {
         assert!(Arc::ptr_eq(&self.service, self.transport.service()));
         let uri = format!("/api/threads/{thread}/runs/{run}/reconciliation/receipts{query}");
         assert!(self.port.drain().is_empty());
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let desktop_request = Request::builder()
+            .method(method.clone())
+            .uri(&uri)
+            .body(body.clone())
+            .unwrap();
         let http = router(server)
             .oneshot(
                 Request::builder()
-                    .method(method.clone())
+                    .method(method)
                     .uri(&uri)
                     .header(CONTENT_LENGTH, body.len())
-                    .body(Body::from(body.clone()))
+                    .body(Body::from(body))
                     .unwrap(),
             )
             .await
@@ -212,24 +229,6 @@ impl Fixture {
         let status = http.status();
         let http_content_type = http.headers().get(CONTENT_TYPE).cloned();
         let http_bytes = to_bytes(http.into_body(), 256 * 1024).await.unwrap();
-        let desktop = self
-            .protocol
-            .handle(
-                if authenticated {
-                    "main"
-                } else {
-                    "missing-window"
-                },
-                Request::builder()
-                    .method(method)
-                    .uri(&uri)
-                    .body(body)
-                    .unwrap(),
-            )
-            .await;
-        let desktop_calls = self.port.drain();
-        assert_eq!(desktop.headers()[CACHE_CONTROL], "no-store");
-        assert_eq!(status, desktop.status(), "{uri}");
         let parse = |bytes: &[u8]| {
             if bytes.is_empty() {
                 Value::Null
@@ -238,14 +237,28 @@ impl Fixture {
             }
         };
         let value = parse(&http_bytes);
-        assert_eq!(value, parse(desktop.body()), "{uri}");
-        assert_eq!(
-            http_calls, desktop_calls,
-            "authority and pagination must reach the same port unchanged"
-        );
         if !http_bytes.is_empty() {
             assert_eq!(http_content_type.unwrap(), "application/json");
-            assert_eq!(desktop.headers()[CONTENT_TYPE], "application/json");
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let label = if authenticated {
+                "main"
+            } else {
+                "missing-window"
+            };
+            let desktop = self.protocol.handle(label, desktop_request).await;
+            let desktop_calls = self.port.drain();
+            assert_eq!(desktop.headers()[CACHE_CONTROL], "no-store");
+            assert_eq!(status, desktop.status(), "{uri}");
+            assert_eq!(value, parse(desktop.body()), "{uri}");
+            assert_eq!(
+                http_calls, desktop_calls,
+                "authority and pagination must reach the same port unchanged"
+            );
+            if !http_bytes.is_empty() {
+                assert_eq!(desktop.headers()[CONTENT_TYPE], "application/json");
+            }
         }
         (status, value, http_calls)
     }
@@ -260,6 +273,7 @@ impl Fixture {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.protocol.unbind_window("main").unwrap();
