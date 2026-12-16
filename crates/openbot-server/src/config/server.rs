@@ -1039,27 +1039,69 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn startup_recovery_host_requires_one_owner_file() {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 
-        // The process environment is read only through the env.rs boundary;
-        // the per-user TMPDIR is private, unlike a shared sticky /tmp.
+        struct Scratch {
+            path: std::path::PathBuf,
+            identity: (u64, u64),
+        }
+
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let removed = self.path.symlink_metadata().and_then(|meta| {
+                    if !meta.is_dir() || (meta.dev(), meta.ino()) != self.identity {
+                        return Err(std::io::Error::other("scratch directory replaced"));
+                    }
+                    std::fs::remove_dir_all(&self.path)
+                });
+                if !std::thread::panicking() {
+                    removed.expect("remove owned scratch directory");
+                }
+            }
+        }
+
+        fn private_scratch(value: &str) -> Option<Scratch> {
+            let candidate = std::path::Path::new(value);
+            if !candidate.is_absolute() {
+                return None;
+            }
+            // Screen the physical path, not just a private leaf under a shared /tmp.
+            // The real loader below still verifies the process UID and every held descriptor.
+            let base = candidate.canonicalize().ok()?;
+            let owner = base.symlink_metadata().ok()?.uid();
+            for ancestor in base.ancestors() {
+                let meta = ancestor.symlink_metadata().ok()?;
+                if !meta.is_dir()
+                    || (meta.uid() != 0 && meta.uid() != owner)
+                    || meta.mode() & 0o7022 != 0
+                {
+                    return None;
+                }
+            }
+            let path = base.join(format!("wrok-recovery-config-{}", uuid::Uuid::now_v7()));
+            std::fs::DirBuilder::new().mode(0o700).create(&path).ok()?;
+            let meta = path.symlink_metadata().expect("new scratch metadata");
+            let scratch = Scratch {
+                path,
+                identity: (meta.dev(), meta.ino()),
+            };
+            if !meta.is_dir() || meta.uid() != owner || meta.mode() & 0o7777 != 0o700 {
+                return None;
+            }
+            Some(scratch)
+        }
+
         let process = crate::config::env::env_map_from_process();
-        let scratch = std::path::Path::new(
-            crate::config::env::optional(&process, "TMPDIR").expect("per-user TMPDIR"),
-        )
-        .join(format!(
-            "wrok-recovery-config-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock after epoch")
-                .as_nanos()
-        ));
-        std::fs::create_dir(&scratch).expect("scratch directory");
-        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700))
-            .expect("scratch mode");
-        // The producer opens every ancestor with O_NOFOLLOW, so use the real path.
-        let root = std::fs::canonicalize(&scratch).expect("canonical scratch");
+        let scratch = ["TMPDIR", "HOME"]
+            .into_iter()
+            .filter_map(|key| crate::config::env::optional(&process, key))
+            .find_map(private_scratch)
+            .expect("recovery test requires a writable, owner-held TMPDIR or HOME with trusted ancestors");
+        let root = std::fs::canonicalize(&scratch.path).expect("canonical scratch");
+        assert_eq!(
+            root, scratch.path,
+            "scratch must remain on the verified real path"
+        );
         let uid = std::fs::metadata(&root).expect("scratch metadata").uid();
         let document = |extra: &str| {
             format!(
@@ -1135,6 +1177,6 @@ mod tests {
             "action_policy_object",
         );
 
-        std::fs::remove_dir_all(&root).expect("remove scratch");
+        drop(scratch);
     }
 }
