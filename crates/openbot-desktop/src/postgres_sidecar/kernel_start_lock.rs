@@ -60,6 +60,7 @@ impl KernelStartLock {
         Ok(lock)
     }
 
+    #[cfg(all(feature = "postgres-supervisor", target_os = "macos"))]
     pub(super) fn root(&self) -> &Path {
         &self.root
     }
