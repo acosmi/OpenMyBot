@@ -59,7 +59,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: cargo test --locked
-        run: cargo test --workspace --all-features --locked
+        run: python3 -I -B tools/test_workspace.py
 
       - name: W-7 safe dialer dependency / C-FFI guard
         run: bash tools/check-safe-dialer-dependencies.sh
@@ -123,17 +123,15 @@ jobs:
       - name: W-7b SAML / xmlsec / OpenSSL / libxml2 FFI guard
         run: bash tools/check-saml-dependencies.sh
 
-      - name: 获取 RustSec advisory database（供 GUI waiver guard 判 patched 状态）
-        run: cargo audit fetch
+      # Run the strict audit first: its default fetch populates the advisory DB for the GUI guard.
+      - name: cargo audit / RustSec
+        run: cargo audit --deny warnings --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2024-0436 --ignore RUSTSEC-2026-0173
 
       - name: G6 Leptos GUI dependency / license / build-script guard
         run: bash tools/check-ui-dependencies.sh
 
       - name: cargo deny（licenses / bans / advisories / sources 四段）
         run: cargo deny check
-
-      - name: cargo audit / RustSec
-        run: cargo audit --deny warnings --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2024-0436 --ignore RUSTSEC-2026-0173
 
       - name: cargo vet（锁定 imports 与 exemptions 棘轮）
         run: cargo vet --locked
