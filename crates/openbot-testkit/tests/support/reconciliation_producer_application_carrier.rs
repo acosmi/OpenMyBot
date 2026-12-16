@@ -38,7 +38,9 @@ use openbot_contracts::{
     },
     tool::{ToolCommitState, ToolInvocation},
 };
-use openbot_desktop::{DesktopTauriProtocol, InProcessTransport};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use openbot_desktop::DesktopTauriProtocol;
+use openbot_desktop::InProcessTransport;
 use openbot_domain::{
     identity::session::{SessionHashKey, SessionToken, SessionTokenHash},
     policy::{ActionPolicy, PolicyMode},
@@ -73,7 +75,6 @@ use serde_json::{Value, json};
 use std::{
     any::Any,
     future::Future,
-    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -104,6 +105,7 @@ pub(crate) enum Case {
     Pagination,
     CurrentAuthority,
 }
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 impl Case {
     fn id(self) -> &'static str {
         match self {
@@ -171,11 +173,13 @@ pub(crate) async fn run(case: Case) {
                 .map_err(|_| "owned_pool_connect")?;
             let mut host = Host {
                 pool,
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
                 assets: std::env::temp_dir()
                     .join(format!("openbot-reconcarrier-{}", Uuid::new_v4())),
                 assembly: None,
                 auth: None,
                 transport: None,
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
                 protocol: None,
                 router: None,
                 identities: Vec::new(),
@@ -217,10 +221,14 @@ pub(crate) async fn run(case: Case) {
     if let Err(panic) = completed {
         std::panic::resume_unwind(panic);
     }
+    // Only the full, bound-window run qualifies as acceptance evidence.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     println!(
         "C9_EVIDENCE {}",
         json!({"caseId":case.id(),"sourceHead":head,"specSha256":spec,"realProducer":true,"sharedApplication":true,"positiveChecksPassed":true,"negativeChecksPassed":true,"ownedResourcesClosed":true})
     );
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    eprintln!("Non-window checks only. Bound windows were not verified; not acceptance evidence.");
 }
 
 struct ClosedRemote(Arc<AtomicUsize>);
@@ -350,10 +358,12 @@ impl ReadKind {
 
 struct Host {
     pool: DatabasePool,
-    assets: PathBuf,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    assets: std::path::PathBuf,
     assembly: Option<PostgresApplicationAssembly>,
     auth: Option<Arc<PostgresSessionAuthResolver>>,
     transport: Option<Arc<InProcessTransport>>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     protocol: Option<Arc<DesktopTauriProtocol>>,
     router: Option<Router>,
     identities: Vec<ResolvedAuth>,
@@ -523,20 +533,23 @@ impl Host {
             "http_shared_application_allocation",
         )?;
         self.router = Some(router(server)); // In-process Router: no HTTP listener or server task.
-        std::fs::create_dir(&self.assets).map_err(|_| "owned_assets_create")?;
-        std::fs::write(self.assets.join("index.html"), "<!doctype html><html lang=\"en\"><head><script type=\"module\" src=\"/openbot-bootstrap.mjs\"></script></head><body></body></html>").map_err(|_| "owned_index_write")?;
-        std::fs::write(self.assets.join("openbot-bootstrap.mjs"), "export {};")
-            .map_err(|_| "owned_bootstrap_write")?;
-        self.protocol = Some(Arc::new(
-            DesktopTauriProtocol::open(&self.assets, transport.clone())
-                .map_err(|_| "production_desktop_protocol")?,
-        ));
-        for (label, identity) in ["main", "other"].into_iter().zip(&self.identities) {
-            self.protocol
-                .as_ref()
-                .ok_or("protocol_missing")?
-                .bind_window(label, identity.context().clone(), None)
-                .map_err(|_| "verified_window_bind")?;
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            std::fs::create_dir(&self.assets).map_err(|_| "owned_assets_create")?;
+            std::fs::write(self.assets.join("index.html"), "<!doctype html><html lang=\"en\"><head><script type=\"module\" src=\"/openbot-bootstrap.mjs\"></script></head><body></body></html>").map_err(|_| "owned_index_write")?;
+            std::fs::write(self.assets.join("openbot-bootstrap.mjs"), "export {};")
+                .map_err(|_| "owned_bootstrap_write")?;
+            self.protocol = Some(Arc::new(
+                DesktopTauriProtocol::open(&self.assets, transport.clone())
+                    .map_err(|_| "production_desktop_protocol")?,
+            ));
+            for (label, identity) in ["main", "other"].into_iter().zip(&self.identities) {
+                self.protocol
+                    .as_ref()
+                    .ok_or("protocol_missing")?
+                    .bind_window(label, identity.context().clone(), None)
+                    .map_err(|_| "verified_window_bind")?;
+            }
         }
         snapshot(&self.pool).await?;
         Ok(())
@@ -869,7 +882,7 @@ impl Host {
         &self,
         run: &ProducedRun,
         actor: usize,
-        label: &str,
+        _label: &str,
         kind: ReadKind,
         after: Option<RunReconciliationCursor>,
         limit: Option<u32>,
@@ -895,9 +908,10 @@ impl Host {
         )
         .await?;
         // A renderer cookie for the other principal cannot replace this window's real binding.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         let desktop = window(
             self.protocol.as_ref().ok_or("protocol_missing")?,
-            label,
+            _label,
             TOKENS[1 - actor],
             &path,
             Vec::new(),
@@ -905,7 +919,7 @@ impl Host {
         .await?;
         let upper = database_time(&self.pool).await?;
         run.verify_reply(kind, typed, after, limit, lower, upper)?;
-        for response in [&http, &desktop] {
+        let verify_host = |response: &WireReply| {
             response.closed_json()?;
             require(response.status == StatusCode::OK, "host_read_status")?;
             run.verify_reply(
@@ -916,8 +930,11 @@ impl Host {
                 lower,
                 upper,
             )?;
-            run.redacted(&response.body)?;
-        }
+            run.redacted(&response.body)
+        };
+        verify_host(&http)?;
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        verify_host(&desktop)?;
         unchanged(
             &self.pool,
             &before,
@@ -950,6 +967,7 @@ impl Host {
         )
         .await?
         .error(StatusCode::NOT_FOUND, "not_visible")?;
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         window(
             self.protocol.as_ref().ok_or("protocol_missing")?,
             "other",
@@ -969,7 +987,12 @@ impl Host {
     ) -> Result<(), String> {
         let before = snapshot(&self.pool).await?;
         let router = self.router.as_ref().ok_or("router_missing")?;
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         let protocol = self.protocol.as_ref().ok_or("protocol_missing")?;
+        let verify_malformed = |response: WireReply| {
+            response.error(StatusCode::BAD_REQUEST, "malformed_payload")?;
+            run.redacted(&response.body)
+        };
         for query in [
             "?actor=PRIVATE_RECONCARRIER_TAG",
             "?limit=1&limit=2",
@@ -985,21 +1008,18 @@ impl Host {
             "?limit=%GG",
         ] {
             let path = kind.path(run, query);
-            for response in [
-                http(router, TOKENS[0], &path, Vec::new()).await?,
-                window(protocol, "main", TOKENS[1], &path, Vec::new()).await?,
-            ] {
-                response.error(StatusCode::BAD_REQUEST, "malformed_payload")?;
-                run.redacted(&response.body)?;
-            }
+            verify_malformed(http(router, TOKENS[0], &path, Vec::new()).await?)?;
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            verify_malformed(window(protocol, "main", TOKENS[1], &path, Vec::new()).await?)?;
         }
         let path = kind.path(run, "");
-        for response in [
-            http(router, TOKENS[0], &path, vec![b'x']).await?,
-            window(protocol, "main", TOKENS[1], &path, vec![b'x']).await?,
-        ] {
-            response.error(StatusCode::BAD_REQUEST, "malformed_payload")?;
-        }
+        http(router, TOKENS[0], &path, vec![b'x'])
+            .await?
+            .error(StatusCode::BAD_REQUEST, "malformed_payload")?;
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        window(protocol, "main", TOKENS[1], &path, vec![b'x'])
+            .await?
+            .error(StatusCode::BAD_REQUEST, "malformed_payload")?;
         for (after, limit) in [
             (None, Some(0)),
             (None, Some(101)),
@@ -1030,12 +1050,13 @@ impl Host {
             &encode_segment(run.command.run_id.as_str()),
             &encode_segment(&encode_segment(run.command.run_id.as_str())),
         );
-        for response in [
-            http(router, TOKENS[0], &twice_encoded, Vec::new()).await?,
-            window(protocol, "main", TOKENS[1], &twice_encoded, Vec::new()).await?,
-        ] {
-            response.error(StatusCode::NOT_FOUND, "not_visible")?;
-        }
+        http(router, TOKENS[0], &twice_encoded, Vec::new())
+            .await?
+            .error(StatusCode::NOT_FOUND, "not_visible")?;
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        window(protocol, "main", TOKENS[1], &twice_encoded, Vec::new())
+            .await?
+            .error(StatusCode::NOT_FOUND, "not_visible")?;
         http(
             router,
             "OWNED_INVALID_RECONCARRIER_SESSION",
@@ -1044,6 +1065,7 @@ impl Host {
         )
         .await?
         .error(StatusCode::UNAUTHORIZED, "unauthenticated")?;
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         window(
             protocol,
             "unknown-owned-window",
@@ -1108,6 +1130,7 @@ impl Host {
             self.closed_request_denials(run, kind).await?;
             // B has a valid admin session AND direct membership, yet the original run is A's.
             // Replace the same label with B while the real query awaits an owned PG table lock.
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             self.rebind_during_real_read(run, kind).await?;
         }
         self.refuse_new_foreground(run).await?;
@@ -1151,6 +1174,7 @@ impl Host {
             // Recon's current PG owner predicate returns 404 for the bound old generation.
             // The HTTP resolver independently invalidates the old session as 401. No Models
             // original-session deletion guard is asserted for this different read contract.
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             window(
                 self.protocol.as_ref().ok_or("protocol_missing")?,
                 "main",
@@ -1203,21 +1227,24 @@ impl Host {
             .verify_current(fresh.context())
             .await
             .map_err(|_| "fresh_binding_current")?;
-        let protocol = self.protocol.as_ref().ok_or("protocol_missing")?;
-        require(
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let protocol = self.protocol.as_ref().ok_or("protocol_missing")?;
+            require(
+                protocol
+                    .unbind_window("main")
+                    .map_err(|_| "old_window_unbind")?,
+                "old_window_existed",
+            )?;
+            for kind in [ReadKind::Attempts, ReadKind::Receipts] {
+                window(protocol, "main", TOKENS[0], &kind.path(run, ""), Vec::new())
+                    .await?
+                    .error(StatusCode::UNAUTHORIZED, "unauthenticated")?;
+            }
             protocol
-                .unbind_window("main")
-                .map_err(|_| "old_window_unbind")?,
-            "old_window_existed",
-        )?;
-        for kind in [ReadKind::Attempts, ReadKind::Receipts] {
-            window(protocol, "main", TOKENS[0], &kind.path(run, ""), Vec::new())
-                .await?
-                .error(StatusCode::UNAUTHORIZED, "unauthenticated")?;
+                .bind_window("main", fresh.context().clone(), None)
+                .map_err(|_| "fresh_window_bind")?;
         }
-        protocol
-            .bind_window("main", fresh.context().clone(), None)
-            .map_err(|_| "fresh_window_bind")?;
         self.identities[0] = fresh;
         let current = snapshot(&self.pool).await?;
         same_except(
@@ -1252,6 +1279,7 @@ impl Host {
         .await
     }
 
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     async fn rebind_during_real_read(
         &self,
         run: &ProducedRun,
@@ -1339,6 +1367,7 @@ impl Host {
                 }
             }
         }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         if let Some(protocol) = self.protocol.take() {
             for label in ["main", "other"] {
                 clean &= protocol.unbind_window(label).is_ok();
@@ -1357,13 +1386,16 @@ impl Host {
         self.identities.clear();
         self.auth.take();
         self.pool.close();
-        for file in ["index.html", "openbot-bootstrap.mjs"] {
-            if let Err(error) = std::fs::remove_file(self.assets.join(file)) {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            for file in ["index.html", "openbot-bootstrap.mjs"] {
+                if let Err(error) = std::fs::remove_file(self.assets.join(file)) {
+                    clean &= error.kind() == std::io::ErrorKind::NotFound;
+                }
+            }
+            if let Err(error) = std::fs::remove_dir(&self.assets) {
                 clean &= error.kind() == std::io::ErrorKind::NotFound;
             }
-        }
-        if let Err(error) = std::fs::remove_dir(&self.assets) {
-            clean &= error.kind() == std::io::ErrorKind::NotFound;
         }
         require(
             clean && self.wire.load(Ordering::SeqCst) == 0,
@@ -1859,6 +1891,7 @@ async fn http(
         body,
     })
 }
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 async fn window(
     protocol: &DesktopTauriProtocol,
     label: &str,
@@ -1879,6 +1912,7 @@ async fn window(
     })
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 async fn observe_read_lock(pool: &DatabasePool) -> Result<(), String> {
     let client = pool
         .get()
