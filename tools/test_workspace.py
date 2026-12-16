@@ -111,9 +111,24 @@ def main():
                 plugin = checked_plugin(build.stdout, target, original)
                 # Restore the caller's target settings (notably xtask's child
                 # target). Only the test process tree receives the fixture path.
+                test_env = {**os.environ, KEY: plugin}
+                # Split debug information only for this workflow's Linux test
+                # subprocess, never the SDK build or the caller's local profile.
+                ref = test_env.get("GITHUB_REF")
+                workflow = test_env.get("GITHUB_WORKFLOW_REF")
+                if (
+                    sys.platform == "linux"
+                    and test_env.get("GITHUB_ACTIONS") == "true"
+                    and test_env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+                    and test_env.get("GITHUB_WORKFLOW") == "CI"
+                    and test_env.get("GITHUB_JOB") == "gates"
+                    and ref
+                    and workflow == f"acosmi/OpenMyBot/.github/workflows/ci.yml@{ref}"
+                ):
+                    test_env["CARGO_PROFILE_TEST_SPLIT_DEBUGINFO"] = "unpacked"
                 status = subprocess.run(
                     ["cargo", "test", "--workspace", "--all-features", "--locked"],
-                    cwd=ROOT, env={**os.environ, KEY: plugin},
+                    cwd=ROOT, env=test_env,
                 ).returncode
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"workspace test fixture: {error}", file=sys.stderr)
