@@ -50,7 +50,106 @@ done
 grep -qF 'openidconnect = { version = "4.0.1", default-features = false }' Cargo.toml \
   || fail 'openidconnect 必须继续关闭自带 reqwest/rustls'
 
-network_callers=$(rg -l 'TcpStream::connect|lookup_host\(|TlsConnector|http1::handshake|reqwest::|hyper::client|tokio_rustls' crates/*/src --glob '*.rs' | sort)
+# Collect every matching source line before attributing either loopback probe. Never
+# remove a path from the scan: an additional match, even in the same file, must fail.
+network_hits=$(rg -nH --no-heading --color never --hidden --no-ignore 'TcpStream::connect|lookup_host\(|TlsConnector|http1::handshake|reqwest::|hyper::client|tokio_rustls' crates/*/src --glob '*.rs')
+network_callers=$(python3 -B - 3<<< "$network_hits" <<'PY'
+import json, os, subprocess, sys
+from pathlib import Path
+
+sys.path.insert(0, "tools")
+from application_assembly_guard import MODULE, _blank_literals_and_comments, _block_end, _module_facts
+
+def require(ok, detail):
+    if not ok:
+        raise SystemExit("safe dialer dependency guard: FAIL: " + detail)
+
+hits = [line.rstrip("\n").split(":", 2) for line in os.fdopen(3)]
+require(len({row[0] for row in hits}) == 25, "expected 23 audited paths plus two fixture sites")
+desktop = Path("crates/openbot-desktop/src")
+bridge = Path("crates/openbot-account-bridge/src")
+pg = desktop / "recovery/tests.rs"
+fake = bridge / "fake_plugin.rs"
+
+def edge(owner, name, expected):
+    raw = owner.read_text()
+    modules = MODULE.finditer(_blank_literals_and_comments(raw))
+    require([raw[m.start():m.end()] for m in modules if m["name"] == name] == [expected],
+            f"fixture module gate drift: {owner}::{name}")
+
+def charge(path, header, statement):
+    # One exact, live statement inside the reviewed function, not an entire file.
+    raw = path.read_text()
+    clean = _blank_literals_and_comments(raw)
+    require(raw.count(header) == 1 and raw.count(statement) == 1, f"probe shape drift: {path}")
+    start = raw.index(header)
+    call = raw.index(statement)
+    end = start + len(header) - 1
+    require(clean[start] == header[0] and clean[end] == "{"
+            and end < call < _block_end(clean, end)
+            and "TcpStream::connect" in clean[call:call + len(statement)],
+            f"probe owner drift: {path}")
+    number = str(raw.count("\n", 0, call) + 1)
+    hit = [str(path), number, statement]
+    require([row for row in hits if row[0] == str(path)] == [hit], f"probe count or call drift: {path}")
+    hits.remove(hit)
+
+# The macOS launcher alone owns recovery, and only its test harness owns the PG child.
+mac = '#[cfg(all(feature = "desktop-launcher", target_os = "macos"))]\n'
+edge(desktop / "lib.rs", "recovery", mac + "pub mod recovery;")
+edge(desktop / "recovery.rs", "tests", "#[cfg(test)]\npub(crate) mod tests;")
+charge(pg, mac + "#[test]\nfn t046_65_child_registers_and_waits() {",
+       '        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {')
+
+# This fixture is opt-in, NOT cfg(test). No host/release dependency may enable it.
+edge(bridge / "lib.rs", "fake_plugin", '#[cfg(feature = "fake-plugin")]\npub mod fake_plugin;')
+packages = json.loads(subprocess.check_output(
+    ["cargo", "metadata", "--format-version", "1", "--locked", "--no-deps"]))["packages"]
+name = "openbot-account-bridge"
+plugin, = [p for p in packages if p["name"] == name]
+require(plugin["features"] == {"default": [], "fake-plugin": ["tokio/io-std"]},
+        "fake plugin feature graph changed")
+require(not any(d["name"] == name and d["kind"] != "dev" for p in packages for d in p["dependencies"]),
+        "account bridge acquired a normal/build consumer; review its release graph")
+require([(t["name"], t.get("required-features")) for t in plugin["targets"] if "bin" in t["kind"]]
+        == [("fake-account-bridge-plugin", ["fake-plugin"])], "fake plugin executable gate drift")
+# Match incoming module edges, not just filenames. No other target, path attribute
+# or include may give either site a second owner outside the reviewed cfg chain.
+owners = {
+    desktop / "recovery.rs": (desktop / "lib.rs", False),
+    pg: (desktop / "recovery.rs", True),
+    fake: (bridge / "lib.rs", False),
+}
+protected = {path.resolve() for path in owners}
+require(not any(Path(t["src_path"]).resolve() in protected for p in packages for t in p["targets"]),
+        "fixture became a direct Cargo target")
+incoming = {path: [] for path in owners}
+for src in Path("crates").glob("*/src/**/*.rs"):
+    text = src.read_text()
+    if (src not in (desktop / "lib.rs", desktop / "recovery.rs", bridge / "lib.rs")
+            and not any(ref in text for ref in ("fake_plugin.rs", "recovery/tests.rs", "recovery.rs"))
+            and not (src.is_relative_to(pg.parent) and "tests.rs" in text)):
+        continue
+    for target, test_only in _module_facts(src, text)[1]:
+        if target in incoming:
+            incoming[target].append((src, test_only))
+require(incoming == {path: [owner] for path, owner in owners.items()}, "fixture module owner drift")
+
+probe = '''fn loopback_proxy(url: &str) -> Option<SocketAddrV4> {
+    let address: SocketAddrV4 = url.strip_prefix("http://")?.parse().ok()?;
+    (*address.ip() == Ipv4Addr::LOCALHOST && address.port() != 0).then_some(address)
+}'''
+owner = "fn connect_probe(proxy: &EgressProxy, target: &str) -> Result<(), String> {"
+validation = '    let address = loopback_proxy(&proxy.url).ok_or("invalid loopback proxy")?;'
+dial = '    let mut stream = TcpStream::connect(address).map_err(|error| error.to_string())?;'
+source = fake.read_text()
+require(source.count(probe) == 1 and _blank_literals_and_comments(source)[source.index(probe)] == "f"
+        and "\n".join([owner, validation, dial]) in source,
+        "fake plugin must validate the numeric gateway endpoint before dialing")
+charge(fake, owner, dial)
+print("\n".join(sorted({path for path, _, _ in hits})))
+PY
+)
 # 测试夹具：标注的文件只经 #[cfg(test)] 或 #[cfg(all(test, …))] 模块编入，其回环探针不是生产出网调用方；
 # provider/custom.rs 是生产文件，命中行在其 #[cfg(test)] mod v2_vault_tests 内。
 expected_callers_list=(
