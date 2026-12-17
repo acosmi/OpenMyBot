@@ -15,11 +15,11 @@ normal_tree=$(cargo tree -p openbot-infra -e normal --prefix none --locked)
 for exact in \
   'ipnet v2.12.1' \
   'ring v0.17.14' \
-  'rustls v0.23.43' \
+  'rustls v0.23.46' \
   'rustls-pki-types v1.15.1' \
-  'rustls-webpki v0.103.15' \
+  'rustls-webpki v0.103.16' \
   'tokio-rustls v0.26.4' \
-  'webpki-roots v1.0.9'; do
+  'webpki-roots v1.0.10'; do
   grep -qxF "$exact" <<< "$normal_tree" || fail "依赖图缺少精确版本 $exact"
 done
 
@@ -250,6 +250,8 @@ grep -qF 'crate = "ring@0.17.14"' deny.toml || fail '缺 ring 精确版本 bypas
 grep -qF 'allow-globs = ["crypto/**/*.pl", "pregenerated/*.o"]' deny.toml \
   || fail 'ring bypass 必须只覆盖 38 Perl 与 17 .o 两族'
 
+# These are historical, exact-version exemptions, not grants for updated packages.
+# New versions must independently satisfy cargo vet --locked.
 python3 -c '
 import tomllib
 d=tomllib.load(open("supply-chain/config.toml","rb"))
@@ -275,7 +277,23 @@ assert seen==expected,(seen,expected)
 grep -qF '"CDLA-Permissive-2.0"' deny.toml || fail 'webpki-roots 数据许可未进白名单'
 grep -qF 'e271993808fec50ab29350b39539cdec611a9103f827e0aa26d61da70e2d33f8' NOTICE \
   || fail 'webpki-roots LICENSE 原件摘要未进 NOTICE'
-python3 -c 'import json;d=json.load(open("provenance/sources.spdx.json"));m=[p for p in d["packages"] if p["SPDXID"]=="SPDXRef-Package-webpki-roots"];assert len(m)==1 and m[0]["versionInfo"]=="1.0.9" and m[0]["licenseConcluded"]=="CDLA-Permissive-2.0"' \
+python3 -c '
+import json, tomllib
+pkg, = (p for p in json.load(open("provenance/sources.spdx.json"))["packages"]
+        if p["SPDXID"] == "SPDXRef-Package-webpki-roots")
+lock, = (p for p in tomllib.load(open("Cargo.lock","rb"))["package"] if p["name"] == "webpki-roots")
+version = "1.0.10"
+sha = "1c1c8e20c8a38fc7d65abfe74eb7280e4aa667e8eec8bc84996d2874810748d9"
+if not (
+    pkg["name"] == "webpki-roots" and pkg["versionInfo"] == lock["version"] == version
+    and pkg["licenseConcluded"] == pkg["licenseDeclared"] == "CDLA-Permissive-2.0"
+    and pkg["downloadLocation"] == f"https://crates.io/api/v1/crates/webpki-roots/{version}/download"
+    and pkg["externalRefs"] == [{"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl",
+                                 "referenceLocator": f"pkg:cargo/webpki-roots@{version}"}]
+    and lock["checksum"] == sha and pkg["checksums"] == [{"algorithm": "SHA256", "checksumValue": sha}]
+):
+    raise SystemExit("webpki-roots lock / SPDX identity mismatch")
+' \
   || fail 'webpki-roots SPDX 登记漂移'
 
 printf 'safe dialer dependency guard: ok (ring 0.17.14; 1044-line build.rs; 38 Perl; 17 objects; 20 explicit non-audit exemptions)\n'
