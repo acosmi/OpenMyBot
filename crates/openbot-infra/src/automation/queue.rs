@@ -121,22 +121,25 @@ impl PostgresAutomations {
         let last_processed: Option<OffsetDateTime> = column(&progress, "last_processed_slot")?;
         let unavailable_reason: Option<String> = column(&progress, "unavailable_reason")?;
 
-        let Some((tzdb_version, tz)) = super::time::resolve_tzdb(
-            &timezone,
-            super::time::current_tzdb_version(),
-            jiff_tzdb::get,
-        ) else {
+        let current_tzdb_version = super::time::current_tzdb_version();
+        let Some((tzdb_version, tz)) =
+            super::time::resolve_tzdb(&timezone, current_tzdb_version, jiff_tzdb::get)
+        else {
             let transitioned = unavailable_reason.as_deref() != Some("timezone_unavailable");
-            if transitioned || stored_tz_id != timezone {
+            let version_changed =
+                current_tzdb_version.is_some_and(|version| version != stored_tzdb_version);
+            if transitioned || stored_tz_id != timezone || version_changed {
                 tx.execute(
                     "UPDATE openbot_internal.automation_cron_progress
-                     SET timezone_id=$4,unavailable_reason='timezone_unavailable'
+                     SET timezone_id=$4,tzdb_version=COALESCE($5,tzdb_version),
+                         unavailable_reason='timezone_unavailable'
                      WHERE deployment_id=$1 AND tenant_id=$2 AND automation_id=$3",
                     &[
                         &self.deployment.as_str(),
                         &self.tenant.as_str(),
                         &id.as_str(),
                         &timezone,
+                        &current_tzdb_version,
                     ],
                 )
                 .await

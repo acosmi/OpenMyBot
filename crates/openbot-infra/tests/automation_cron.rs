@@ -19,7 +19,10 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use time::{Duration, OffsetDateTime, UtcOffset, macros::datetime};
+use time::{
+    Date, Duration, Month, OffsetDateTime, UtcOffset, Weekday,
+    format_description::well_known::Rfc3339,
+};
 
 fn id(raw: &str) -> AutomationId {
     raw.to_owned().try_into().unwrap()
@@ -234,7 +237,39 @@ async fn claim_run(f: &assembly_fixture::Fixture) -> openbot_application::RunExe
     runtime.acknowledge_dispatch(&dispatch).await.unwrap()
 }
 
-/// AO-T05a/b/c: default no-catch-up, catchUpLatest within 5m, catchUpLatest beyond 5m,
+fn nth_sunday_of_month(year: i32, month: Month, nth: u8) -> u8 {
+    let start = (nth - 1) * 7 + 1;
+    (start..start + 7)
+        .find(|&day| {
+            Date::from_calendar_date(year, month, day)
+                .unwrap()
+                .weekday()
+                == Weekday::Sunday
+        })
+        .unwrap()
+}
+
+fn last_sunday_of_month(year: i32, month: Month) -> u8 {
+    (25..=31)
+        .rev()
+        .find(|&day| {
+            Date::from_calendar_date(year, month, day)
+                .unwrap()
+                .weekday()
+                == Weekday::Sunday
+        })
+        .unwrap()
+}
+
+fn utc_dt(year: i32, month: Month, day: u8, hour: u8, minute: u8) -> OffsetDateTime {
+    Date::from_calendar_date(year, month, day)
+        .unwrap()
+        .with_hms(hour, minute, 0)
+        .unwrap()
+        .assume_utc()
+}
+
+/// Downtime misfire behavior: default no-catch-up, catchUpLatest within 5m, catchUpLatest beyond 5m,
 /// and subsequent on-time firing preserves the last merged skip interval.
 #[tokio::test]
 #[ignore = "requires explicitly owned PostgreSQL 17; selected include-ignored only"]
@@ -253,7 +288,7 @@ async fn downtime_misfire_default_skip_and_five_minute_catch_up_window() {
 
         let current_min = stable_minute_utc(&f).await;
 
-        // AO-T05a: catchUpLatest=false, 4 missed hourly slots (latest is 10m ago -> offline).
+        // Case A: catchUpLatest=false, 4 missed hourly slots (latest is 10m ago -> offline).
         let slot_a4 = current_min - Duration::minutes(10);
         let slot_a1 = slot_a4 - Duration::hours(3);
         let expr_a = format!("{} * * * *", slot_a4.minute());
@@ -265,7 +300,7 @@ async fn downtime_misfire_default_skip_and_five_minute_catch_up_window() {
         );
         set_cursor(&f, "cron-default-skip", slot_a1 - Duration::minutes(1)).await;
 
-        // AO-T05b: catchUpLatest=true, 4 missed hourly slots, latest is 2m ago (within 5m window).
+        // Case B: catchUpLatest=true, 4 missed hourly slots, latest is 2m ago (within 5m window).
         let slot_b4 = current_min - Duration::minutes(2);
         let slot_b3 = slot_b4 - Duration::hours(1);
         let slot_b1 = slot_b4 - Duration::hours(3);
@@ -274,7 +309,7 @@ async fn downtime_misfire_default_skip_and_five_minute_catch_up_window() {
         enable(&f, "cron-catchup-in", 1).await;
         set_cursor(&f, "cron-catchup-in", slot_b1 - Duration::minutes(1)).await;
 
-        // AO-T05c: catchUpLatest=true, 4 missed hourly slots, latest is 12m ago (beyond 5m window).
+        // Case C: catchUpLatest=true, 4 missed hourly slots, latest is 12m ago (beyond 5m window).
         let slot_c4 = current_min - Duration::minutes(12);
         let slot_c1 = slot_c4 - Duration::hours(3);
         let expr_c = format!("{} * * * *", slot_c4.minute());
@@ -283,9 +318,12 @@ async fn downtime_misfire_default_skip_and_five_minute_catch_up_window() {
         set_cursor(&f, "cron-catchup-out", slot_c1 - Duration::minutes(1)).await;
 
         let started = dispatcher(&f).scan().await.unwrap();
-        assert_eq!(started, 1, "only AO-T05b latest slot should start a Run");
+        assert_eq!(
+            started, 1,
+            "only the catchUpLatest-within-window latest slot should start a Run"
+        );
 
-        // Verify AO-T05a: 0 occurrences, 4 offline skips, audit written.
+        // Verify Case A: 0 occurrences, 4 offline skips, audit written.
         {
             let client = f.pool.get().await.unwrap();
             let occ_a: i64 = client
@@ -317,7 +355,7 @@ async fn downtime_misfire_default_skip_and_five_minute_catch_up_window() {
         assert_eq!(prog_a.skipped_total, 4);
         assert_eq!(prog_a.last_processed_slot, Some(slot_a4));
 
-        // Verify AO-T05b: 1 occurrence at slot_b4 with run_created, 3 offline skips [slot_b1..slot_b3].
+        // Verify Case B: 1 occurrence at slot_b4 with run_created, 3 offline skips [slot_b1..slot_b3].
         let receipt_id_b: String = {
             let client = f.pool.get().await.unwrap();
             let occ_b = client
@@ -333,10 +371,17 @@ async fn downtime_misfire_default_skip_and_five_minute_catch_up_window() {
             assert_eq!(occ_b[0].get::<_, String>("state"), "run_created");
             assert_eq!(occ_b[0].get::<_, OffsetDateTime>("planned_at"), slot_b4);
             let intent_b: Value = occ_b[0].get("intent_snapshot");
-            assert_eq!(intent_b["schemaVersion"], json!(1));
-            assert_eq!(intent_b["kind"], json!("cron"));
-            assert_eq!(intent_b["definitionRevision"], json!(2));
-            assert_eq!(intent_b["tzdbVersion"], json!(jiff_tzdb::VERSION.unwrap()));
+            let planned_rfc3339 = slot_b4.to_offset(UtcOffset::UTC).format(&Rfc3339).unwrap();
+            assert_eq!(
+                intent_b,
+                json!({
+                    "schemaVersion": 1,
+                    "kind": "cron",
+                    "plannedAt": planned_rfc3339,
+                    "definitionRevision": 2,
+                    "tzdbVersion": jiff_tzdb::VERSION.unwrap(),
+                })
+            );
             occ_b[0].get("occurrence_id")
         };
         let prog_b = read_progress(&f, "cron-catchup-in").await.unwrap();
@@ -368,7 +413,7 @@ async fn downtime_misfire_default_skip_and_five_minute_catch_up_window() {
             AutomationOccurrenceState::RunCreated
         );
 
-        // Verify AO-T05c: 0 occurrences, 4 offline skips.
+        // Verify Case C: 0 occurrences, 4 offline skips.
         {
             let client = f.pool.get().await.unwrap();
             let occ_c: i64 = client
@@ -388,7 +433,7 @@ async fn downtime_misfire_default_skip_and_five_minute_catch_up_window() {
         assert_eq!(prog_c.skip_reasons, json!({"offline": 4}));
         assert_eq!(prog_c.skipped_total, 4);
 
-        // Subsequent on-time firing on AO-T05b must preserve the last merged skip interval.
+        // Subsequent on-time firing on Case B must preserve the last merged skip interval.
         let lease_b = claim_run(&f).await;
         f.assembly
             .run_runtime
@@ -399,7 +444,7 @@ async fn downtime_misfire_default_skip_and_five_minute_catch_up_window() {
             )
             .await
             .unwrap();
-        // Reconfigure AO-T05b cursor to just before the current minute on a minutely clone to prove
+        // Reconfigure Case B cursor to just before the current minute on a minutely clone to prove
         // an on-time trigger does not erase skipped_first/skipped_last/skipped_count.
         {
             let client = f.pool.get().await.unwrap();
@@ -431,7 +476,7 @@ async fn downtime_misfire_default_skip_and_five_minute_catch_up_window() {
     .await;
 }
 
-/// AO-T06: DST spring gap and autumn fold against real PostgreSQL with zero duplicate slots or skips.
+/// DST spring gap and autumn fold against real PostgreSQL with zero duplicate slots or skips.
 #[tokio::test]
 #[ignore = "requires explicitly owned PostgreSQL 17; selected include-ignored only"]
 async fn dst_spring_gap_and_autumn_fold_in_real_postgres() {
@@ -447,25 +492,67 @@ async fn dst_spring_gap_and_autumn_fold_in_real_postgres() {
         .await?;
         install_budgets(&f, "20").await;
 
-        // Spring forward gap: 2026-03-08 02:30 does not exist in America/New_York.
+        let now = pg_now(&f).await.to_offset(UtcOffset::UTC);
+        let year = now.year();
+
+        // Pick the most recent completed DST spring-forward transition whose next matching
+        // month/day is strictly after `now`, using complementary US/UK transitions so this test
+        // holds on every day of every year.
+        let ny_mar_day = nth_sunday_of_month(year, Month::March, 2);
+        let (spring_zone, spring_expr, spring_anchor) =
+            if now >= utc_dt(year, Month::March, ny_mar_day, 8, 0) {
+                (
+                    "America/New_York",
+                    format!("30 2 {ny_mar_day} 3 *"),
+                    utc_dt(year, Month::March, ny_mar_day, 5, 0),
+                )
+            } else {
+                let uk_mar_day = last_sunday_of_month(year - 1, Month::March);
+                (
+                    "Europe/London",
+                    format!("30 1 {uk_mar_day} 3 *"),
+                    utc_dt(year - 1, Month::March, uk_mar_day, 0, 0),
+                )
+            };
+
         create_with(
             &f,
             "cron-dst-spring",
-            cron_config("30 2 8 3 *", "America/New_York", false),
+            cron_config(&spring_expr, spring_zone, false),
         )
         .await;
         enable(&f, "cron-dst-spring", 1).await;
-        set_cursor(&f, "cron-dst-spring", datetime!(2026-03-08 05:00 UTC)).await;
+        set_cursor(&f, "cron-dst-spring", spring_anchor).await;
 
-        // Autumn fold repeat: 2026-11-01 01:30 occurs at 05:30Z (EDT) and 06:30Z (EST).
+        // Similarly pick the most recent completed DST autumn-fold transition whose next matching
+        // month/day is strictly after `now`.
+        let uk_oct_day = last_sunday_of_month(year, Month::October);
+        let (autumn_zone, autumn_expr, autumn_anchor, first_fold_utc) =
+            if now >= utc_dt(year, Month::October, uk_oct_day, 3, 0) {
+                (
+                    "Europe/London",
+                    format!("30 1 {uk_oct_day} 10 *"),
+                    utc_dt(year, Month::October, uk_oct_day, 0, 0),
+                    utc_dt(year, Month::October, uk_oct_day, 0, 30),
+                )
+            } else {
+                let ny_nov_day = nth_sunday_of_month(year - 1, Month::November, 1);
+                (
+                    "America/New_York",
+                    format!("30 1 {ny_nov_day} 11 *"),
+                    utc_dt(year - 1, Month::November, ny_nov_day, 5, 0),
+                    utc_dt(year - 1, Month::November, ny_nov_day, 5, 30),
+                )
+            };
+
         create_with(
             &f,
             "cron-dst-autumn",
-            cron_config("30 1 1 11 *", "America/New_York", false),
+            cron_config(&autumn_expr, autumn_zone, false),
         )
         .await;
         enable(&f, "cron-dst-autumn", 1).await;
-        set_cursor(&f, "cron-dst-autumn", datetime!(2026-11-01 05:00 UTC)).await;
+        set_cursor(&f, "cron-dst-autumn", autumn_anchor).await;
 
         assert_eq!(dispatcher(&f).scan().await.unwrap(), 0);
 
@@ -476,7 +563,6 @@ async fn dst_spring_gap_and_autumn_fold_in_real_postgres() {
         assert_eq!(spring.skipped_last, None);
 
         let autumn = read_progress(&f, "cron-dst-autumn").await.unwrap();
-        let first_fold_utc = datetime!(2026-11-01 05:30 UTC);
         assert_eq!(
             autumn.skipped_count, 1,
             "repeated hour must yield only its earlier UTC slot"
@@ -486,23 +572,24 @@ async fn dst_spring_gap_and_autumn_fold_in_real_postgres() {
         assert_eq!(autumn.skipped_last, Some(first_fold_utc));
         assert_eq!(autumn.last_processed_slot, Some(first_fold_utc));
 
-        // Scanning again starting right after the first 01:30 (before the second 01:30 at 06:30Z)
+        // Scanning again starting right after the first repeated minute (before the second)
         // must produce zero occurrences and zero additional skips.
         set_cursor(&f, "cron-dst-autumn", first_fold_utc).await;
         assert_eq!(dispatcher(&f).scan().await.unwrap(), 0);
         let autumn_second = read_progress(&f, "cron-dst-autumn").await.unwrap();
         assert_eq!(autumn_second.skipped_total, 1);
-        let client = f.pool.get().await.unwrap();
-        let occ_count: i64 = client
-            .query_one(
-                "SELECT count(*) FROM openbot_internal.automation_occurrences",
-                &[],
-            )
-            .await
-            .unwrap()
-            .get(0);
-        assert_eq!(occ_count, 0);
-        drop(client);
+        {
+            let client = f.pool.get().await.unwrap();
+            let occ_count: i64 = client
+                .query_one(
+                    "SELECT count(*) FROM openbot_internal.automation_occurrences",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(occ_count, 0);
+        }
 
         f.assembly.shutdown().await;
         f.pool.close();
@@ -511,7 +598,7 @@ async fn dst_spring_gap_and_autumn_fold_in_real_postgres() {
     .await;
 }
 
-/// AO-T07: cron acceptance creates an occurrence, while exhausted or missing sampling_calls
+/// Budget exhaustion: cron acceptance creates an occurrence, while exhausted or missing sampling_calls
 /// blocks Run creation in the second short transaction with zero Runs and zero provider starts.
 #[tokio::test]
 #[ignore = "requires explicitly owned PostgreSQL 17; selected include-ignored only"]
@@ -793,9 +880,8 @@ async fn cron_busy_rr_capacity_restore_lifecycle_and_tzdb_transitions() {
         let active_lease = claim_run(&f).await;
 
         // Next due slot while active_lease is running -> skipped with reason "busy".
-        set_cursor(&f, "cron-busy", slot1 - Duration::seconds(5)).await;
         // Move existing occurrence's planned_at back so unique constraint isn't what stops it,
-        // and simulate next minute being due right now while Run is still running.
+        // and refresh the stable minute before each scan so slow I/O cannot cross a minute boundary.
         {
             let client = f.pool.get().await.unwrap();
             client
@@ -808,6 +894,8 @@ async fn cron_busy_rr_capacity_restore_lifecycle_and_tzdb_transitions() {
                 .await
                 .unwrap();
         }
+        let slot_busy = stable_minute_utc(&f).await;
+        set_cursor(&f, "cron-busy", slot_busy - Duration::seconds(5)).await;
         assert_eq!(dispatcher(&f).scan().await.unwrap(), 0);
         let prog_busy = read_progress(&f, "cron-busy").await.unwrap();
         assert_eq!(prog_busy.skipped_count, 1);
@@ -824,7 +912,8 @@ async fn cron_busy_rr_capacity_restore_lifecycle_and_tzdb_transitions() {
             )
             .await
             .unwrap();
-        set_cursor(&f, "cron-busy", slot1 - Duration::seconds(5)).await;
+        let slot_rr = stable_minute_utc(&f).await;
+        set_cursor(&f, "cron-busy", slot_rr - Duration::seconds(5)).await;
         assert_eq!(dispatcher(&f).scan().await.unwrap(), 0);
         let prog_rr = read_progress(&f, "cron-busy").await.unwrap();
         assert_eq!(prog_rr.skipped_count, 1);
@@ -895,6 +984,20 @@ async fn cron_busy_rr_capacity_restore_lifecycle_and_tzdb_transitions() {
                 .await
                 .unwrap();
         }
+        // Pause cron-cap so it stays idle during step 3 and is ready for Pause -> Enable testing in step 4.
+        f.assembly
+            .application
+            .execute(
+                f.auth.clone(),
+                AppCommand::UpdateAutomationDefinition {
+                    automation_id: id("cron-cap"),
+                    input: UpdateAutomationDefinition::Pause {
+                        expected_revision: revision(2),
+                    },
+                },
+            )
+            .await
+            .unwrap();
 
         // 3. Restored auth_generation keeps cron occurrence pending with authority_unavailable (0 Run),
         //    and re-grant supersedes it without recreating the same slot.
@@ -987,7 +1090,9 @@ async fn cron_busy_rr_capacity_restore_lifecycle_and_tzdb_transitions() {
             );
         }
 
-        // 4. Pause -> re-Enable anchors cursor to Enable COMMIT time (pause window slots are not missed).
+        // 4. Pause -> re-Enable anchors cursor to Enable COMMIT time (pause window slots are not
+        //    missed) and preserves existing non-zero skip history across re-enable.
+        let _ = stable_minute_utc(&f).await;
         f.assembly
             .application
             .execute(
@@ -1003,6 +1108,7 @@ async fn cron_busy_rr_capacity_restore_lifecycle_and_tzdb_transitions() {
             .unwrap();
         let old_before_pause = truncate_minute_utc(pg_now(&f).await) - Duration::hours(3);
         set_cursor(&f, "cron-auth", old_before_pause).await;
+        set_cursor(&f, "cron-cap", old_before_pause).await;
         f.assembly
             .application
             .execute(
@@ -1019,8 +1125,44 @@ async fn cron_busy_rr_capacity_restore_lifecycle_and_tzdb_transitions() {
             )
             .await
             .unwrap();
+        f.assembly
+            .application
+            .execute(
+                fresh_auth.clone(),
+                AppCommand::UpdateAutomationDefinition {
+                    automation_id: id("cron-cap"),
+                    input: UpdateAutomationDefinition::Enable {
+                        expected_revision: revision(3),
+                        grant_consent: AutomationGrantConsent {
+                            validity: AutomationGrantValidity::UntilRevoked {},
+                        },
+                    },
+                },
+            )
+            .await
+            .unwrap();
         assert_eq!(dispatcher(&f).scan().await.unwrap(), 0);
-        assert_eq!(read_progress(&f, "cron-auth").await.unwrap().skipped_total, 0);
+        let auth_after_reenable = read_progress(&f, "cron-auth").await.unwrap();
+        assert_eq!(auth_after_reenable.skipped_total, 0);
+        assert!(auth_after_reenable.last_processed_slot.unwrap() > old_before_pause);
+        let cap_after_reenable = read_progress(&f, "cron-cap").await.unwrap();
+        assert_eq!(cap_after_reenable.skipped_total, 2);
+        assert_eq!(cap_after_reenable.skipped_count, 1);
+        assert_eq!(cap_after_reenable.skip_reasons, json!({"capacity": 1}));
+        assert!(cap_after_reenable.last_processed_slot.unwrap() > old_before_pause);
+        f.assembly
+            .application
+            .execute(
+                fresh_auth.clone(),
+                AppCommand::UpdateAutomationDefinition {
+                    automation_id: id("cron-cap"),
+                    input: UpdateAutomationDefinition::Pause {
+                        expected_revision: revision(4),
+                    },
+                },
+            )
+            .await
+            .unwrap();
 
         // 5. tzdb version upgrade updates snapshot without incrementing revision; missing runtime zone
         //    sets timezone_unavailable (audit once), stops firing, and recovers after Replace + Enable.
@@ -1057,9 +1199,17 @@ async fn cron_busy_rr_capacity_restore_lifecycle_and_tzdb_transitions() {
             jiff_tzdb::VERSION.unwrap()
         );
 
-        // Simulate runtime removal of the configured IANA timezone ID from tzdb.
+        // Simulate runtime removal of the configured IANA timezone ID in a newer tzdb bundle.
         let before_unavail_occ: i64 = {
             let client = f.pool.get().await.unwrap();
+            client
+                .execute(
+                    "UPDATE openbot_internal.automation_cron_progress
+                     SET tzdb_version='2025a' WHERE automation_id='cron-auth'",
+                    &[],
+                )
+                .await
+                .unwrap();
             client
                 .execute(
                     "UPDATE openbot_internal.automation_definition_revisions
@@ -1128,6 +1278,10 @@ async fn cron_busy_rr_capacity_restore_lifecycle_and_tzdb_transitions() {
         assert_eq!(
             unavail_def.timezone.as_ref().unwrap().unavailable_reason,
             Some(AutomationTimezoneUnavailableReason::TimezoneUnavailable)
+        );
+        assert_eq!(
+            unavail_def.timezone.as_ref().unwrap().tzdb_version,
+            jiff_tzdb::VERSION.unwrap()
         );
 
         // Enabling a definition whose stored timezone is absent from tzdb returns 409 automation_trigger_unavailable.
