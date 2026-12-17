@@ -814,6 +814,38 @@ impl PostgresAutomations {
                     false
                 };
                 config = replacement.wire().clone();
+                match &config.trigger {
+                    AutomationTrigger::Cron { timezone, .. } => {
+                        let tzdb_version = super::time::current_tzdb_version();
+                        tx.execute(
+                            "UPDATE openbot_internal.automation_cron_progress
+                             SET timezone_id=$4,tzdb_version=COALESCE($5,tzdb_version),unavailable_reason=NULL
+                             WHERE deployment_id=$1 AND tenant_id=$2 AND automation_id=$3",
+                            &[
+                                &self.deployment.as_str(),
+                                &self.tenant.as_str(),
+                                &id.as_str(),
+                                &timezone,
+                                &tzdb_version,
+                            ],
+                        )
+                        .await
+                        .map_err(|_| unavailable())?;
+                    }
+                    AutomationTrigger::Manual {} | AutomationTrigger::Event {} => {
+                        tx.execute(
+                            "DELETE FROM openbot_internal.automation_cron_progress
+                             WHERE deployment_id=$1 AND tenant_id=$2 AND automation_id=$3",
+                            &[
+                                &self.deployment.as_str(),
+                                &self.tenant.as_str(),
+                                &id.as_str(),
+                            ],
+                        )
+                        .await
+                        .map_err(|_| unavailable())?;
+                    }
+                }
                 (
                     "paused",
                     revoke,
@@ -822,9 +854,19 @@ impl PostgresAutomations {
                 )
             }
             AutomationUpdate::Enable { grant_consent, .. } => {
-                if matches!(config.trigger, AutomationTrigger::Cron { .. }) {
-                    return Err(AppError::AutomationTriggerUnavailable);
-                }
+                let cron_timezone = match &config.trigger {
+                    AutomationTrigger::Cron { timezone, .. } => {
+                        let Some((tzdb_version, _)) = super::time::resolve_tzdb(
+                            timezone,
+                            super::time::current_tzdb_version(),
+                            jiff_tzdb::get,
+                        ) else {
+                            return Err(AppError::AutomationTriggerUnavailable);
+                        };
+                        Some((timezone.clone(), tzdb_version))
+                    }
+                    AutomationTrigger::Manual {} | AutomationTrigger::Event {} => None,
+                };
                 let facts = crate::delegation::owner_snapshot(
                     &tx,
                     &self.deployment,
@@ -897,6 +939,32 @@ impl PostgresAutomations {
                 };
                 tx.execute("INSERT INTO openbot_internal.automation_delegations(deployment_id,tenant_id,automation_id,delegation_revision,owner_id,bot_id,thread_id,granted_auth_generation,grant_snapshot,validity,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
                     &[&self.deployment.as_str(),&self.tenant.as_str(),&id.as_str(),&revision,&auth.actor().as_str(),&config.bot_id.as_str(),&thread.as_str(),&generation,&serde_json::to_value(snapshot).map_err(|_|unavailable())?,&validity,&expires]).await.map_err(|_|unavailable())?;
+                if let Some((timezone_id, tzdb_version)) = cron_timezone {
+                    tx.execute(
+                        "INSERT INTO openbot_internal.automation_cron_progress(
+                             deployment_id,tenant_id,automation_id,timezone_id,tzdb_version,
+                             last_observed_pg_at,last_processed_slot,
+                             skipped_first,skipped_last,skipped_count,skip_reasons,skipped_total,
+                             unavailable_reason
+                         ) VALUES($1,$2,$3,$4,$5,$6,$6,NULL,NULL,0,'{}'::jsonb,0,NULL)
+                         ON CONFLICT (deployment_id,tenant_id,automation_id) DO UPDATE SET
+                             timezone_id=EXCLUDED.timezone_id,
+                             tzdb_version=EXCLUDED.tzdb_version,
+                             last_observed_pg_at=GREATEST(COALESCE(openbot_internal.automation_cron_progress.last_observed_pg_at,EXCLUDED.last_observed_pg_at),EXCLUDED.last_observed_pg_at),
+                             last_processed_slot=GREATEST(COALESCE(openbot_internal.automation_cron_progress.last_processed_slot,EXCLUDED.last_processed_slot),EXCLUDED.last_processed_slot),
+                             unavailable_reason=NULL",
+                        &[
+                            &self.deployment.as_str(),
+                            &self.tenant.as_str(),
+                            &id.as_str(),
+                            &timezone_id,
+                            &tzdb_version,
+                            &now,
+                        ],
+                    )
+                    .await
+                    .map_err(|_| unavailable())?;
+                }
                 delegation_revision = Some(revision);
                 (
                     "enabled",
