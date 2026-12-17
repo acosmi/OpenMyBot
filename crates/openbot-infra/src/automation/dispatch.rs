@@ -68,7 +68,7 @@ impl AutomationBeginAdmission {
         }
         if !matches!(
             column::<String>(&occurrence, "trigger_kind")?.as_str(),
-            "manual" | "event"
+            "manual" | "event" | "cron"
         ) {
             return Err(AppError::AutomationTriggerUnavailable);
         }

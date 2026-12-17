@@ -679,7 +679,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .automations
         .clone()
         .ok_or_else(|| startup_error("automation_port"))?;
-    let manual_dispatcher = openbot_application::automation::AutomationDispatcher::new(
+    let automation_dispatcher = openbot_application::automation::AutomationDispatcher::new(
         automations.clone(),
         application_assembly
             .delegated_entry
@@ -811,22 +811,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // A public URL and forwarded headers never authorize a public plaintext backend listener.
     let address = format!("127.0.0.1:{}", server.port);
     let listener = tokio::net::TcpListener::bind(&address).await?;
-    // Only durable manual occurrences are eligible; cron and event remain unavailable.
-    // The same Server owns this scan and recovers lost notifications or a previous process exit.
-    let (manual_stop, mut manual_stopping) = tokio::sync::watch::channel(false);
-    let manual_worker = tokio::spawn(async move {
+    // Durable manual, cron and event occurrences share this Server-owned scan loop,
+    // which advances cron slots and recovers lost notifications or a previous process exit.
+    let (automation_stop, mut automation_stopping) = tokio::sync::watch::channel(false);
+    let automation_worker = tokio::spawn(async move {
         let mut ticks = tokio::time::interval(Duration::from_secs(1));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                changed = manual_stopping.changed() => {
-                    if changed.is_err() || *manual_stopping.borrow() { break; }
+                changed = automation_stopping.changed() => {
+                    if changed.is_err() || *automation_stopping.borrow() { break; }
                 },
                 _ = ticks.tick() => {
-                    match tokio::time::timeout(Duration::from_secs(5), manual_dispatcher.scan()).await {
+                    match tokio::time::timeout(Duration::from_secs(5), automation_dispatcher.scan()).await {
                         Ok(Ok(_)) => {},
-                        Ok(Err(error)) => tracing::warn!(error.code = error.code().as_str(), "manual automation scan unavailable"),
-                        Err(_) => tracing::warn!(error.code = "dependency_unavailable", "manual automation scan deadline exceeded"),
+                        Ok(Err(error)) => tracing::warn!(error.code = error.code().as_str(), "automation scan unavailable"),
+                        Err(_) => tracing::warn!(error.code = "dependency_unavailable", "automation scan deadline exceeded"),
                     }
                 },
             }
@@ -840,7 +840,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown({
-        let shutdown_manual = manual_stop.clone();
+        let shutdown_automation = automation_stop.clone();
         let shutdown_auth = Arc::clone(&auth_owner);
         let shutdown_gateway_authorization_runtime = gateway_authorization_journal
             .as_ref()
@@ -850,7 +850,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let shutdown_artifact_reads = artifact_read_lifecycle.clone();
         async move {
             shutdown_signal().await;
-            shutdown_manual.send_replace(true);
+            shutdown_automation.send_replace(true);
             // Revoke current observations before axum waits for in-flight requests to drain.
             shutdown_auth.close_request_bindings();
             if let Some(runtime) = &shutdown_gateway_authorization_runtime {
@@ -890,8 +890,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         facts.close();
         facts.drain().await;
     }
-    manual_stop.send_replace(true);
-    let manual_join = manual_worker.await;
+    automation_stop.send_replace(true);
+    let automation_join = automation_worker.await;
     let mut close_facts = Vec::new();
     if screen_hub.retire_original().await {
         close_facts.push(RuntimeCloseFact::PassiveRetirement {
@@ -972,7 +972,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             tracing::warn!(fault = ?error.fault(), "runtime closure remains unproven");
         }
     }
-    manual_join.map_err(|_| startup_error("automation_worker_join"))?;
+    automation_join.map_err(|_| startup_error("automation_worker_join"))?;
     serve_result?;
     Ok(())
 }

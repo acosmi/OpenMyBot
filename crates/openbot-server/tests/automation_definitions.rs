@@ -343,3 +343,230 @@ async fn tool_budget_recovers_original_acknowledged_journal_once() {
         Ok(())
     }).await;
 }
+
+#[tokio::test]
+#[ignore = "requires explicitly owned PostgreSQL 17 and exact invocation"]
+async fn cron_definition_enables_dispatches_and_reads_back_through_existing_http_routes() {
+    use openbot_application::automation::AutomationDispatcher;
+    use openbot_contracts::automation::AutomationBudgetsFile;
+    use openbot_domain::automation::AutomationBudgets;
+    use time::{Duration, OffsetDateTime, UtcOffset};
+
+    let admin = harness::admin_config("automation_cron_http");
+    harness::with_temp_database(&admin, "automation_cron_http", |database| async move {
+        let f = assembly_fixture::Fixture::with_options(
+            &database,
+            assembly_fixture::Options {
+                single_user: false,
+                automation: true,
+                subscribe: false,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let client = f.pool.get().await.unwrap();
+        client
+            .execute("INSERT INTO public.user_roles(user_id,role) VALUES('other-owner','user')", &[])
+            .await
+            .unwrap();
+        let now: OffsetDateTime = client
+            .query_one("SELECT statement_timestamp()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let hash = SessionTokenHash::compute(
+            SessionToken::new(OWNER.as_bytes()),
+            SessionHashKey::new(SESSION_KEY),
+        )
+        .to_column_value();
+        client
+            .execute(
+                "INSERT INTO public.sessions(id,user_id,token,expires_at,created_at,updated_at,auth_generation)
+                 VALUES('cron-owner','other-owner',$1,$2,$3,$4,0)",
+                &[
+                    &hash,
+                    &(now + Duration::hours(1)),
+                    &(now - Duration::minutes(1)),
+                    &now,
+                ],
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        let budget = AutomationBudgets::try_from(
+            serde_json::from_value::<AutomationBudgetsFile>(json!({
+                "schemaVersion": 1,
+                "revision": 1,
+                "workspaces": [{
+                    "deploymentId": f.auth.deployment(),
+                    "tenantId": f.auth.tenant(),
+                    "budget": [{ "metric": "sampling_calls", "totalLimit": "10" }]
+                }],
+                "owners": [{
+                    "deploymentId": f.auth.deployment(),
+                    "tenantId": f.auth.tenant(),
+                    "ownerId": "other-owner",
+                    "budget": [{ "metric": "sampling_calls", "totalLimit": "10" }]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let store = f.assembly.automations.as_ref().unwrap();
+        store.install_budgets(Some(&budget)).await.unwrap();
+
+        let resolver = PostgresSessionAuthResolver::new(
+            f.pool.clone(),
+            SESSION_KEY,
+            default_session_lifetime(),
+            f.auth.deployment().clone(),
+            f.auth.tenant().clone(),
+        )
+        .unwrap();
+        let security = SensitiveWriteSecurity::new(
+            default_session_lifetime(),
+            TrustedOrigins::from_configured([ORIGIN]).unwrap(),
+        );
+        let app = transport_fixture::loopback_router(
+            ServerBuilder::new(f.assembly.application.clone(), Arc::new(resolver))
+                .with_transport_policy(transport_fixture::loopback_policy())
+                .with_sensitive_write_security(security)
+                .build(),
+        );
+
+        let body = |value: &Value| Body::from(value.to_string());
+        let bad_cron = json!({
+            "automationId": "cron-bad-date",
+            "config": {
+                "schemaVersion": 1,
+                "title": "Impossible date",
+                "botId": "delegated-bot",
+                "promptTemplate": "Check",
+                "trigger": {
+                    "kind": "cron",
+                    "expression": "0 0 31 2 *",
+                    "timezone": "Etc/UTC",
+                    "catchUpLatest": false
+                },
+                "modelPolicy": "bot_current",
+                "permissionCeiling": { "toolIds": [], "dataScopes": [] },
+                "budget": [{ "metric": "sampling_calls", "totalLimit": "5" }],
+                "runDeadlineSeconds": 60
+            }
+        });
+        let (status, _, err) = send(&app, "POST", DEFINITIONS, OWNER, Some(ORIGIN), body(&bad_cron)).await;
+        assert_eq!((status.as_u16(), err["code"].as_str()), (400, Some("malformed_payload")));
+
+        let cron_def = json!({
+            "automationId": "cron-http",
+            "config": {
+                "schemaVersion": 1,
+                "title": "Cron through HTTP",
+                "botId": "delegated-bot",
+                "promptTemplate": "Inspect scheduled state.",
+                "trigger": {
+                    "kind": "cron",
+                    "expression": "* * * * *",
+                    "timezone": "Etc/UTC",
+                    "catchUpLatest": false
+                },
+                "modelPolicy": "bot_current",
+                "permissionCeiling": { "toolIds": [], "dataScopes": [] },
+                "budget": [{ "metric": "sampling_calls", "totalLimit": "5" }],
+                "runDeadlineSeconds": 60
+            }
+        });
+        let (status, _, created) = send(&app, "POST", DEFINITIONS, OWNER, Some(ORIGIN), body(&cron_def)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(created["timezone"], Value::Null);
+
+        let enable = json!({
+            "action": "enable",
+            "expectedRevision": 1,
+            "grantConsent": { "validity": { "kind": "until_revoked" } }
+        });
+        let (status, _, enabled) = send(
+            &app,
+            "PATCH",
+            "/api/automations/cron-http",
+            OWNER,
+            Some(ORIGIN),
+            body(&enable),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(enabled["state"], "enabled");
+        assert_eq!(enabled["timezone"]["timezoneId"], "Etc/UTC");
+        assert_eq!(enabled["timezone"]["unavailableReason"], Value::Null);
+
+        let client = f.pool.get().await.unwrap();
+        let mut pg_time: OffsetDateTime = client
+            .query_one("SELECT statement_timestamp()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        if pg_time.second() >= 53 {
+            tokio::time::sleep(Duration::seconds(i64::from(61 - pg_time.second())).unsigned_abs())
+                .await;
+            pg_time = client
+                .query_one("SELECT statement_timestamp()", &[])
+                .await
+                .unwrap()
+                .get(0);
+        }
+        let secs = pg_time.to_offset(UtcOffset::UTC).unix_timestamp();
+        let due_slot = OffsetDateTime::from_unix_timestamp(secs - secs.rem_euclid(60)).unwrap();
+        client
+            .execute(
+                "UPDATE openbot_internal.automation_cron_progress
+                 SET last_observed_pg_at=$1,last_processed_slot=$1
+                 WHERE automation_id='cron-http'",
+                &[&(due_slot - Duration::seconds(5))],
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        let dispatcher = AutomationDispatcher::new(
+            store.clone(),
+            f.assembly.delegated_entry.as_ref().unwrap().clone(),
+        );
+        assert_eq!(dispatcher.scan().await.unwrap(), 1);
+
+        let (status, _, occs) = send(
+            &app,
+            "GET",
+            "/api/automations/cron-http/occurrences",
+            OWNER,
+            None,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let items = occs["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["state"], "run_created");
+        let occ_id = items[0]["id"].as_str().unwrap();
+
+        let (status, _, receipt) = send(
+            &app,
+            "GET",
+            &format!("/api/automation-deliveries/{occ_id}"),
+            OWNER,
+            None,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(receipt["source"]["kind"], "cron");
+        assert_eq!(receipt["status"], "accepted");
+        assert_eq!(receipt["occurrence"]["state"], "run_created");
+
+        drop(app);
+        f.assembly.shutdown().await;
+        f.pool.close();
+        Ok(())
+    })
+    .await;
+}

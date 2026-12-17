@@ -2,6 +2,7 @@
 
 pub mod schema;
 
+#[cfg(any(test, feature = "server-runtime"))]
 mod time;
 
 #[cfg(feature = "server-runtime")]
