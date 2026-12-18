@@ -49,6 +49,8 @@ include!("gateway_sdk_transport/tls.rs");
 
 #[path = "gateway_authority/enroll_ready.rs"]
 mod enroll_ready;
+#[path = "gateway_authority/model_operation.rs"]
+mod model_operation;
 #[path = "gateway_authority/pending_failures.rs"]
 mod pending_failures;
 #[path = "gateway_authority/rotation_and_revoke.rs"]

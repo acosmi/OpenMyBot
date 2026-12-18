@@ -166,19 +166,6 @@ impl DetachedSession {
             .await
     }
 
-    pub(super) async fn query_one(
-        self: &Arc<Self>,
-        sql: &str,
-        params: &[&(dyn ToSql + Sync)],
-        cancel: &CancellationToken,
-        deadline: Instant,
-    ) -> Result<Row, GatewayAuthorityError> {
-        let guard = self.lock_client(cancel, deadline).await?;
-        let client = guard.as_ref().ok_or(GatewayAuthorityError::Unavailable)?;
-        self.run(cancel, deadline, client.query_one(sql, params))
-            .await
-    }
-
     pub(super) async fn begin(
         self: &Arc<Self>,
         cancel: &CancellationToken,
@@ -215,9 +202,51 @@ impl DetachedSession {
         cancel: &CancellationToken,
         deadline: Instant,
     ) -> Result<(), GatewayAuthorityError> {
-        self.query_one("SELECT pg_advisory_lock($1)", &[&key], cancel, deadline)
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(GatewayAuthorityError::ReconciliationRequired);
+        }
+        if Instant::now() >= deadline {
+            self.schedule_close();
+            return Err(GatewayAuthorityError::Timeout);
+        }
+        self.batch_execute(
+            "SET statement_timeout = 0; SET lock_timeout = 0",
+            cancel,
+            deadline,
+        )
+        .await?;
+        let guard = self.lock_client(cancel, deadline).await?;
+        let Some(client) = guard.as_ref() else {
+            drop(guard);
+            self.schedule_close();
+            return Err(GatewayAuthorityError::Unavailable);
+        };
+        let params: [&(dyn ToSql + Sync); 1] = [&key];
+        let wait_result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(GatewayAuthorityError::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => Err(GatewayAuthorityError::Timeout),
+            result = client.query_one("SELECT pg_advisory_lock($1)", &params) => {
+                result.map(|_| ()).map_err(|_| GatewayAuthorityError::Unavailable)
+            }
+        };
+        drop(guard);
+        if let Err(error) = wait_result {
+            self.schedule_close();
+            return Err(error);
+        }
+        if let Err(error) = self
+            .batch_execute(
+                "SET statement_timeout='5000ms';SET lock_timeout='5000ms'",
+                cancel,
+                deadline,
+            )
             .await
-            .map(|_| ())
+        {
+            self.schedule_close();
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub(super) async fn verify_actor(

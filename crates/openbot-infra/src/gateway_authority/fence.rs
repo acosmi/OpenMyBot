@@ -67,6 +67,10 @@ struct Permit {
 
 #[async_trait]
 impl GatewayHttpPermit for Permit {
+    fn effective_deadline(&self) -> Option<Instant> {
+        Some(self.deadline)
+    }
+
     async fn release_after_headers(mut self: Box<Self>) -> Result<(), GatewayFenceError> {
         let result = self.session.rollback(&self.cancel, self.deadline).await;
         if self.close || result.is_err() {
@@ -143,32 +147,61 @@ impl GatewayHttpAuthority for AuthorityInner {
         request: GatewayRequestDescriptor,
         cancel: CancellationToken,
     ) -> Result<Box<dyn GatewayHttpPermit>, GatewayFenceError> {
-        if request.streaming() || request.kind() == GatewayRequestKind::Model {
-            return Err(GatewayFenceError::Refused);
-        }
         if matches!(
             request.kind(),
             GatewayRequestKind::OAuthRegistration | GatewayRequestKind::OAuthRevocation
         ) {
             return Err(GatewayFenceError::Refused);
         }
-        let admission = admitted(&self.recovery_gate, self.scope.deadline).await?;
+        if request.kind() == GatewayRequestKind::Model && !self.allow_model {
+            return Err(GatewayFenceError::Refused);
+        }
+        if request.streaming() && (request.kind() != GatewayRequestKind::Model || !self.allow_model)
+        {
+            return Err(GatewayFenceError::Refused);
+        }
 
-        let (session, operation_id, close) = match self.active_session() {
-            Some(active) => (active.session, active.operation_id, false),
-            None if request.kind() == GatewayRequestKind::Catalogue => (
-                DetachedSession::acquire(&self.pool, &cancel, self.scope.deadline)
-                    .await
-                    .map_err(map)?,
-                None,
-                true,
-            ),
+        let active = self.active_session();
+        let op_deadline = active
+            .as_ref()
+            .map_or(self.scope.deadline, |state| state.deadline);
+        let mut op_scope = self.scope.clone();
+        op_scope.deadline = op_deadline;
+        let admission = admitted(&self.recovery_gate, op_deadline).await?;
+
+        let (session, operation_id, close) = match active {
+            Some(active) => {
+                if request.streaming()
+                    || !matches!(
+                        request.kind(),
+                        GatewayRequestKind::OAuthDiscovery
+                            | GatewayRequestKind::OAuthToken
+                            | GatewayRequestKind::AccountProfile
+                    )
+                {
+                    return Err(GatewayFenceError::Refused);
+                }
+                (active.session, active.operation_id, false)
+            }
+            None if matches!(
+                request.kind(),
+                GatewayRequestKind::Catalogue | GatewayRequestKind::Model
+            ) =>
+            {
+                (
+                    DetachedSession::acquire(&self.pool, &cancel, op_deadline)
+                        .await
+                        .map_err(map)?,
+                    None,
+                    true,
+                )
+            }
             None => return Err(GatewayFenceError::Refused),
         };
 
         if request.kind() == GatewayRequestKind::OAuthToken {
             let operation_id = operation_id.ok_or(GatewayFenceError::Refused)?;
-            store::admit_token_send(&session, &self.scope, operation_id, self.audit_key.expose())
+            store::admit_token_send(&session, &op_scope, operation_id, self.audit_key.expose())
                 .await
                 .map_err(map)?;
             self.mark_token_admitted(operation_id).map_err(map)?;
@@ -176,24 +209,54 @@ impl GatewayHttpAuthority for AuthorityInner {
             return Err(GatewayFenceError::Refused);
         }
 
-        session
-            .begin(&cancel, self.scope.deadline)
-            .await
-            .map_err(map)?;
-        let connection = store::load_connection(&session, &self.scope, false)
+        session.begin(&cancel, op_deadline).await.map_err(map)?;
+        let connection = store::load_connection(&session, &op_scope, false)
             .await
             .map_err(map)?;
         match request.kind() {
-            GatewayRequestKind::Catalogue if connection.state != "ready" => {
+            GatewayRequestKind::Catalogue | GatewayRequestKind::Model
+                if connection.state != "ready" =>
+            {
                 return Err(GatewayFenceError::Refused);
             }
-            GatewayRequestKind::Catalogue => {
+            GatewayRequestKind::Catalogue | GatewayRequestKind::Model => {
+                if connection.pending_operation_id.is_some() {
+                    return Err(GatewayFenceError::CleanupUnknown);
+                }
                 let secret = connection
                     .current_secret_id
                     .ok_or(GatewayFenceError::CleanupUnknown)?;
+                {
+                    let client = session
+                        .lock_client(&cancel, op_deadline)
+                        .await
+                        .map_err(map)?;
+                    let client = client.as_ref().ok_or(GatewayFenceError::Unavailable)?;
+                    let source_ref = op_scope.connection_id.to_string();
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            return Err(GatewayFenceError::Unavailable);
+                        }
+                        result = crate::restore_reconfirmation::require_confirmed_before(
+                            &**client,
+                            crate::restore_reconfirmation::RequirementSource {
+                                cohort: admission.restore_cohort(),
+                                kind: crate::restore_reconfirmation::RequirementKind::SdkSecret,
+                                source_ref: &source_ref,
+                            },
+                            op_deadline.into_std(),
+                        ) => result.map_err(|error| match error {
+                            crate::restore_reconfirmation::RestoreReconfirmationError::NotConfirmed => {
+                                GatewayFenceError::Refused
+                            }
+                            _ => GatewayFenceError::Unavailable,
+                        })?,
+                    }
+                }
                 store::load_secret(
                     &session,
-                    &self.scope,
+                    &op_scope,
                     secret,
                     connection.credential_generation,
                 )
@@ -204,7 +267,7 @@ impl GatewayHttpAuthority for AuthorityInner {
             | GatewayRequestKind::OAuthDiscovery
             | GatewayRequestKind::AccountProfile => {
                 let operation_id = operation_id.ok_or(GatewayFenceError::Refused)?;
-                let operation = store::load_operation(&session, &self.scope, operation_id, false)
+                let operation = store::load_operation(&session, &op_scope, operation_id, false)
                     .await
                     .map_err(map)?;
                 if !matches!(operation.state.as_str(), "pending" | "staged") {
@@ -219,12 +282,12 @@ impl GatewayHttpAuthority for AuthorityInner {
             _ => return Err(GatewayFenceError::Refused),
         }
         admission
-            .verify_current_before(self.scope.deadline.into_std())
+            .verify_current_before(op_deadline.into_std())
             .map_err(|_| GatewayFenceError::Unavailable)?;
         Ok(Box::new(Permit {
             session,
             cancel,
-            deadline: self.scope.deadline,
+            deadline: op_deadline,
             close,
             released: false,
             _admission: admission,

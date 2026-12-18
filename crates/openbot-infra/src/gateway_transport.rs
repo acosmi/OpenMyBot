@@ -54,6 +54,10 @@ impl GatewayRequestDescriptor {
     pub const fn streaming(self) -> bool {
         self.streaming
     }
+    #[cfg(test)]
+    pub(crate) const fn new_for_test(kind: GatewayRequestKind, streaming: bool) -> Self {
+        Self { kind, streaming }
+    }
 }
 /// Host may tighten fixed R230 budgets; it cannot remove their hard upper bounds.
 #[derive(Clone, Copy, Debug)]
@@ -104,6 +108,10 @@ pub trait GatewayHttpAuthority: Send + Sync {
 /// Unique authority lease for one execute. Drop must safely cancel/release its owned work.
 #[async_trait]
 pub trait GatewayHttpPermit: Send {
+    /// Optional narrower per-request authority deadline (such as a 60-second rotation sub-cap).
+    fn effective_deadline(&self) -> Option<Instant> {
+        None
+    }
     /// Confirm authority release (including a required PG rollback ACK) before exposing headers.
     async fn release_after_headers(self: Box<Self>) -> Result<(), GatewayFenceError>;
 }
@@ -213,6 +221,9 @@ impl HttpTransport for GatewayTransport {
                 Err(error) => { attempt.fence_failed(error); return Err(TransportError::Rejected); }
             }
         };
+        let deadline = permit
+            .effective_deadline()
+            .map_or(deadline, |permit_deadline| deadline.min(permit_deadline));
         // Conservative effect marker: SafeDialer errors do not expose the exact send stage.
         attempt.dispatched();
         let response = tokio::select! {
@@ -286,9 +297,12 @@ impl HttpTransport for GatewayTransport {
             let response = state.response.as_mut()?;
             let next = tokio::select! {
                 biased;
-                _ = state.cancel.cancelled() => Err(GatewayFailure::Cancelled),
-                _ = tokio::time::sleep_until(state.deadline) => Err(GatewayFailure::Timeout),
-                next = response.next_chunk(Some(state.stall)) => next.map_err(map_http),
+                _ = state.cancel.cancelled() => Err((GatewayFailure::Cancelled, false)),
+                _ = tokio::time::sleep_until(state.deadline) => Err((GatewayFailure::Timeout, false)),
+                next = response.next_chunk(Some(state.stall)) => next.map_err(|error| {
+                    let stalled = matches!(error, SafeHttpError::StreamStalled);
+                    (map_http(error), stalled)
+                }),
             };
             match next {
                 Ok(Some(bytes)) => Some((Ok(bytes), state)),
@@ -300,9 +314,13 @@ impl HttpTransport for GatewayTransport {
                         Some((Err(TransportError::Body), state))
                     }
                 }
-                Err(error) => {
+                Err((error, stalled)) => {
                     state.response.take();
-                    state.attempt.fail(error);
+                    if stalled {
+                        state.attempt.fail_stream_stalled();
+                    } else {
+                        state.attempt.fail(error);
+                    }
                     state.terminal = true;
                     Some((Err(TransportError::Body), state))
                 }
