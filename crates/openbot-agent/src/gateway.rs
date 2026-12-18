@@ -413,6 +413,8 @@ impl AgentToolGateway {
                 | AppReply::Credentials(_)
                 | AppReply::ModelConnections(_)
                 | AppReply::CustomModelCatalog(_)
+                | AppReply::SdkGatewayModelCatalogRefresh(_)
+                | AppReply::SdkGatewayModelCatalog(_)
                 | AppReply::ModelConnection(_)
                 | AppReply::ModelConnectionDeleted(_)
                 | AppReply::CredentialWritten(_)

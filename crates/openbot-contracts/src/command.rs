@@ -66,6 +66,10 @@ use crate::sandboxed::{
     SandboxedComponents, SaveSandboxedComponentRequest,
 };
 use crate::screen::{ScreenSessionRequest, ScreenSessionTicket};
+use crate::sdk_gateway_model_catalog::{
+    RefreshSdkGatewayModelCatalog, SdkGatewayModelCatalogPage, SdkGatewayModelCatalogPageRequest,
+    SdkGatewayModelCatalogRefresh,
+};
 use crate::tool::{
     PendingToolApprovals, ToolApprovalActivityEvent, ToolApprovalDecision, ToolApprovalResolved,
     ToolInvocation, ToolResult,
@@ -232,6 +236,10 @@ pub enum AppCommand {
     ListModelConnections(crate::model_connections::ModelConnectionPageRequest),
     /// 当前 actor 的版本化 custom 库存；原响应交付见证不可由 DTO 重建。
     ListCustomModelCatalog(CustomModelCatalogPageRequest),
+    /// Refresh one operable SDK gateway connection's persisted model catalog inventory.
+    RefreshSdkGatewayModelCatalog(RefreshSdkGatewayModelCatalog),
+    /// List the current actor's persisted SDK gateway model catalog page.
+    ListSdkGatewayModelCatalog(SdkGatewayModelCatalogPageRequest),
     /// Read one current actor-owned connection.
     GetModelConnection {
         /// Opaque actor-owned connection identifier.
@@ -981,6 +989,10 @@ pub enum AppReply {
     RunCostBudget(RunCostBudgetPreference),
     /// One-time screen viewer ticket; its `Debug` implementation redacts the secret protocol.
     ScreenSession(ScreenSessionTicket),
+    /// [`AppCommand::RefreshSdkGatewayModelCatalog`] response.
+    SdkGatewayModelCatalogRefresh(SdkGatewayModelCatalogRefresh),
+    /// [`AppCommand::ListSdkGatewayModelCatalog`] response.
+    SdkGatewayModelCatalog(SdkGatewayModelCatalogPage),
 }
 
 /// 探活结果。

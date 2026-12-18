@@ -495,6 +495,8 @@ fn http_route_of(command: &AppCommand) -> Option<String> {
         AppCommand::GetCurrentUser
         | AppCommand::ListModelConnections(_)
         | AppCommand::ListCustomModelCatalog(_)
+        | AppCommand::RefreshSdkGatewayModelCatalog(_)
+        | AppCommand::ListSdkGatewayModelCatalog(_)
         | AppCommand::GetModelConnection { .. }
         | AppCommand::CreateModelConnection(_)
         | AppCommand::UpdateModelConnection { .. }

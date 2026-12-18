@@ -228,12 +228,18 @@ pub(crate) fn prepare_thread_run_v2(
     use openbot_contracts::versioned_model_selection::{
         ModelSelectionIntentSource, VersionedRunModelSelection,
     };
-    if !VersionedRunModelSelection::V2(command.model_selection.clone()).is_valid()
-        || command.model_selection.source() != ModelSelectionIntentSource::Custom
-    {
+    if !VersionedRunModelSelection::V2(command.model_selection.clone()).is_valid() {
         return Err(AppError::MalformedPayload {
             field: "model_selection",
         });
+    }
+    match command.model_selection.source() {
+        ModelSelectionIntentSource::Custom | ModelSelectionIntentSource::SdkGateway => {}
+        ModelSelectionIntentSource::AccountBridge => {
+            return Err(AppError::MalformedPayload {
+                field: "model_selection",
+            });
+        }
     }
     normalize_artifact_refs(&mut command.artifact_refs)?;
     let request = BeginThreadRunV2Request {
@@ -1236,13 +1242,10 @@ mod tests {
         };
         let good = begin_v2_command();
         let mut commands = Vec::new();
-        for source in [
-            ModelSelectionIntentSource::SdkGateway,
-            ModelSelectionIntentSource::AccountBridge,
-        ] {
+        {
             let mut command = good.clone();
             command.model_selection = RunModelSelectionV2::new(
-                source,
+                ModelSelectionIntentSource::AccountBridge,
                 command.model_selection.connection_id().to_owned(),
                 7,
                 command.model_selection.model_id().to_owned(),
@@ -1300,6 +1303,43 @@ mod tests {
             assert!(directory.calls.lock().unwrap().is_empty());
             assert!(directory.v2_calls.lock().unwrap().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn begin_v2_sdk_gateway_source_passes_application_gate_and_reaches_directory_port() {
+        use openbot_contracts::versioned_model_selection::{
+            ModelSelectionIntentSource, RunModelSelectionV2,
+        };
+        let mut command = begin_v2_command();
+        command.model_selection = RunModelSelectionV2::new(
+            ModelSelectionIntentSource::SdkGateway,
+            "01234567-89ab-4def-8123-456789abcdef".to_owned(),
+            3,
+            "sdk_gateway:01234567-89ab-4def-8123-456789abcdef:claude-sonnet".to_owned(),
+            5,
+        )
+        .unwrap();
+        let expected = ThreadRunStarted {
+            thread_id: command.thread_id.clone(),
+            run_id: command.run_id.clone(),
+            message_sequence: 1,
+            event_sequence: 2,
+            replayed: false,
+        };
+        let directory = begin_directory(Ok(expected.clone()));
+        let actual = begin_thread_run_v2(
+            &directory,
+            &crate::artifacts::NoArtifactAdministration,
+            &auth(),
+            command.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(actual, expected);
+        assert!(directory.calls.lock().unwrap().is_empty());
+        let recorded = directory.v2_calls.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].command, command);
     }
 
     #[tokio::test]

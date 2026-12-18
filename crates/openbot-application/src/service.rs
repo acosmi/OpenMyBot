@@ -266,6 +266,8 @@ pub const fn command_kind(command: &AppCommand) -> &'static str {
         AppCommand::ListMcpConnections => "list_mcp_connections",
         AppCommand::ListModelConnections(_) => "list_model_connections",
         AppCommand::ListCustomModelCatalog(_) => "list_custom_model_catalog",
+        AppCommand::RefreshSdkGatewayModelCatalog(_) => "refresh_sdk_gateway_model_catalog",
+        AppCommand::ListSdkGatewayModelCatalog(_) => "list_sdk_gateway_model_catalog",
         AppCommand::GetModelConnection { .. } => "get_model_connection",
         AppCommand::CreateModelConnection(_) => "create_model_connection",
         AppCommand::UpdateModelConnection { .. } => "update_model_connection",
@@ -663,6 +665,23 @@ mod tests {
             (
                 AppCommand::ListPendingRemoteInterrupts,
                 "list_pending_remote_interrupts",
+            ),
+            (
+                AppCommand::RefreshSdkGatewayModelCatalog(
+                    openbot_contracts::sdk_gateway_model_catalog::RefreshSdkGatewayModelCatalog {
+                        connection_id: "01234567-89ab-4def-8123-456789abcdef".to_owned(),
+                        expected_connection_revision: 1,
+                    },
+                ),
+                "refresh_sdk_gateway_model_catalog",
+            ),
+            (
+                AppCommand::ListSdkGatewayModelCatalog(
+                    openbot_contracts::sdk_gateway_model_catalog::SdkGatewayModelCatalogPageRequest {
+                        cursor: None,
+                    },
+                ),
+                "list_sdk_gateway_model_catalog",
             ),
             (
                 AppCommand::ResolveRemoteInterrupt {

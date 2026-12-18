@@ -146,6 +146,8 @@ pub struct OpenBotApplication<
         std::sync::Arc<crate::artifact_read_protocol::PublicArtifactReadRegistry>,
     delegation_runtime: Option<std::sync::Arc<crate::DelegationRuntime>>,
     automation_definitions: Option<std::sync::Arc<dyn crate::automation::AutomationDefinitions>>,
+    sdk_gateway_model_catalog:
+        Option<std::sync::Arc<dyn crate::sdk_gateway_model_catalog::SdkGatewayModelCatalog>>,
     runtime_capabilities:
         Option<std::sync::Arc<dyn crate::runtime_capabilities::RuntimeCapabilitiesCollector>>,
     heartbeat_period: Duration,
@@ -203,6 +205,7 @@ impl<R>
             ),
             delegation_runtime: None,
             automation_definitions: None,
+            sdk_gateway_model_catalog: None,
             runtime_capabilities: None,
             heartbeat_period: DEFAULT_HEARTBEAT_PERIOD,
         }
@@ -244,6 +247,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             public_artifact_reads: self.public_artifact_reads,
             delegation_runtime: self.delegation_runtime,
             automation_definitions: self.automation_definitions,
+            sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
         }
@@ -283,6 +287,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             public_artifact_reads: self.public_artifact_reads,
             delegation_runtime: self.delegation_runtime,
             automation_definitions: self.automation_definitions,
+            sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
         }
@@ -322,6 +327,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             public_artifact_reads: self.public_artifact_reads,
             delegation_runtime: self.delegation_runtime,
             automation_definitions: self.automation_definitions,
+            sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
         }
@@ -365,6 +371,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             public_artifact_reads: self.public_artifact_reads,
             delegation_runtime: self.delegation_runtime,
             automation_definitions: self.automation_definitions,
+            sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
         }
@@ -404,6 +411,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             public_artifact_reads: self.public_artifact_reads,
             delegation_runtime: self.delegation_runtime,
             automation_definitions: self.automation_definitions,
+            sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
         }
@@ -443,6 +451,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             public_artifact_reads: self.public_artifact_reads,
             delegation_runtime: self.delegation_runtime,
             automation_definitions: self.automation_definitions,
+            sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
         }
@@ -485,6 +494,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             public_artifact_reads: self.public_artifact_reads,
             delegation_runtime: self.delegation_runtime,
             automation_definitions: self.automation_definitions,
+            sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
         }
@@ -683,6 +693,16 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
         self
     }
 
+    /// Attach Desktop Local SDK gateway model catalog authority; absence fails closed (503).
+    #[must_use]
+    pub fn with_sdk_gateway_model_catalog(
+        mut self,
+        catalog: std::sync::Arc<dyn crate::sdk_gateway_model_catalog::SdkGatewayModelCatalog>,
+    ) -> Self {
+        self.sdk_gateway_model_catalog = Some(catalog);
+        self
+    }
+
     /// Attach the real current host's non-Serde capability collector.
     #[must_use]
     pub fn with_runtime_capabilities(
@@ -730,6 +750,24 @@ where
                 self.custom_model_catalog_deliveries
                     .list_current(self.custom_model_catalog.as_ref(), auth, input)
                     .await?,
+            )),
+            AppCommand::RefreshSdkGatewayModelCatalog(input) => {
+                Ok(AppReply::SdkGatewayModelCatalogRefresh(
+                    crate::sdk_gateway_model_catalog::refresh_sdk_gateway_model_catalog(
+                        self.sdk_gateway_model_catalog.as_deref(),
+                        auth,
+                        input,
+                    )
+                    .await?,
+                ))
+            }
+            AppCommand::ListSdkGatewayModelCatalog(input) => Ok(AppReply::SdkGatewayModelCatalog(
+                crate::sdk_gateway_model_catalog::list_sdk_gateway_model_catalog(
+                    self.sdk_gateway_model_catalog.as_deref(),
+                    auth,
+                    input,
+                )
+                .await?,
             )),
             AppCommand::OpenArtifactRead(input) => Ok(AppReply::ArtifactReadOpened(
                 self.public_artifact_reads
@@ -2362,5 +2400,48 @@ mod tests {
         let service: Box<dyn ApplicationService> = Box::new(app());
         let (reply, _) = capture(service.execute(auth_for("actor-1"), AppCommand::Health));
         assert!(reply.is_ok());
+    }
+
+    #[test]
+    fn unassembled_sdk_gateway_model_catalog_commands_return_503_dependency_unavailable() {
+        let service = OpenBotApplication::new(FakeChannelReader::empty());
+        let (refresh_reply, refresh_span) = capture(service.execute(
+            auth_for("actor-1"),
+            AppCommand::RefreshSdkGatewayModelCatalog(
+                openbot_contracts::sdk_gateway_model_catalog::RefreshSdkGatewayModelCatalog {
+                    connection_id: "01234567-89ab-4def-8123-456789abcdef".to_owned(),
+                    expected_connection_revision: 1,
+                },
+            ),
+        ));
+        assert_eq!(
+            refresh_reply,
+            Err(AppError::DependencyUnavailable {
+                dependency: "sdk_gateway_model_catalog",
+            })
+        );
+        assert_eq!(
+            refresh_span.value_of("operation"),
+            Some("refresh_sdk_gateway_model_catalog")
+        );
+
+        let (list_reply, list_span) = capture(service.execute(
+            auth_for("actor-1"),
+            AppCommand::ListSdkGatewayModelCatalog(
+                openbot_contracts::sdk_gateway_model_catalog::SdkGatewayModelCatalogPageRequest {
+                    cursor: None,
+                },
+            ),
+        ));
+        assert_eq!(
+            list_reply,
+            Err(AppError::DependencyUnavailable {
+                dependency: "sdk_gateway_model_catalog",
+            })
+        );
+        assert_eq!(
+            list_span.value_of("operation"),
+            Some("list_sdk_gateway_model_catalog")
+        );
     }
 }
