@@ -28,6 +28,7 @@ const PUBLIC_0046: &str = include_str!("../../../../fixtures/db/schema-0046.json
 const PUBLIC_0050: &str = include_str!("../../../../fixtures/db/schema-0050.json");
 const PUBLIC_0051: &str = include_str!("../../../../fixtures/db/schema-0051.json");
 const PUBLIC_0052: &str = include_str!("../../../../fixtures/db/schema-0052.json");
+const PUBLIC_0056: &str = include_str!("../../../../fixtures/db/schema-0056.json");
 const PUBLIC_0038: &str = include_str!("../../../../fixtures/db/schema-0038.json");
 
 #[derive(Debug, thiserror::Error)]
@@ -699,9 +700,10 @@ pub(crate) async fn verify_pre_upgrade_layout_on(
     } else if ledger.latest_version() == native::NATIVE_0052_VERSION
         || ledger.latest_version() == native::NATIVE_0053_VERSION
         || ledger.latest_version() == native::NATIVE_0054_VERSION
+        || ledger.latest_version() == native::NATIVE_0055_VERSION
     {
         super::thread_origin_schema::verify_pre_restore(client, ledger.latest_version()).await?;
-    } else if ledger.latest_version() == native::NATIVE_0055_VERSION {
+    } else if ledger.latest_version() == native::NATIVE_0056_VERSION {
         super::thread_origin_schema::verify(client).await?;
     }
     Ok(ValidatedDesktopVaultLayout {
@@ -759,6 +761,8 @@ fn registered_public_schema(native_version: i32) -> Result<SchemaFacts, InfraErr
         native::NATIVE_0054_VERSION => PUBLIC_0052,
         //0055 adds only internal restore facts; its actual additive catalog is checked separately.
         native::NATIVE_0055_VERSION => PUBLIC_0052,
+        //0056 adds public.sdk_gateway_model_catalogs and updates the internal v2 snapshot table.
+        native::NATIVE_0056_VERSION => PUBLIC_0056,
         _ => {
             return Err(InfraError::repository_invariant(
                 "desktop_vault_native_schema_unregistered",

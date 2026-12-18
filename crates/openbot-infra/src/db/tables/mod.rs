@@ -704,6 +704,7 @@ pub mod remember_effect_receipts;
 pub mod run_model_selection_v2_snapshots;
 pub mod run_model_selections;
 pub mod sdk_gateway_connections;
+pub mod sdk_gateway_model_catalogs;
 pub mod sdk_gateway_operations;
 pub mod sdk_gateway_secrets;
 pub mod thread_run_occupancy;
@@ -833,6 +834,13 @@ pub const NATIVE_0046_TABLES: &[TableSpec] = &[TableSpec {
     column_specs: custom_model_catalogs::COLUMN_SPECS,
 }];
 
+/// Native0056 persisted SDK gateway model catalog inventory.
+pub const NATIVE_0056_TABLES: &[TableSpec] = &[TableSpec {
+    name: sdk_gateway_model_catalogs::TABLE_NAME,
+    columns: sdk_gateway_model_catalogs::COLUMNS,
+    column_specs: sdk_gateway_model_catalogs::COLUMN_SPECS,
+}];
+
 /// Complete current public-table registry: fixed upstream 0012 plus every Rust-owned native table.
 /// Historical callers that specifically compare the upstream boundary must continue using
 /// [`ALL_TABLES`] instead.
@@ -864,6 +872,7 @@ pub fn current_table_specs() -> impl Iterator<Item = &'static TableSpec> {
         .chain(NATIVE_0039_TABLES.iter())
         .chain(NATIVE_0040_TABLES.iter())
         .chain(NATIVE_0046_TABLES.iter())
+        .chain(NATIVE_0056_TABLES.iter())
 }
 
 #[cfg(test)]

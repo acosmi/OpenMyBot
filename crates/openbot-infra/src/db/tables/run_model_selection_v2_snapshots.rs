@@ -26,6 +26,7 @@ pub const COLUMNS: &[&str] = &[
     "dataset_initial_origin",
     "dataset_binding_created_at",
     "credential_policy",
+    "account_subject",
 ];
 /// Exact physical types and nullability, kept outside the public-table registry.
 pub const COLUMN_SPECS: &[crate::db::tables::ColumnSpec] = &[
@@ -36,7 +37,7 @@ pub const COLUMN_SPECS: &[crate::db::tables::ColumnSpec] = &[
     crate::db::tables::ColumnSpec::new("auth_generation", "bigint", true),
     crate::db::tables::ColumnSpec::new("connection_id", "uuid", true),
     crate::db::tables::ColumnSpec::new("connection_revision", "bigint", true),
-    crate::db::tables::ColumnSpec::new("secret_id", "uuid", true),
+    crate::db::tables::ColumnSpec::new("secret_id", "uuid", false),
     crate::db::tables::ColumnSpec::new("protocol", "text", true),
     crate::db::tables::ColumnSpec::new("endpoint", "text", true),
     crate::db::tables::ColumnSpec::new("model", "text", true),
@@ -54,6 +55,7 @@ pub const COLUMN_SPECS: &[crate::db::tables::ColumnSpec] = &[
         true,
     ),
     crate::db::tables::ColumnSpec::new("credential_policy", "text", true),
+    crate::db::tables::ColumnSpec::new("account_subject", "text", false),
 ];
 
 /// One immutable historical snapshot. Debug does not expose model or dataset values.
@@ -73,8 +75,8 @@ pub struct Row {
     pub connection_id: uuid::Uuid,
     /// `connection_revision bigint NOT NULL`.
     pub connection_revision: i64,
-    /// `secret_id uuid NOT NULL`.
-    pub secret_id: uuid::Uuid,
+    /// `secret_id uuid NULL` (required for `custom`, `NULL` for `sdk_gateway`).
+    pub secret_id: Option<uuid::Uuid>,
     /// `protocol text NOT NULL`.
     pub protocol: String,
     /// `endpoint text NOT NULL`.
@@ -101,6 +103,8 @@ pub struct Row {
     pub dataset_binding_created_at: time::OffsetDateTime,
     /// `credential_policy text NOT NULL`.
     pub credential_policy: String,
+    /// `account_subject text NULL` (`NULL` for `custom`, required for `sdk_gateway`).
+    pub account_subject: Option<String>,
 }
 
 impl core::fmt::Debug for Row {
@@ -182,6 +186,9 @@ impl TryFrom<&tokio_postgres::Row> for Row {
             credential_policy: row.try_get("credential_policy").map_err(|source| {
                 crate::db::RowDecodeError::column(TABLE_NAME, "credential_policy", source)
             })?,
+            account_subject: row.try_get("account_subject").map_err(|source| {
+                crate::db::RowDecodeError::column(TABLE_NAME, "account_subject", source)
+            })?,
         })
     }
 }
@@ -212,6 +219,7 @@ impl crate::db::tables::TableRow for Row {
             &self.dataset_initial_origin,
             &self.dataset_binding_created_at,
             &self.credential_policy,
+            &self.account_subject,
         ]
     }
     fn try_from_pg(row: &tokio_postgres::Row) -> Result<Self, crate::db::RowDecodeError> {
