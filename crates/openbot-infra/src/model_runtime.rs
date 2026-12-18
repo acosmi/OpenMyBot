@@ -1265,9 +1265,17 @@ async fn verify_final_v2_authority_sdk(
             JOIN public.channel_agents ca ON ca.channel_id=ch.id AND ca.agent_id=a.id
             LEFT JOIN public.deployment_packages cp ON cp.id=ch.package_id
             WHERE ch.id=t.anchor_id AND (ch.package_id IS NULL OR cp.tenant_id=$2))))
-          AND ($10::text IS NULL OR EXISTS(SELECT 1 FROM public.runs r
+          AND ($10::text IS NULL OR EXISTS(
+            SELECT 1 FROM public.runs r
+            JOIN openbot_internal.run_model_selection_v2_snapshots rs ON rs.run_id=r.run_id
             WHERE r.run_id=$10 AND r.thread_id=t.thread_id AND r.bot_id=a.id AND r.actor_id=u.id
-              AND r.fencing_token=l.fencing_token AND r.status='running'))
+              AND r.fencing_token=l.fencing_token AND r.status='running'
+              AND rs.deployment_id=$1 AND rs.tenant_id=$2 AND rs.owner_user_id=$3
+              AND rs.source='sdk_gateway' AND rs.auth_generation=coalesce(u.auth_generation,0)
+              AND rs.connection_id=$11 AND rs.connection_revision=$12 AND rs.account_subject=$13
+              AND rs.protocol=$14 AND rs.endpoint=$15 AND rs.model=$16 AND rs.model_id=$17
+              AND rs.catalog_revision=$18 AND rs.secret_id IS NULL AND rs.created_at=r.created_at
+              AND rs.credential_policy='sdk_gateway_strict_token_v1'))
           AND sc.deployment_id=$1 AND sc.tenant_id=$2 AND sc.owner_user_id=$3 AND sc.revision=$12
           AND sc.account_id=$13 AND sc.issuer=$15 AND sc.enabled AND sc.deleted_at IS NULL
           AND sc.state='ready' AND sc.auth_generation=coalesce(u.auth_generation,0)
@@ -2271,6 +2279,7 @@ pub(crate) async fn load_sdk_v2_for_start(
     // (iii) Credential checks precede rotation_pending (stale generation in rotation_pending is credential error, non-retryable).
     if matches!(conn_state.as_str(), "missing" | "auth_required")
         || conn_auth_generation != current_user_auth_generation_i64
+        || s.auth_generation != current_user_auth_generation_i64
     {
         return Err(invalid("sdk_gateway_credential"));
     }
@@ -2309,7 +2318,7 @@ pub(crate) async fn load_sdk_v2_for_start(
             deployment: deployment.as_str(),
             tenant: tenant.as_str(),
             actor: lease.actor_id().as_str(),
-            user_auth_generation: current_user_auth_generation_i64,
+            user_auth_generation: s.auth_generation,
             thread: lease.thread_id().as_str(),
             bot: lease.bot_id().as_str(),
             anchor_kind: &anchor_kind,
@@ -3142,7 +3151,8 @@ mod sdk_v2_tests {
                 })
             );
 
-            // 7. Same-account re-login (spec revision R490) advancing connection.auth_generation to 8 while snapshot stays 7 -> PASSES!
+            // 7a. Cross-auth_generation re-login (u=8, conn=8) while snapshot stays at auth_generation=7 ->
+            // rejected as sdk_gateway_credential with zero Vault opens and zero DNS/network calls!
             client
                 .execute(
                     "UPDATE public.sdk_gateway_connections SET auth_generation=8 WHERE id=$1",
@@ -3151,12 +3161,55 @@ mod sdk_v2_tests {
                 .await
                 .unwrap();
             assert!(context.load(&lease).await.is_ok());
+            assert_eq!(
+                check_start(expected_binding.clone(), origin.clone()).await,
+                Err(ProviderPortError::InvalidRequest {
+                    field: "sdk_gateway_credential"
+                })
+            );
+            assert_eq!(vault.open_calls(), 0);
+            assert_eq!(dns.0.load(Ordering::SeqCst), 0);
+
+            // 7b. Same-actor-generation re-login/refresh (u=7, conn=7, credential_generation 1 -> 2) -> PASSES!
+            {
+                let new_secret_id = Uuid::now_v7();
+                let mut tx_client = pool.get().await.unwrap();
+                let tx = tx_client.transaction().await.unwrap();
+                tx.execute("UPDATE public.users SET auth_generation=7 WHERE id='alice'", &[])
+                    .await
+                    .unwrap();
+                tx.execute(
+                    "UPDATE public.sdk_gateway_secrets SET retired_at=clock_timestamp() \
+                     WHERE connection_id=$1 AND retired_at IS NULL",
+                    &[&conn_id],
+                )
+                .await
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO public.sdk_gateway_secrets(
+                        id,connection_id,deployment_id,tenant_id,owner_user_id,credential_generation,
+                        encrypted_value,created_at,retired_at
+                     ) VALUES ($1,$2,$3,$4,'alice',2,'opaque-gen-2',clock_timestamp(),NULL)",
+                    &[&new_secret_id, &conn_id, &DEP, &TEN],
+                )
+                .await
+                .unwrap();
+                tx.execute(
+                    "UPDATE public.sdk_gateway_connections \
+                     SET auth_generation=7,credential_generation=2,current_secret_id=$2 \
+                     WHERE id=$1",
+                    &[&conn_id, &new_secret_id],
+                )
+                .await
+                .unwrap();
+                tx.commit().await.unwrap();
+            }
             let relogin_loaded = check_start(expected_binding.clone(), origin.clone())
                 .await
                 .unwrap();
             assert_eq!(
                 relogin_loaded.current_user_auth_generation,
-                AuthGeneration::new(8)
+                AuthGeneration::new(7)
             );
             assert_eq!(relogin_loaded.binding, expected_binding);
 
@@ -3180,7 +3233,7 @@ mod sdk_v2_tests {
             // Restore ready state.
             let secret_id: Uuid = client
                 .query_one(
-                    "SELECT id FROM public.sdk_gateway_secrets WHERE connection_id=$1",
+                    "SELECT id FROM public.sdk_gateway_secrets WHERE connection_id=$1 AND retired_at IS NULL",
                     &[&conn_id],
                 )
                 .await
