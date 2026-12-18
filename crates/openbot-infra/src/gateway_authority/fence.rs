@@ -89,8 +89,8 @@ impl Drop for Permit {
     }
 }
 
-fn map(error: GatewayAuthorityError) -> GatewayFenceError {
-    match error {
+fn map(error: impl Into<GatewayAuthorityError>) -> GatewayFenceError {
+    match error.into() {
         GatewayAuthorityError::NotVisible
         | GatewayAuthorityError::Conflict
         | GatewayAuthorityError::InvalidInput => GatewayFenceError::Refused,

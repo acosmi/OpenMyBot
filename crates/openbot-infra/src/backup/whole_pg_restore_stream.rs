@@ -5332,6 +5332,7 @@ SELECT CASE WHEN octet_length(request_id)<=512 THEN request_id END AS id,0::bigi
             54 => 42_i64,
             55 => 43_i64,
             56 => 44_i64,
+            57 => 45_i64,
             _ => {
                 return Err(RecoveryControlError::new(
                     RecoveryControlFault::InputInvalid,
@@ -5544,7 +5545,7 @@ SELECT CASE WHEN octet_length(request_id)<=512 THEN request_id END AS id,0::bigi
             raw.validation.as_ref().and_then(|r| r.as_ref().ok())
                 .and_then(|r| r.as_ref().ok()).ok_or_else(|| infra_observation_error(raw.validation.as_ref()))?;
             verify_layout(raw, stages, transaction, &candidate.binding, version, deadline).await?;
-            // A strict prior source (52, 53, 54 or 55) upgrades through every registered increment up
+            // A strict prior source (52, 53, 54, 55 or 56) upgrades through every registered increment up
             // to the current layout; a current source only observes.
             let pending: &[PendingMigration] = match version {
                 52 => &[
@@ -5552,18 +5553,25 @@ SELECT CASE WHEN octet_length(request_id)<=512 THEN request_id END AS id,0::bigi
                     (native::NATIVE_0054_VERSION, native::NATIVE_0054_NAME, native::NATIVE_0054_SQL, native::native_0054_checksum),
                     (native::NATIVE_0055_VERSION, native::NATIVE_0055_NAME, native::NATIVE_0055_SQL, native::native_0055_checksum),
                     (native::NATIVE_0056_VERSION, native::NATIVE_0056_NAME, native::NATIVE_0056_SQL, native::native_0056_checksum),
+                    (native::NATIVE_0057_VERSION, native::NATIVE_0057_NAME, native::NATIVE_0057_SQL, native::native_0057_checksum),
                 ],
                 53 => &[
                     (native::NATIVE_0054_VERSION, native::NATIVE_0054_NAME, native::NATIVE_0054_SQL, native::native_0054_checksum),
                     (native::NATIVE_0055_VERSION, native::NATIVE_0055_NAME, native::NATIVE_0055_SQL, native::native_0055_checksum),
                     (native::NATIVE_0056_VERSION, native::NATIVE_0056_NAME, native::NATIVE_0056_SQL, native::native_0056_checksum),
+                    (native::NATIVE_0057_VERSION, native::NATIVE_0057_NAME, native::NATIVE_0057_SQL, native::native_0057_checksum),
                 ],
                 54 => &[
                     (native::NATIVE_0055_VERSION, native::NATIVE_0055_NAME, native::NATIVE_0055_SQL, native::native_0055_checksum),
                     (native::NATIVE_0056_VERSION, native::NATIVE_0056_NAME, native::NATIVE_0056_SQL, native::native_0056_checksum),
+                    (native::NATIVE_0057_VERSION, native::NATIVE_0057_NAME, native::NATIVE_0057_SQL, native::native_0057_checksum),
                 ],
                 55 => &[
                     (native::NATIVE_0056_VERSION, native::NATIVE_0056_NAME, native::NATIVE_0056_SQL, native::native_0056_checksum),
+                    (native::NATIVE_0057_VERSION, native::NATIVE_0057_NAME, native::NATIVE_0057_SQL, native::native_0057_checksum),
+                ],
+                56 => &[
+                    (native::NATIVE_0057_VERSION, native::NATIVE_0057_NAME, native::NATIVE_0057_SQL, native::native_0057_checksum),
                 ],
                 _ => &[],
             };
@@ -6716,7 +6724,7 @@ SELECT CASE WHEN octet_length(request_id)<=512 THEN request_id END AS id,0::bigi
                 ),
             ).await,
             None => {
-                let checksum = native::native_0056_checksum();
+                let checksum = native::native_0057_checksum();
                 tokio::time::timeout_at(tokio::time::Instant::from_std(closing),
                     client.as_client().query(
                         "SELECT EXISTS(SELECT 1 FROM openbot_internal.schema_migrations WHERE version=$1 AND checksum=$2),(SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$3,(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())=$4",
@@ -7344,7 +7352,7 @@ SELECT CASE WHEN octet_length(request_id)<=512 THEN request_id END AS id,0::bigi
             return Err(isolation());
         }
         binding.native_version = match observed.try_get::<_, Option<i32>>(9).ok().flatten() {
-            Some(version @ 52..=56) => version as u32,
+            Some(version @ 52..=57) => version as u32,
             _ => return Err(invalid_candidate()),
         };
         if !flag(10) {
@@ -7655,7 +7663,7 @@ pub(crate) mod candidate_fixture {
         capacity.max_pg_transactions = 64;
         capacity.max_pg_rows = 1 << 20;
         capacity.max_reconfirm_requirements = 4096;
-        capacity.max_metadata_bytes = 256 << 20;
+        capacity.max_metadata_bytes = 320 << 20;
         capacity.max_total_allocation_bytes = 1 << 32;
         let (mut control, intent) = fixture.open();
         let session = control
@@ -7718,12 +7726,12 @@ mod candidate {
 
     #[tokio::test]
     #[ignore = "requires OPENBOT_TEST_PG_BIN with PostgreSQL 17.11"]
-    async fn t046_21_strict_52_to_55_upgrade_to_56_keeps_prefix_and_fixtures() {
-        let reference = OwnedCandidate::start(56, "").await;
+    async fn t046_21_strict_52_to_56_upgrade_to_57_keeps_prefix_and_fixtures() {
+        let reference = OwnedCandidate::start(57, "").await;
         let reference_client = reference.client().await;
-        let public56 = catalog(&reference_client, "public").await;
-        let internal56 = catalog(&reference_client, "openbot_internal").await;
-        for version in [52, 53, 54, 55] {
+        let public57 = catalog(&reference_client, "public").await;
+        let internal57 = catalog(&reference_client, "openbot_internal").await;
+        for version in [52, 53, 54, 55, 56] {
             let pg = OwnedCandidate::start(version, "").await;
             let client = pg.client().await;
             let before = ledger(&client).await;
@@ -7745,14 +7753,15 @@ mod candidate {
             assert_eq!(
                 appended,
                 match version {
-                    52 => vec![53, 54, 55, 56],
-                    53 => vec![54, 55, 56],
-                    54 => vec![55, 56],
-                    _ => vec![56],
+                    52 => vec![53, 54, 55, 56, 57],
+                    53 => vec![54, 55, 56, 57],
+                    54 => vec![55, 56, 57],
+                    55 => vec![56, 57],
+                    _ => vec![57],
                 }
             );
             assert_eq!(
-                after[after.len() - 4],
+                after[after.len() - 5],
                 (
                     native::NATIVE_0053_VERSION,
                     native::NATIVE_0053_NAME.to_owned(),
@@ -7760,7 +7769,7 @@ mod candidate {
                 )
             );
             assert_eq!(
-                after[after.len() - 3],
+                after[after.len() - 4],
                 (
                     native::NATIVE_0054_VERSION,
                     native::NATIVE_0054_NAME.to_owned(),
@@ -7768,7 +7777,7 @@ mod candidate {
                 )
             );
             assert_eq!(
-                after[after.len() - 2],
+                after[after.len() - 3],
                 (
                     native::NATIVE_0055_VERSION,
                     native::NATIVE_0055_NAME.to_owned(),
@@ -7776,15 +7785,23 @@ mod candidate {
                 )
             );
             assert_eq!(
-                after[after.len() - 1],
+                after[after.len() - 2],
                 (
                     native::NATIVE_0056_VERSION,
                     native::NATIVE_0056_NAME.to_owned(),
                     native::native_0056_checksum()
                 )
             );
-            assert_eq!(catalog(&client, "public").await, public56);
-            assert_eq!(catalog(&client, "openbot_internal").await, internal56);
+            assert_eq!(
+                after[after.len() - 1],
+                (
+                    native::NATIVE_0057_VERSION,
+                    native::NATIVE_0057_NAME.to_owned(),
+                    native::native_0057_checksum()
+                )
+            );
+            assert_eq!(catalog(&client, "public").await, public57);
+            assert_eq!(catalog(&client, "openbot_internal").await, internal57);
             // Independent registered oracles accept the upgraded catalog.
             crate::db::restore_reconfirmation_schema::verify_schema(&client)
                 .await
@@ -7801,10 +7818,10 @@ mod candidate {
 
     #[tokio::test]
     #[ignore = "requires OPENBOT_TEST_PG_BIN with PostgreSQL 17.11"]
-    async fn t046_22_strict_56_source_and_same_operation_reentry_are_read_only() {
+    async fn t046_22_strict_57_source_and_same_operation_reentry_are_read_only() {
         // A current source is only observed, in a read-only transaction, and a
         // same-operation repeat observes again without any new row.
-        let pg = OwnedCandidate::start(native::NATIVE_0056_VERSION, "").await;
+        let pg = OwnedCandidate::start(native::NATIVE_0057_VERSION, "").await;
         let client = pg.client().await;
         let before = (
             ledger(&client).await,
@@ -8600,6 +8617,272 @@ INSERT INTO public.tool_attempts(tool_call_id,attempt_seq,attempt_id,capability_
         );
         assembly.shutdown().await;
         pool.close();
+        drop(claimed);
+    }
+
+    // Whole-PG restore advances public.users.auth_generation via RetirementAction::Users
+    // without adding a new restore_reconfirm_requirements.source_kind (spec revision R486).
+    // Prove that a pre-restore ready account-bridge connection and any orphan pre-restore
+    // login attempt are refused after restore until the actor re-logs in at the new generation.
+    #[tokio::test]
+    #[ignore = "requires OPENBOT_TEST_PG_BIN with PostgreSQL 17.11"]
+    async fn t046_24_restored_account_bridge_connection_blocked_until_relogin() {
+        use crate::account_bridge::{
+            AccountBridgeAuthorityError, AccountBridgeConnectionState, AccountBridgeConnector,
+            CompleteBridgeLogin, PostgresAccountBridgeStore, SensitiveAccountBridgeTokens,
+        };
+        use openbot_contracts::auth::{AuthContextBuilder, AuthGeneration, Role};
+        use openbot_contracts::ids::{ActorId, DeploymentId, TenantId};
+        use openbot_domain::vault::{KeyVersion, SecretBytes, WrappingKey};
+        use tokio_util::sync::CancellationToken;
+
+        let pg = OwnedCandidate::start(
+            native::NATIVE_LATEST_VERSION,
+            "INSERT INTO public.users(id,email,auth_generation) VALUES('bridge-actor','bridge-actor@example.test',7);\
+             INSERT INTO public.user_roles(user_id,role) VALUES('bridge-actor','user');",
+        )
+        .await;
+        let dep = DeploymentId::new(DEP);
+        let ten = TenantId::new(TENANT);
+        let auth_for = |gen_num: u64| {
+            AuthContextBuilder::from_verified_session(
+                dep.clone(),
+                ten.clone(),
+                ActorId::new("bridge-actor"),
+                AuthGeneration::new(gen_num),
+                false,
+            )
+            .with_role(Role::User)
+            .build()
+        };
+        let vault = crate::vault::CredentialRecordVault::single_key(
+            ten.clone(),
+            KeyVersion::new(1),
+            WrappingKey::from_bytes(vec![0x68; 32]).unwrap(),
+        );
+        let audit_key = SecretBytes::new(vec![0x69; 32]);
+        let cancel = CancellationToken::new();
+        let op_deadline = || tokio::time::Instant::now() + Duration::from_secs(30);
+
+        let pool = crate::db::pool::connect_config(
+            pg.config("openbot"),
+            4,
+            Duration::from_secs(25),
+            "account bridge pre-restore",
+        )
+        .await
+        .unwrap();
+        let store = PostgresAccountBridgeStore::new(
+            pool.clone(),
+            vault.clone(),
+            dep.clone(),
+            ten.clone(),
+            SecretBytes::new(audit_key.expose().to_vec()),
+        )
+        .unwrap();
+
+        let auth7 = auth_for(7);
+        let attempt = store
+            .begin_login_attempt(
+                &auth7,
+                AccountBridgeConnector::Openai,
+                None,
+                &cancel,
+                op_deadline(),
+            )
+            .await
+            .unwrap();
+        let tokens_v1 = SensitiveAccountBridgeTokens::from_json_bytes(
+            br#"{"access_token":"pre-restore-tok-1","refresh_token":"pre-restore-ref-1"}"#,
+        )
+        .unwrap();
+        let conn = store
+            .complete_login_attempt(
+                &auth7,
+                attempt,
+                CompleteBridgeLogin {
+                    connection_name: "OpenAI Bridge",
+                    account_id: "acct-openai-restore",
+                    tokens: &tokens_v1,
+                },
+                &cancel,
+                op_deadline(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conn.state, AccountBridgeConnectionState::Ready);
+        assert_eq!(conn.auth_generation, 7);
+        assert_eq!(conn.credential_generation, 1);
+
+        let (_, loaded_before) = store
+            .load_ready_credentials(&auth7, conn.id, Some(1), &cancel, op_deadline())
+            .await
+            .unwrap();
+        assert_eq!(loaded_before.as_json_bytes(), tokens_v1.as_json_bytes());
+
+        // Also open an in-flight pre-restore login attempt to prove orphan attempts cannot commit
+        // after whole-PG restore bumps users.auth_generation.
+        let orphan_attempt = store
+            .begin_login_attempt(
+                &auth7,
+                AccountBridgeConnector::Openai,
+                Some(conn.id),
+                &cancel,
+                op_deadline(),
+            )
+            .await
+            .unwrap();
+
+        drop(store);
+        pool.close();
+        drop(pool);
+
+        // Execute actual whole-PG restore cohort retirement (RetirementAction::Users bumps 7 -> 8).
+        let mut claimed = upgraded(&pg).await;
+        claimed
+            .session
+            .retire_cohort_before(deadline())
+            .await
+            .unwrap();
+
+        let client = pg.client().await;
+        let user_gen: i64 = client
+            .query_one(
+                "SELECT auth_generation FROM public.users WHERE id='bridge-actor'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(user_gen, 8);
+        let reconfirm_kinds: Vec<String> = client
+            .query(
+                "SELECT DISTINCT source_kind FROM openbot_internal.restore_reconfirm_requirements",
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert!(
+            !reconfirm_kinds.iter().any(|k| k.contains("account_bridge")),
+            "restore_reconfirm_requirements must not introduce an account_bridge source_kind: {reconfirm_kinds:?}"
+        );
+        drop(client);
+
+        let post_pool = crate::db::pool::connect_config(
+            pg.config("openbot"),
+            4,
+            Duration::from_secs(25),
+            "account bridge post-restore",
+        )
+        .await
+        .unwrap();
+        let post_store = PostgresAccountBridgeStore::new(
+            post_pool.clone(),
+            vault.clone(),
+            dep.clone(),
+            ten.clone(),
+            audit_key,
+        )
+        .unwrap();
+
+        let auth8 = auth_for(8);
+        let opens_before = vault.open_calls();
+        // Stale gen-7 session is refused by actor check.
+        assert_eq!(
+            post_store
+                .load_ready_credentials(&auth7, conn.id, Some(1), &cancel, op_deadline())
+                .await
+                .unwrap_err(),
+            AccountBridgeAuthorityError::NotVisible
+        );
+        // Fresh gen-8 session is refused with AuthRequired before Vault open.
+        assert_eq!(
+            post_store
+                .load_ready_credentials(&auth8, conn.id, Some(1), &cancel, op_deadline())
+                .await
+                .unwrap_err(),
+            AccountBridgeAuthorityError::AuthRequired
+        );
+        assert_eq!(
+            post_store
+                .begin_refresh(&auth8, conn.id, 1, &cancel, op_deadline())
+                .await
+                .unwrap_err(),
+            AccountBridgeAuthorityError::AuthRequired
+        );
+        assert_eq!(
+            vault.open_calls(),
+            opens_before,
+            "restored un-reauthenticated account bridge secret must never be opened from Vault"
+        );
+
+        // Pre-restore orphan attempt cannot commit at gen-8.
+        let tokens_v2 = SensitiveAccountBridgeTokens::from_json_bytes(
+            br#"{"access_token":"post-restore-tok-2","refresh_token":"post-restore-ref-2"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            post_store
+                .complete_login_attempt(
+                    &auth8,
+                    orphan_attempt,
+                    CompleteBridgeLogin {
+                        connection_name: "OpenAI Bridge",
+                        account_id: "acct-openai-restore",
+                        tokens: &tokens_v2,
+                    },
+                    &cancel,
+                    op_deadline(),
+                )
+                .await
+                .unwrap_err(),
+            AccountBridgeAuthorityError::AuthRequired
+        );
+
+        // Re-login at gen-8 commits generation 2, auth_generation 8, and unblocks credential load.
+        let relogin = post_store
+            .begin_login_attempt(
+                &auth8,
+                AccountBridgeConnector::Openai,
+                Some(conn.id),
+                &cancel,
+                op_deadline(),
+            )
+            .await
+            .unwrap();
+        let recovered = post_store
+            .complete_login_attempt(
+                &auth8,
+                relogin,
+                CompleteBridgeLogin {
+                    connection_name: "OpenAI Bridge",
+                    account_id: "acct-openai-restore",
+                    tokens: &tokens_v2,
+                },
+                &cancel,
+                op_deadline(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recovered.id, conn.id);
+        assert_eq!(recovered.state, AccountBridgeConnectionState::Ready);
+        assert_eq!(recovered.auth_generation, 8);
+        assert_eq!(recovered.credential_generation, 2);
+        assert_eq!(recovered.revision, 1);
+
+        let (summary_after, loaded_after) = post_store
+            .load_ready_credentials(&auth8, conn.id, Some(1), &cancel, op_deadline())
+            .await
+            .unwrap();
+        assert_eq!(summary_after.auth_generation, 8);
+        assert_eq!(summary_after.credential_generation, 2);
+        assert_eq!(loaded_after.as_json_bytes(), tokens_v2.as_json_bytes());
+
+        drop(post_store);
+        post_pool.close();
         drop(claimed);
     }
 }

@@ -966,14 +966,15 @@ pub async fn verify(client: &Client) -> Result<(), InfraError> {
     super::thread_history_admission_schema::verify_schema(client).await?;
     super::restore_reconfirmation_schema::verify_schema(client).await
 }
-/// Explicit strict52/53/54/55 pre-restore observation of the origin, admission, writer
-/// and (at 55) additive restore graph; never qualifies as current56 admission.
+/// Explicit strict52/53/54/55/56 pre-restore observation of the origin, admission, writer
+/// and (at 55/56) additive restore graph; never qualifies as current57 admission.
 pub(crate) async fn verify_pre_restore(client: &Client, latest: i32) -> Result<(), InfraError> {
     require(
         latest == native::NATIVE_0052_VERSION
             || latest == native::NATIVE_0053_VERSION
             || latest == native::NATIVE_0054_VERSION
-            || latest == native::NATIVE_0055_VERSION,
+            || latest == native::NATIVE_0055_VERSION
+            || latest == native::NATIVE_0056_VERSION,
     )?;
     let ledger = native::validate_known_prefix(client, latest).await?;
     require(ledger.latest_version() == latest)?;
@@ -984,7 +985,7 @@ pub(crate) async fn verify_pre_restore(client: &Client, latest: i32) -> Result<(
     } else {
         super::thread_history_writer_schema::verify_legacy0052(client).await?;
     }
-    if latest == native::NATIVE_0055_VERSION {
+    if latest >= native::NATIVE_0055_VERSION {
         super::restore_reconfirmation_schema::verify_schema(client).await?;
     }
     Ok(())

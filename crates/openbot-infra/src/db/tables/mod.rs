@@ -81,6 +81,7 @@ impl fmt::Debug for Redacted {
 ///   即上游自己也认定它们承载凭据。
 /// - `verifications.value` 是明文验证码 / 一次性令牌。
 pub const SECRET_COLUMNS: &[(&str, &str)] = &[
+    ("account_bridge_secrets", "encrypted_value"),
     ("accounts", "access_token"),
     ("accounts", "id_token"),
     ("accounts", "password"),
@@ -153,6 +154,31 @@ pub const SECRET_COLUMN_NAME_ROOTS: &[&str] = &[
 ///
 /// 每一项都必须给出书面理由 —— 豁免一条 secret 扫描而不说为什么，等于把闸门关掉。
 pub const SECRET_SCAN_EXEMPTIONS: &[(&str, &str, &str)] = &[
+    (
+        "account_bridge_connections",
+        "credential_generation",
+        "bigint：账户桥凭据的单调代次，不含凭据字节",
+    ),
+    (
+        "account_bridge_connections",
+        "current_secret_id",
+        "uuid：指向account_bridge_secrets的复合外键，不含密文或令牌",
+    ),
+    (
+        "account_bridge_operations",
+        "candidate_secret_id",
+        "uuid：指向候选account_bridge_secrets代次，不含密文或令牌",
+    ),
+    (
+        "account_bridge_operations",
+        "token_admitted_at",
+        "timestamptz：一次受控refresh操作获准的数据库时刻，不含令牌",
+    ),
+    (
+        "account_bridge_secrets",
+        "credential_generation",
+        "bigint：密文记录绑定的凭据代次，不含凭据字节",
+    ),
     (
         "accounts",
         "access_token_expires_at",
@@ -695,6 +721,11 @@ pub const NATIVE_0028_TABLES: &[TableSpec] = &[TableSpec {
     column_specs: remote_agent_interrupts::COLUMN_SPECS,
 }];
 
+pub mod account_bridge_connections;
+pub mod account_bridge_login_attempts;
+pub mod account_bridge_model_catalogs;
+pub mod account_bridge_operations;
+pub mod account_bridge_secrets;
 pub mod custom_model_catalogs;
 pub mod gateway_authorization_attempts;
 pub mod model_connection_secrets;
@@ -841,6 +872,35 @@ pub const NATIVE_0056_TABLES: &[TableSpec] = &[TableSpec {
     column_specs: sdk_gateway_model_catalogs::COLUMN_SPECS,
 }];
 
+/// Native0057 account bridge authority, login attempts, and persisted model catalog tables.
+pub const NATIVE_0057_TABLES: &[TableSpec] = &[
+    TableSpec {
+        name: account_bridge_connections::TABLE_NAME,
+        columns: account_bridge_connections::COLUMNS,
+        column_specs: account_bridge_connections::COLUMN_SPECS,
+    },
+    TableSpec {
+        name: account_bridge_login_attempts::TABLE_NAME,
+        columns: account_bridge_login_attempts::COLUMNS,
+        column_specs: account_bridge_login_attempts::COLUMN_SPECS,
+    },
+    TableSpec {
+        name: account_bridge_model_catalogs::TABLE_NAME,
+        columns: account_bridge_model_catalogs::COLUMNS,
+        column_specs: account_bridge_model_catalogs::COLUMN_SPECS,
+    },
+    TableSpec {
+        name: account_bridge_operations::TABLE_NAME,
+        columns: account_bridge_operations::COLUMNS,
+        column_specs: account_bridge_operations::COLUMN_SPECS,
+    },
+    TableSpec {
+        name: account_bridge_secrets::TABLE_NAME,
+        columns: account_bridge_secrets::COLUMNS,
+        column_specs: account_bridge_secrets::COLUMN_SPECS,
+    },
+];
+
 /// Complete current public-table registry: fixed upstream 0012 plus every Rust-owned native table.
 /// Historical callers that specifically compare the upstream boundary must continue using
 /// [`ALL_TABLES`] instead.
@@ -873,6 +933,7 @@ pub fn current_table_specs() -> impl Iterator<Item = &'static TableSpec> {
         .chain(NATIVE_0040_TABLES.iter())
         .chain(NATIVE_0046_TABLES.iter())
         .chain(NATIVE_0056_TABLES.iter())
+        .chain(NATIVE_0057_TABLES.iter())
 }
 
 #[cfg(test)]
@@ -1272,8 +1333,8 @@ mod tests {
             })
             .count();
         assert_eq!(hits, registered_root_hits + exemption_root_hits);
-        assert_eq!(SECRET_COLUMNS.len(), 39);
-        assert_eq!(SECRET_SCAN_EXEMPTIONS.len(), 30);
+        assert_eq!(SECRET_COLUMNS.len(), 40);
+        assert_eq!(SECRET_SCAN_EXEMPTIONS.len(), 35);
     }
 
     /// 两张名单都必须指向真实存在的 `(表, 列)`，且互不重叠。

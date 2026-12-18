@@ -190,13 +190,13 @@ async fn native_0056_upgrades_from_0055_preserves_custom_row_and_matches_frozen_
 
         // Upgrade 0055 -> 0056 and verify idempotent replay.
         assert_eq!(
-            native::apply(&mut client)
+            native::apply_through(&mut client, native::NATIVE_0056_VERSION)
                 .await
                 .map_err(|e| e.to_string())?,
             ApplyOutcome::Applied
         );
         assert_eq!(
-            native::apply(&mut client)
+            native::apply_through(&mut client, native::NATIVE_0056_VERSION)
                 .await
                 .map_err(|e| e.to_string())?,
             ApplyOutcome::AlreadyApplied
@@ -249,19 +249,23 @@ async fn native_0056_upgrades_from_0055_preserves_custom_row_and_matches_frozen_
         }
 
         drop(client);
-        desktop_vault_canary::verify_current_layout(&pool)
+        let post56 = desktop_vault_canary::verify_pre_upgrade_layout(&pool)
             .await
             .map_err(|e| e.to_string())?;
+        assert_eq!(post56.native_version(), native::NATIVE_0056_VERSION);
         pool.close();
         Ok(())
     })
     .await;
 
-    // Fresh install produces identical 0056 oracles.
+    // Fresh install through 0056 produces identical 0056 oracles.
     harness::with_temp_database(&admin, "v2sources56fresh", |config| async move {
         let pool = pool::connect(&config).await.map_err(|e| e.to_string())?;
         let mut client = pool.get().await.map_err(|e| e.to_string())?;
-        fresh::apply(&mut client).await.map_err(|e| e.to_string())?;
+        baseline::apply(&client).await.map_err(|e| e.to_string())?;
+        native::apply_through(&mut client, native::NATIVE_0056_VERSION)
+            .await
+            .map_err(|e| e.to_string())?;
         custom_model_v2_schema::verify(&client)
             .await
             .map_err(|e| e.to_string())?;
@@ -278,9 +282,10 @@ async fn native_0056_upgrades_from_0055_preserves_custom_row_and_matches_frozen_
             expected_snapshot_oracle["schema"]
         );
         drop(client);
-        desktop_vault_canary::verify_current_layout(&pool)
+        let fresh56 = desktop_vault_canary::verify_pre_upgrade_layout(&pool)
             .await
             .map_err(|e| e.to_string())?;
+        assert_eq!(fresh56.native_version(), native::NATIVE_0056_VERSION);
         pool.close();
         Ok(())
     })
