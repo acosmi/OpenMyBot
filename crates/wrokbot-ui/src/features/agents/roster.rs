@@ -330,9 +330,8 @@ impl AgentRosterReadAbort {
             .map_err(unavailable)?
             .dyn_into::<js_sys::Function>()
             .map_err(unavailable)?;
-        let controller: JsValue = js_sys::Reflect::construct(&constructor, &js_sys::Array::new())
-            .map_err(unavailable)?
-            .into();
+        let controller: JsValue =
+            js_sys::Reflect::construct(&constructor, &js_sys::Array::new()).map_err(unavailable)?;
         let signal = js_sys::Reflect::get(&controller, &"signal".into())
             .map_err(unavailable)?
             .dyn_into::<web_sys::AbortSignal>()

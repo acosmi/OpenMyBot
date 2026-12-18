@@ -107,7 +107,7 @@ fn SkillsPage(#[prop(optional)] deployment: bool) -> impl IntoView {
             <Show when=move || state.error.get()><Notice tone=NoticeTone::Error><span>{move || t!(i18n,skills.load_error)}</span><Button variant=ButtonVariant::Ghost size=ButtonSize::Small on_activate=move |_| state.reload(deployment)>{move || t!(i18n,common.retry)}</Button></Notice></Show>
             <PageSection heading_id="skills-list-title" title=move || t_string!(i18n,skills.saved).to_owned()>
                 <Show when=move || !state.loading.get() && !state.error.get() && rows.get().is_empty()>
-                    <PageEmpty>{move || if search.get().trim().is_empty(){t_string!(i18n,skills.empty).to_owned()}else{t_string!(i18n,skills.no_match).to_owned()}}</PageEmpty>
+                    <PageEmpty icon=Icon::WandSparkles>{move || if search.get().trim().is_empty(){t_string!(i18n,skills.empty).to_owned()}else{t_string!(i18n,skills.no_match).to_owned()}}</PageEmpty>
                 </Show>
                 <Show when=move || !rows.get().is_empty()>
                     <PageRows>

@@ -178,9 +178,8 @@ pub(crate) async fn save_receipt(
             .map_err(unconfirmed)?
             .dyn_into::<js_sys::Function>()
             .map_err(unconfirmed)?;
-        let controller: JsValue = js_sys::Reflect::construct(&constructor, &js_sys::Array::new())
-            .map_err(unconfirmed)?
-            .into();
+        let controller: JsValue =
+            js_sys::Reflect::construct(&constructor, &js_sys::Array::new()).map_err(unconfirmed)?;
         let signal = js_sys::Reflect::get(&controller, &"signal".into()).map_err(unconfirmed)?;
         let abort = js_sys::Reflect::get(&controller, &"abort".into())
             .map_err(unconfirmed)?

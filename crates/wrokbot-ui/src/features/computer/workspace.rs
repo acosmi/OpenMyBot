@@ -294,6 +294,9 @@ pub(crate) fn WorkbenchPane(is_workbench_route: Signal<bool>) -> impl IntoView {
                                 <Show
                                     when=move || controls.target.get().is_some()
                                     fallback=move || view! {
+                                        <span class="text-fg-muted" aria-hidden="true">
+                                            <IconView icon=Icon::Monitor size=IconSize::Navigation />
+                                        </span>
                                         <p class="ob-computer-empty-hint">
                                             {move || t!(i18n, computer.empty_hint)}
                                         </p>

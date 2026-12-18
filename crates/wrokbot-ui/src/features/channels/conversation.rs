@@ -79,7 +79,7 @@ use crate::primitives::{
     IconSize, IconView, Message, MessageAlign, MessageAvatar, MessageContent, MessageFooter,
     MessageHeader, MessageScroller, MessageScrollerButton, MessageScrollerContent,
     MessageScrollerItem, MessageScrollerViewport, Notice, NoticeTone, TechnicalDetails, Textarea,
-    use_sidebar,
+    bot_mascot_src, use_sidebar,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -2221,11 +2221,19 @@ fn ConversationSurface(
                                         >
                                             <MessageAvatar>
                                                 <span aria-hidden="true">
-                                                    <Avatar
-                                                        principal_id=streaming_agent_seed.get_value()
-                                                        name=streaming_agent_name.get_value()
-                                                        size=AvatarSize::Small
-                                                    />
+                                                    {
+                                                        let seed = streaming_agent_seed.get_value();
+                                                        let name = streaming_agent_name.get_value();
+                                                        let mascot = bot_mascot_src(&seed, Some(&name));
+                                                        view! {
+                                                            <Avatar
+                                                                principal_id=seed
+                                                                name=name
+                                                                image_src=mascot
+                                                                size=AvatarSize::Small
+                                                            />
+                                                        }
+                                                    }
                                                 </span>
                                             </MessageAvatar>
                                             <MessageContent>
@@ -2616,16 +2624,22 @@ fn TranscriptMessage(
                     align=if user { MessageAlign::End } else { MessageAlign::Start }
                     aria_label=label
                 >
-                    {show_assistant_chrome.then(|| view! {
-                        <MessageAvatar>
-                            <span aria-hidden="true">
-                                <Avatar
-                                    principal_id=avatar_seed.get_value()
-                                    name=avatar_name.get_value()
-                                    size=AvatarSize::Small
-                                />
-                            </span>
-                        </MessageAvatar>
+                    {show_assistant_chrome.then(|| {
+                        let seed = avatar_seed.get_value();
+                        let name = avatar_name.get_value();
+                        let mascot = bot_mascot_src(&seed, Some(&name));
+                        view! {
+                            <MessageAvatar>
+                                <span aria-hidden="true">
+                                    <Avatar
+                                        principal_id=seed
+                                        name=name
+                                        image_src=mascot
+                                        size=AvatarSize::Small
+                                    />
+                                </span>
+                            </MessageAvatar>
+                        }
                     })}
                     <MessageContent>
                         {show_assistant_chrome.then(|| view! {

@@ -14,9 +14,9 @@ use crate::features::layout::tab_current;
 use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;
 use crate::primitives::{
-    BrandMark, IconSize, IconView, Input, InputType, SidebarContent, SidebarFooter, SidebarGroup,
-    SidebarGroupLabel, SidebarHeader, SidebarNavList, SidebarRow, SidebarTrigger, SidebarViewport,
-    use_sidebar,
+    BrandMark, BrandWordmark, IconSize, IconView, Input, InputType, SidebarContent, SidebarFooter,
+    SidebarGroup, SidebarGroupLabel, SidebarHeader, SidebarNavList, SidebarRow, SidebarTrigger,
+    SidebarViewport, use_sidebar,
 };
 
 pub(crate) use self::account::{AccountMenu, ShellAccount, use_shell_account};
@@ -64,8 +64,8 @@ pub fn AppSidebar() -> impl IntoView {
                 href="/"
                 aria-label=move || t_string!(i18n, common.app_name).to_owned()
             >
-                <BrandMark still=true />
-                <span>{move || t!(i18n, common.app_name)}</span>
+                <BrandMark />
+                <BrandWordmark />
             </a>
             <SidebarTrigger
                 secondary=true
@@ -135,7 +135,7 @@ fn CapabilitiesNav() -> impl IntoView {
             <SidebarNavList>
                 <SidebarRow
                     href="/skills"
-                    icon=Icon::Zap
+                    icon=Icon::WandSparkles
                     label=move || t_string!(i18n, shell.nav_skills).to_owned()
                     current=Signal::derive(move || tab_current(&loc_skills.pathname.get(), "/skills", true))
                 />
@@ -211,7 +211,7 @@ fn AdminNav() -> impl IntoView {
             <SidebarNavList>
                 <SidebarRow
                     href="/admin"
-                    icon=Icon::Landmark
+                    icon=Icon::LayoutDashboard
                     label=move || t_string!(i18n, admin.nav_overview).to_owned()
                     current=nav_current("/admin", false)
                 />
@@ -223,7 +223,7 @@ fn AdminNav() -> impl IntoView {
                 />
                 <SidebarRow
                     href="/admin/boundaries"
-                    icon=Icon::ShieldCheck
+                    icon=Icon::Shield
                     label=move || t_string!(i18n, boundaries.title).to_owned()
                     current=nav_current("/admin/boundaries", false)
                 />
@@ -265,7 +265,7 @@ fn AdminNav() -> impl IntoView {
                 />
                 <SidebarRow
                     href="/admin/audit"
-                    icon=Icon::ListChecks
+                    icon=Icon::ScrollText
                     label=move || t_string!(i18n, admin.nav_audit).to_owned()
                     current=nav_current("/admin/audit", false)
                 />
@@ -295,25 +295,25 @@ fn MobilePrimaryNav() -> impl IntoView {
         <SidebarNavList>
             <SidebarRow
                 href="/"
-                icon=Icon::Bot
+                icon=Icon::MessageSquareText
                 label=move || t_string!(i18n, shell.nav_workbench).to_owned()
                 current=Signal::derive(move || is_workbench_route(&loc_chat.pathname.get()))
             />
             <SidebarRow
                 href="/approvals"
-                icon=Icon::ListChecks
+                icon=Icon::Inbox
                 label=move || t_string!(i18n, admin.nav_approvals).to_owned()
                 current=Signal::derive(move || tab_current(&loc_approvals.pathname.get(), "/approvals", true))
             />
             <SidebarRow
                 href="/agents"
-                icon=Icon::Users
+                icon=Icon::Sparkles
                 label=move || t_string!(i18n, shell.nav_agents).to_owned()
                 current=Signal::derive(move || tab_current(&loc_agents.pathname.get(), "/agents", true))
             />
             <SidebarRow
                 href="/skills"
-                icon=Icon::Zap
+                icon=Icon::Blocks
                 label=move || t_string!(i18n, shell.nav_capabilities).to_owned()
                 current=Signal::derive(move || {
                     let path = loc_caps.pathname.get();
@@ -332,7 +332,7 @@ fn MobilePrimaryNav() -> impl IntoView {
             <Show when=move || account.admin_visible.get()>
                 <SidebarRow
                     href="/admin"
-                    icon=Icon::ShieldLock
+                    icon=Icon::ShieldCheck
                     label=move || t_string!(i18n, shell.nav_admin).to_owned()
                     current=Signal::derive(move || tab_current(&loc_admin.pathname.get(), "/admin", true))
                 />

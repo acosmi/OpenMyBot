@@ -22,20 +22,21 @@ use crate::features::settings::ComputerPlaceholderArt;
 use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;
 use crate::primitives::{
-    Avatar, AvatarSize, Bubble, BubbleKind, Button, ButtonPreviewState, ButtonSize, ButtonVariant,
-    Combobox, ComboboxContent, ComboboxEmpty, ComboboxInput, ComboboxItem, ComboboxList, Dialog,
-    DialogBody, DialogClose, DialogContent, DialogFooter, DialogTrigger, Field, IconSize, IconView,
-    Input, InputGroup, InputGroupAffix, InputGroupAffixPosition, InputPreviewState, InputType,
-    Item, ItemAction, ItemActions, ItemDescription, ItemMedia, ItemTitle, Kbd, KbdKey, KbdModifier,
-    Menu, MenuAlign, MenuContent, MenuItem, MenuSeparator, MenuSub, MenuSubTrigger, MenuTrigger,
-    Message, MessageAlign, MessageAvatar, MessageContent, MessageFooter, MessageGroup,
-    MessageHeader, MessageScroller, MessageScrollerButton, MessageScrollerContent,
-    MessageScrollerItem, MessageScrollerViewport, Notice, NoticePresentation, NoticeTone, Select,
-    SelectContent, SelectGroup, SelectItem, SelectTrigger, Separator, SeparatorOrientation, Sheet,
-    SheetSide, Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupLabel,
-    SidebarHeader, SidebarNavList, SidebarProvider, SidebarRow, SidebarTrigger, Skeleton,
-    SkeletonShape, Switch, TechnicalDetails, Textarea, TextareaPreviewState, Timestamp, Toast,
-    ToastPreviewState, Tooltip, TooltipTrigger, TooltipTriggerAction,
+    Avatar, AvatarSize, BOT_MASCOTS, BrandMark, BrandWordmark, Bubble, BubbleKind, Button,
+    ButtonPreviewState, ButtonSize, ButtonVariant, Combobox, ComboboxContent, ComboboxEmpty,
+    ComboboxInput, ComboboxItem, ComboboxList, Dialog, DialogBody, DialogClose, DialogContent,
+    DialogFooter, DialogTrigger, Field, IconSize, IconView, Input, InputGroup, InputGroupAffix,
+    InputGroupAffixPosition, InputPreviewState, InputType, Item, ItemAction, ItemActions,
+    ItemDescription, ItemMedia, ItemTitle, Kbd, KbdKey, KbdModifier, Menu, MenuAlign, MenuContent,
+    MenuItem, MenuSeparator, MenuSub, MenuSubTrigger, MenuTrigger, Message, MessageAlign,
+    MessageAvatar, MessageContent, MessageFooter, MessageGroup, MessageHeader, MessageScroller,
+    MessageScrollerButton, MessageScrollerContent, MessageScrollerItem, MessageScrollerViewport,
+    Notice, NoticePresentation, NoticeTone, Select, SelectContent, SelectGroup, SelectItem,
+    SelectTrigger, Separator, SeparatorOrientation, Sheet, SheetSide, Sidebar, SidebarContent,
+    SidebarFooter, SidebarGroup, SidebarGroupLabel, SidebarHeader, SidebarNavList, SidebarProvider,
+    SidebarRow, SidebarTrigger, Skeleton, SkeletonShape, Switch, TechnicalDetails, Textarea,
+    TextareaPreviewState, Timestamp, Toast, ToastPreviewState, Tooltip, TooltipTrigger,
+    TooltipTriggerAction,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -636,6 +637,28 @@ pub fn DesignGallery() -> impl IntoView {
                             />
                             <Kbd key=KbdKey::Escape />
                             <Kbd key=KbdKey::Slash />
+                        </div>
+                        <div class="ob-design-row" id="design-brand-lockup">
+                            <BrandMark />
+                            <BrandWordmark />
+                        </div>
+                        <div class="ob-design-row" id="design-bot-mascots">
+                            {BOT_MASCOTS
+                                .into_iter()
+                                .map(|(slug, src)| {
+                                    view! {
+                                        <span class="ob-design-stack" title=slug>
+                                            <Avatar
+                                                principal_id=slug
+                                                name=slug
+                                                image_src=src
+                                                size=AvatarSize::Large
+                                            />
+                                            <span class="text-xs text-fg-muted">{slug}</span>
+                                        </span>
+                                    }
+                                })
+                                .collect_view()}
                         </div>
                     </div>
                 </section>

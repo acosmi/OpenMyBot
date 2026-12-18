@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::primitives::{
     Avatar, AvatarSize, Combobox, ComboboxContent, ComboboxEmpty, ComboboxInput, ComboboxItem,
-    ComboboxList,
+    ComboboxList, bot_mascot_src,
 };
 
 /// Select exactly one Server-authorized Agent identity.
@@ -56,6 +56,7 @@ pub fn RecipientField(
                                 let label = agent.name.clone();
                                 let avatar_seed = agent.avatar_seed.clone();
                                 let avatar_name = agent.name.clone();
+                                let mascot = bot_mascot_src(&avatar_seed, Some(&avatar_name));
                                 let name = agent.name;
                                 let role = agent.role_description;
                                 view! {
@@ -64,6 +65,7 @@ pub fn RecipientField(
                                             <Avatar
                                                 principal_id=avatar_seed
                                                 name=avatar_name
+                                                image_src=mascot
                                                 size=AvatarSize::Small
                                             />
                                         </span>

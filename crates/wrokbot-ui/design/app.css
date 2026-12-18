@@ -392,6 +392,9 @@ summary:focus-visible,
 }
 
 .ob-page-empty {
+  display: flex;
+  align-items: center;
+  gap: calc(var(--spacing) * 2);
   margin: calc(var(--spacing) * 4) 0 0;
 }
 
@@ -1537,6 +1540,7 @@ summary:focus-visible,
 
 .ob-gallery-page-empty h2,
 .ob-gallery-page-empty .ob-page-empty {
+  justify-content: center;
   margin: 0;
 }
 
@@ -2208,6 +2212,9 @@ summary:focus-visible,
 }
 
 .ob-empty-state {
+  display: grid;
+  justify-items: center;
+  gap: calc(var(--spacing) * 2);
   padding: calc(var(--spacing) * 12) calc(var(--spacing) * 6);
   border: 1px dashed var(--border);
   border-radius: var(--radius-lg);
@@ -2221,7 +2228,7 @@ summary:focus-visible,
 }
 
 .ob-empty-body {
-  margin: calc(var(--spacing) * 2) 0 0;
+  margin: 0;
   color: var(--fg-muted);
 }
 
@@ -2918,6 +2925,8 @@ summary:focus-visible,
 .ob-avatar[data-palette="6"] { background: var(--avatar-6); }
 .ob-avatar[data-palette="7"] { background: var(--avatar-7); }
 
+.ob-avatar:has(> .ob-avatar-image) { background: transparent; }
+
 .ob-avatar-image {
   width: 100%;
   height: 100%;
@@ -3495,24 +3504,27 @@ summary:focus-visible,
   display: none !important;
 }
 .ob-brand-mark {
-  width: var(--size-brand-mark);
-  height: var(--size-brand-mark);
+  width: 48px;
+  height: 48px;
   object-fit: contain;
   flex: 0 0 auto;
 }
 .ob-sign-logo {
-  width: var(--size-brand-sign);
-  height: var(--size-brand-sign);
+  width: 56px;
+  height: 56px;
   object-fit: contain;
   margin-inline: auto;
 }
-
 .ob-brand-wordmark {
-  width: calc(var(--spacing) * 29);
-  height: calc(var(--spacing) * 6);
-  background: currentColor;
-  mask: url("/brand/wrok-bot-wordmark.svg") center / contain no-repeat;
+  display: block;
+  width: auto;
+  height: 20px;
+  color: var(--fg);
+  flex: 0 0 auto;
+  margin-top: -2px;
 }
+.ob-brand-wordmark[data-size="sign"] { height: 28px; margin: 0 auto; }
+.ob-sign-wordmark-heading { display: flex; justify-content: center; margin: 0; }
 
 summary {
   list-style: none;
@@ -3644,7 +3656,7 @@ summary::-webkit-details-marker {
 
 .ob-rail-control .ob-icon { width: var(--size-rail-icon); height: var(--size-rail-icon); }
 .ob-rail-brand .ob-brand-mark,
-.ob-sidebar-brand .ob-brand-mark { width: var(--size-brand-mark-small); height: var(--size-brand-mark-small); object-fit: contain; }
+.ob-sidebar-brand .ob-brand-mark { width: 24px; height: 24px; object-fit: contain; }
 .ob-rail-settings { margin-block-start: auto; }
 .ob-sidebar-provider { width: 100%; min-height: 100dvh; min-width: 0; }
 .ob-sidebar {
@@ -3737,6 +3749,7 @@ summary::-webkit-details-marker {
 
 .ob-account-disclosure > summary { display: flex; align-items: center; gap: 9px; min-height: var(--size-sidebar-item); padding: 4px 8px; color: var(--fg); border-radius: var(--radius-sm); font-size: var(--size-nav-font); cursor: pointer; }
 .ob-rail-footer .ob-account-disclosure > summary { justify-content: center; width: var(--size-rail-button); height: var(--size-rail-button); min-height: var(--size-rail-button); padding: 0; }
+.ob-rail-footer .ob-avatar { width: 26px; height: 26px; font-size: 11px; border: 1px solid var(--border); }
 .ob-rail-footer .ob-account-panel { inset-block-end: 0; inset-inline-start: calc(100% + 8px); }
 
 .ob-account-chevron { margin-inline-start: auto; color: var(--fg-muted); }
@@ -3838,12 +3851,13 @@ html[data-window-chrome="macos-overlay"] .ob-sidebar-provider[data-state="rail"]
 .ob-assistant-identity h1 { margin: 0 0 6px; font-size: 17px; font-weight: 550; line-height: 1.4; letter-spacing: -.2px; overflow-wrap: anywhere; }
 .ob-assistant-identity p { max-width: 420px; margin: 0 auto 8px; color: var(--fg-muted); font-size: 13px; line-height: 1.7; overflow-wrap: anywhere; }
 .ob-assistant-identity[data-size="active"] {
-  display: flex; align-items: center; justify-content: center; flex-wrap: wrap;
-  gap: 6px; min-height: 94px; padding-bottom: 20px; margin-bottom: 0; text-align: start;
+  display: flex; align-items: center; gap: 10px;
+  padding: 4px 0 12px; margin-bottom: 0; text-align: start;
 }
-.ob-assistant-identity[data-size="active"] .ob-assistant-identity-avatar { width: 50px; height: 50px; margin: 0; }
-.ob-assistant-identity[data-size="active"] h1 { margin: 0; font-size: 14px; }
-.ob-assistant-identity[data-size="active"] p { margin: 4px 0 0; font-size: 12px; }
+.ob-assistant-identity[data-size="active"] .ob-assistant-identity-avatar { width: 32px; height: 32px; margin: 0; }
+.ob-assistant-identity[data-size="active"] .ob-assistant-identity-copy { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; }
+.ob-assistant-identity[data-size="active"] h1 { margin: 0; font-size: 13px; }
+.ob-assistant-identity[data-size="active"] p { margin: 0; font-size: 12px; color: var(--fg-weak); }
 .ob-chat-composer {
   position: relative; min-width: 0; min-height: 112px; padding: 16px 18px 12px;
   border: 1px solid var(--input-border); border-radius: var(--size-composer-radius);
@@ -4049,7 +4063,6 @@ html[data-window-chrome="macos-overlay"] .ob-sidebar-provider[data-state="rail"]
 @media (max-width: 700px) {
   .ob-home, .ob-channel-new { padding: 20px 18px; }
   .ob-channel-conversation { padding: 16px; }
-  .ob-assistant-identity[data-size="active"] { padding-top: 32px; }
   .ob-chat-controls .ob-select-trigger { max-width: 180px; }
   .ob-pane .ob-modal-panel { width: 100vw; }
   .ob-bubble[data-kind="user"] { max-width: 87%; }

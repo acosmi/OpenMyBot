@@ -120,6 +120,7 @@ pub(super) fn SidebarChannels(search: RwSignal<String>) -> impl IntoView {
                         view! {
                             <SidebarRow
                                 href
+                                icon=Icon::Hash
                                 label=channel.name
                                 time=channel.last_message_at
                                 current=Signal::derive(move || row_location.pathname.get() == current_href)

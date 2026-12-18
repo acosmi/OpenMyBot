@@ -43,8 +43,8 @@ render_sizes = [16, 20]
 color = "currentColor"
 icons_dir = "design/icons"
 brand_dir = "design/brand"
-# 46 个映射自上游 Tabler + 28 个新增 = 74
-expected_icon_count = 74
+# 46 个映射自上游 Tabler + 37 个新增 = 83
+expected_icon_count = 83
 
 # 上游图标全集的事实基线（GUI 方案 §17 的复算命令，本轮实跑复现）：
 # cd <upstream>/app/src && grep -rhoE '\bIcon[A-Z][A-Za-z0-9]+' --include=*.tsx --include=*.ts . | sort -u | wc -l  == 47
@@ -523,6 +523,51 @@ purpose = "快捷键帮助面板入口"
 name = "command"
 label = "新增"
 purpose = "Kbd 原语里的 ⌘ 修饰键渲染"
+
+[[icon]]
+name = "message-square-text"
+label = "新增"
+purpose = "第 1 区与移动端导航的对话入口及空会话锚点"
+
+[[icon]]
+name = "inbox"
+label = "新增"
+purpose = "第 1 区、管理总览与空态的需要处理入口"
+
+[[icon]]
+name = "sparkles"
+label = "新增"
+purpose = "第 1 区与移动端导航的助手目录入口"
+
+[[icon]]
+name = "blocks"
+label = "新增"
+purpose = "第 1 区与移动端导航的可复用能力入口"
+
+[[icon]]
+name = "wand-sparkles"
+label = "新增"
+purpose = "第 2 区能力侧栏的技能入口及技能空态锚点"
+
+[[icon]]
+name = "hash"
+label = "新增"
+purpose = "第 2 区频道列表行前缀标识"
+
+[[icon]]
+name = "layout-dashboard"
+label = "新增"
+purpose = "第 2 区管理侧栏总览入口"
+
+[[icon]]
+name = "shield"
+label = "新增"
+purpose = "管理侧栏与总览的边界策略入口"
+
+[[icon]]
+name = "scroll-text"
+label = "新增"
+purpose = "管理侧栏与总览的审计记录入口"
 
 # ===========================================================================
 # 品牌标（design/brand/，不进 Lucide allowlist）

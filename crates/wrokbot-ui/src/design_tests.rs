@@ -206,7 +206,7 @@ fn cjk_rule_overrides_scale_line_heights_without_setting_line_height() {
 
 #[test]
 fn generated_icons_and_array_table_tokens_are_complete() {
-    assert_eq!(Icon::ALL.len(), 74);
+    assert_eq!(Icon::ALL.len(), 83);
     for icon in Icon::ALL {
         assert_eq!(Icon::from_name(icon.name()), Some(*icon));
         assert!(icon.svg().starts_with("<svg"));

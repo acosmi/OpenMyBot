@@ -128,8 +128,22 @@ pub fn PageRows(children: Children) -> impl IntoView {
 
 /// Sentence-level empty fact for an already named configuration section.
 #[component]
-pub fn PageEmpty(children: Children) -> impl IntoView {
-    view! { <p class="ob-page-empty">{children()}</p> }
+pub fn PageEmpty(
+    /// Optional understated semantic icon anchor beside the empty copy.
+    #[prop(optional)]
+    icon: Option<crate::icons::Icon>,
+    children: Children,
+) -> impl IntoView {
+    view! {
+        <p class="ob-page-empty">
+            {icon.map(|icon| view! {
+                <span class="text-fg-muted" aria-hidden="true">
+                    <crate::primitives::IconView icon size=crate::primitives::IconSize::Navigation />
+                </span>
+            })}
+            <span>{children()}</span>
+        </p>
+    }
 }
 
 fn assert_dom_id(id: &str) {
