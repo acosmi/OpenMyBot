@@ -8,6 +8,8 @@ struct ResponsePlan {
     extra_headers: String,
     header_gate: Option<Arc<Semaphore>>,
     body_gate: Option<Arc<Semaphore>>,
+    delayed_chunks: Vec<(Duration, String)>,
+    repeat_chunk: Option<(usize, Vec<u8>)>,
 }
 impl ResponsePlan {
     fn ok(body: String) -> Self {
@@ -19,6 +21,8 @@ impl ResponsePlan {
             extra_headers: String::new(),
             header_gate: None,
             body_gate: None,
+            delayed_chunks: Vec::new(),
+            repeat_chunk: None,
         }
     }
 }
@@ -127,10 +131,27 @@ impl TlsFixture {
                             let extra = plan.location.as_ref()
                                 .map(|url| format!("Location: {url}\r\n")).unwrap_or_default();
                             let retry = if plan.status == 429 { "Retry-After: 1\r\n" } else { "" };
-                            let headers = format!(
-                                "HTTP/1.1 {} OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}{retry}{}\r\n",
-                                plan.status, plan.content_type, plan.body.len(), plan.extra_headers
-                            );
+                            let headers = if plan.repeat_chunk.is_some() {
+                                format!(
+                                    "HTTP/1.1 {} OK\r\nContent-Type: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n{extra}{retry}{}\r\n",
+                                    plan.status, plan.content_type, plan.extra_headers
+                                )
+                            } else {
+                                let total_len = if !plan.delayed_chunks.is_empty() {
+                                    plan.body.len()
+                                        + plan
+                                            .delayed_chunks
+                                            .iter()
+                                            .map(|(_, chunk)| chunk.len())
+                                            .sum::<usize>()
+                                } else {
+                                    plan.body.len()
+                                };
+                                format!(
+                                    "HTTP/1.1 {} OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}{retry}{}\r\n",
+                                    plan.status, plan.content_type, total_len, plan.extra_headers
+                                )
+                            };
                             if stream.write_all(headers.as_bytes()).await.is_err() { return; }
                             if let Some(gate) = &plan.body_gate {
                                 let mut probe = [0u8];
@@ -139,7 +160,31 @@ impl TlsFixture {
                                     _ = stream.read(&mut probe) => { closed.fetch_add(1, Ordering::SeqCst); return; }
                                 }
                             }
-                            let _ = stream.write_all(plan.body.as_bytes()).await;
+                            if !plan.body.is_empty() && stream.write_all(plan.body.as_bytes()).await.is_err() {
+                                closed.fetch_add(1, Ordering::SeqCst);
+                                return;
+                            }
+                            for (delay, chunk) in &plan.delayed_chunks {
+                                tokio::time::sleep(*delay).await;
+                                if stream.write_all(chunk.as_bytes()).await.is_err() {
+                                    closed.fetch_add(1, Ordering::SeqCst);
+                                    return;
+                                }
+                                let _ = stream.flush().await;
+                            }
+                            if let Some((count, chunk)) = &plan.repeat_chunk {
+                                let prefix = format!("{:X}\r\n", chunk.len());
+                                for _ in 0..*count {
+                                    if stream.write_all(prefix.as_bytes()).await.is_err()
+                                        || stream.write_all(chunk).await.is_err()
+                                        || stream.write_all(b"\r\n").await.is_err()
+                                    {
+                                        closed.fetch_add(1, Ordering::SeqCst);
+                                        return;
+                                    }
+                                }
+                                let _ = stream.write_all(b"0\r\n\r\n").await;
+                            }
                             let _ = stream.shutdown().await;
                         });
                     },

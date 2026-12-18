@@ -18,6 +18,7 @@ use super::{GatewayAuthorityError, Scope};
 pub(super) struct ActiveSession {
     pub(super) session: Arc<DetachedSession>,
     pub(super) operation_id: Option<Uuid>,
+    pub(super) deadline: Instant,
 }
 
 struct ActiveState {
@@ -25,6 +26,7 @@ struct ActiveState {
     session: Arc<DetachedSession>,
     operation_id: Option<Uuid>,
     token_admitted: bool,
+    deadline: Instant,
 }
 
 pub(super) struct AuthorityInner {
@@ -32,6 +34,7 @@ pub(super) struct AuthorityInner {
     pub(super) vault: crate::vault::CredentialRecordVault,
     pub(super) audit_key: SecretBytes,
     pub(super) scope: Scope,
+    pub(super) allow_model: bool,
     acquiring: AtomicBool,
     active: Mutex<Option<ActiveState>>,
     transport: OnceLock<Weak<dyn HttpTransport>>,
@@ -45,6 +48,7 @@ impl AuthorityInner {
         vault: crate::vault::CredentialRecordVault,
         audit_key: SecretBytes,
         scope: Scope,
+        allow_model: bool,
         recovery_gate: crate::recovery_control::RecoveryReadGate,
     ) -> Arc<Self> {
         let inner = Arc::new(Self {
@@ -52,6 +56,7 @@ impl AuthorityInner {
             vault,
             audit_key,
             scope,
+            allow_model,
             acquiring: AtomicBool::new(false),
             active: Mutex::new(None),
             transport: OnceLock::new(),
@@ -76,6 +81,7 @@ impl AuthorityInner {
             state.as_ref().map(|active| ActiveSession {
                 session: Arc::clone(&active.session),
                 operation_id: active.operation_id,
+                deadline: active.deadline,
             })
         })
     }
@@ -132,13 +138,20 @@ impl AuthorityInner {
         Ok(())
     }
 
-    /// One worker admission under this operation's original deadline, held by
+    fn scope_with_deadline(&self, deadline: Instant) -> Scope {
+        let mut scope = self.scope.clone();
+        scope.deadline = deadline;
+        scope
+    }
+
+    /// One worker admission under the active lock sub-deadline, held by
     /// the caller through its Vault-open or write (the borrow verifies it once).
-    pub(super) async fn admission(
+    pub(super) async fn admission_before(
         &self,
+        deadline: Instant,
     ) -> Result<crate::recovery_control::RecoveryWorkerLease<'static>, GatewayAuthorityError> {
         self.recovery_gate
-            .borrow_worker_before(self.scope.deadline.into_std())
+            .borrow_worker_before(deadline.into_std())
             .await
             .map_err(|_| GatewayAuthorityError::Unavailable)
     }
@@ -150,13 +163,11 @@ impl AuthorityInner {
         }
 
         let active = self.active()?;
-        let admission = self.admission().await?;
-        active
-            .session
-            .begin(&self.scope.cancel, self.scope.deadline)
-            .await?;
+        let scope = self.scope_with_deadline(active.deadline);
+        let admission = self.admission_before(active.deadline).await?;
+        active.session.begin(&scope.cancel, active.deadline).await?;
         let result = async {
-            let connection = store::load_connection(&active.session, &self.scope, false).await?;
+            let connection = store::load_connection(&active.session, &scope, false).await?;
             match connection.state.as_str() {
                 "ready" => {
                     let secret_id = connection
@@ -168,13 +179,13 @@ impl AuthorityInner {
                     {
                         let client = active
                             .session
-                            .lock_client(&self.scope.cancel, self.scope.deadline)
+                            .lock_client(&scope.cancel, active.deadline)
                             .await?;
                         let client = client.as_ref().ok_or(GatewayAuthorityError::Unavailable)?;
-                        let source_ref = self.scope.connection_id.to_string();
+                        let source_ref = scope.connection_id.to_string();
                         tokio::select! {
                             biased;
-                            () = self.scope.cancel.cancelled() => {
+                            () = scope.cancel.cancelled() => {
                                 return Err(GatewayAuthorityError::Cancelled);
                             }
                             result = crate::restore_reconfirmation::require_confirmed_before(
@@ -184,7 +195,7 @@ impl AuthorityInner {
                                     kind: crate::restore_reconfirmation::RequirementKind::SdkSecret,
                                     source_ref: &source_ref,
                                 },
-                                self.scope.deadline.into_std(),
+                                active.deadline.into_std(),
                             ) => result.map_err(|error| match error {
                                 crate::restore_reconfirmation::RestoreReconfirmationError::NotConfirmed => {
                                     GatewayAuthorityError::ReconciliationRequired
@@ -195,19 +206,19 @@ impl AuthorityInner {
                     }
                     let encrypted = store::load_secret(
                         &active.session,
-                        &self.scope,
+                        &scope,
                         secret_id,
                         connection.credential_generation,
                     )
                     .await?;
                     admission
-                        .verify_current_before(self.scope.deadline.into_std())
+                        .verify_current_before(active.deadline.into_std())
                         .map_err(|_| GatewayAuthorityError::Unavailable)?;
                     let tokens = store::open_tokens(
                         &self.vault,
                         secret_id,
                         &encrypted,
-                        &self.scope,
+                        &scope,
                         connection.credential_generation,
                     )?;
                     Ok(LoadedState::Ready(tokens))
@@ -225,7 +236,7 @@ impl AuthorityInner {
                         .pending_operation_id
                         .ok_or(GatewayAuthorityError::Corrupt)?;
                     let operation =
-                        store::load_operation(&active.session, &self.scope, operation_id, false)
+                        store::load_operation(&active.session, &scope, operation_id, false)
                             .await?;
                     if !matches!(operation.state.as_str(), "pending" | "staged") {
                         return Err(GatewayAuthorityError::Corrupt);
@@ -240,7 +251,7 @@ impl AuthorityInner {
         .await;
         let rollback = active
             .session
-            .rollback(&self.scope.cancel, self.scope.deadline)
+            .rollback(&scope.cancel, active.deadline)
             .await;
         match (result, rollback) {
             (Ok(LoadedState::Ready(tokens)), Ok(())) => {
@@ -254,41 +265,44 @@ impl AuthorityInner {
 
     async fn commit_inner(&self, tokens: &acosmi::TokenSet) -> Result<(), GatewayAuthorityError> {
         let active = self.active()?;
+        let scope = self.scope_with_deadline(active.deadline);
+        if Instant::now() >= active.deadline {
+            return Err(GatewayAuthorityError::Timeout);
+        }
         let operation_id = active
             .operation_id
             .ok_or(GatewayAuthorityError::ReconciliationRequired)?;
         self.admitted(operation_id)?;
-        store::validate_token(tokens, &self.scope, 1)?;
+        store::validate_token(tokens, &scope, 1)?;
         let transport = self
             .transport
             .get()
             .and_then(Weak::upgrade)
             .ok_or(GatewayAuthorityError::Unavailable)?;
-        let account =
-            GatewayAccountClient::new(&self.scope.issuer, transport).map_err(map_account)?;
+        let account = GatewayAccountClient::new(&scope.issuer, transport).map_err(map_account)?;
         let metadata = account
-            .fetch_metadata(self.scope.cancel.clone())
+            .fetch_metadata(scope.cancel.clone())
             .await
             .map_err(map_account)?;
         let identity = account
             .fetch_profile(
                 &metadata,
                 &SecretBytes::new(tokens.access_token.as_bytes().to_vec()),
-                self.scope.cancel.clone(),
+                scope.cancel.clone(),
             )
             .await
             .map_err(map_account)?;
-        if identity.issuer() != self.scope.issuer
-            || identity.account_id() != self.scope.account_id
-            || identity.organization_id() != self.scope.organization_id.as_deref()
-            || tokens.client_id != self.scope.client_id
+        if identity.issuer() != scope.issuer
+            || identity.account_id() != scope.account_id
+            || identity.organization_id() != scope.organization_id.as_deref()
+            || tokens.client_id != scope.client_id
         {
             return Err(GatewayAuthorityError::Conflict);
         }
         let (secret_id, generation) = store::stage_rotation(
             &active.session,
             &self.vault,
-            &self.scope,
+            &scope,
             operation_id,
             tokens,
             self.audit_key.expose(),
@@ -296,7 +310,7 @@ impl AuthorityInner {
         .await?;
         store::finalize_rotation(
             &active.session,
-            &self.scope,
+            &scope,
             operation_id,
             secret_id,
             generation,
@@ -379,7 +393,9 @@ fn map_account(error: GatewayAccountError) -> GatewayAuthorityError {
 #[async_trait]
 impl StrictTokenAuthority for AuthorityInner {
     async fn lock(&self) -> AuthorityResult<Box<dyn Send>> {
-        if self.scope.cancel.is_cancelled() || Instant::now() >= self.scope.deadline {
+        let started = Instant::now();
+        let lock_deadline = self.scope.deadline.min(started + super::OPERATION_MAX);
+        if self.scope.cancel.is_cancelled() || started >= lock_deadline {
             return Err(TokenAuthorityError::Unavailable);
         }
         self.acquiring
@@ -399,26 +415,27 @@ impl StrictTokenAuthority for AuthorityInner {
             .get()
             .and_then(Weak::upgrade)
             .ok_or(TokenAuthorityError::Unavailable)?;
-        let session = DetachedSession::acquire(&self.pool, &self.scope.cancel, self.scope.deadline)
+        let lock_scope = self.scope_with_deadline(lock_deadline);
+        let session = DetachedSession::acquire(&self.pool, &lock_scope.cancel, lock_deadline)
             .await
             .map_err(map)?;
         session
             .advisory_lock(
-                advisory_key(self.scope.connection_id),
-                &self.scope.cancel,
-                self.scope.deadline,
+                advisory_key(lock_scope.connection_id),
+                &lock_scope.cancel,
+                lock_deadline,
             )
             .await
             .map_err(map)?;
         session
-            .begin(&self.scope.cancel, self.scope.deadline)
+            .begin(&lock_scope.cancel, lock_deadline)
             .await
             .map_err(map)?;
-        store::load_connection(&session, &self.scope, false)
+        store::load_connection(&session, &lock_scope, false)
             .await
             .map_err(map)?;
         session
-            .rollback(&self.scope.cancel, self.scope.deadline)
+            .rollback(&lock_scope.cancel, lock_deadline)
             .await
             .map_err(map)?;
         let token = Uuid::now_v7();
@@ -430,6 +447,7 @@ impl StrictTokenAuthority for AuthorityInner {
             session: Arc::clone(&session),
             operation_id: None,
             token_admitted: false,
+            deadline: lock_deadline,
         });
         Ok(Box::new(StrictGuard {
             inner,
@@ -447,23 +465,25 @@ impl StrictTokenAuthority for AuthorityInner {
         if active.operation_id.is_some() {
             return Err(TokenAuthorityError::RotationPending);
         }
-        let _admission = self.admission().await.map_err(map)?;
-        let operation =
-            store::begin_rotation(&active.session, &self.scope, self.audit_key.expose())
-                .await
-                .map_err(map)?;
+        let scope = self.scope_with_deadline(active.deadline);
+        let _admission = self.admission_before(active.deadline).await.map_err(map)?;
+        let operation = store::begin_rotation(&active.session, &scope, self.audit_key.expose())
+            .await
+            .map_err(map)?;
         self.set_operation(operation.id).map_err(map)
     }
 
     async fn commit_rotation(&self, tokens: &acosmi::TokenSet) -> AuthorityResult<()> {
-        let _admission = self.admission().await.map_err(map)?;
+        let active = self.active().map_err(map)?;
+        let _admission = self.admission_before(active.deadline).await.map_err(map)?;
         self.commit_inner(tokens).await.map_err(map)
     }
 
     async fn clear(&self) -> AuthorityResult<()> {
         let active = self.active().map_err(map)?;
-        let _admission = self.admission().await.map_err(map)?;
-        store::clear_credentials(&active.session, &self.scope, self.audit_key.expose())
+        let scope = self.scope_with_deadline(active.deadline);
+        let _admission = self.admission_before(active.deadline).await.map_err(map)?;
+        store::clear_credentials(&active.session, &scope, self.audit_key.expose())
             .await
             .map_err(map)
     }
@@ -547,9 +567,31 @@ mod tests {
             vault.clone(),
             SecretBytes::new(vec![0x55; 32]),
             scope,
+            true,
             restored.read_gate(),
         );
-        let _guard = inner.lock().await.unwrap();
+        for desc in [
+            crate::gateway_transport::GatewayRequestDescriptor::new_for_test(
+                crate::gateway_transport::GatewayRequestKind::Catalogue,
+                false,
+            ),
+            crate::gateway_transport::GatewayRequestDescriptor::new_for_test(
+                crate::gateway_transport::GatewayRequestKind::Model,
+                true,
+            ),
+        ] {
+            assert_eq!(
+                crate::gateway_transport::GatewayHttpAuthority::before_request(
+                    inner.as_ref(),
+                    desc,
+                    CancellationToken::new(),
+                )
+                .await
+                .err(),
+                Some(crate::gateway_transport::GatewayFenceError::Refused)
+            );
+        }
+        let guard = inner.lock().await.unwrap();
 
         assert!(
             matches!(
@@ -560,12 +602,24 @@ mod tests {
         );
         assert_eq!(vault.open_calls(), 0, "Vault-open before the receipt");
 
-        // Positive control: one receipt for the same requirement loads READY.
+        // Positive control: one receipt for the same requirement loads READY and unlocks the HTTP fence.
         restored.confirm(requirement, "alice", "fresh_actor").await;
         assert!(matches!(
             inner.load_inner().await,
             Ok(AuthorityState::Ready(_))
         ));
         assert_eq!(vault.open_calls(), 1);
+        drop(guard);
+        let permit = crate::gateway_transport::GatewayHttpAuthority::before_request(
+            inner.as_ref(),
+            crate::gateway_transport::GatewayRequestDescriptor::new_for_test(
+                crate::gateway_transport::GatewayRequestKind::Model,
+                true,
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("confirmed sdk secret must pass model fence");
+        permit.release_after_headers().await.unwrap();
     }
 }

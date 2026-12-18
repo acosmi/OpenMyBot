@@ -41,6 +41,14 @@ use strict::AuthorityInner;
 
 const OPERATION_MAX: Duration = Duration::from_secs(60);
 
+/// Named production SDK gateway origin registered from the pinned SDK crate (`spec revision R489`).
+pub const DEFAULT_SDK_GATEWAY_ORIGIN: &str = acosmi::DEFAULT_GATEWAY_BASE_URL;
+
+/// Normalize an HTTPS SDK gateway origin (empty path or `/api/v4`) to its canonical ASCII origin.
+pub fn normalize_gateway_origin(raw: &str) -> Result<String, GatewayAuthorityError> {
+    normalize_origin(raw)
+}
+
 /// Closed, payload-free failures for the SDK Gateway authority boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum GatewayAuthorityError {
@@ -329,6 +337,67 @@ impl PostgresGatewayAccounts {
             return Err(GatewayAuthorityError::InvalidInput);
         }
         let deadline = deadline.min(now + OPERATION_MAX);
+        self.open_operation(
+            auth,
+            id,
+            expected_revision,
+            None,
+            cancel,
+            deadline,
+            Duration::from_secs(10),
+            outcomes,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn model_operation(
+        &self,
+        auth: AuthContext,
+        id: Uuid,
+        expected_revision: i64,
+        model: &str,
+        wire: GatewayModelWire,
+        cancel: CancellationToken,
+        deadline: Instant,
+        stall: Duration,
+        outcomes: Arc<dyn GatewayHttpOutcomes>,
+    ) -> Result<GatewayOperation, GatewayAuthorityError> {
+        self.check_auth(&auth)?;
+        let now = Instant::now();
+        if expected_revision <= 0
+            || deadline <= now
+            || stall.is_zero()
+            || now.checked_add(stall).is_none()
+            || !bounded(model, 463)
+        {
+            return Err(GatewayAuthorityError::InvalidInput);
+        }
+        self.open_operation(
+            auth,
+            id,
+            expected_revision,
+            Some((model, wire)),
+            cancel,
+            deadline,
+            stall,
+            outcomes,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_operation(
+        &self,
+        auth: AuthContext,
+        id: Uuid,
+        expected_revision: i64,
+        model: Option<(&str, GatewayModelWire)>,
+        cancel: CancellationToken,
+        deadline: Instant,
+        stall: Duration,
+        outcomes: Arc<dyn GatewayHttpOutcomes>,
+    ) -> Result<GatewayOperation, GatewayAuthorityError> {
         let auth_generation = i64::try_from(auth.auth_generation().get())
             .map_err(|_| GatewayAuthorityError::NotVisible)?;
         let seed_scope = Scope {
@@ -391,10 +460,12 @@ impl PostgresGatewayAccounts {
             self.vault.clone(),
             SecretBytes::new(self.audit_key.expose().to_vec()),
             scope,
+            model.is_some(),
             self.recovery_gate.clone(),
         );
         let http_authority: Arc<dyn crate::gateway_transport::GatewayHttpAuthority> = inner.clone();
-        let transport = self.transport(http_authority, outcomes, deadline)?;
+        let transport =
+            self.transport_with_model(http_authority, outcomes, deadline, stall, model)?;
         inner.set_transport(transport.clone())?;
         let authority: Arc<dyn StrictTokenAuthority> = inner;
         Ok(GatewayOperation {
@@ -419,6 +490,17 @@ impl PostgresGatewayAccounts {
         outcomes: Arc<dyn GatewayHttpOutcomes>,
         deadline: Instant,
     ) -> Result<Arc<dyn HttpTransport>, GatewayAuthorityError> {
+        self.transport_with_model(authority, outcomes, deadline, Duration::from_secs(10), None)
+    }
+
+    fn transport_with_model(
+        &self,
+        authority: Arc<dyn crate::gateway_transport::GatewayHttpAuthority>,
+        outcomes: Arc<dyn GatewayHttpOutcomes>,
+        deadline: Instant,
+        stall: Duration,
+        model: Option<(&str, GatewayModelWire)>,
+    ) -> Result<Arc<dyn HttpTransport>, GatewayAuthorityError> {
         let oauth = GatewayOAuthEndpoints::new(
             GatewayOAuthProfile::Desktop,
             &format!("{}/oauth/desktop/register", self.origin),
@@ -426,21 +508,17 @@ impl PostgresGatewayAccounts {
             Some(&format!("{}/oauth/desktop/revoke", self.origin)),
         )
         .map_err(|_| GatewayAuthorityError::InvalidInput)?;
-        let endpoints = VerifiedGatewayEndpoints::new(
-            &self.origin,
-            None::<(&str, GatewayModelWire)>,
-            Some(oauth),
-        )
-        .map_err(|_| GatewayAuthorityError::InvalidInput)?
-        .with_account_profile()
-        .map_err(|_| GatewayAuthorityError::InvalidInput)?;
+        let endpoints = VerifiedGatewayEndpoints::new(&self.origin, model, Some(oauth))
+            .map_err(|_| GatewayAuthorityError::InvalidInput)?
+            .with_account_profile()
+            .map_err(|_| GatewayAuthorityError::InvalidInput)?;
         GatewayTransportFactory::new(
             self.dialer.clone(),
             endpoints,
             GatewayTransportLimits::new(Duration::from_secs(30), 64 * 1024 * 1024)
                 .map_err(|_| GatewayAuthorityError::InvalidInput)?,
         )
-        .for_operation(authority, outcomes, deadline, Duration::from_secs(10))
+        .for_operation(authority, outcomes, deadline, stall)
         .map_err(|_| GatewayAuthorityError::InvalidInput)
     }
 }

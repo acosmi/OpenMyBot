@@ -26,6 +26,7 @@ pub struct GatewayAttemptSnapshot {
     response_status: Option<u16>,
     permit_released: bool,
     complete: bool,
+    stream_stalled: bool,
     failure: Option<GatewayFailure>,
 }
 impl GatewayAttemptSnapshot {
@@ -44,6 +45,10 @@ impl GatewayAttemptSnapshot {
     /// Body reached EOF successfully.
     pub const fn complete(self) -> bool {
         self.complete
+    }
+    /// Streaming body read failed specifically due to the read-stall watchdog.
+    pub const fn stream_stalled(self) -> bool {
+        self.stream_stalled
     }
     /// Final finite failure, if any.
     pub const fn failure(self) -> Option<GatewayFailure> {
@@ -146,6 +151,12 @@ impl AttemptGuard {
     }
     pub(super) fn fail(&self, failure: GatewayFailure) -> bool {
         self.settle(|s| s.failure = Some(failure))
+    }
+    pub(super) fn fail_stream_stalled(&self) -> bool {
+        self.settle(|s| {
+            s.stream_stalled = true;
+            s.failure = Some(GatewayFailure::Timeout);
+        })
     }
     pub(super) fn fence_failed(&self, error: GatewayFenceError) {
         self.fail(match error {
