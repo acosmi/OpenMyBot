@@ -10,11 +10,15 @@ use openbot_contracts::agent::{
 #[cfg(target_arch = "wasm32")]
 use crate::api::{create_agent, test_agent_connection, update_agent};
 use crate::i18n::{t, t_string, use_i18n};
+use crate::icons::Icon;
 use crate::primitives::{
-    Button, ButtonSize, ButtonVariant, Field, Input, InputType, Notice, NoticePresentation,
-    NoticeTone, SecretInput, SecretInputController, SecretInputPolicy, SecretInputStatus, Select,
-    SelectContent, SelectItem, SelectTrigger, Textarea,
+    Avatar, AvatarSize, Button, ButtonSize, ButtonVariant, CopyButton, Field, IconSize, IconView,
+    Input, InputType, Notice, NoticePresentation, NoticeTone, SecretInput, SecretInputController,
+    SecretInputPolicy, SecretInputStatus, Select, SelectContent, SelectItem, SelectTrigger,
+    Textarea, bot_mascot_src,
 };
+
+use super::templates::{FEATURED_TEMPLATE_COUNT, OFFICIAL_BOT_TEMPLATES, template_center_url};
 
 /// Create or edit one coworker. Password bytes stay in the DOM until an explicit request and are
 /// cleared on submit/cancel; reactive state contains only validation metadata.
@@ -26,9 +30,23 @@ pub fn AgentEditor(
     on_saved: UnsyncCallback<AgentProfile>,
     /// Close without a mutation.
     on_cancel: UnsyncCallback<()>,
+    /// Omit the inner heading when already framed by a `DialogContent` header.
+    #[prop(optional)]
+    in_dialog: bool,
 ) -> impl IntoView {
     let i18n = use_i18n();
     let editing = profile.is_some();
+    let id_prefix = if editing { "agent-edit" } else { "agent" };
+    let heading_id = format!("{id_prefix}-editor-title");
+    let name_id = format!("{id_prefix}-name");
+    let title_id = format!("{id_prefix}-title");
+    let role_id = format!("{id_prefix}-role");
+    let visibility_id = format!("{id_prefix}-visibility");
+    let visibility_private_id = format!("{id_prefix}-visibility-private");
+    let visibility_public_id = format!("{id_prefix}-visibility-public");
+    let endpoint_id = format!("{id_prefix}-endpoint");
+    let auth_id = format!("{id_prefix}-auth");
+
     let agent_id = StoredValue::new(profile.as_ref().map(|profile| profile.id.clone()));
     let name = RwSignal::new(
         profile
@@ -64,6 +82,8 @@ pub fn AgentEditor(
         .to_owned(),
     ));
     let visibility_open = RwSignal::new(false);
+    let selected_template = RwSignal::new(None::<&'static str>);
+    let show_all_templates = RwSignal::new(false);
     let attempted = RwSignal::new(false);
     let pending = RwSignal::new(false);
     let write_lock = crate::configuration_writes::resource_lock(
@@ -231,28 +251,245 @@ pub fn AgentEditor(
         endpoint,
         auth.status(),
     );
+    let locked = Signal::derive(move || pending.get() || write_lock.get());
+    let remote_fields = move || {
+        view! {
+            <Field
+                control_id=endpoint_id.clone()
+                label=move || t_string!(i18n, agents.endpoint_label).to_owned()
+                description=move || t_string!(i18n, agents.endpoint_help).to_owned()
+                disabled=locked
+            >
+                <Input
+                    value=endpoint
+                    input_type=InputType::Url
+                    placeholder="https://agent.example/ag-ui"
+                />
+            </Field>
+            <Field
+                control_id=auth_id.clone()
+                label=move || t_string!(i18n, agents.auth_label).to_owned()
+                description=move || {
+                    let mode_help = if editing {
+                        t_string!(i18n, agents.auth_edit_help)
+                    } else {
+                        t_string!(i18n, agents.auth_help)
+                    };
+                    format!("{} {}", mode_help, t_string!(i18n, common.secret_entry_help))
+                }
+                invalid=Signal::derive(move || {
+                    attempted.get() && auth.status().get() == SecretInputStatus::Invalid
+                })
+                disabled=locked
+            >
+                <SecretInput controller=auth placeholder="Bearer …" />
+            </Field>
+            <div class="ob-agent-connection-row">
+                <Button
+                    variant=ButtonVariant::Chip
+                    size=ButtonSize::Small
+                    disabled=Signal::derive(move || {
+                        pending.get()
+                            || connection_pending.get()
+                            || openbot_contracts::text::trim_ecmascript(&endpoint.get()).is_empty()
+                    })
+                    on_activate=test
+                >
+                    {move || if connection_pending.get() {
+                        t_string!(i18n, agents.connection_testing).to_owned()
+                    } else {
+                        t_string!(i18n, agents.connection_test).to_owned()
+                    }}
+                </Button>
+                {move || connection.get().map(|state| view! {
+                    <p
+                        class="ob-agent-connection-status"
+                        data-state=state.token()
+                        role="status"
+                    >{connection_text(i18n, &state)}</p>
+                })}
+            </div>
+        }
+    };
+    let external_link_allowed = external_navigation_available();
+    let template_url_copy = template_center_url(i18n.get_locale_untracked());
     #[cfg(not(target_arch = "wasm32"))]
     let _ = (agent_id, on_saved);
 
     view! {
-        <section class="ob-agent-editor" aria-labelledby="agent-editor-title">
-            <h3 id="agent-editor-title">
-                {move || if editing {
-                    t_string!(i18n, agents.edit_title).to_owned()
-                } else {
-                    t_string!(i18n, agents.create_title).to_owned()
-                }}
-            </h3>
-            <p class="ob-agent-editor-intro">
-                {move || t!(i18n, agents.form_intro)}
-            </p>
+        <section
+            class="ob-agent-editor"
+            aria-labelledby=(!in_dialog).then(|| heading_id.clone())
+        >
+            {(!in_dialog).then(|| view! {
+                <h3 id=heading_id.clone()>
+                    {move || if editing {
+                        t_string!(i18n, agents.edit_title).to_owned()
+                    } else {
+                        t_string!(i18n, agents.create_title).to_owned()
+                    }}
+                </h3>
+                <p class="ob-agent-editor-intro">
+                    {move || t!(i18n, agents.form_intro)}
+                </p>
+            })}
+            {(!editing).then(|| view! {
+                <div class="ob-agent-editor-fields">
+                    <div class="ob-bot-template-bar">
+                        <span class="text-xs font-medium text-fg-secondary">
+                            {move || t!(i18n, agents.templates_label)}
+                        </span>
+                        {if external_link_allowed {
+                            view! {
+                                <a
+                                    class="ob-bot-template-ext"
+                                    href=move || template_center_url(i18n.get_locale())
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    referrerpolicy="no-referrer"
+                                >
+                                    <span>{move || t!(i18n, agents.template_center)}</span>
+                                    <IconView icon=Icon::ExternalLink size=IconSize::Inline />
+                                </a>
+                            }
+                            .into_any()
+                        } else {
+                            view! {
+                                <span class="ob-bot-template-ext">
+                                    <span>"wrokbot.com/templates"</span>
+                                    <CopyButton text=template_url_copy />
+                                </span>
+                            }
+                            .into_any()
+                        }}
+                    </div>
+                    <div class="ob-bot-template-grid">
+                        {move || {
+                            let locale = i18n.get_locale();
+                            let count = if show_all_templates.get() {
+                                OFFICIAL_BOT_TEMPLATES.len()
+                            } else {
+                                FEATURED_TEMPLATE_COUNT
+                            };
+                            OFFICIAL_BOT_TEMPLATES[..count]
+                                .iter()
+                                .copied()
+                                .map(|template| {
+                                    let template_name = template.name(locale);
+                                    let template_title = template.title(locale);
+                                    let mascot = bot_mascot_src(template.slug, Some(template_name));
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class="ob-bot-template-card"
+                                            aria-pressed=move || {
+                                                if selected_template.get() == Some(template.slug) {
+                                                    "true"
+                                                } else {
+                                                    "false"
+                                                }
+                                            }
+                                            data-selected=move || {
+                                                (selected_template.get() == Some(template.slug))
+                                                    .then_some("true")
+                                            }
+                                            disabled=move || locked.get()
+                                            on:click=move |_| {
+                                                let active_locale = i18n.get_locale_untracked();
+                                                selected_template.set(Some(template.slug));
+                                                name.set(template.name(active_locale).to_owned());
+                                                title.set(template.title(active_locale).to_owned());
+                                                role.set(template.role(active_locale).to_owned());
+                                                attempted.set(false);
+                                                save_error.set(false);
+                                            }
+                                        >
+                                            <span aria-hidden="true">
+                                                <Avatar
+                                                    principal_id=template.slug
+                                                    name=template_name
+                                                    image_src=mascot
+                                                    size=AvatarSize::Medium
+                                                />
+                                            </span>
+                                            <span class="ob-compact-row-main">
+                                                <strong class="text-sm font-semibold text-fg truncate">
+                                                    {template_name}
+                                                </strong>
+                                                <span class="text-xs text-fg-muted truncate">
+                                                    {template_title}
+                                                </span>
+                                            </span>
+                                        </button>
+                                    }
+                                })
+                                .collect_view()
+                        }}
+                    </div>
+                    <div class="ob-bot-template-bar">
+                        <div class="ob-compact-row-actions">
+                            <Button
+                                variant=ButtonVariant::Ghost
+                                size=ButtonSize::Small
+                                disabled=locked
+                                on_activate=move |_| {
+                                    show_all_templates.update(|expanded| *expanded = !*expanded);
+                                }
+                            >
+                                {move || if show_all_templates.get() {
+                                    t_string!(i18n, agents.templates_collapse).to_owned()
+                                } else {
+                                    t_string!(i18n, agents.templates_expand).to_owned()
+                                }}
+                            </Button>
+                            <Button
+                                variant=ButtonVariant::Ghost
+                                size=ButtonSize::Small
+                                disabled=locked
+                                on_activate=move |_| {
+                                    selected_template.set(None);
+                                    name.set(String::new());
+                                    title.set(String::new());
+                                    role.set(String::new());
+                                    attempted.set(false);
+                                    save_error.set(false);
+                                }
+                            >
+                                {move || t!(i18n, agents.template_blank)}
+                            </Button>
+                        </div>
+                        <span class="flex items-center gap-2 text-xs text-fg-muted">
+                            {move || {
+                                let current = name.get();
+                                let preview_name = if current.trim().is_empty() {
+                                    t_string!(i18n, agents.create_title).to_owned()
+                                } else {
+                                    current.clone()
+                                };
+                                let mascot = bot_mascot_src("new-bot", Some(&current));
+                                view! {
+                                    <span aria-hidden="true">
+                                        <Avatar
+                                            principal_id="new-bot"
+                                            name=preview_name
+                                            image_src=mascot
+                                            size=AvatarSize::Small
+                                        />
+                                    </span>
+                                }
+                            }}
+                            <span>{move || t!(i18n, agents.template_honest_note)}</span>
+                        </span>
+                    </div>
+                </div>
+            })}
             <div class="ob-agent-editor-fields">
                 <Field
-                    control_id="agent-name"
+                    control_id=name_id
                     label=move || t_string!(i18n, agents.name_label).to_owned()
                     error=move || t_string!(i18n, agents.name_error).to_owned()
                     invalid=invalid_name
-                    disabled=Signal::derive(move || pending.get() || write_lock.get())
+                    disabled=locked
                 >
                     <Input
                         value=name
@@ -260,11 +497,11 @@ pub fn AgentEditor(
                     />
                 </Field>
                 <Field
-                    control_id="agent-title"
+                    control_id=title_id
                     label=move || t_string!(i18n, agents.title_label).to_owned()
                     error=move || t_string!(i18n, agents.title_error).to_owned()
                     invalid=invalid_title
-                    disabled=Signal::derive(move || pending.get() || write_lock.get())
+                    disabled=locked
                 >
                     <Input
                         value=title
@@ -272,11 +509,18 @@ pub fn AgentEditor(
                     />
                 </Field>
                 <Field
-                    control_id="agent-role"
+                    control_id=role_id
                     label=move || t_string!(i18n, agents.role_label).to_owned()
+                    description=move || {
+                        if !editing {
+                            t_string!(i18n, agents.role_template_help).to_owned()
+                        } else {
+                            String::new()
+                        }
+                    }
                     error=move || t_string!(i18n, agents.role_error).to_owned()
                     invalid=invalid_role
-                    disabled=Signal::derive(move || pending.get() || write_lock.get())
+                    disabled=locked
                 >
                     <Textarea
                         value=role
@@ -284,12 +528,12 @@ pub fn AgentEditor(
                     />
                 </Field>
                 <Field
-                    control_id="agent-visibility"
+                    control_id=visibility_id.clone()
                     label=move || t_string!(i18n, agents.visibility_label).to_owned()
-                    disabled=Signal::derive(move || pending.get() || write_lock.get())
+                    disabled=locked
                 >
                     <Select
-                        id="agent-visibility"
+                        id=visibility_id
                         open=visibility_open
                         value=visibility
                     >
@@ -299,71 +543,39 @@ pub fn AgentEditor(
                         />
                         <SelectContent>
                             <SelectItem
-                                id="agent-visibility-private"
+                                id=visibility_private_id
                                 value="private"
                                 label=move || t_string!(i18n, agents.visibility_private).to_owned()
                             >{move || t!(i18n, agents.visibility_private_help)}</SelectItem>
                             <SelectItem
-                                id="agent-visibility-public"
+                                id=visibility_public_id
                                 value="public"
                                 label=move || t_string!(i18n, agents.visibility_public).to_owned()
                             >{move || t!(i18n, agents.visibility_public_help)}</SelectItem>
                         </SelectContent>
                     </Select>
                 </Field>
-                <Field
-                    control_id="agent-endpoint"
-                    label=move || t_string!(i18n, agents.endpoint_label).to_owned()
-                    description=move || t_string!(i18n, agents.endpoint_help).to_owned()
-                    disabled=Signal::derive(move || pending.get() || write_lock.get())
-                >
-                    <Input
-                        value=endpoint
-                        input_type=InputType::Url
-                        placeholder="https://agent.example/ag-ui"
-                    />
-                </Field>
-                <Field
-                    control_id="agent-auth"
-                    label=move || t_string!(i18n, agents.auth_label).to_owned()
-                    description=move || {
-                        let mode_help = if editing { t_string!(i18n, agents.auth_edit_help) }
-                            else { t_string!(i18n, agents.auth_help) };
-                        format!("{} {}", mode_help, t_string!(i18n, common.secret_entry_help))
+                {if editing {
+                    remote_fields().into_any()
+                } else {
+                    view! {
+                        <details
+                            class="ob-bot-remote-disclosure"
+                            open=move || {
+                                !openbot_contracts::text::trim_ecmascript(&endpoint.get()).is_empty()
+                                    || (attempted.get()
+                                        && auth.status().get() != SecretInputStatus::Empty)
+                            }
+                        >
+                            <summary>
+                                <span>{move || t!(i18n, agents.remote_section_toggle)}</span>
+                                <IconView icon=Icon::ChevronRight size=IconSize::Inline />
+                            </summary>
+                            <div class="ob-agent-editor-fields">{remote_fields()}</div>
+                        </details>
                     }
-                    invalid=Signal::derive(move || attempted.get() && auth.status().get() == SecretInputStatus::Invalid)
-                    disabled=Signal::derive(move || pending.get() || write_lock.get())
-                >
-                    <SecretInput
-                        controller=auth
-                        placeholder="Bearer …"
-                    />
-                </Field>
-                <div class="ob-agent-connection-row">
-                    <Button
-                        variant=ButtonVariant::Chip
-                        size=ButtonSize::Small
-                        disabled=Signal::derive(move || {
-                            pending.get()
-                                || connection_pending.get()
-                                || openbot_contracts::text::trim_ecmascript(&endpoint.get()).is_empty()
-                        })
-                        on_activate=test
-                    >
-                        {move || if connection_pending.get() {
-                            t_string!(i18n, agents.connection_testing).to_owned()
-                        } else {
-                            t_string!(i18n, agents.connection_test).to_owned()
-                        }}
-                    </Button>
-                    {move || connection.get().map(|state| view! {
-                        <p
-                            class="ob-agent-connection-status"
-                            data-state=state.token()
-                            role="status"
-                        >{connection_text(i18n, &state)}</p>
-                    })}
-                </div>
+                    .into_any()
+                }}
             </div>
             <Show when=move || form_invalid.get()>
                 <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>{move || t!(i18n, agents.form_error)}</Notice>
@@ -374,7 +586,7 @@ pub fn AgentEditor(
             <div class="ob-agent-editor-actions">
                 <Button
                     variant=ButtonVariant::Primary
-                    disabled=Signal::derive(move || pending.get() || write_lock.get())
+                    disabled=locked
                     on_activate=move |_| save.run(())
                 >
                     {move || if pending.get() {
@@ -387,11 +599,22 @@ pub fn AgentEditor(
                 </Button>
                 <Button
                     variant=ButtonVariant::Ghost
-                    disabled=Signal::derive(move || pending.get() || write_lock.get())
+                    disabled=locked
                     on_activate=cancel
                 >{move || t!(i18n, common.cancel)}</Button>
             </div>
         </section>
+    }
+}
+
+fn external_navigation_available() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        !crate::api::desktop_transport::is_tauri_host()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
     }
 }
 

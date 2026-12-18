@@ -7,7 +7,7 @@ use leptos::prelude::*;
 use openbot_contracts::agent::AgentProfile;
 use openbot_contracts::ids::BotId;
 
-use crate::features::agents::use_agent_directory;
+use crate::features::agents::{use_agent_directory, use_new_bot_modal};
 use crate::features::bot_threads::{BotWorkList, use_bot_work};
 use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;
@@ -21,6 +21,7 @@ use crate::primitives::{
 pub(super) fn SidebarAssistants() -> impl IntoView {
     let i18n = use_i18n();
     let directory = use_agent_directory();
+    let new_bot_modal = use_new_bot_modal();
     let work = use_bot_work();
     let expanded = RwSignal::new(HashSet::<BotId>::new());
     let unlisted = Memo::new(move |_| {
@@ -32,7 +33,19 @@ pub(super) fn SidebarAssistants() -> impl IntoView {
     });
     view! {
         <SidebarGroup>
-            <SidebarGroupLabel>{move || t!(i18n, shell.nav_agents)}</SidebarGroupLabel>
+            <div class="ob-sidebar-group-heading">
+                <SidebarGroupLabel>{move || t!(i18n, shell.nav_agents)}</SidebarGroupLabel>
+                <button
+                    id="sidebar-new-bot"
+                    type="button"
+                    class="ob-sidebar-row-action"
+                    aria-label=move || t_string!(i18n, shell.new_bot).to_owned()
+                    title=move || t_string!(i18n, shell.new_bot).to_owned()
+                    on:click=move |_| new_bot_modal.open()
+                >
+                    <IconView icon=Icon::Plus size=IconSize::Inline />
+                </button>
+            </div>
             <Show when=move || directory.loading.get() && directory.agents.with(Vec::is_empty)>
                 <p class="ob-sidebar-loading" role="status">{move || t!(i18n, common.loading)}</p>
             </Show>

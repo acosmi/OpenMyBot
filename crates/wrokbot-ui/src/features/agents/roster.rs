@@ -17,7 +17,7 @@ use crate::primitives::{
     Button, ButtonSize, ButtonVariant, IconSize, IconView, Notice, NoticeTone,
 };
 
-use super::{AgentCard, AgentEditor, AgentProfilePanel};
+use super::{AgentCard, AgentProfilePanel, use_new_bot_modal};
 
 /// Current-user coworker roster with URL-owned create/detail state and a recoverable hidden list.
 #[component]
@@ -26,11 +26,14 @@ pub fn AgentsPage() -> impl IntoView {
     set_shell_title(move || vec![t_string!(i18n, shell.nav_agents).to_owned()]);
     let query = use_query_map();
     let navigate = use_navigate();
-    let creating = Memo::new(move |_| query.get().get("new").as_deref() == Some("true"));
-    let selected_agent_id = Memo::new(move |_| {
-        (!creating.get())
-            .then(|| query.get().get("agent"))
-            .flatten()
+    let new_bot_modal = use_new_bot_modal();
+    let selected_agent_id = Memo::new(move |_| query.get().get("agent"));
+    let url_create_navigate = navigate.clone();
+    Effect::new(move |_| {
+        if query.get().get("new").as_deref() == Some("true") {
+            new_bot_modal.open();
+            url_create_navigate("/agents", Default::default());
+        }
     });
     let agents = RwSignal::new(Vec::<AgentProfile>::new());
     let hidden_agents = RwSignal::new(Vec::<AgentProfile>::new());
@@ -71,12 +74,7 @@ pub fn AgentsPage() -> impl IntoView {
         move |_| reload_generation.update(|generation| *generation = generation.saturating_add(1));
     let close_navigate = navigate.clone();
     let close = move |_| close_navigate("/agents", Default::default());
-    let cancel_navigate = use_navigate();
-    let create_cancel = UnsyncCallback::new(move |_| {
-        cancel_navigate("/agents", Default::default());
-    });
-    let create_navigate = navigate.clone();
-    let open_create = move |_| create_navigate("/agents?new=true", Default::default());
+    let open_create = move |_| new_bot_modal.open();
     let changed_navigate = navigate.clone();
     let changed = UnsyncCallback::new(move |agent: AgentProfile| {
         reload_generation.update(|generation| *generation = generation.saturating_add(1));
@@ -92,7 +90,7 @@ pub fn AgentsPage() -> impl IntoView {
         closed_navigate("/agents", Default::default());
     });
     let detail_agent = Signal::derive(move || selected_agent_id.get());
-    let panel_open = Signal::derive(move || creating.get() || selected_agent_id.get().is_some());
+    let panel_open = Signal::derive(move || selected_agent_id.get().is_some());
 
     view! {
         <DetailPanelLayout open=panel_open>
@@ -209,31 +207,16 @@ pub fn AgentsPage() -> impl IntoView {
             </DetailPanelMain>
             <DetailPanel
                 id="agent-profile-panel"
-                title=move || if creating.get() {
-                    t_string!(i18n, agents.new_coworker).to_owned()
-                } else {
-                    t_string!(i18n, agents.profile).to_owned()
-                }
+                title=move || t_string!(i18n, agents.profile).to_owned()
                 open=panel_open
                 return_focus_id="agents-roster-focus"
                 on_close=close
             >
-                <Show
-                    when=move || creating.get()
-                    fallback=move || view! {
-                        <AgentProfilePanel
-                            agent_id=detail_agent
-                            on_changed=changed
-                            on_closed=closed
-                        />
-                    }
-                >
-                    <AgentEditor
-                        profile=None
-                        on_saved=changed
-                        on_cancel=create_cancel
-                    />
-                </Show>
+                <AgentProfilePanel
+                    agent_id=detail_agent
+                    on_changed=changed
+                    on_closed=closed
+                />
             </DetailPanel>
         </DetailPanelLayout>
     }

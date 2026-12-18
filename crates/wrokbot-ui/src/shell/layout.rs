@@ -45,6 +45,7 @@ pub fn AppLayout(children: Children) -> impl IntoView {
     let i18n = use_i18n();
     provide_ui_preferences(i18n);
     crate::features::agents::AgentDirectory::provide();
+    crate::features::agents::NewBotModalControl::provide();
     BotWork::provide();
     ShellAccount::provide();
     provide_context(ShellTitle(RwSignal::new(Vec::new())));
@@ -117,6 +118,7 @@ pub fn AppLayout(children: Children) -> impl IntoView {
                     <WorkbenchPane is_workbench_route=workbench_route />
                 </div>
             </div>
+            <crate::features::agents::NewBotModal />
         </SidebarProvider>
     }
 }
