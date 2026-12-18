@@ -55,7 +55,15 @@ pub(super) fn ModelEditor(target: EditTarget, close: UnsyncCallback<()>) -> impl
                     {move || current.get().map(|result| match result {
                         Ok(Some(base)) if !deleting && base.has_credential => view! { <super::revision::ModelRevisionEditor base close/> }.into_any(),
                         Ok(base) => view! { <ModelForm base deleting close/> }.into_any(),
-                        Err(_) => view! { <div class="ob-library-form"><Notice tone=NoticeTone::Error>{move ||t!(i18n, models.load_failed)}</Notice><Button on_activate=move |_| current.refetch()>{move ||t!(i18n, models.refresh)}</Button><Button on_activate=move |_|close.run(())>{move ||t!(i18n, common.close)}</Button></div> }.into_any()
+                        Err(_) => view! {
+                            <div class="ob-library-form">
+                                <Notice tone=NoticeTone::Error>{move || t!(i18n, models.load_failed)}</Notice>
+                                <div class="ob-library-form-actions">
+                                    <Button on_activate=move |_| current.refetch()>{move || t!(i18n, models.refresh)}</Button>
+                                    <Button on_activate=move |_| close.run(())>{move || t!(i18n, common.close)}</Button>
+                                </div>
+                            </div>
+                        }.into_any()
                     })}
                 </Suspense>
     }

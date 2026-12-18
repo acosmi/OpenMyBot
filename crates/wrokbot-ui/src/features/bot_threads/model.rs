@@ -253,7 +253,7 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
                                 .map_or_else(|| choice.connection_id.clone(), selection_key);
                             let disabled = choice.selection.is_none();
                             let supports = state.supports_explicit;
-                            let label = format!("{} · {}", choice.name, choice.model);
+                            let label = choice.name.clone();
                             view! {
                                 <SelectItem
                                     id=format!("bot-model-{}", choice.connection_id)

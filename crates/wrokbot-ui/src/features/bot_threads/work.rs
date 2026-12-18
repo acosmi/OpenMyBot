@@ -142,6 +142,14 @@ impl BotWork {
         self.thread_error.set(false);
     }
 
+    /// Remember a conversation for an assistant before navigating to its `/bot` route.
+    pub(crate) fn remember_for(self, agent_id: &BotId, thread_id: &ThreadId) {
+        #[cfg(target_arch = "wasm32")]
+        remember_thread(agent_id, thread_id);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = (agent_id, thread_id);
+    }
+
     /// Mint and open a new conversation with the shown assistant.
     pub(crate) fn start_new(self) {
         let Some(agent_id) = self.agent_id.get_untracked() else {

@@ -292,7 +292,7 @@ pub fn ApprovalPage() -> impl IntoView {
             <PageActions>
                 <Button
                     variant=ButtonVariant::Chip
-                    size=ButtonSize::Medium
+                    size=ButtonSize::Small
                     disabled=loading
                     loading=loading
                     on_activate=refresh_page
@@ -371,14 +371,18 @@ pub(crate) fn InlineToolApprovals(
             <For
                 each={move || actions.cards().into_iter().filter(|card| run.get().as_ref() == Some(&card.run_id)).collect::<Vec<_>>()}
                 key=|card| (card.approval_id.clone(), super::attention::binding(card))
-                children=move |card| view! { <ApprovalCard card actions /> }
+                children=move |card| view! { <ApprovalCard card actions inline=true /> }
             />
         </div>
     }
 }
 
 #[component]
-fn ApprovalCard(card: ApprovalCardView, actions: ToolApprovalActions) -> impl IntoView {
+fn ApprovalCard(
+    card: ApprovalCardView,
+    actions: ToolApprovalActions,
+    #[prop(optional)] inline: bool,
+) -> impl IntoView {
     let i18n = use_i18n();
     let current_binding = super::attention::binding(&card);
     let current_details = !card.arguments.is_empty();
@@ -438,12 +442,26 @@ fn ApprovalCard(card: ApprovalCardView, actions: ToolApprovalActions) -> impl In
     let change = card.change.clone();
     view! {
         <article class="ob-approval-card" aria-labelledby=article_heading_id data-approval-id=approval_id>
-            <header class="ob-approval-card-header">
-                <div class="ob-approval-title-group">
-                    <IconView icon=Icon::ShieldCheck size=IconSize::Navigation />
-                    <div>
-                        <h2 id=heading_id class="ob-approval-title">{card.tool_title}</h2>
-                        {server.map(|server| view! { <p class="ob-approval-server">{server}</p> })}
+            <header class="flex items-start justify-between gap-3 px-4 pt-3 pb-2">
+                <div class="flex items-start gap-2 min-w-0">
+                    <IconView icon=Icon::ShieldCheck size=IconSize::Inline />
+                    <div class="min-w-0">
+                        {if inline {
+                            view! {
+                                <h3 id=heading_id class="m-0 text-sm font-medium leading-snug text-fg">
+                                    {card.tool_title}
+                                </h3>
+                            }
+                            .into_any()
+                        } else {
+                            view! {
+                                <h2 id=heading_id class="m-0 text-base font-medium leading-snug text-fg">
+                                    {card.tool_title}
+                                </h2>
+                            }
+                            .into_any()
+                        }}
+                        {server.map(|server| view! { <p class="m-0 text-xs text-fg-muted">{server}</p> })}
                     </div>
                 </div>
                 <Badge tone=BadgeTone::Caution>
@@ -451,7 +469,7 @@ fn ApprovalCard(card: ApprovalCardView, actions: ToolApprovalActions) -> impl In
                 </Badge>
             </header>
 
-            <div class="ob-approval-source">
+            <div class="flex flex-wrap items-center gap-2 px-4 py-1 text-xs text-fg-muted">
                 <Timestamp at=card.requested_at />
                 <TechnicalDetails copy=format!("{}\n{}\n{}", card.bot_id.as_str(), card.run_id.as_str(), card.call_id.as_str())>
                     <code>{card.bot_id.as_str().to_owned()}</code>
@@ -482,7 +500,7 @@ fn ApprovalCard(card: ApprovalCardView, actions: ToolApprovalActions) -> impl In
             </Show>
 
             {current_details.then(|| view! {
-            <dl class="ob-approval-facts">
+            <dl class="grid grid-cols-2 gap-3 px-4 py-3 m-0">
                 <div class="ob-approval-fact">
                     <dt>{move || t!(i18n, admin.approval_effect)}</dt>
                     <dd>{move || effect_label(i18n, effect)}</dd>
@@ -535,7 +553,7 @@ fn ApprovalCard(card: ApprovalCardView, actions: ToolApprovalActions) -> impl In
             <footer class="ob-approval-actions">
                 <Button
                     variant=ButtonVariant::DangerText
-                    size=ButtonSize::Medium
+                    size=ButtonSize::Small
                     disabled=unavailable
                     loading=is_loading
                     on_activate=deny
@@ -545,7 +563,7 @@ fn ApprovalCard(card: ApprovalCardView, actions: ToolApprovalActions) -> impl In
                 </Button>
                 <Button
                     variant=ButtonVariant::Primary
-                    size=ButtonSize::Medium
+                    size=ButtonSize::Small
                     disabled=unavailable
                     loading=is_loading
                     on_activate=grant

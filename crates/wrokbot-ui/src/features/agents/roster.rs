@@ -12,7 +12,10 @@ use crate::features::layout::{
     PageWidth, StaggerItem,
 };
 use crate::i18n::{t, t_string, use_i18n};
-use crate::primitives::{Button, ButtonSize, ButtonVariant, Notice, NoticeTone};
+use crate::icons::Icon;
+use crate::primitives::{
+    Button, ButtonSize, ButtonVariant, IconSize, IconView, Notice, NoticeTone,
+};
 
 use super::{AgentCard, AgentEditor, AgentProfilePanel};
 
@@ -107,7 +110,10 @@ pub fn AgentsPage() -> impl IntoView {
                                     variant=ButtonVariant::Primary
                                     size=ButtonSize::Small
                                     on_activate=open_create
-                                >{move || t!(i18n, agents.new_coworker)}</Button>
+                                >
+                                    <IconView icon=Icon::Plus size=IconSize::Inline />
+                                    {move || t!(i18n, agents.new_coworker)}
+                                </Button>
                             </div>
                             <Show when=move || loading.get()>
                                 <div class="ob-loading" role="status">

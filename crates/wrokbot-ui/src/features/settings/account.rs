@@ -3,7 +3,7 @@ use crate::{
     api::load_current_user,
     features::layout::PageSection,
     i18n::{t, t_string, use_i18n},
-    primitives::{Button, ButtonSize, ButtonVariant, Notice, NoticeTone},
+    primitives::{Badge, BadgeTone, Button, ButtonSize, ButtonVariant, Notice, NoticeTone},
 };
 use leptos::prelude::*;
 use openbot_contracts::auth::Role;
@@ -14,17 +14,29 @@ pub(super) fn AccountSummary() -> impl IntoView {
     let user = LocalResource::new(load_current_user);
     view! {
         <PageSection heading_id="settings-account-title" title=move || t_string!(i18n, account.title).to_owned()>
-            <Suspense fallback=move || view! { <p class="ob-page-intro" role="status">{move || t!(i18n, account.loading)}</p> }>
+            <Suspense fallback=move || view! { <p class="ob-loading" role="status">{move || t!(i18n, account.loading)}</p> }>
                 {move || user.get().map(|result| match result {
                     Ok(identity) => {
                         let name = identity.name.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| identity.email.clone());
                         let administrator = identity.role == Role::Admin;
                         view! {
-                            <div class="ob-settings-preference-row">
-                                <div class="ob-settings-preference-copy"><h3>{name}</h3><p>{identity.email}</p></div>
-                                <span>{move || if administrator { t_string!(i18n, account.role_admin).to_owned() } else { t_string!(i18n, account.role_member).to_owned() }}</span>
+                            <div class="ob-settings-preference-list">
+                                <div class="ob-settings-preference-row">
+                                    <div class="ob-compact-row-main">
+                                        <strong class="text-sm font-semibold text-fg truncate">{name}</strong>
+                                        <span class="ob-compact-row-meta">{identity.email}</span>
+                                    </div>
+                                    <div class="ob-compact-row-actions">
+                                        <Badge tone=BadgeTone::Neutral>
+                                            {move || if administrator {
+                                                t_string!(i18n, account.role_admin).to_owned()
+                                            } else {
+                                                t_string!(i18n, account.role_member).to_owned()
+                                            }}
+                                        </Badge>
+                                    </div>
+                                </div>
                             </div>
-                            <p class="ob-page-intro">{move || t!(i18n, account.profile_source)}</p>
                         }.into_any()
                     }
                     Err(_) => view! {
@@ -35,10 +47,11 @@ pub(super) fn AccountSummary() -> impl IntoView {
                     }.into_any()
                 })}
             </Suspense>
-        </PageSection>
-        <PageSection heading_id="settings-account-usage" title=move || t_string!(i18n, account.usage_title).to_owned()>
-            <p class="ob-page-intro">{move || t!(i18n, account.usage_pending)}</p>
-            <p class="ob-page-intro">{move || t!(i18n, account.cap_boundary)}</p>
+            <div id="settings-account-usage" class="ob-readonly-capability-bar" role="status">
+                <span>{move || t!(i18n, account.profile_source)}</span>
+                <span>{move || t!(i18n, account.usage_pending)}</span>
+                <span>{move || t!(i18n, account.cap_boundary)}</span>
+            </div>
         </PageSection>
     }
 }

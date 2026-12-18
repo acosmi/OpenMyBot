@@ -233,7 +233,7 @@ pub fn SettingsPage() -> impl IntoView {
                                 <div class="ob-run-cost-budget-footer">
                                     <Button
                                         variant=ButtonVariant::Primary
-                                        size=ButtonSize::Medium
+                                        size=ButtonSize::Small
                                         loading=saving
                                         disabled=write_lock
                                         on_activate=save

@@ -22,8 +22,8 @@ use crate::api::list_channels;
 use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;
 use crate::primitives::{
-    Button, ButtonSize, ButtonVariant, IconSize, IconView, Input, InputType, Notice,
-    NoticePresentation, NoticeTone, SidebarGroup, SidebarGroupLabel, SidebarNavList, SidebarRow,
+    Button, ButtonSize, ButtonVariant, IconSize, IconView, Notice, NoticePresentation, NoticeTone,
+    SidebarGroup, SidebarGroupLabel, SidebarNavList, SidebarRow,
 };
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -31,14 +31,13 @@ const FIRST_RETRY_MS: u32 = 500;
 #[cfg(any(target_arch = "wasm32", test))]
 const MAX_RETRY_MS: u32 = 30_000;
 
-/// The channel group. `search_open` is toggled by the sidebar header's filter button.
+/// The channel group. `search` is owned by the chat-mode sidebar filter input.
 #[component]
-pub(super) fn SidebarChannels(search_open: RwSignal<bool>) -> impl IntoView {
+pub(super) fn SidebarChannels(search: RwSignal<String>) -> impl IntoView {
     let i18n = use_i18n();
     let location = use_location();
     let channels = RwSignal::new(Vec::<ChannelSummary>::new());
     let next_cursor = RwSignal::new(None::<String>);
-    let search = RwSignal::new(String::new());
     let loading = RwSignal::new(true);
     let loading_more = RwSignal::new(false);
     let load_error = RwSignal::new(false);
@@ -100,11 +99,6 @@ pub(super) fn SidebarChannels(search_open: RwSignal<bool>) -> impl IntoView {
                     <IconView icon=Icon::Plus size=IconSize::Inline />
                 </a>
             </div>
-            <div id="sidebar-search-panel" hidden=move || !search_open.get()>
-                <Input value=search input_type=InputType::Search
-                    aria_label=move || t_string!(i18n, channels.search_label).to_owned()
-                    placeholder=move || t_string!(i18n, channels.search_placeholder) />
-            </div>
             <Show when=move || loading.get()>
                 <p class="ob-sidebar-loading" role="status">{move || t!(i18n, common.loading)}</p>
             </Show>
@@ -127,7 +121,6 @@ pub(super) fn SidebarChannels(search_open: RwSignal<bool>) -> impl IntoView {
                             <SidebarRow
                                 href
                                 label=channel.name
-                                secondary=channel.last_message
                                 time=channel.last_message_at
                                 current=Signal::derive(move || row_location.pathname.get() == current_href)
                             />

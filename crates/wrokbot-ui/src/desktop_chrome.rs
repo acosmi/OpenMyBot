@@ -39,7 +39,7 @@ pub(crate) fn start_drag(event: MouseEvent) {
             return;
         };
         // This is a UI affordance check, never evidence of authenticated hardware input.
-        if !target.matches(".ob-shell-topbar,.ob-sidebar-header,.ob-shell-identity").unwrap_or(false)
+        if !target.matches(".ob-shell-topbar,.ob-sidebar-header,.ob-shell-identity,.ob-icon-rail,.ob-pane-header").unwrap_or(false)
             || target.closest("a,button,input,textarea,select,summary,[contenteditable],[role=button],[role=combobox]").ok().flatten().is_some()
             || event.client_x() < 88
         { return; }

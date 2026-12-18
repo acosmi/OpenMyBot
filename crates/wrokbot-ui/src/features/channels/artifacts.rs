@@ -2143,9 +2143,11 @@ pub(crate) fn ArtifactMessageActions(
     let phase = Memo::new(move |_| operation.get().map(|op| op.phase));
     view! {
         <div data-artifact-message-actions="">
-            <Button variant=ButtonVariant::Ghost size=ButtonSize::Small disabled=disabled on_activate=save>
-                {move || t!(i18n, artifacts.save)}
-            </Button>
+            <span class="opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 hover:opacity-100 focus-within:opacity-100">
+                <Button variant=ButtonVariant::Ghost size=ButtonSize::Small disabled=disabled on_activate=save>
+                    {move || t!(i18n, artifacts.save)}
+                </Button>
+            </span>
             <Show when=move || phase.get() == Some(SavePhase::Saving)>
                 <span role="status">{move || t!(i18n, artifacts.saving)}</span>
             </Show>
