@@ -46,7 +46,9 @@ mod local {
     };
     use openbot_contracts::auth::AuthContext;
     use openbot_contracts::request_binding::RequestBindingIssuer;
-    use openbot_domain::runtime_capabilities::{LocalConfirmationFact, WindowBindingClaim};
+    use openbot_domain::runtime_capabilities::{
+        Evidence, LocalConfirmationFact, WindowBindingClaim,
+    };
     use openbot_infra::auth::single_user::desktop_local::DesktopLocalAuthority;
     use openbot_infra::db::pool::DatabasePool as Pool;
     use openbot_infra::runtime_capability_facts::{
@@ -63,18 +65,28 @@ mod local {
     pub(crate) struct DesktopRuntimeCapabilityFactory {
         pool: Pool,
         installation: DesktopLocalAuthority,
+        sdk_gateway_release: Evidence,
         host: Arc<OnceLock<Host>>,
         facts: OnceLock<Weak<PostgresRuntimeCapabilityFacts>>,
         revision: Arc<RuntimeCapabilityRevisionOwner>,
     }
     impl DesktopRuntimeCapabilityFactory {
+        #[cfg(test)]
         pub(crate) fn new(
             pool: Pool,
             installation: DesktopLocalAuthority,
         ) -> Result<Arc<Self>, Error> {
+            Self::new_with_sdk_gateway_release(pool, installation, Evidence::Missing)
+        }
+        pub(crate) fn new_with_sdk_gateway_release(
+            pool: Pool,
+            installation: DesktopLocalAuthority,
+            sdk_gateway_release: Evidence,
+        ) -> Result<Arc<Self>, Error> {
             Ok(Arc::new(Self {
                 pool,
                 installation,
+                sdk_gateway_release,
                 host: Arc::new(OnceLock::new()),
                 facts: OnceLock::new(),
                 revision: Arc::new(RuntimeCapabilityRevisionOwner::new()?),
@@ -111,6 +123,7 @@ mod local {
     }
     struct LocalCollector {
         installation: DesktopLocalAuthority,
+        sdk_gateway_release: Evidence,
         host: Arc<OnceLock<Host>>,
         facts: Arc<PostgresRuntimeCapabilityFacts>,
         revision: Arc<RuntimeCapabilityRevisionOwner>,
@@ -129,6 +142,7 @@ mod local {
                 .map_err(|_| Error::MissingHostSource)?;
             Ok(Arc::new(LocalCollector {
                 installation: self.installation.clone(),
+                sdk_gateway_release: self.sdk_gateway_release,
                 host: self.host.clone(),
                 facts,
                 revision: self.revision.clone(),
@@ -292,7 +306,9 @@ mod local {
                     .observe_desktop_local(auth, &self.installation, &witness.scope, deadline)
                     .await?;
                 witness.expected_confirmation = witness.check(auth, deadline)?;
-                snapshot = snapshot.with_local_confirmation(witness.expected_confirmation);
+                snapshot = snapshot
+                    .with_local_confirmation(witness.expected_confirmation)
+                    .with_sdk_gateway(self.sdk_gateway_release);
                 let scope = witness.scope.clone();
                 snapshot
                     .with_host_tail(Arc::new(witness))
@@ -321,7 +337,9 @@ mod local {
                     return Err(Error::NotCurrent);
                 }
                 witness.expected_confirmation = witness.check(auth, deadline)?;
-                snapshot = snapshot.with_local_confirmation(witness.expected_confirmation);
+                snapshot = snapshot
+                    .with_local_confirmation(witness.expected_confirmation)
+                    .with_sdk_gateway(self.sdk_gateway_release);
                 Ok(snapshot.with_host_tail(Arc::new(witness)).apply(observed))
             })
         }

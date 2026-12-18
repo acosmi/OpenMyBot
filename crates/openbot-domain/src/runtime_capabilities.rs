@@ -149,7 +149,6 @@ impl CapabilityId {
             self,
             Self::AgentTools
                 | Self::ModelCustomV1
-                | Self::ModelSelectionV2
                 | Self::ModelSdkGateway
                 | Self::ModelAccountBridge
                 | Self::PixelEgress
@@ -1227,10 +1226,9 @@ fn add_first_level_blockers(
     }
     // Reaching this level means every model key and configuration above is present.
     match id {
-        CapabilityId::AgentTools
-        | CapabilityId::ModelCustomV1
-        | CapabilityId::ModelSelectionV2
-        | CapabilityId::ModelSdkGateway => push_provider(blockers, model.provider),
+        CapabilityId::AgentTools | CapabilityId::ModelCustomV1 | CapabilityId::ModelSdkGateway => {
+            push_provider(blockers, model.provider)
+        }
         CapabilityId::ModelAccountBridge => {
             push_bridge_source(blockers, facts.account_bridge_source);
             if facts.account_bridge_source == BridgeSourceFact::Available {
@@ -1257,6 +1255,7 @@ fn add_first_level_blockers(
         }
         CapabilityId::DynamicSso => push_provider(blockers, facts.sso_provider),
         CapabilityId::Workspace
+        | CapabilityId::ModelSelectionV2
         | CapabilityId::LocalConfirmation
         | CapabilityId::BackupRestore
         | CapabilityId::DevicePairing => {}
@@ -1598,5 +1597,131 @@ mod tests {
         for (index, id) in ORDER.iter().copied().enumerate() {
             assert_eq!(id.ordinal(), index);
         }
+    }
+
+    #[test]
+    fn model_selection_v2_ignores_default_model_key_and_provider_and_sdk_gateway_obeys_five_levels()
+    {
+        let window = WindowBindingClaim::declare("main", 1).unwrap();
+        let claim = BindingClaim::declare(
+            ActorId::new("desktop-local-user"),
+            AuthGeneration::new(0),
+            HostMode::DesktopLocal,
+            SessionLiveness::Active,
+            Some(window),
+        )
+        .unwrap();
+        let supported = Presence::Present {
+            independent_api: Evidence::Present,
+            release_dependency: Evidence::Present,
+        };
+        let mut facts = RuntimeCapabilityFacts {
+            implementations: ImplementationSet {
+                workspace: supported,
+                agent_tools: supported,
+                model_custom_v1: supported,
+                model_selection_v2: supported,
+                model_sdk_gateway: supported,
+                model_account_bridge: Presence::Absent,
+                browser_control: Presence::Absent,
+                native_control: Presence::Absent,
+                pixel_egress: Presence::Absent,
+                local_confirmation: supported,
+                backup_restore: Presence::Absent,
+                dynamic_sso: Presence::Absent,
+                device_pairing: Presence::Absent,
+            },
+            acting_policy: PolicyFact::Configured,
+            model_key: ModelKeyFact::Absent,
+            custom_model: ModelSourceFacts {
+                key: ModelKeyFact::Absent,
+                provider: ProviderFact::Unknown,
+            },
+            sdk_model: ModelSourceFacts {
+                key: ModelKeyFact::Absent,
+                provider: ProviderFact::Unknown,
+            },
+            bridge_model: ModelSourceFacts {
+                key: ModelKeyFact::Absent,
+                provider: ProviderFact::Unknown,
+            },
+            custom_model_config: ConfigFact::Missing,
+            selection_v2_config: ConfigFact::Present,
+            sdk_gateway_config: ConfigFact::Present,
+            account_bridge_config: ConfigFact::Missing,
+            account_bridge_source: BridgeSourceFact::Unknown,
+            backup_config: ConfigFact::Missing,
+            sso_config: ConfigFact::Missing,
+            sso_provider: ProviderFact::Unknown,
+            pairing_config: ConfigFact::Missing,
+            model_provider: ProviderFact::Disconnected,
+            computer_source: SourceFact::Absent,
+            native_source: SourceFact::Absent,
+            screen_source: SourceFact::Absent,
+            os_capture: PermissionFact::Denied,
+            os_accessibility: PermissionFact::Denied,
+            os_input: PermissionFact::Denied,
+            pixel_model_consent: PermissionFact::Denied,
+            product_permissions: [PermissionFact::Granted; 13],
+            local_confirmation: LocalConfirmationFact::Fresh,
+        };
+        let runtime = NonZeroU64::new(1).unwrap();
+        let projected = project_runtime_capabilities(RuntimeCapabilityRequest {
+            current_runtime: runtime,
+            observed_runtime: runtime,
+            current_binding: &claim,
+            observed_binding: &claim,
+            revision: "rev-1",
+            facts: &facts,
+        })
+        .unwrap();
+        assert_eq!(
+            projected.status(CapabilityId::ModelSelectionV2),
+            CapabilityStatus {
+                id: CapabilityId::ModelSelectionV2,
+                state: CapabilityState::Ready,
+                reason_code: ReasonCode::CurrentChecksAvailable,
+            }
+        );
+        // Level 3 (ModelKeyFact::Absent) short-circuits before Level 4 (ProviderFact::Unknown).
+        assert_eq!(
+            projected.status(CapabilityId::ModelSdkGateway),
+            CapabilityStatus {
+                id: CapabilityId::ModelSdkGateway,
+                state: CapabilityState::Unconfigured,
+                reason_code: ReasonCode::ModelKeyMissing,
+            }
+        );
+
+        facts.selection_v2_config = ConfigFact::Missing;
+        facts.implementations.model_sdk_gateway = Presence::Present {
+            independent_api: Evidence::Present,
+            release_dependency: Evidence::Missing,
+        };
+        let projected = project_runtime_capabilities(RuntimeCapabilityRequest {
+            current_runtime: runtime,
+            observed_runtime: runtime,
+            current_binding: &claim,
+            observed_binding: &claim,
+            revision: "rev-2",
+            facts: &facts,
+        })
+        .unwrap();
+        assert_eq!(
+            projected.status(CapabilityId::ModelSelectionV2),
+            CapabilityStatus {
+                id: CapabilityId::ModelSelectionV2,
+                state: CapabilityState::Unconfigured,
+                reason_code: ReasonCode::ConfigurationMissing,
+            }
+        );
+        assert_eq!(
+            projected.status(CapabilityId::ModelSdkGateway),
+            CapabilityStatus {
+                id: CapabilityId::ModelSdkGateway,
+                state: CapabilityState::Unavailable,
+                reason_code: ReasonCode::ReleaseDependencyMissing,
+            }
+        );
     }
 }

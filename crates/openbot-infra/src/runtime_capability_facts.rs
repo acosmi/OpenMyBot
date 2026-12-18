@@ -111,6 +111,7 @@ pub(crate) struct RuntimeCapabilityAssemblyFactsInput {
     pub vault: CredentialRecordVault,
     pub default_key_id: String,
     pub environment_key: Option<Arc<SecretBytes>>,
+    pub sdk_gateway_origin: String,
     pub channels: ChannelRepo,
     pub people: PostgresPeopleAdministration,
     pub threads: PostgresThreadDirectory,
@@ -129,6 +130,7 @@ pub struct PostgresRuntimeCapabilityFacts {
     vault: CredentialRecordVault,
     default_key_id: String,
     environment_key: Option<Arc<SecretBytes>>,
+    sdk_gateway_origin: String,
     _workspace: WorkspaceReaders,
     workers: Arc<Workers>,
 }
@@ -228,12 +230,34 @@ enum Authority<'a> {
 /// A consumed, opaque last database snapshot; private clocks/epochs have no getters or Debug.
 pub struct RuntimeCapabilityJointSnapshot {
     facts: RuntimeCapabilityFacts,
+    custom_v2_config: ConfigFact,
+    sdk_v2_config: ConfigFact,
     tail: Arc<dyn RuntimeCapabilityTailWitness>,
 }
 impl RuntimeCapabilityJointSnapshot {
     pub fn with_local_confirmation(mut self, fact: LocalConfirmationFact) -> Self {
         self.facts.implementations.local_confirmation = supported();
         self.facts.local_confirmation = fact;
+        self
+    }
+    /// Attach Desktop Local SDK Gateway support, level-1 release dependency evidence, and v2 selection inventory facts (`spec revision R489`).
+    #[must_use]
+    pub fn with_sdk_gateway(mut self, release_dependency: Evidence) -> Self {
+        self.facts.implementations.model_sdk_gateway = Presence::Present {
+            independent_api: Evidence::Present,
+            release_dependency,
+        };
+        self.facts.sdk_gateway_config = ConfigFact::Present;
+        self.facts.implementations.model_selection_v2 = supported();
+        self.facts.selection_v2_config = match release_dependency {
+            Evidence::Present => {
+                combine_selection_v2_config(self.custom_v2_config, self.sdk_v2_config)
+            }
+            Evidence::Missing => self.custom_v2_config,
+            Evidence::Unknown => {
+                combine_selection_v2_config(self.custom_v2_config, ConfigFact::Unknown)
+            }
+        };
         self
     }
     pub fn apply(self, observation: RuntimeCapabilityObservation) -> RuntimeCapabilityObservation {
@@ -325,6 +349,7 @@ impl PostgresRuntimeCapabilityFacts {
             vault,
             default_key_id,
             environment_key,
+            sdk_gateway_origin,
             channels,
             people,
             threads,
@@ -334,6 +359,9 @@ impl PostgresRuntimeCapabilityFacts {
         if !policy.owns_pool(&pool) || !vault.matches_tenant(&tenant) {
             return Err(Error::MissingHostSource);
         }
+        let sdk_gateway_origin =
+            crate::gateway_authority::normalize_gateway_origin(&sdk_gateway_origin)
+                .map_err(|_| Error::MissingHostSource)?;
         Ok(Self {
             pool,
             deployment,
@@ -342,6 +370,7 @@ impl PostgresRuntimeCapabilityFacts {
             vault,
             default_key_id,
             environment_key,
+            sdk_gateway_origin,
             _workspace: WorkspaceReaders {
                 _channels: channels,
                 _people: people,
@@ -498,11 +527,16 @@ impl PostgresRuntimeCapabilityFacts {
                 deadline.check()?;
                 let unconfirmed = unconfirmed_sources(&*tx, &row, admission.restore_cohort(), deadline).await?;
                 current()?;
-                let mut facts = self.parse_snapshot(row, sso.cloned(), scope.host_mode()==HostMode::Server, deadline, unconfirmed).await?;
+                let mut parsed = self.parse_snapshot(row, sso.cloned(), scope.host_mode()==HostMode::Server, deadline, unconfirmed).await?;
                 if !auth.has_role(Role::User) && !auth.has_role(Role::Admin) {
-                    facts.product_permissions = [PermissionFact::Denied;13];
+                    parsed.facts.product_permissions = [PermissionFact::Denied;13];
                 }
-                Ok(RuntimeCapabilityJointSnapshot { facts,tail })
+                Ok(RuntimeCapabilityJointSnapshot {
+                    facts: parsed.facts,
+                    custom_v2_config: parsed.custom_v2_config,
+                    sdk_v2_config: parsed.sdk_v2_config,
+                    tail,
+                })
             }.await;
             // SQL/decoder/parser errors are also held until explicit rollback completes.
             tx.rollback().await.map_err(|_| Error::Unavailable)?;
@@ -520,10 +554,14 @@ impl PostgresRuntimeCapabilityFacts {
         server_sso: bool,
         deadline: CapabilityDeadline,
         unconfirmed: UnconfirmedSources,
-    ) -> Result<RuntimeCapabilityFacts, Error> {
+    ) -> Result<ParsedSnapshot, Error> {
         let policy: Value = row.try_get("policy").map_err(|_| Error::Unavailable)?;
         let custom: Value = row
             .try_get("custom_models")
+            .map_err(|_| Error::Unavailable)?;
+        let sdk: Value = row.try_get("sdk_models").map_err(|_| Error::Unavailable)?;
+        let current_generation: i64 = row
+            .try_get("current_generation")
             .map_err(|_| Error::Unavailable)?;
         let credentials: Value = row
             .try_get("default_credentials")
@@ -534,6 +572,7 @@ impl PostgresRuntimeCapabilityFacts {
         let vault = self.vault.clone();
         let actor = auth_actor_from_row(&row)?;
         let environment = self.environment_key.clone();
+        let sdk_gateway_origin = self.sdk_gateway_origin.clone();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let _tracked_worker = tokio::task::spawn_blocking(move || {
             let _admission = admission;
@@ -546,8 +585,14 @@ impl PostgresRuntimeCapabilityFacts {
                 } else {
                     observe_default_key(&credentials, &vault, environment.as_deref())
                 };
-                let (custom_model_config, custom_key) =
+                let (custom_model_config, custom_key, custom_v2_config) =
                     observe_custom(&custom, &vault, &actor, &unconfirmed.connections);
+                let (sdk_key, sdk_provider, sdk_v2_config) = observe_sdk(
+                    &sdk,
+                    current_generation,
+                    &sdk_gateway_origin,
+                    &unconfirmed.sdk_connections,
+                );
                 let sso_config = sso.as_ref().map_or(
                     if server_sso {
                         ConfigFact::Unknown
@@ -562,11 +607,17 @@ impl PostgresRuntimeCapabilityFacts {
                 facts.model_key = model_key;
                 facts.custom_model_config = custom_model_config;
                 facts.custom_model.key = custom_key;
+                facts.sdk_model.key = sdk_key;
+                facts.sdk_model.provider = sdk_provider;
                 facts.sso_config = sso_config;
                 if server_sso || sso.is_some() {
                     facts.implementations.dynamic_sso = supported();
                 }
-                Ok(facts)
+                Ok(ParsedSnapshot {
+                    facts,
+                    custom_v2_config,
+                    sdk_v2_config,
+                })
             })();
             let _ = sender.send(result);
         });
@@ -574,10 +625,27 @@ impl PostgresRuntimeCapabilityFacts {
     }
 }
 
+struct ParsedSnapshot {
+    facts: RuntimeCapabilityFacts,
+    custom_v2_config: ConfigFact,
+    sdk_v2_config: ConfigFact,
+}
+
+const fn combine_selection_v2_config(custom: ConfigFact, sdk: ConfigFact) -> ConfigFact {
+    if matches!(custom, ConfigFact::Present) || matches!(sdk, ConfigFact::Present) {
+        ConfigFact::Present
+    } else if matches!(custom, ConfigFact::Unknown) || matches!(sdk, ConfigFact::Unknown) {
+        ConfigFact::Unknown
+    } else {
+        ConfigFact::Missing
+    }
+}
+
 /// Restored credential sources not yet reconfirmed: their Vault-opens are skipped.
 struct UnconfirmedSources {
     default_key: bool,
     connections: std::collections::BTreeSet<String>,
+    sdk_connections: std::collections::BTreeSet<String>,
 }
 
 /// Read inside the facts transaction, before parsing and any Vault-open.
@@ -593,6 +661,7 @@ async fn unconfirmed_sources<C: tokio_postgres::GenericClient + Sync>(
     let mut sources = UnconfirmedSources {
         default_key: false,
         connections: std::collections::BTreeSet::new(),
+        sdk_connections: std::collections::BTreeSet::new(),
     };
     if cohort.is_none() {
         return Ok(sources);
@@ -635,6 +704,24 @@ async fn unconfirmed_sources<C: tokio_postgres::GenericClient + Sync>(
         };
         if unconfirmed(require_confirmed_before(tx, source, deadline.deadline()).await)? {
             sources.connections.insert(id.to_owned());
+        }
+    }
+    let sdk: Value = row.try_get("sdk_models").map_err(|_| Error::Unavailable)?;
+    for id in sdk
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(256)
+        .filter(|row| row.get("state").and_then(Value::as_str) == Some("ready"))
+        .filter_map(|row| row.get("id").and_then(Value::as_str))
+    {
+        let source = RequirementSource {
+            cohort,
+            kind: RequirementKind::SdkSecret,
+            source_ref: id,
+        };
+        if unconfirmed(require_confirmed_before(tx, source, deadline.deadline()).await)? {
+            sources.sdk_connections.insert(id.to_owned());
         }
     }
     Ok(sources)
@@ -886,22 +973,39 @@ fn observe_custom(
     vault: &CredentialRecordVault,
     actor: &ActorId,
     unconfirmed: &std::collections::BTreeSet<String>,
-) -> (ConfigFact, ModelKeyFact) {
+) -> (ConfigFact, ModelKeyFact, ConfigFact) {
     let Some(rows) = value.as_array() else {
-        return (ConfigFact::Unknown, ModelKeyFact::Unknown);
+        return (
+            ConfigFact::Unknown,
+            ModelKeyFact::Unknown,
+            ConfigFact::Unknown,
+        );
     };
     if rows.len() > 256 {
-        return (ConfigFact::Unknown, ModelKeyFact::Unknown);
+        return (
+            ConfigFact::Unknown,
+            ModelKeyFact::Unknown,
+            ConfigFact::Unknown,
+        );
     }
     if rows.is_empty() {
-        return (ConfigFact::Missing, ModelKeyFact::Absent);
+        return (
+            ConfigFact::Missing,
+            ModelKeyFact::Absent,
+            ConfigFact::Missing,
+        );
     }
     let mut configuration = false;
+    let mut v2_catalog = false;
     let mut key = false;
     let mut unknown = false;
     for row in rows {
         if row.get("bounded").and_then(Value::as_bool) != Some(true) {
-            return (ConfigFact::Unknown, ModelKeyFact::Unknown);
+            return (
+                ConfigFact::Unknown,
+                ModelKeyFact::Unknown,
+                ConfigFact::Unknown,
+            );
         }
         let text = |field| row.get(field).and_then(Value::as_str);
         let protocol = match text("protocol") {
@@ -925,6 +1029,9 @@ fn observe_custom(
             continue;
         }
         configuration = true;
+        if row.get("has_v2_catalog").and_then(Value::as_bool) == Some(true) {
+            v2_catalog = true;
+        }
         if row.get("secret_id").is_some_and(Value::is_null) {
             continue;
         }
@@ -968,8 +1075,13 @@ fn observe_custom(
         }
         key = true;
     }
+    let custom_v2 = if v2_catalog {
+        ConfigFact::Present
+    } else {
+        ConfigFact::Missing
+    };
     if key {
-        (ConfigFact::Present, ModelKeyFact::Present)
+        (ConfigFact::Present, ModelKeyFact::Present, custom_v2)
     } else if configuration {
         (
             ConfigFact::Present,
@@ -978,10 +1090,140 @@ fn observe_custom(
             } else {
                 ModelKeyFact::Absent
             },
+            custom_v2,
         )
     } else {
-        (ConfigFact::Invalid, ModelKeyFact::Absent)
+        (ConfigFact::Invalid, ModelKeyFact::Absent, custom_v2)
     }
+}
+
+fn observe_sdk(
+    value: &Value,
+    current_generation: i64,
+    expected_origin: &str,
+    unconfirmed: &std::collections::BTreeSet<String>,
+) -> (ModelKeyFact, ProviderFact, ConfigFact) {
+    let Some(rows) = value.as_array() else {
+        return (
+            ModelKeyFact::Unknown,
+            ProviderFact::Unknown,
+            ConfigFact::Unknown,
+        );
+    };
+    if rows.len() > 256 {
+        return (
+            ModelKeyFact::Unknown,
+            ProviderFact::Unknown,
+            ConfigFact::Unknown,
+        );
+    }
+    if rows.is_empty() {
+        return (
+            ModelKeyFact::Absent,
+            ProviderFact::Unknown,
+            ConfigFact::Missing,
+        );
+    }
+    let mut all_missing = true;
+    let mut any_operable_fresh_catalog = false;
+    let mut any_operable_active_catalog = false;
+    let mut any_needs_login = false;
+    for row in rows {
+        if row.get("bounded").and_then(Value::as_bool) != Some(true) {
+            return (
+                ModelKeyFact::Unknown,
+                ProviderFact::Unknown,
+                ConfigFact::Unknown,
+            );
+        }
+        let (
+            Some(id),
+            Some(state),
+            Some(issuer),
+            Some(auth_gen),
+            Some(has_pending_op),
+            Some(pending_expired),
+            Some(has_active_catalog),
+            Some(has_fresh_catalog),
+        ) = (
+            row.get("id").and_then(Value::as_str),
+            row.get("state").and_then(Value::as_str),
+            row.get("issuer").and_then(Value::as_str),
+            row.get("auth_generation").and_then(Value::as_i64),
+            row.get("has_pending_op").and_then(Value::as_bool),
+            row.get("pending_expired").and_then(Value::as_bool),
+            row.get("has_active_catalog").and_then(Value::as_bool),
+            row.get("has_fresh_catalog").and_then(Value::as_bool),
+        )
+        else {
+            return (
+                ModelKeyFact::Unknown,
+                ProviderFact::Unknown,
+                ConfigFact::Unknown,
+            );
+        };
+        match state {
+            "missing" => {}
+            "auth_required" => {
+                all_missing = false;
+                any_needs_login = true;
+            }
+            "rotation_pending" => {
+                all_missing = false;
+                if !has_pending_op {
+                    return (
+                        ModelKeyFact::Unknown,
+                        ProviderFact::Unknown,
+                        ConfigFact::Unknown,
+                    );
+                }
+                if pending_expired {
+                    any_needs_login = true;
+                }
+            }
+            "ready" => {
+                all_missing = false;
+                let operable = auth_gen == current_generation
+                    && issuer == expected_origin
+                    && !unconfirmed.contains(id);
+                if operable {
+                    if has_active_catalog {
+                        any_operable_active_catalog = true;
+                    }
+                    if has_fresh_catalog {
+                        any_operable_fresh_catalog = true;
+                    }
+                } else {
+                    any_needs_login = true;
+                }
+            }
+            _ => {
+                return (
+                    ModelKeyFact::Unknown,
+                    ProviderFact::Unknown,
+                    ConfigFact::Unknown,
+                );
+            }
+        }
+    }
+    let key = if all_missing {
+        ModelKeyFact::Absent
+    } else {
+        ModelKeyFact::Present
+    };
+    let provider = if any_operable_fresh_catalog {
+        ProviderFact::Available
+    } else if any_needs_login {
+        ProviderFact::Expired
+    } else {
+        ProviderFact::Unknown
+    };
+    let v2_config = if any_operable_active_catalog {
+        ConfigFact::Present
+    } else {
+        ConfigFact::Missing
+    };
+    (key, provider, v2_config)
 }
 
 fn supported() -> Presence {
@@ -1067,12 +1309,31 @@ custom_scan AS MATERIALIZED (SELECT mc.id,ms.id AS secret_id,
 custom_bounded AS MATERIALIZED (SELECT scan.id,scan.secret_id,mc.revision,bounds.bounded,
   CASE WHEN bounds.bounded THEN mc.name END AS name,CASE WHEN bounds.bounded THEN mc.protocol END AS protocol,
   CASE WHEN bounds.bounded THEN mc.endpoint END AS endpoint,CASE WHEN bounds.bounded THEN mc.model END AS model,
-  CASE WHEN bounds.bounded THEN ms.encrypted_value END AS encrypted_value
+  CASE WHEN bounds.bounded THEN ms.encrypted_value END AS encrypted_value,
+  EXISTS(SELECT 1 FROM public.custom_model_catalogs cc WHERE cc.connection_id=mc.id AND cc.deployment_id=mc.deployment_id AND cc.tenant_id=mc.tenant_id AND cc.owner_user_id=mc.owner_user_id AND cc.enabled=true AND NOT cc.retired AND cc.catalog_revision>0 AND cc.model_id='custom:'::text||mc.id::text) AS has_v2_catalog
   FROM custom_scan scan JOIN public.model_connections mc ON mc.id=scan.id
   LEFT JOIN public.model_connection_secrets ms ON ms.id=scan.secret_id AND ms.connection_id=mc.id
   AND ms.deployment_id=mc.deployment_id AND ms.tenant_id=mc.tenant_id AND ms.owner_user_id=mc.owner_user_id AND ms.retired_at IS NULL
   CROSS JOIN LATERAL (SELECT scan.cipher_bounded AND scan.bytes<=1048576 AND totals.total<=1048576 AND totals.count<=256 AS bounded
     FROM (SELECT sum(bytes) AS total,count(*) AS count FROM custom_scan) totals) bounds),
+sdk_scan AS MATERIALIZED (SELECT sc.id,sc.auth_generation,
+  CASE WHEN octet_length(sc.state)<=32 THEN sc.state END AS state,
+  CASE WHEN octet_length(sc.issuer)<=2048 THEN sc.issuer END AS issuer,
+  op.id IS NOT NULL AS has_pending_op,
+  coalesce(op.created_at < statement_timestamp() - interval '60 seconds',false) AS pending_expired,
+  EXISTS(SELECT 1 FROM public.sdk_gateway_model_catalogs cat WHERE cat.connection_id=sc.id AND cat.deployment_id=sc.deployment_id AND cat.tenant_id=sc.tenant_id AND cat.owner_user_id=sc.owner_user_id AND NOT cat.retired) AS has_active_catalog,
+  EXISTS(SELECT 1 FROM public.sdk_gateway_model_catalogs cat WHERE cat.connection_id=sc.id AND cat.deployment_id=sc.deployment_id AND cat.tenant_id=sc.tenant_id AND cat.owner_user_id=sc.owner_user_id AND NOT cat.retired AND cat.refreshed_at >= statement_timestamp() - interval '24 hours') AS has_fresh_catalog,
+  64::bigint+coalesce(octet_length(sc.state),0)::bigint+coalesce(octet_length(sc.issuer),0)::bigint AS bytes
+  FROM public.sdk_gateway_connections sc
+  LEFT JOIN public.sdk_gateway_operations op ON op.id=sc.pending_operation_id AND op.connection_id=sc.id AND op.deployment_id=sc.deployment_id AND op.tenant_id=sc.tenant_id AND op.owner_user_id=sc.owner_user_id
+  WHERE sc.deployment_id=$2 AND sc.tenant_id=$3 AND sc.owner_user_id=$1 AND sc.enabled=true AND sc.deleted_at IS NULL ORDER BY sc.id LIMIT 257),
+sdk_bounded AS MATERIALIZED (SELECT bounds.bounded,scan.id,scan.auth_generation,
+  CASE WHEN bounds.bounded THEN scan.state END AS state,
+  CASE WHEN bounds.bounded THEN scan.issuer END AS issuer,
+  scan.has_pending_op,scan.pending_expired,scan.has_active_catalog,scan.has_fresh_catalog
+  FROM sdk_scan scan
+  CROSS JOIN LATERAL (SELECT scan.state IS NOT NULL AND scan.issuer IS NOT NULL AND scan.bytes<=1048576 AND totals.total<=1048576 AND totals.count<=256 AS bounded
+    FROM (SELECT sum(bytes) AS total,count(*) AS count FROM sdk_scan) totals) bounds),
 sso_scan AS MATERIALIZED (SELECT CASE WHEN octet_length(id)<=512 THEN id END AS id,
   coalesce(octet_length(oidc_config),0)<=65536 AND coalesce(octet_length(saml_config),0)<=65536 AS cipher_bounded,
   coalesce(octet_length(id),0)::bigint+coalesce(octet_length(issuer),0)::bigint+coalesce(octet_length(provider_id),0)::bigint+
@@ -1092,8 +1353,10 @@ SELECT u.id AS user_id,CASE WHEN octet_length(u.email)<=512 THEN u.email END AS 
   s.id AS session_id,s.user_id AS session_user_id,CASE WHEN octet_length(s.token)<=512 THEN s.token END AS session_token,s.created_at AS session_created,s.updated_at AS session_updated,s.expires_at AS session_expires,s.auth_generation AS session_generation,
   coalesce((SELECT jsonb_agg(jsonb_build_object('id',CASE WHEN octet_length(id)<=512 THEN id END,'mode',CASE WHEN octet_length(mode)<=512 THEN mode END,'bounded',bounded,
     'deny',CASE WHEN bounded THEN deny END,'allow',CASE WHEN bounded THEN allow END)) FROM policy_scan),'[]'::jsonb) AS policy,
-  coalesce((SELECT jsonb_agg(CASE WHEN bounded THEN jsonb_build_object('bounded',true,'id',id,'name',name,'protocol',protocol,'endpoint',endpoint,'model',model,'revision',revision,'secret_id',secret_id,'encrypted_value',encrypted_value)
+  coalesce((SELECT jsonb_agg(CASE WHEN bounded THEN jsonb_build_object('bounded',true,'id',id,'name',name,'protocol',protocol,'endpoint',endpoint,'model',model,'revision',revision,'secret_id',secret_id,'encrypted_value',encrypted_value,'has_v2_catalog',has_v2_catalog)
     ELSE jsonb_build_object('bounded',false) END) FROM custom_bounded),'[]'::jsonb) AS custom_models,
+  coalesce((SELECT jsonb_agg(CASE WHEN bounded THEN jsonb_build_object('bounded',true,'id',id,'auth_generation',auth_generation,'state',state,'issuer',issuer,'has_pending_op',has_pending_op,'pending_expired',pending_expired,'has_active_catalog',has_active_catalog,'has_fresh_catalog',has_fresh_catalog)
+    ELSE jsonb_build_object('bounded',false) END) FROM sdk_bounded),'[]'::jsonb) AS sdk_models,
   coalesce((SELECT jsonb_agg(jsonb_build_object('id',id,'encrypted_value',CASE WHEN octet_length(encrypted_value)<=65536 THEN encrypted_value END)) FROM
     (SELECT id,encrypted_value FROM public.credentials WHERE kind='model' AND provider='openai' AND key_id=$4 AND revoked_at IS NULL ORDER BY created_at DESC,id DESC LIMIT 1) credential),'[]'::jsonb) AS default_credentials,
   coalesce((SELECT jsonb_agg(CASE WHEN bounded THEN jsonb_build_object('bounded',true,'provider_id',provider_id,'issuer',issuer,'domain',domain,'organization_id',organization_id,'oidc_config',oidc_config,'saml_config',saml_config)
@@ -1360,6 +1623,7 @@ mod consumers {
                         deadline,
                     )
                     .await?
+                    .with_sdk_gateway(Evidence::Present)
                     .into_observation(self.scope.clone(), &self.revision.next()?)
             })
         }
@@ -1380,7 +1644,8 @@ mod consumers {
                         None,
                         deadline,
                     )
-                    .await?;
+                    .await?
+                    .with_sdk_gateway(Evidence::Present);
                 Ok(snapshot.apply(observed?))
             })
         }
@@ -1435,6 +1700,7 @@ mod consumers {
                 vault: vault.clone(),
                 default_key_id: "openai-default".to_owned(),
                 environment_key: None,
+                sdk_gateway_origin: crate::gateway_authority::DEFAULT_SDK_GATEWAY_ORIGIN.to_owned(),
                 channels: ChannelRepo::new(pool.clone()),
                 people: PostgresPeopleAdministration::new(pool.clone(), None, vec![0x30; 32])
                     .unwrap(),
@@ -1533,6 +1799,215 @@ mod consumers {
             get_runtime_capabilities(Some(&collector), &auth)
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires OPENBOT_TEST_PG_BIN PostgreSQL 17.11 for an owned candidate"]
+    async fn t093_restore_cohort_unconfirmed_sdk_secret_projects_provider_expired_until_confirmed()
+    {
+        let restored = RestoreCurrentFixture::publish("", async |_| {}).await;
+        let (pool, dep, ten) = (
+            restored.pool.clone(),
+            DeploymentId::new("dep"),
+            TenantId::new("ten"),
+        );
+        let origin = crate::gateway_authority::normalize_gateway_origin(
+            crate::gateway_authority::DEFAULT_SDK_GATEWAY_ORIGIN,
+        )
+        .unwrap();
+        let conn_id = Uuid::now_v7();
+        let secret_id = Uuid::now_v7();
+        let model_id = format!("sdk_gateway:{conn_id}:claude-sonnet-4");
+        let mut client = pool.get().await.unwrap();
+        let tx = client.transaction().await.unwrap();
+        tx.batch_execute(&format!(
+            "INSERT INTO public.users(id,email,auth_generation) VALUES('{DESKTOP_LOCAL_ACTOR_ID}','{DESKTOP_LOCAL_EMAIL}',0);
+             INSERT INTO public.user_roles(user_id,role) VALUES('{DESKTOP_LOCAL_ACTOR_ID}','admin');"
+        ))
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO public.sdk_gateway_connections(
+                id,deployment_id,tenant_id,owner_user_id,name,issuer,client_id,account_id,
+                organization_id,auth_contract_version,error_contract_version,enabled,revision,
+                credential_generation,auth_generation,state,current_secret_id,pending_operation_id,
+                created_at,updated_at,deleted_at
+             ) VALUES ($1,'dep','ten',$2,'Restored SDK',$3,'client-1','acct-1','org-1',
+                       2,1,true,1,1,0,'ready',$4,NULL,clock_timestamp(),clock_timestamp(),NULL)",
+            &[&conn_id, &DESKTOP_LOCAL_ACTOR_ID, &origin, &secret_id],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO public.sdk_gateway_secrets(
+                id,connection_id,deployment_id,tenant_id,owner_user_id,credential_generation,
+                encrypted_value,created_at,retired_at
+             ) VALUES ($1,$2,'dep','ten',$3,1,'restored-ciphertext-never-opened',clock_timestamp(),NULL)",
+            &[&secret_id, &conn_id, &DESKTOP_LOCAL_ACTOR_ID],
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO public.sdk_gateway_model_catalogs(
+                model_id,connection_id,deployment_id,tenant_id,owner_user_id,model,protocol,
+                name,image_input,request_betas,catalog_revision,retired,refreshed_at,
+                created_at,updated_at
+             ) VALUES ($1,$2,'dep','ten',$3,'claude-sonnet-4','anthropic_messages',
+                       'Claude Sonnet 4',NULL,'',1,false,clock_timestamp(),clock_timestamp(),clock_timestamp())",
+            &[&model_id, &conn_id, &DESKTOP_LOCAL_ACTOR_ID],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        drop(client);
+
+        let requirement = crate::restore_reconfirmation::tests::bound_requirement(
+            &restored,
+            "sdk_secret",
+            &conn_id.to_string(),
+        )
+        .await;
+
+        let gate = restored.read_gate();
+        let vault = CredentialRecordVault::single_key(
+            ten.clone(),
+            KeyVersion::new(1),
+            WrappingKey::from_bytes(vec![0x31; 32]).unwrap(),
+        );
+        let policy = PolicyStore::postgres(pool.clone(), None);
+        let memory = Arc::new(crate::memory_admin::PostgresMemoryAdministration::new(
+            pool.clone(),
+        ));
+        let listener =
+            crate::thread_listener::ThreadListenerDatabase::desktop_local(5432, &[b'a'; 64])
+                .unwrap();
+        let facts =
+            PostgresRuntimeCapabilityFacts::from_assembly(RuntimeCapabilityAssemblyFactsInput {
+                pool: pool.clone(),
+                deployment: dep.clone(),
+                tenant: ten.clone(),
+                policy: policy.clone(),
+                vault: vault.clone(),
+                default_key_id: "openai-default".to_owned(),
+                environment_key: None,
+                sdk_gateway_origin: origin,
+                channels: ChannelRepo::new(pool.clone()),
+                people: PostgresPeopleAdministration::new(pool.clone(), None, vec![0x31; 32])
+                    .unwrap(),
+                threads: PostgresThreadDirectory::with_runtime(
+                    pool.clone(),
+                    listener,
+                    "restored-sdk-runtime".into(),
+                    time::Duration::seconds(30),
+                    gate.clone(),
+                )
+                .unwrap(),
+                tools: crate::agent_tools::PostgresBuiltInToolControlPlane::new(
+                    pool.clone(),
+                    dep.clone(),
+                    ten.clone(),
+                    policy,
+                    memory,
+                    gate.clone(),
+                ),
+                models: Arc::new(
+                    crate::model_connections::PostgresModelConnections::new(
+                        pool.clone(),
+                        vault,
+                        dep.clone(),
+                        ten.clone(),
+                        SecretBytes::new(vec![0x31; 32]),
+                    )
+                    .unwrap(),
+                ),
+            })
+            .unwrap();
+        let auth = AuthContextBuilder::from_verified_session(
+            dep,
+            ten,
+            ActorId::new(DESKTOP_LOCAL_ACTOR_ID),
+            AuthGeneration::new(0),
+            true,
+        )
+        .with_role(Role::Admin)
+        .build();
+        let (owner, issuer) =
+            RequestBindingOwnerLease::for_trusted_host(HostRequestBindingKind::DesktopWindow);
+        let binding = issuer
+            .bind_desktop_window(
+                &auth,
+                "main".to_owned(),
+                31,
+                Arc::new(RestoredWindow {
+                    gate,
+                    _owner: owner,
+                }),
+            )
+            .unwrap();
+        let auth = auth.with_verified_request_binding(binding).unwrap();
+        let revision = RuntimeCapabilityRevisionOwner::new().unwrap();
+        let scope = RuntimeCapabilityHostScope::for_desktop_local(
+            &issuer,
+            &auth,
+            revision.runtime_epoch(),
+            WindowBindingClaim::declare("main", 31).unwrap(),
+        )
+        .unwrap();
+        let collector = LocalCollector {
+            facts,
+            scope,
+            revision,
+        };
+
+        // Unconfirmed sdk_secret in restore cohort projects provider_expired even with <24h catalog!
+        let before = get_runtime_capabilities(Some(&collector), &auth)
+            .await
+            .unwrap();
+        let status =
+            |reply: &openbot_contracts::runtime_capabilities::RuntimeCapabilitiesResponse, id| {
+                let entry = reply
+                    .capabilities()
+                    .iter()
+                    .find(|entry| entry.id() == id)
+                    .unwrap();
+                (entry.state(), entry.reason_code())
+            };
+        assert_eq!(
+            status(&before, RuntimeCapabilityId::ModelSdkGateway),
+            (
+                RuntimeCapabilityState::Unavailable,
+                RuntimeCapabilityReasonCode::ProviderExpired
+            )
+        );
+        assert_eq!(
+            status(&before, RuntimeCapabilityId::ModelSelectionV2),
+            (
+                RuntimeCapabilityState::Unconfigured,
+                RuntimeCapabilityReasonCode::ConfigurationMissing
+            )
+        );
+
+        // Confirming sdk_secret restores both capabilities to Ready with zero Vault open!
+        restored
+            .confirm(requirement, DESKTOP_LOCAL_ACTOR_ID, "fresh_actor")
+            .await;
+        let after = get_runtime_capabilities(Some(&collector), &auth)
+            .await
+            .unwrap();
+        assert_eq!(
+            status(&after, RuntimeCapabilityId::ModelSdkGateway),
+            (
+                RuntimeCapabilityState::Ready,
+                RuntimeCapabilityReasonCode::CurrentChecksAvailable
+            )
+        );
+        assert_eq!(
+            status(&after, RuntimeCapabilityId::ModelSelectionV2),
+            (
+                RuntimeCapabilityState::Ready,
+                RuntimeCapabilityReasonCode::CurrentChecksAvailable
+            )
         );
     }
 }

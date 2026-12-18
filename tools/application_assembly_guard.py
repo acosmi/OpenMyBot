@@ -172,7 +172,11 @@ def _body(tokens: list[str], signature: str, *params: str) -> list[str]:
 
 def _server_input(server: list[str]) -> None:
     entry = "assemble_postgres_server_application"
-    if "assemble_postgres_application" in server or "assemble_with_automation" in server:
+    if (
+        "assemble_postgres_application" in server
+        or "assemble_postgres_desktop_application" in server
+        or "assemble_with_automation" in server
+    ):
         raise GuardError("Server may only consume the scoped assembly entry")
     imports = _direct(server, "use openbot_infra::application_assembly::{")
     names = _split_arguments(server[imports:_paired(server, imports - 1, "{", "}")])
@@ -200,14 +204,26 @@ def check_assembly(server_source: str, assembly_source: str) -> None:
     infra = TOKEN.findall(_module_facts(PurePosixPath(ASSEMBLY), assembly_source)[0])
     _server_input(server)
     input_param = "input: PostgresApplicationAssemblyInput"
+    sdk_param = "sdk_gateway: Option<DesktopSdkGatewayAssemblyInput>"
     generic = _body(infra, "pub async fn assemble_postgres_application", input_param)
+    desktop = _body(
+        infra,
+        "pub async fn assemble_postgres_desktop_application",
+        input_param,
+        sdk_param,
+    )
     scoped = _body(infra, "pub async fn assemble_postgres_server_application", input_param)
     shared = _body(
-        infra, "async fn assemble_with_automation", input_param,
+        infra,
+        "async fn assemble_with_automation",
+        input_param,
         "automation_authority: Option<crate::automation::PostgresAutomationAuthority>",
+        sdk_param,
     )
-    if generic != _tokens("assemble_with_automation(input, None).await"):
+    if generic != _tokens("assemble_with_automation(input, None, None).await"):
         raise GuardError("generic assembly must delegate without Server automation")
+    if desktop != _tokens("assemble_with_automation(input, None, sdk_gateway).await"):
+        raise GuardError("Desktop assembly must delegate without Server automation")
     if scoped != _tokens("""
         if input.delegation_authority.is_some() {
             return Err(fail("server_automation_authority"));
@@ -215,11 +231,11 @@ def check_assembly(server_source: str, assembly_source: str) -> None:
         let authority = crate::automation::PostgresAutomationAuthority::new(
             input.pool.clone(), input.deployment.clone(), input.tenant.clone(),
         );
-        assemble_with_automation(input, Some(authority)).await
+        assemble_with_automation(input, Some(authority), None).await
     """):
         raise GuardError("Server wrapper must reject outside delegation and forward its own authority")
-    # One private definition and the two explicit tail calls above; no third caller.
-    if infra.count("assemble_with_automation") != 3:
+    # One private definition and the three explicit tail calls above; no fourth caller.
+    if infra.count("assemble_with_automation") != 4:
         raise GuardError("unexpected shared assembly reference")
     _unique(infra, ("PostgresAutomationAuthority", "::", "new"), "scoped authority constructor")
     _unique(infra, ("OpenBotApplication", "::", "new"), "shared application constructor")

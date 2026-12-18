@@ -111,7 +111,13 @@ class AssemblyFlowTests(unittest.TestCase):
     """
     assembly = """
         pub async fn assemble_postgres_application(input: PostgresApplicationAssemblyInput) {
-            assemble_with_automation(input, None).await
+            assemble_with_automation(input, None, None).await
+        }
+        pub async fn assemble_postgres_desktop_application(
+            input: PostgresApplicationAssemblyInput,
+            sdk_gateway: Option<DesktopSdkGatewayAssemblyInput>,
+        ) {
+            assemble_with_automation(input, None, sdk_gateway).await
         }
         pub async fn assemble_postgres_server_application(input: PostgresApplicationAssemblyInput) {
             if input.delegation_authority.is_some() {
@@ -120,11 +126,12 @@ class AssemblyFlowTests(unittest.TestCase):
             let authority = crate::automation::PostgresAutomationAuthority::new(
                 input.pool.clone(), input.deployment.clone(), input.tenant.clone(),
             );
-            assemble_with_automation(input, Some(authority)).await
+            assemble_with_automation(input, Some(authority), None).await
         }
         async fn assemble_with_automation(
             input: PostgresApplicationAssemblyInput,
             automation_authority: Option<crate::automation::PostgresAutomationAuthority>,
+            sdk_gateway: Option<DesktopSdkGatewayAssemblyInput>,
         ) {
             let automation_enabled = automation_authority.is_some();
             let delegation_authority = automation_authority
@@ -146,7 +153,9 @@ class AssemblyFlowTests(unittest.TestCase):
         entry = "assemble_postgres_server_application"
         for server in (
             self.server.replace(entry, "assemble_postgres_application"),
+            self.server.replace(entry, "assemble_postgres_desktop_application"),
             self.server + "fn extra() { assemble_postgres_application(input); }",
+            self.server + "fn extra() { assemble_postgres_desktop_application(input, None); }",
             self.server + f"fn extra() {{ {entry}(input); }}",
             self.server.replace(entry + "(", "other(") + f'const NOTE: &str = "{entry}("; // {entry}(',
             self.server.replace(entry + "(", "other(") + f"#[cfg(test)] mod tests {{ fn t() {{ {entry}(i); }} }}",
@@ -165,20 +174,22 @@ class AssemblyFlowTests(unittest.TestCase):
 
     def test_wrappers_preserve_distinct_authority_contracts(self):
         for original, changed in (
-            ("input, None", "input, Some(authority)"),
+            ("input, None, None", "input, Some(authority), None"),
+            ("input, None, sdk_gateway", "input, Some(authority), sdk_gateway"),
             ("input.delegation_authority.is_some()", "false"),
             ("input.pool.clone()", "other.clone()"),
             ("input.deployment.clone()", "other.clone()"),
             ("input.tenant.clone()", "other.clone()"),
-            ("Some(authority)", "None"),
-            ("assemble_with_automation(input, Some(authority)).await", "other(input).await"),
+            ("Some(authority), None", "None, None"),
+            ("Some(authority), None", "Some(authority), Some(sdk)"),
+            ("assemble_with_automation(input, Some(authority), None).await", "other(input).await"),
             ("async fn assemble_with_automation", "pub async fn assemble_with_automation"),
             ("automation_authority.is_some()", "false"),
         ):
             with self.subTest(original=original), self.assertRaises(GuardError):
                 check_assembly(self.server, self.assembly.replace(original, changed))
         with self.assertRaisesRegex(GuardError, "shared assembly reference"):
-            check_assembly(self.server, self.assembly + "fn other() { assemble_with_automation(i, None); }")
+            check_assembly(self.server, self.assembly + "fn other() { assemble_with_automation(i, None, None); }")
 
     def test_same_owner_duplicate_or_missing_constructor_and_erasure_fail(self):
         for step in (
