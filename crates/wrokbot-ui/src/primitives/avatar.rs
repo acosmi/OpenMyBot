@@ -113,22 +113,54 @@ pub(crate) fn bot_mascot_src(avatar_seed: &str, name_hint: Option<&str>) -> &'st
     };
     let contains_any = |needles: &[&str]| needles.iter().any(|needle| combined.contains(needle));
 
-    if contains_any(&["research", "analyst", "研究", "分析"]) {
+    if contains_any(&["meal", "cook", "做饭", "菜单", "食谱"]) {
+        return "/brand/bots/general-cream.svg";
+    }
+    if contains_any(&["trip", "travel", "出行", "行程", "旅行"]) {
+        return "/brand/bots/general-mint.svg";
+    }
+    if contains_any(&[
+        "follow-up",
+        "partnership",
+        "customer",
+        "growth",
+        "market",
+        "ops",
+        "content planning",
+        "选题",
+        "客户",
+        "合作",
+        "跟进",
+        "增长",
+        "运营",
+    ]) {
+        return "/brand/bots/biz-growth.svg";
+    }
+    if contains_any(&[
+        "research",
+        "analyst",
+        "source comparison",
+        "研究",
+        "分析",
+        "对照",
+    ]) {
         return "/brand/bots/office-research.svg";
     }
-    if contains_any(&["task", "plan", "待办", "计划"]) {
-        return "/brand/bots/office-tasks.svg";
+    if contains_any(&["observation", "观察"]) {
+        return "/brand/bots/dev-data.svg";
     }
-    if contains_any(&["writ", "copy", "写作", "文案"]) {
-        return "/brand/bots/office-writing.svg";
-    }
-    if contains_any(&["note", "meet", "brief", "纪要", "会议"]) {
-        return "/brand/bots/office-notes.svg";
-    }
-    if contains_any(&["review", "审阅", "审查"]) {
+    if contains_any(&["code change", "code review", "变更审阅", "审阅", "审查"]) {
         return "/brand/bots/dev-review.svg";
     }
-    if contains_any(&["code", "dev", "eng", "代码", "研发"]) {
+    if contains_any(&["weekly work", "weekly review", "工作回顾", "周报"]) {
+        return "/brand/bots/office-tasks.svg";
+    }
+    if contains_any(&["review"]) {
+        return "/brand/bots/dev-review.svg";
+    }
+    if contains_any(&[
+        "issue", "repro", "code", "dev", "eng", "复现", "代码", "研发",
+    ]) {
         return "/brand/bots/dev-code.svg";
     }
     if contains_any(&["data", "sql", "metric", "数据"]) {
@@ -137,14 +169,30 @@ pub(crate) fn bot_mascot_src(avatar_seed: &str, name_hint: Option<&str>) -> &'st
     if contains_any(&["computer", "browser", "screen", "电脑", "浏览器"]) {
         return "/brand/bots/dev-computer.svg";
     }
+    if contains_any(&[
+        "article", "edit", "writ", "copy", "文章", "编辑", "写作", "文案",
+    ]) {
+        return "/brand/bots/office-writing.svg";
+    }
+    if contains_any(&["note", "meet", "brief", "纪要", "会议", "笔记"]) {
+        return "/brand/bots/office-notes.svg";
+    }
+    if contains_any(&[
+        "task",
+        "plan",
+        "action list",
+        "行动清单",
+        "待办",
+        "计划",
+        "排期",
+    ]) {
+        return "/brand/bots/office-tasks.svg";
+    }
     if contains_any(&["financ", "budget", "财务", "预算"]) {
         return "/brand/bots/biz-finance.svg";
     }
     if contains_any(&["legal", "compliance", "法务", "合规"]) {
         return "/brand/bots/biz-legal.svg";
-    }
-    if contains_any(&["growth", "market", "ops", "增长", "运营"]) {
-        return "/brand/bots/biz-growth.svg";
     }
     if contains_any(&["guard", "sec", "boundar", "安全", "守卫"]) {
         return "/brand/bots/biz-guard.svg";
@@ -268,6 +316,126 @@ mod tests {
             ("a5", Some("法务合规"), "/brand/bots/biz-legal.svg"),
             ("a6", Some("运营增长"), "/brand/bots/biz-growth.svg"),
             ("a7", Some("安全守卫"), "/brand/bots/biz-guard.svg"),
+            (
+                "agent_0193a1",
+                Some("会议行动清单"),
+                "/brand/bots/office-notes.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("Meeting action list"),
+                "/brand/bots/office-notes.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("资料对照研究"),
+                "/brand/bots/office-research.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("Source comparison"),
+                "/brand/bots/office-research.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("代码变更审阅"),
+                "/brand/bots/dev-review.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("Code change review"),
+                "/brand/bots/dev-review.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("文章编辑搭档"),
+                "/brand/bots/office-writing.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("Article editing teammate"),
+                "/brand/bots/office-writing.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("一周工作回顾"),
+                "/brand/bots/office-tasks.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("Weekly work review"),
+                "/brand/bots/office-tasks.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("问题复现整理"),
+                "/brand/bots/dev-code.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("Issue report organizer"),
+                "/brand/bots/dev-code.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("产品观察笔记"),
+                "/brand/bots/dev-data.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("Product observation notes"),
+                "/brand/bots/dev-data.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("内容选题排期"),
+                "/brand/bots/biz-growth.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("Content planning partner"),
+                "/brand/bots/biz-growth.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("客户会议准备"),
+                "/brand/bots/biz-growth.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("Customer meeting preparation"),
+                "/brand/bots/biz-growth.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("合作跟进草稿"),
+                "/brand/bots/biz-growth.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("Partnership follow-up draft"),
+                "/brand/bots/biz-growth.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("一周做饭安排"),
+                "/brand/bots/general-cream.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("Weekly meal organizer"),
+                "/brand/bots/general-cream.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("出行资料整理"),
+                "/brand/bots/general-mint.svg",
+            ),
+            (
+                "agent_0193a1",
+                Some("Travel information organizer"),
+                "/brand/bots/general-mint.svg",
+            ),
         ] {
             assert_eq!(bot_mascot_src(seed, name), expected);
         }
