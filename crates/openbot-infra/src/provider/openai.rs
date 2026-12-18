@@ -291,7 +291,7 @@ impl ProviderAdapter for OpenAiProvider {
     }
 }
 
-fn build_request_body(
+pub(super) fn build_request_body(
     protocol: OpenAiProtocol,
     model: &str,
     request: &ProviderRequest,
