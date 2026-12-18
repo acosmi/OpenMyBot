@@ -12,6 +12,7 @@ mod local_confirmation;
 mod memories;
 mod model_connections;
 pub(crate) mod runtime_capabilities;
+mod sdk_gateway_model_catalog;
 mod session_status;
 mod window_chrome;
 
@@ -1921,6 +1922,18 @@ impl DesktopTauriProtocol {
         }
         if path == "/api/me/model-connections" || path.starts_with("/api/me/model-connections/") {
             return self.model_connections(label, request, authority).await;
+        }
+        if sdk_gateway_model_catalog::owns_list_path(&path) {
+            return self
+                .sdk_gateway_model_catalog_list(label, request, authority)
+                .await;
+        }
+        if let Some(raw_connection_id) =
+            sdk_gateway_model_catalog::extract_refresh_connection_id(&path)
+        {
+            return self
+                .sdk_gateway_model_catalog_refresh(label, request, authority, raw_connection_id)
+                .await;
         }
         if path == "/api/memories" || path.starts_with("/api/memories/") {
             return self.memories(label, request, authority).await;

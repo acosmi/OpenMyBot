@@ -212,6 +212,8 @@ pub mod run_runtime;
 #[cfg(feature = "server-runtime")]
 pub mod sandboxed_components;
 #[cfg(feature = "server-runtime")]
+pub mod sdk_gateway_model_catalog;
+#[cfg(feature = "server-runtime")]
 pub mod store;
 pub mod tenant;
 #[cfg(feature = "server-runtime")]
