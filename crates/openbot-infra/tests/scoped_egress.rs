@@ -971,3 +971,174 @@ async fn https_connect_carries_real_tls_with_client_side_certificate_verificatio
     server.await.unwrap();
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn account_bridge_egress_requires_port_443_exact_domains_and_refuses_wildcards_or_ips() {
+    use openbot_infra::account_bridge_egress::AccountBridgeEgress;
+    use openbot_infra::net::scope_gateway::GatewayError;
+
+    assert_eq!(
+        AccountBridgeEgress::start(&[]).await.unwrap_err(),
+        GatewayError::Invalid
+    );
+    for bad in [
+        vec![("api.openai.com".to_owned(), 8443)],
+        vec![("*.openai.com".to_owned(), 443)],
+        vec![("127.0.0.1".to_owned(), 443)],
+        vec![("localhost".to_owned(), 443)],
+        vec![
+            ("api.openai.com".to_owned(), 443),
+            ("api.openai.com".to_owned(), 443),
+        ],
+    ] {
+        assert_eq!(
+            AccountBridgeEgress::start(&bad).await.unwrap_err(),
+            GatewayError::Invalid,
+            "{bad:?}"
+        );
+    }
+
+    let ok = AccountBridgeEgress::start(&[
+        ("api.openai.com".to_owned(), 443),
+        ("api.anthropic.com".to_owned(), 443),
+    ])
+    .await
+    .unwrap();
+    assert!(ok.listener_url().starts_with("http://127.0.0.1:"));
+    assert!(!format!("{ok:?}").contains(ok.binding().expose_password()));
+    let (records, dropped) = ok.shutdown().await.unwrap();
+    assert!(records.is_empty());
+    assert_eq!(dropped, 0);
+}
+
+#[tokio::test]
+async fn account_bridge_egress_refuses_missing_wrong_and_cross_instance_credentials_with_407() {
+    use openbot_infra::account_bridge_egress::AccountBridgeEgress;
+
+    let dns = resolver(vec!["127.0.0.1:9".parse().unwrap()]);
+    let first = AccountBridgeEgress::start_with_dialer(
+        dialer(dns.clone(), true),
+        &[("api.openai.com".to_owned(), 443)],
+    )
+    .await
+    .unwrap();
+    let second = AccountBridgeEgress::start_with_dialer(
+        dialer(dns.clone(), true),
+        &[("api.openai.com".to_owned(), 443)],
+    )
+    .await
+    .unwrap();
+    let binding = first.binding();
+    assert_ne!(
+        binding.expose_password(),
+        second.binding().expose_password()
+    );
+
+    for req in [
+        "CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\n\r\n".to_owned(),
+        "CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\nProxy-Authorization: Basic d3Jvbmc6cGFzcw==\r\n\r\n".to_owned(),
+        format!(
+            "CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\nProxy-Authorization: {}\r\n\r\n",
+            auth(&second.binding())
+        ),
+    ] {
+        status(&exchange(&binding, &req).await, 407);
+    }
+    assert_eq!(dns.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(first.stats().authentication_failures, 3);
+    let (records, dropped) = first.shutdown().await.unwrap();
+    assert!(records.is_empty());
+    assert_eq!(dropped, 0);
+    let _ = second.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn account_bridge_egress_refuses_unlisted_host_and_port_with_403_and_records_directional_bytes()
+ {
+    use openbot_infra::account_bridge_egress::AccountBridgeEgress;
+    use openbot_infra::net::scope_gateway::GatewayConnectionRecord;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let dns = resolver(vec!["127.0.0.1:9".parse().unwrap()]);
+    let egress = AccountBridgeEgress::start_with_dialer(
+        dialer(dns.clone(), true),
+        &[("api.openai.com".to_owned(), port)],
+    )
+    .await
+    .unwrap();
+    let binding = egress.binding();
+    let cred = auth(&binding);
+
+    // Non-allowlisted host and non-allowlisted port on allowlisted host both fail with 403 before DNS.
+    for denied in [
+        format!("evil.example.com:{port}"),
+        "api.openai.com:443".to_owned(),
+    ] {
+        let req = format!(
+            "CONNECT {denied} HTTP/1.1\r\nHost: {denied}\r\nProxy-Authorization: {cred}\r\n\r\n"
+        );
+        status(&exchange(&binding, &req).await, 403);
+    }
+    assert_eq!(dns.calls.load(Ordering::SeqCst), 0);
+
+    // Admitted CONNECT tunnel records exact canonical host, port, and directional byte counts,
+    // without retaining any inner payload content.
+    let upstream_task = tokio::spawn(async move {
+        let (mut upstream, _) = listener.accept().await.unwrap();
+        let mut up_buf = [0_u8; 17];
+        upstream.read_exact(&mut up_buf).await.unwrap();
+        assert_eq!(&up_buf, b"client->vendor-17");
+        upstream
+            .write_all(b"vendor->client-response-29B!!")
+            .await
+            .unwrap();
+        upstream.shutdown().await.unwrap();
+    });
+
+    let mut tunnel = connect(&binding, "api.openai.com", port).await;
+    tunnel.write_all(b"client->vendor-17").await.unwrap();
+    tunnel.shutdown().await.unwrap();
+    let mut down_buf = Vec::new();
+    tunnel.read_to_end(&mut down_buf).await.unwrap();
+    assert_eq!(&down_buf, b"vendor->client-response-29B!!");
+    drop(tunnel);
+    upstream_task.await.unwrap();
+
+    let (records, dropped) = egress.shutdown().await.unwrap();
+    assert_eq!(dropped, 0);
+    assert_eq!(records.len(), 3);
+    assert_eq!(
+        records[0],
+        GatewayConnectionRecord {
+            host: "evil.example.com".to_owned(),
+            port,
+            admitted: false,
+            bytes_up: 0,
+            bytes_down: 0,
+        }
+    );
+    assert_eq!(
+        records[1],
+        GatewayConnectionRecord {
+            host: "api.openai.com".to_owned(),
+            port: 443,
+            admitted: false,
+            bytes_up: 0,
+            bytes_down: 0,
+        }
+    );
+    // Exhaustive field pattern proves no URI path, header, or body field exists on the record type.
+    let GatewayConnectionRecord {
+        ref host,
+        port: recorded_port,
+        admitted,
+        bytes_up,
+        bytes_down,
+    } = records[2];
+    assert_eq!(host, "api.openai.com");
+    assert_eq!(recorded_port, port);
+    assert!(admitted);
+    assert_eq!(bytes_up, 17);
+    assert_eq!(bytes_down, 29);
+}
