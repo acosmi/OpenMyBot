@@ -422,6 +422,7 @@ pub(crate) fn ModelPicker(state: ModelComposer, disabled: Signal<bool>) -> impl 
                             let source_label = match source {
                                 ModelConnectionSource::Custom => t_string!(i18n, models.custom_source).to_owned(),
                                 ModelConnectionSource::SdkGateway => "SDK".to_owned(),
+                                ModelConnectionSource::AccountBridge => "Account Bridge".to_owned(),
                             };
                             let availability = if !enabled {
                                 t_string!(i18n, models.disabled).to_owned()

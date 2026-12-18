@@ -72,6 +72,7 @@
 // 的输出里会被淹没，只有 clippy 的 `-D warnings` 拦得住，那是半道闸门。
 #![deny(missing_docs)]
 
+pub mod account_bridge;
 pub mod agent;
 pub mod approval_preferences;
 pub mod artifact_read;

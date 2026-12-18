@@ -844,8 +844,17 @@ async fn account_bridge_refresh_durable_begin_lost_result_and_disconnect_retires
             .unwrap();
         let pending_relogin_id = pending_relogin.attempt_id();
 
+        // Wrong expected_revision returns Conflict without modifying the connection.
+        assert_eq!(
+            store
+                .disconnect_local(&auth, conn.id, Some(99), &cancel, deadline())
+                .await
+                .unwrap_err(),
+            AccountBridgeAuthorityError::Conflict
+        );
+
         let disc = store
-            .disconnect_local(&auth, conn.id, &cancel, deadline())
+            .disconnect_local(&auth, conn.id, Some(1), &cancel, deadline())
             .await
             .unwrap();
         assert_eq!(disc.connection_id, conn.id);
@@ -1192,6 +1201,298 @@ async fn account_bridge_people_admin_cascade_and_persisted_model_catalog_revisio
                 .unwrap_err(),
             AccountBridgeAuthorityError::AuthRequired
         );
+
+        // list_connections & list_model_catalog reflect auth_generation mismatch as auth_required / enabled=false.
+        let listed_after = store
+            .list_connections(&alice8, &cancel, deadline())
+            .await
+            .unwrap();
+        assert_eq!(listed_after.len(), 1);
+        assert_eq!(listed_after[0].state, AccountBridgeConnectionState::AuthRequired);
+        let catalog_after = store
+            .list_model_catalog(
+                &alice8,
+                AccountBridgeCatalogQuery {
+                    connection_id: Some(conn.id),
+                    include_retired: false,
+                    after_model_id: None,
+                    limit: 10,
+                },
+                &cancel,
+                deadline(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(catalog_after.len(), 2);
+        assert!(catalog_after.iter().all(|entry| !entry.enabled));
+
+        pool.close();
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL 17; explicit include-ignored only"]
+async fn account_bridge_coordinator_pg17_end_to_end_login_refresh_catalog_fold_and_disconnect() {
+    use async_trait::async_trait;
+    use openbot_application::account_bridge::{
+        AccountBridgeAdministration, AccountBridgeBrowserOpenError, AccountBridgeBrowserOpener,
+        AccountBridgeCoordinator, AccountBridgeFetchedModel, AccountBridgePlugin,
+        AccountBridgePluginChallenge, AccountBridgePluginError, AccountBridgePluginPoll,
+        AccountBridgePluginRefreshed,
+    };
+    use openbot_contracts::account_bridge::{
+        AccountBridgeLoginChallenge, AccountBridgeModelCatalogPageRequest,
+        AccountBridgeRemoteRevocation, BeginAccountBridgeLogin, DisconnectAccountBridgeConnection,
+        RefreshAccountBridgeModelCatalog,
+    };
+    use openbot_contracts::error::AppError;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    struct StubBrowser(Mutex<Vec<String>>);
+    #[async_trait]
+    impl AccountBridgeBrowserOpener for StubBrowser {
+        async fn open_https_url(
+            &self,
+            https_url: &str,
+        ) -> Result<(), AccountBridgeBrowserOpenError> {
+            self.0.lock().unwrap().push(https_url.to_owned());
+            Ok(())
+        }
+    }
+
+    struct StubPlugin {
+        polls: Mutex<VecDeque<Result<AccountBridgePluginPoll, AccountBridgePluginError>>>,
+        models: Mutex<VecDeque<Result<Vec<AccountBridgeFetchedModel>, AccountBridgePluginError>>>,
+        refresh: Mutex<Option<Result<AccountBridgePluginRefreshed, AccountBridgePluginError>>>,
+        revoked: Mutex<usize>,
+    }
+
+    #[async_trait]
+    impl AccountBridgePlugin for StubPlugin {
+        async fn login_start(
+            &self,
+            _attempt_id: Uuid,
+            _connector: AccountBridgeConnector,
+        ) -> Result<AccountBridgePluginChallenge, AccountBridgePluginError> {
+            Ok(AccountBridgePluginChallenge::Browser {
+                authorization_url: "https://vendor.example/auth?state=TOP-SECRET".to_owned(),
+            })
+        }
+
+        async fn login_poll(
+            &self,
+            _attempt_id: Uuid,
+        ) -> Result<AccountBridgePluginPoll, AccountBridgePluginError> {
+            self.polls
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Err(AccountBridgePluginError::Unavailable))
+        }
+
+        async fn login_cancel(&self, _attempt_id: Uuid) -> Result<(), AccountBridgePluginError> {
+            Ok(())
+        }
+
+        async fn refresh(
+            &self,
+            _connection_id: Uuid,
+            _connector: AccountBridgeConnector,
+            _credential_generation: u64,
+            _current_token_set: &SecretBytes,
+        ) -> Result<AccountBridgePluginRefreshed, AccountBridgePluginError> {
+            self.refresh
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(Err(AccountBridgePluginError::Unavailable))
+        }
+
+        async fn fetch_models(
+            &self,
+            _connection_id: Uuid,
+            _connector: AccountBridgeConnector,
+            _credential_generation: u64,
+            _token_set: &SecretBytes,
+        ) -> Result<Vec<AccountBridgeFetchedModel>, AccountBridgePluginError> {
+            self.models
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(Vec::new()))
+        }
+
+        async fn revoke(
+            &self,
+            _connection_id: Uuid,
+            _connector: AccountBridgeConnector,
+            _token_set: &SecretBytes,
+        ) -> AccountBridgeRemoteRevocation {
+            *self.revoked.lock().unwrap() += 1;
+            AccountBridgeRemoteRevocation::Revoked
+        }
+    }
+
+    let admin = harness::admin_config("native0057_coordinator_e2e");
+    harness::with_temp_database(&admin, "bridge57e2e", |config| async move {
+        let pool = pool::connect(&config.with_max_pool_size(8))
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut client = pool.get().await.map_err(|e| e.to_string())?;
+        fresh::apply(&mut client)
+            .await
+            .map_err(|e| e.to_string())?;
+        client
+            .batch_execute(
+                "INSERT INTO public.users(id,email,auth_generation) VALUES('alice','alice@example.test',7);\
+                 INSERT INTO public.user_roles(user_id,role) VALUES('alice','user');",
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        drop(client);
+
+        let store = Arc::new(make_store(pool.clone(), test_vault()));
+        let browser = Arc::new(StubBrowser(Mutex::new(Vec::new())));
+        let plugin = Arc::new(StubPlugin {
+            polls: Mutex::new(VecDeque::from([Ok(AccountBridgePluginPoll::Completed {
+                account_id: "acct-e2e-1".to_owned(),
+                token_set: SecretBytes::new(br#"{"access":"tok-v1"}"#.to_vec()),
+                expires_at: 4_102_444_800,
+            })])),
+            models: Mutex::new(VecDeque::from([
+                Err(AccountBridgePluginError::CredentialExpired),
+                Ok(vec![
+                    AccountBridgeFetchedModel {
+                        id: "claude-sonnet".to_owned(),
+                        display_name: "Claude Sonnet".to_owned(),
+                    },
+                    AccountBridgeFetchedModel {
+                        id: "claude-opus".to_owned(),
+                        display_name: "Claude Opus".to_owned(),
+                    },
+                ]),
+            ])),
+            refresh: Mutex::new(Some(Ok(AccountBridgePluginRefreshed {
+                token_set: SecretBytes::new(br#"{"access":"tok-v2"}"#.to_vec()),
+                expires_at: 4_102_448_400,
+            }))),
+            revoked: Mutex::new(0),
+        });
+        let coordinator = AccountBridgeCoordinator::new(store, plugin.clone(), browser.clone());
+        let alice7 = auth_ctx("alice", 7, Role::User);
+
+        let started = coordinator
+            .begin_login(
+                &alice7,
+                BeginAccountBridgeLogin {
+                    connector: AccountBridgeConnector::Anthropic,
+                    connection_id: None,
+                    name: Some("Anthropic Personal".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(started.challenge, Some(AccountBridgeLoginChallenge::Browser));
+        assert!(!serde_json::to_string(&started).unwrap().contains("TOP-SECRET"));
+        assert_eq!(
+            browser.0.lock().unwrap().as_slice(),
+            &["https://vendor.example/auth?state=TOP-SECRET"]
+        );
+
+        let completed = coordinator
+            .get_login(&alice7, started.attempt_id)
+            .await
+            .unwrap();
+        assert_eq!(completed.state, AccountBridgeLoginAttemptState::Completed);
+        let conn = completed.connection.unwrap();
+        assert_eq!(conn.credential_generation, 1);
+
+        // Catalog refresh hits CredentialExpired -> strict refresh advances gen 1 -> 2 -> stores 2 models.
+        let refreshed = coordinator
+            .refresh_model_catalog(
+                &alice7,
+                RefreshAccountBridgeModelCatalog {
+                    connection_id: conn.id.clone(),
+                    expected_connection_revision: conn.revision,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(refreshed.active_count, 2);
+
+        let list = coordinator.list_connections(&alice7).await.unwrap();
+        assert_eq!(list.connections.len(), 1);
+        assert_eq!(list.connections[0].credential_generation, 2);
+        assert!(!list.connections[0].needs_login);
+
+        let page = coordinator
+            .list_model_catalog(&alice7, AccountBridgeModelCatalogPageRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(page.models.len(), 2);
+        assert!(page.models.iter().all(|m| m.enabled && m.image_input.is_none()));
+
+        // Simulate restore advancing users.auth_generation 7 -> 8 without touching account_bridge_connections:
+        // list_connections must fold state -> auth_required (needs_login=true) and catalog entries -> enabled=false!
+        {
+            let client = pool.get().await.unwrap();
+            client
+                .execute(
+                    "UPDATE public.users SET auth_generation=8 WHERE id='alice'",
+                    &[],
+                )
+                .await
+                .unwrap();
+        }
+        let alice8 = auth_ctx("alice", 8, Role::User);
+        let folded = coordinator.list_connections(&alice8).await.unwrap();
+        assert_eq!(
+            folded.connections[0].state,
+            AccountBridgeConnectionState::AuthRequired
+        );
+        assert!(folded.connections[0].needs_login);
+        let folded_cat = coordinator
+            .list_model_catalog(&alice8, AccountBridgeModelCatalogPageRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(folded_cat.models.len(), 2);
+        assert!(folded_cat.models.iter().all(|m| !m.enabled));
+
+        // Disconnect at gen 8 (not operable -> remote_revocation == NotAttempted, zero plugin revoke calls).
+        assert_eq!(
+            coordinator
+                .disconnect_connection(
+                    &alice8,
+                    DisconnectAccountBridgeConnection {
+                        connection_id: conn.id.clone(),
+                        expected_connection_revision: 99,
+                    },
+                )
+                .await
+                .unwrap_err(),
+            AppError::RequestConflict {
+                resource: "account_bridge_connection"
+            }
+        );
+        let disc = coordinator
+            .disconnect_connection(
+                &alice8,
+                DisconnectAccountBridgeConnection {
+                    connection_id: conn.id,
+                    expected_connection_revision: 1,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(disc.local_disconnected);
+        assert_eq!(
+            disc.remote_revocation,
+            AccountBridgeRemoteRevocation::NotAttempted
+        );
+        assert_eq!(*plugin.revoked.lock().unwrap(), 0);
 
         pool.close();
         Ok(())

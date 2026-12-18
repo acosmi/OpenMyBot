@@ -148,6 +148,7 @@ pub struct OpenBotApplication<
     automation_definitions: Option<std::sync::Arc<dyn crate::automation::AutomationDefinitions>>,
     sdk_gateway_model_catalog:
         Option<std::sync::Arc<dyn crate::sdk_gateway_model_catalog::SdkGatewayModelCatalog>>,
+    account_bridge: Option<std::sync::Arc<dyn crate::account_bridge::AccountBridgeAdministration>>,
     runtime_capabilities:
         Option<std::sync::Arc<dyn crate::runtime_capabilities::RuntimeCapabilitiesCollector>>,
     heartbeat_period: Duration,
@@ -206,6 +207,7 @@ impl<R>
             delegation_runtime: None,
             automation_definitions: None,
             sdk_gateway_model_catalog: None,
+            account_bridge: None,
             runtime_capabilities: None,
             heartbeat_period: DEFAULT_HEARTBEAT_PERIOD,
         }
@@ -248,6 +250,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             delegation_runtime: self.delegation_runtime,
             automation_definitions: self.automation_definitions,
             sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
+            account_bridge: self.account_bridge,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
         }
@@ -288,6 +291,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             delegation_runtime: self.delegation_runtime,
             automation_definitions: self.automation_definitions,
             sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
+            account_bridge: self.account_bridge,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
         }
@@ -328,6 +332,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             delegation_runtime: self.delegation_runtime,
             automation_definitions: self.automation_definitions,
             sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
+            account_bridge: self.account_bridge,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
         }
@@ -372,6 +377,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             delegation_runtime: self.delegation_runtime,
             automation_definitions: self.automation_definitions,
             sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
+            account_bridge: self.account_bridge,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
         }
@@ -412,6 +418,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             delegation_runtime: self.delegation_runtime,
             automation_definitions: self.automation_definitions,
             sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
+            account_bridge: self.account_bridge,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
         }
@@ -452,6 +459,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             delegation_runtime: self.delegation_runtime,
             automation_definitions: self.automation_definitions,
             sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
+            account_bridge: self.account_bridge,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
         }
@@ -495,6 +503,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             delegation_runtime: self.delegation_runtime,
             automation_definitions: self.automation_definitions,
             sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
+            account_bridge: self.account_bridge,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
         }
@@ -703,6 +712,16 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
         self
     }
 
+    /// Attach Desktop Local built-in Account Bridge administration; absence fails closed (503).
+    #[must_use]
+    pub fn with_account_bridge(
+        mut self,
+        service: std::sync::Arc<dyn crate::account_bridge::AccountBridgeAdministration>,
+    ) -> Self {
+        self.account_bridge = Some(service);
+        self
+    }
+
     /// Attach the real current host's non-Serde capability collector.
     #[must_use]
     pub fn with_runtime_capabilities(
@@ -769,6 +788,71 @@ where
                 )
                 .await?,
             )),
+            AppCommand::ListAccountBridgeConnections => Ok(AppReply::AccountBridgeConnections(
+                crate::account_bridge::list_account_bridge_connections(
+                    self.account_bridge.as_deref(),
+                    auth,
+                )
+                .await?,
+            )),
+            AppCommand::BeginAccountBridgeLogin(input) => Ok(AppReply::AccountBridgeLoginAttempt(
+                crate::account_bridge::begin_account_bridge_login(
+                    self.account_bridge.as_deref(),
+                    auth,
+                    input,
+                )
+                .await?,
+            )),
+            AppCommand::GetAccountBridgeLogin { attempt_id } => {
+                Ok(AppReply::AccountBridgeLoginAttempt(
+                    crate::account_bridge::get_account_bridge_login(
+                        self.account_bridge.as_deref(),
+                        auth,
+                        attempt_id,
+                    )
+                    .await?,
+                ))
+            }
+            AppCommand::CancelAccountBridgeLogin { attempt_id } => {
+                Ok(AppReply::AccountBridgeLoginAttempt(
+                    crate::account_bridge::cancel_account_bridge_login(
+                        self.account_bridge.as_deref(),
+                        auth,
+                        attempt_id,
+                    )
+                    .await?,
+                ))
+            }
+            AppCommand::DisconnectAccountBridgeConnection(input) => {
+                Ok(AppReply::AccountBridgeConnectionDisconnected(
+                    crate::account_bridge::disconnect_account_bridge_connection(
+                        self.account_bridge.as_deref(),
+                        auth,
+                        input,
+                    )
+                    .await?,
+                ))
+            }
+            AppCommand::RefreshAccountBridgeModelCatalog(input) => {
+                Ok(AppReply::AccountBridgeModelCatalogRefresh(
+                    crate::account_bridge::refresh_account_bridge_model_catalog(
+                        self.account_bridge.as_deref(),
+                        auth,
+                        input,
+                    )
+                    .await?,
+                ))
+            }
+            AppCommand::ListAccountBridgeModelCatalog(input) => {
+                Ok(AppReply::AccountBridgeModelCatalog(
+                    crate::account_bridge::list_account_bridge_model_catalog(
+                        self.account_bridge.as_deref(),
+                        auth,
+                        input,
+                    )
+                    .await?,
+                ))
+            }
             AppCommand::OpenArtifactRead(input) => Ok(AppReply::ArtifactReadOpened(
                 self.public_artifact_reads
                     .open(self.artifacts.as_ref(), auth, input)
@@ -2443,5 +2527,71 @@ mod tests {
             list_span.value_of("operation"),
             Some("list_sdk_gateway_model_catalog")
         );
+    }
+
+    #[test]
+    fn unassembled_account_bridge_commands_return_503_dependency_unavailable() {
+        use openbot_contracts::account_bridge::{
+            AccountBridgeConnector, AccountBridgeModelCatalogPageRequest, BeginAccountBridgeLogin,
+            DisconnectAccountBridgeConnection, RefreshAccountBridgeModelCatalog,
+        };
+        let service = OpenBotApplication::new(FakeChannelReader::empty());
+        let id = "01234567-89ab-7def-8123-456789abcdef".to_owned();
+        let cases = [
+            (
+                AppCommand::ListAccountBridgeConnections,
+                "list_account_bridge_connections",
+            ),
+            (
+                AppCommand::BeginAccountBridgeLogin(BeginAccountBridgeLogin {
+                    connector: AccountBridgeConnector::Openai,
+                    connection_id: None,
+                    name: None,
+                }),
+                "begin_account_bridge_login",
+            ),
+            (
+                AppCommand::GetAccountBridgeLogin {
+                    attempt_id: id.clone(),
+                },
+                "get_account_bridge_login",
+            ),
+            (
+                AppCommand::CancelAccountBridgeLogin {
+                    attempt_id: id.clone(),
+                },
+                "cancel_account_bridge_login",
+            ),
+            (
+                AppCommand::DisconnectAccountBridgeConnection(DisconnectAccountBridgeConnection {
+                    connection_id: id.clone(),
+                    expected_connection_revision: 1,
+                }),
+                "disconnect_account_bridge_connection",
+            ),
+            (
+                AppCommand::RefreshAccountBridgeModelCatalog(RefreshAccountBridgeModelCatalog {
+                    connection_id: id,
+                    expected_connection_revision: 1,
+                }),
+                "refresh_account_bridge_model_catalog",
+            ),
+            (
+                AppCommand::ListAccountBridgeModelCatalog(
+                    AccountBridgeModelCatalogPageRequest::default(),
+                ),
+                "list_account_bridge_model_catalog",
+            ),
+        ];
+        for (command, expected_op) in cases {
+            let (reply, span) = capture(service.execute(auth_for("actor-1"), command));
+            assert_eq!(
+                reply,
+                Err(AppError::DependencyUnavailable {
+                    dependency: "account_bridge",
+                })
+            );
+            assert_eq!(span.value_of("operation"), Some(expected_op));
+        }
     }
 }

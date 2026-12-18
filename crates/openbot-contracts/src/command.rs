@@ -30,6 +30,12 @@
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+use crate::account_bridge::{
+    AccountBridgeConnectionDisconnected, AccountBridgeConnectionList, AccountBridgeLoginAttempt,
+    AccountBridgeModelCatalogPage, AccountBridgeModelCatalogPageRequest,
+    AccountBridgeModelCatalogRefresh, BeginAccountBridgeLogin, DisconnectAccountBridgeConnection,
+    RefreshAccountBridgeModelCatalog,
+};
 use crate::agent::{
     AgentConnectionTestRequest, AgentConnectionVerdict, AgentLifecycleReceipt,
     AgentMutationRequest, AgentProfile, CallbackTokenIssued, CallbackTokenRevoked,
@@ -240,6 +246,28 @@ pub enum AppCommand {
     RefreshSdkGatewayModelCatalog(RefreshSdkGatewayModelCatalog),
     /// List the current actor's persisted SDK gateway model catalog page.
     ListSdkGatewayModelCatalog(SdkGatewayModelCatalogPageRequest),
+    /// List the current actor's non-deleted built-in account bridge connections.
+    ListAccountBridgeConnections,
+    /// Begin a host-minted built-in account bridge login attempt.
+    BeginAccountBridgeLogin(BeginAccountBridgeLogin),
+    /// Poll one host-minted account bridge login attempt.
+    #[serde(rename_all = "camelCase")]
+    GetAccountBridgeLogin {
+        /// Host-minted login attempt UUID.
+        attempt_id: String,
+    },
+    /// Cancel one pending host-minted account bridge login attempt.
+    #[serde(rename_all = "camelCase")]
+    CancelAccountBridgeLogin {
+        /// Host-minted login attempt UUID.
+        attempt_id: String,
+    },
+    /// Locally disconnect one account bridge connection and attempt single remote revocation.
+    DisconnectAccountBridgeConnection(DisconnectAccountBridgeConnection),
+    /// Refresh one operable account bridge connection's persisted model catalog inventory.
+    RefreshAccountBridgeModelCatalog(RefreshAccountBridgeModelCatalog),
+    /// List the current actor's persisted account bridge model catalog page.
+    ListAccountBridgeModelCatalog(AccountBridgeModelCatalogPageRequest),
     /// Read one current actor-owned connection.
     GetModelConnection {
         /// Opaque actor-owned connection identifier.
@@ -993,6 +1021,16 @@ pub enum AppReply {
     SdkGatewayModelCatalogRefresh(SdkGatewayModelCatalogRefresh),
     /// [`AppCommand::ListSdkGatewayModelCatalog`] response.
     SdkGatewayModelCatalog(SdkGatewayModelCatalogPage),
+    /// [`AppCommand::ListAccountBridgeConnections`] response.
+    AccountBridgeConnections(AccountBridgeConnectionList),
+    /// [`AppCommand::BeginAccountBridgeLogin`], [`AppCommand::GetAccountBridgeLogin`], or [`AppCommand::CancelAccountBridgeLogin`] response.
+    AccountBridgeLoginAttempt(AccountBridgeLoginAttempt),
+    /// [`AppCommand::DisconnectAccountBridgeConnection`] response.
+    AccountBridgeConnectionDisconnected(AccountBridgeConnectionDisconnected),
+    /// [`AppCommand::RefreshAccountBridgeModelCatalog`] response.
+    AccountBridgeModelCatalogRefresh(AccountBridgeModelCatalogRefresh),
+    /// [`AppCommand::ListAccountBridgeModelCatalog`] response.
+    AccountBridgeModelCatalog(AccountBridgeModelCatalogPage),
 }
 
 /// 探活结果。

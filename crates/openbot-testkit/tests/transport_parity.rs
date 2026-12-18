@@ -497,6 +497,13 @@ fn http_route_of(command: &AppCommand) -> Option<String> {
         | AppCommand::ListCustomModelCatalog(_)
         | AppCommand::RefreshSdkGatewayModelCatalog(_)
         | AppCommand::ListSdkGatewayModelCatalog(_)
+        | AppCommand::ListAccountBridgeConnections
+        | AppCommand::BeginAccountBridgeLogin(_)
+        | AppCommand::GetAccountBridgeLogin { .. }
+        | AppCommand::CancelAccountBridgeLogin { .. }
+        | AppCommand::DisconnectAccountBridgeConnection(_)
+        | AppCommand::RefreshAccountBridgeModelCatalog(_)
+        | AppCommand::ListAccountBridgeModelCatalog(_)
         | AppCommand::GetModelConnection { .. }
         | AppCommand::CreateModelConnection(_)
         | AppCommand::UpdateModelConnection { .. }

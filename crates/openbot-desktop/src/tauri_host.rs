@@ -1,5 +1,7 @@
 //! Tauri 2.11.5 custom-protocol adapter for the shared Leptos bundle.
 
+mod account_bridge;
+pub use account_bridge::SystemBrowserOpener;
 mod artifact_read;
 pub use artifact_read::DesktopArtifactReadOperation;
 mod artifact_reads;
@@ -1934,6 +1936,9 @@ impl DesktopTauriProtocol {
             return self
                 .sdk_gateway_model_catalog_refresh(label, request, authority, raw_connection_id)
                 .await;
+        }
+        if account_bridge::owns_path(&path) {
+            return self.account_bridge(label, request, authority).await;
         }
         if path == "/api/memories" || path.starts_with("/api/memories/") {
             return self.memories(label, request, authority).await;

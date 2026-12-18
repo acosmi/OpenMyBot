@@ -37,128 +37,15 @@ pub const MAX_ACCOUNT_BRIDGE_TOKEN_SET_BYTES: usize = 65_536;
 const MAX_VAULT_ENVELOPE_BYTES: usize = MAX_ACCOUNT_BRIDGE_TOKEN_SET_BYTES + 1_024;
 /// Maximum persisted model entries accepted in one catalog refresh.
 pub const MAX_ACCOUNT_BRIDGE_CATALOG_ITEMS: usize = 1_000;
-/// Maximum page size for persisted model catalog reads.
-pub const MAX_ACCOUNT_BRIDGE_CATALOG_PAGE_SIZE: u32 = 100;
+/// Maximum page size for persisted model catalog reads (`PAGE_SIZE + 1` probe).
+pub const MAX_ACCOUNT_BRIDGE_CATALOG_PAGE_SIZE: u32 = 101;
 const MAX_MODEL_BYTES: usize = 460;
 const MAX_MODEL_ID_BYTES: usize = 512;
 const MAX_MODEL_NAME_BYTES: usize = 200;
 
-/// Closed first-release connector set for the built-in account bridge (`spec revision R486`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum AccountBridgeConnector {
-    Openai,
-    Anthropic,
-    Xai,
-    Qwen,
-    Kimi,
-    Zai,
-}
-
-impl AccountBridgeConnector {
-    /// Complete closed first-release connector inventory.
-    pub const ALL: [Self; 6] = [
-        Self::Openai,
-        Self::Anthropic,
-        Self::Xai,
-        Self::Qwen,
-        Self::Kimi,
-        Self::Zai,
-    ];
-
-    /// Canonical wire and database identifier.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Openai => "openai",
-            Self::Anthropic => "anthropic",
-            Self::Xai => "xai",
-            Self::Qwen => "qwen",
-            Self::Kimi => "kimi",
-            Self::Zai => "zai",
-        }
-    }
-
-    /// Parse one exact canonical connector identifier.
-    #[must_use]
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "openai" => Some(Self::Openai),
-            "anthropic" => Some(Self::Anthropic),
-            "xai" => Some(Self::Xai),
-            "qwen" => Some(Self::Qwen),
-            "kimi" => Some(Self::Kimi),
-            "zai" => Some(Self::Zai),
-            _ => None,
-        }
-    }
-}
-
-/// Closed durable connection state values in `public.account_bridge_connections`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AccountBridgeConnectionState {
-    Ready,
-    Missing,
-    RotationPending,
-    AuthRequired,
-}
-
-impl AccountBridgeConnectionState {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Ready => "ready",
-            Self::Missing => "missing",
-            Self::RotationPending => "rotation_pending",
-            Self::AuthRequired => "auth_required",
-        }
-    }
-
-    #[must_use]
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "ready" => Some(Self::Ready),
-            "missing" => Some(Self::Missing),
-            "rotation_pending" => Some(Self::RotationPending),
-            "auth_required" => Some(Self::AuthRequired),
-            _ => None,
-        }
-    }
-}
-
-/// Closed durable login attempt state values in `public.account_bridge_login_attempts`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AccountBridgeLoginAttemptState {
-    Pending,
-    Completed,
-    Cancelled,
-    Expired,
-    Failed,
-}
-
-impl AccountBridgeLoginAttemptState {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Completed => "completed",
-            Self::Cancelled => "cancelled",
-            Self::Expired => "expired",
-            Self::Failed => "failed",
-        }
-    }
-
-    #[must_use]
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "pending" => Some(Self::Pending),
-            "completed" => Some(Self::Completed),
-            "cancelled" => Some(Self::Cancelled),
-            "expired" => Some(Self::Expired),
-            "failed" => Some(Self::Failed),
-            _ => None,
-        }
-    }
-}
+pub use openbot_contracts::account_bridge::{
+    AccountBridgeConnectionState, AccountBridgeConnector, AccountBridgeLoginAttemptState,
+};
 
 /// Closed, payload-free errors for the Account Bridge PostgreSQL/Vault authority boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -529,17 +416,20 @@ pub struct AccountBridgeCatalogInput {
 pub struct AccountBridgeCatalogEntry {
     pub model_id: String,
     pub connection_id: Uuid,
+    pub connection_revision: i64,
     pub connector: AccountBridgeConnector,
     pub model: String,
     pub name: String,
     pub catalog_revision: i64,
     pub retired: bool,
+    pub enabled: bool,
     pub refreshed_at: OffsetDateTime,
 }
 
 /// Aggregate result of persisting a model catalog refresh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AccountBridgeCatalogRefreshSummary {
+    pub connection_revision: i64,
     pub active_count: usize,
     pub retired_count: usize,
     pub refreshed_at: OffsetDateTime,
@@ -1215,6 +1105,97 @@ impl PostgresAccountBridgeStore {
             deadline,
         )
         .await
+    }
+
+    /// Atomically transition one pending login attempt to `expired` when `clock_timestamp() >= expires_at`.
+    pub async fn expire_login_attempt(
+        &self,
+        auth: &AuthContext,
+        attempt_id: Uuid,
+        cancel: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<bool, AccountBridgeAuthorityError> {
+        let auth_generation = self.check_auth(auth)?;
+        let deadline = Self::clamp_deadline(deadline)?;
+        let session = DetachedSession::acquire(&self.pool, cancel, deadline).await?;
+        let outcome = bounded_bridge_op(&session, cancel, deadline, async {
+            let mut guard = session.lock_client(cancel, deadline).await?;
+            let client = guard
+                .as_mut()
+                .ok_or(AccountBridgeAuthorityError::Unavailable)?;
+            let tx = client
+                .transaction()
+                .await
+                .map_err(|_| AccountBridgeAuthorityError::Unavailable)?;
+            shared::verify_actor_tx(&tx, auth, auth_generation).await?;
+            let row = tx
+                .query_opt(
+                    "SELECT state, expires_at FROM public.account_bridge_login_attempts \
+                     WHERE id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4 \
+                     FOR UPDATE",
+                    &[
+                        &attempt_id,
+                        &self.deployment.as_str(),
+                        &self.tenant.as_str(),
+                        &auth.actor().as_str(),
+                    ],
+                )
+                .await
+                .map_err(|_| AccountBridgeAuthorityError::Unavailable)?
+                .ok_or(AccountBridgeAuthorityError::NotVisible)?;
+            let state: String = row
+                .try_get("state")
+                .map_err(|_| AccountBridgeAuthorityError::Corrupt)?;
+            let expires_at: OffsetDateTime = row
+                .try_get("expires_at")
+                .map_err(|_| AccountBridgeAuthorityError::Corrupt)?;
+            if state != "pending" {
+                return Ok(false);
+            }
+            let now: OffsetDateTime = tx
+                .query_one("SELECT clock_timestamp()", &[])
+                .await
+                .map_err(|_| AccountBridgeAuthorityError::Unavailable)?
+                .try_get(0)
+                .map_err(|_| AccountBridgeAuthorityError::Corrupt)?;
+            if now < expires_at {
+                return Ok(false);
+            }
+            let affected = tx
+                .execute(
+                    "UPDATE public.account_bridge_login_attempts \
+                     SET state='expired',completed_at=coalesce(completed_at,$5),updated_at=$5 \
+                     WHERE id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4 \
+                       AND state='pending' AND expires_at<=$5",
+                    &[
+                        &attempt_id,
+                        &self.deployment.as_str(),
+                        &self.tenant.as_str(),
+                        &auth.actor().as_str(),
+                        &now,
+                    ],
+                )
+                .await
+                .map_err(|_| AccountBridgeAuthorityError::Unavailable)?;
+            if affected == 1 {
+                shared::append_authority_audit_tx(
+                    &tx,
+                    auth,
+                    "account_bridge_login_attempt",
+                    attempt_id,
+                    self.audit_key.expose(),
+                    "account_bridge_login_expired",
+                )
+                .await?;
+            }
+            tx.commit()
+                .await
+                .map_err(|_| AccountBridgeAuthorityError::CommitUnknown)?;
+            Ok(affected == 1)
+        })
+        .await;
+        session.schedule_close();
+        outcome
     }
 
     async fn terminate_login_attempt(
@@ -2097,10 +2078,14 @@ impl PostgresAccountBridgeStore {
         &self,
         auth: &AuthContext,
         connection_id: Uuid,
+        expected_revision: Option<i64>,
         cancel: &CancellationToken,
         deadline: Instant,
     ) -> Result<DisconnectLocalOutcome, AccountBridgeAuthorityError> {
         let current_auth_generation = self.check_auth(auth)?;
+        if expected_revision.is_some_and(|rev| rev <= 0) {
+            return Err(AccountBridgeAuthorityError::InvalidInput);
+        }
         let deadline = Self::clamp_deadline(deadline)?;
         let session = DetachedSession::acquire(&self.pool, cancel, deadline).await?;
         if let Err(error) = session
@@ -2155,6 +2140,9 @@ impl PostgresAccountBridgeStore {
             let revision: i64 = row
                 .try_get("revision")
                 .map_err(|_| AccountBridgeAuthorityError::Corrupt)?;
+            if expected_revision.is_some_and(|expected| expected != revision) {
+                return Err(AccountBridgeAuthorityError::Conflict);
+            }
             let cred_gen: i64 = row
                 .try_get("credential_generation")
                 .map_err(|_| AccountBridgeAuthorityError::Corrupt)?;
@@ -2314,14 +2302,14 @@ impl PostgresAccountBridgeStore {
     }
 
     /// List all non-deleted account bridge connections for the authenticated owner without touching
-    /// secret ciphertext rows.
+    /// secret ciphertext rows, folding any stale `auth_generation` row to `AuthRequired`.
     pub async fn list_connections(
         &self,
         auth: &AuthContext,
         cancel: &CancellationToken,
         deadline: Instant,
     ) -> Result<Vec<AccountBridgeConnectionSummary>, AccountBridgeAuthorityError> {
-        let _auth_generation = self.check_auth(auth)?;
+        let current_auth_generation = self.check_auth(auth)?;
         let deadline = Self::clamp_deadline(deadline)?;
         let session = DetachedSession::acquire(&self.pool, cancel, deadline).await?;
         let outcome = async {
@@ -2346,13 +2334,72 @@ impl PostgresAccountBridgeStore {
                     )
                     .await?;
                 rows.iter()
-                    .map(decode_connection_summary)
+                    .map(|row| {
+                        let mut summary = decode_connection_summary(row)?;
+                        if summary.auth_generation != current_auth_generation {
+                            summary.state = AccountBridgeConnectionState::AuthRequired;
+                        }
+                        Ok(summary)
+                    })
                     .collect::<Result<Vec<_>, _>>()
             }
             .await;
             let rollback = session.rollback(cancel, deadline).await;
             match (read, rollback) {
                 (Ok(list), Ok(())) => Ok(list),
+                (Err(err), _) => Err(err),
+                (Ok(_), Err(err)) => Err(err.into()),
+            }
+        }
+        .await;
+        session.schedule_close();
+        outcome
+    }
+
+    /// Read one non-deleted account bridge connection owned by `auth`, folding stale
+    /// `auth_generation` to `AuthRequired`.
+    pub async fn get_connection(
+        &self,
+        auth: &AuthContext,
+        connection_id: Uuid,
+        cancel: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<AccountBridgeConnectionSummary, AccountBridgeAuthorityError> {
+        let current_auth_generation = self.check_auth(auth)?;
+        let deadline = Self::clamp_deadline(deadline)?;
+        let session = DetachedSession::acquire(&self.pool, cancel, deadline).await?;
+        let outcome = async {
+            session.begin(cancel, deadline).await?;
+            let read = async {
+                session.verify_actor(auth, cancel, deadline, true).await?;
+                let row = session
+                    .query_opt(
+                        "SELECT id,name,connector_id,account_id,enabled,revision,credential_generation,\
+                         auth_generation,state,created_at,updated_at \
+                         FROM public.account_bridge_connections \
+                         WHERE id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4 \
+                           AND deleted_at IS NULL FOR SHARE",
+                        &[
+                            &connection_id,
+                            &self.deployment.as_str(),
+                            &self.tenant.as_str(),
+                            &auth.actor().as_str(),
+                        ],
+                        cancel,
+                        deadline,
+                    )
+                    .await?
+                    .ok_or(AccountBridgeAuthorityError::NotVisible)?;
+                let mut summary = decode_connection_summary(&row)?;
+                if summary.auth_generation != current_auth_generation {
+                    summary.state = AccountBridgeConnectionState::AuthRequired;
+                }
+                Ok::<_, AccountBridgeAuthorityError>(summary)
+            }
+            .await;
+            let rollback = session.rollback(cancel, deadline).await;
+            match (read, rollback) {
+                (Ok(summary), Ok(())) => Ok(summary),
                 (Err(err), _) => Err(err),
                 (Ok(_), Err(err)) => Err(err.into()),
             }
@@ -2583,6 +2630,7 @@ impl PostgresAccountBridgeStore {
                 .await
                 .map_err(|_| AccountBridgeAuthorityError::CommitUnknown)?;
             Ok(AccountBridgeCatalogRefreshSummary {
+                connection_revision: expected_revision,
                 active_count: normalized.len(),
                 retired_count,
                 refreshed_at: now,
@@ -2607,7 +2655,7 @@ impl PostgresAccountBridgeStore {
             after_model_id,
             limit,
         } = query;
-        let _auth_generation = self.check_auth(auth)?;
+        let current_auth_generation = self.check_auth(auth)?;
         if limit == 0 || limit > MAX_ACCOUNT_BRIDGE_CATALOG_PAGE_SIZE {
             return Err(AccountBridgeAuthorityError::InvalidInput);
         }
@@ -2625,8 +2673,10 @@ impl PostgresAccountBridgeStore {
                 session.verify_actor(auth, cancel, deadline, true).await?;
                 let rows = session
                     .query(
-                        "SELECT m.model_id,m.connection_id,c.connector_id,m.model,m.name,\
-                         m.catalog_revision,m.retired,m.refreshed_at \
+                        "SELECT m.model_id,m.connection_id,c.revision AS connection_revision,\
+                         c.connector_id,c.enabled AS connection_enabled,c.state AS connection_state,\
+                         c.auth_generation AS connection_auth_generation,\
+                         m.model,m.name,m.catalog_revision,m.retired,m.refreshed_at \
                          FROM public.account_bridge_model_catalogs m \
                          JOIN public.account_bridge_connections c \
                            ON c.id=m.connection_id AND c.deployment_id=m.deployment_id \
@@ -2652,7 +2702,7 @@ impl PostgresAccountBridgeStore {
                     )
                     .await?;
                 rows.iter()
-                    .map(decode_catalog_entry)
+                    .map(|row| decode_catalog_entry(row, current_auth_generation))
                     .collect::<Result<Vec<_>, _>>()
             }
             .await;
@@ -2820,18 +2870,40 @@ fn decode_attempt_summary(
 
 fn decode_catalog_entry(
     row: &Row,
+    current_auth_generation: i64,
 ) -> Result<AccountBridgeCatalogEntry, AccountBridgeAuthorityError> {
     let connector_raw: String = row
         .try_get("connector_id")
         .map_err(|_| AccountBridgeAuthorityError::Corrupt)?;
     let connector = AccountBridgeConnector::parse(&connector_raw)
         .ok_or(AccountBridgeAuthorityError::Corrupt)?;
+    let conn_enabled: bool = row
+        .try_get("connection_enabled")
+        .map_err(|_| AccountBridgeAuthorityError::Corrupt)?;
+    let conn_state_raw: String = row
+        .try_get("connection_state")
+        .map_err(|_| AccountBridgeAuthorityError::Corrupt)?;
+    let conn_state = AccountBridgeConnectionState::parse(&conn_state_raw)
+        .ok_or(AccountBridgeAuthorityError::Corrupt)?;
+    let conn_auth_generation: i64 = row
+        .try_get("connection_auth_generation")
+        .map_err(|_| AccountBridgeAuthorityError::Corrupt)?;
+    let retired: bool = row
+        .try_get("retired")
+        .map_err(|_| AccountBridgeAuthorityError::Corrupt)?;
+    let enabled = !retired
+        && conn_enabled
+        && conn_state == AccountBridgeConnectionState::Ready
+        && conn_auth_generation == current_auth_generation;
     Ok(AccountBridgeCatalogEntry {
         model_id: row
             .try_get("model_id")
             .map_err(|_| AccountBridgeAuthorityError::Corrupt)?,
         connection_id: row
             .try_get("connection_id")
+            .map_err(|_| AccountBridgeAuthorityError::Corrupt)?,
+        connection_revision: row
+            .try_get("connection_revision")
             .map_err(|_| AccountBridgeAuthorityError::Corrupt)?,
         connector,
         model: row
@@ -2843,13 +2915,455 @@ fn decode_catalog_entry(
         catalog_revision: row
             .try_get("catalog_revision")
             .map_err(|_| AccountBridgeAuthorityError::Corrupt)?,
-        retired: row
-            .try_get("retired")
-            .map_err(|_| AccountBridgeAuthorityError::Corrupt)?,
+        retired,
+        enabled,
         refreshed_at: row
             .try_get("refreshed_at")
             .map_err(|_| AccountBridgeAuthorityError::Corrupt)?,
     })
+}
+
+fn map_port_error(
+    error: AccountBridgeAuthorityError,
+) -> openbot_application::account_bridge::AccountBridgeAuthorityPortError {
+    use openbot_application::account_bridge::AccountBridgeAuthorityPortError as PortErr;
+    match error {
+        AccountBridgeAuthorityError::InvalidInput => PortErr::InvalidInput,
+        AccountBridgeAuthorityError::NotVisible => PortErr::NotVisible,
+        AccountBridgeAuthorityError::Conflict => PortErr::Conflict,
+        AccountBridgeAuthorityError::AuthRequired => PortErr::AuthRequired,
+        AccountBridgeAuthorityError::RotationPending => PortErr::RotationPending,
+        AccountBridgeAuthorityError::AttemptClosed => PortErr::AttemptClosed,
+        AccountBridgeAuthorityError::Unavailable => PortErr::Unavailable,
+        AccountBridgeAuthorityError::Cancelled => PortErr::Cancelled,
+        AccountBridgeAuthorityError::Timeout => PortErr::Timeout,
+        AccountBridgeAuthorityError::CommitUnknown => PortErr::CommitUnknown,
+        AccountBridgeAuthorityError::ReconciliationRequired => PortErr::ReconciliationRequired,
+        AccountBridgeAuthorityError::Corrupt => PortErr::Corrupt,
+    }
+}
+
+fn summary_to_record(
+    summary: AccountBridgeConnectionSummary,
+) -> openbot_application::account_bridge::AccountBridgeConnectionRecord {
+    openbot_application::account_bridge::AccountBridgeConnectionRecord {
+        id: summary.id,
+        name: summary.name,
+        connector: summary.connector,
+        account_id: summary.account_id,
+        enabled: summary.enabled,
+        revision: summary.revision,
+        credential_generation: summary.credential_generation,
+        state: summary.state,
+        created_at: summary.created_at,
+        updated_at: summary.updated_at,
+    }
+}
+
+fn attempt_to_record(
+    summary: AccountBridgeLoginAttemptSummary,
+) -> openbot_application::account_bridge::AccountBridgeLoginAttemptRecord {
+    openbot_application::account_bridge::AccountBridgeLoginAttemptRecord {
+        id: summary.id,
+        connector: summary.connector,
+        connection_id: summary.connection_id,
+        state: summary.state,
+        created_at: summary.created_at,
+        expires_at: summary.expires_at,
+        completed_at: summary.completed_at,
+    }
+}
+
+#[async_trait::async_trait]
+impl openbot_application::account_bridge::AccountBridgeRefreshHandle
+    for AccountBridgeRefreshSession
+{
+    fn operation_id(&self) -> Uuid {
+        self.operation_id
+    }
+
+    fn source_generation(&self) -> i64 {
+        self.from_generation
+    }
+
+    fn target_generation(&self) -> i64 {
+        self.to_generation
+    }
+
+    async fn admit_refresh_send(
+        &mut self,
+    ) -> Result<(), openbot_application::account_bridge::AccountBridgeAuthorityPortError> {
+        Self::admit_refresh_send(self).await.map_err(map_port_error)
+    }
+
+    async fn commit_refresh(
+        self: Box<Self>,
+        new_token_set: &SecretBytes,
+        expires_at: u64,
+    ) -> Result<
+        openbot_application::account_bridge::AccountBridgeConnectionRecord,
+        openbot_application::account_bridge::AccountBridgeAuthorityPortError,
+    > {
+        let tokens = SensitiveAccountBridgeTokens::from_json_bytes(new_token_set.expose())
+            .map_err(map_port_error)?;
+        (*self)
+            .commit_refresh(&tokens, expires_at)
+            .await
+            .map(summary_to_record)
+            .map_err(map_port_error)
+    }
+}
+
+#[async_trait::async_trait]
+impl openbot_application::account_bridge::AccountBridgeAuthority for PostgresAccountBridgeStore {
+    async fn begin_login_attempt(
+        &self,
+        auth: &AuthContext,
+        connector: AccountBridgeConnector,
+        target_connection_id: Option<Uuid>,
+    ) -> Result<
+        openbot_application::account_bridge::AccountBridgeAttemptPermit,
+        openbot_application::account_bridge::AccountBridgeAuthorityPortError,
+    > {
+        let cancel = CancellationToken::new();
+        let attempt = Self::begin_login_attempt(
+            self,
+            auth,
+            connector,
+            target_connection_id,
+            &cancel,
+            Instant::now() + OPERATION_MAX,
+        )
+        .await
+        .map_err(map_port_error)?;
+        Ok(
+            openbot_application::account_bridge::AccountBridgeAttemptPermit::new(
+                attempt.attempt_id(),
+                attempt.connector(),
+                attempt.target_connection_id(),
+                attempt.created_at(),
+                attempt.expires_at(),
+                attempt,
+            ),
+        )
+    }
+
+    async fn get_login_attempt(
+        &self,
+        auth: &AuthContext,
+        attempt_id: Uuid,
+    ) -> Result<
+        openbot_application::account_bridge::AccountBridgeLoginAttemptRecord,
+        openbot_application::account_bridge::AccountBridgeAuthorityPortError,
+    > {
+        let cancel = CancellationToken::new();
+        Self::get_login_attempt(
+            self,
+            auth,
+            attempt_id,
+            &cancel,
+            Instant::now() + OPERATION_MAX,
+        )
+        .await
+        .map(attempt_to_record)
+        .map_err(map_port_error)
+    }
+
+    async fn cancel_login_attempt(
+        &self,
+        auth: &AuthContext,
+        attempt_id: Uuid,
+    ) -> Result<(), openbot_application::account_bridge::AccountBridgeAuthorityPortError> {
+        let cancel = CancellationToken::new();
+        Self::cancel_login_attempt(
+            self,
+            auth,
+            attempt_id,
+            &cancel,
+            Instant::now() + OPERATION_MAX,
+        )
+        .await
+        .map_err(map_port_error)
+    }
+
+    async fn fail_login_attempt(
+        &self,
+        auth: &AuthContext,
+        attempt_id: Uuid,
+    ) -> Result<(), openbot_application::account_bridge::AccountBridgeAuthorityPortError> {
+        let cancel = CancellationToken::new();
+        Self::fail_login_attempt(
+            self,
+            auth,
+            attempt_id,
+            &cancel,
+            Instant::now() + OPERATION_MAX,
+        )
+        .await
+        .map_err(map_port_error)
+    }
+
+    async fn expire_login_attempt(
+        &self,
+        auth: &AuthContext,
+        attempt_id: Uuid,
+    ) -> Result<bool, openbot_application::account_bridge::AccountBridgeAuthorityPortError> {
+        let cancel = CancellationToken::new();
+        Self::expire_login_attempt(
+            self,
+            auth,
+            attempt_id,
+            &cancel,
+            Instant::now() + OPERATION_MAX,
+        )
+        .await
+        .map_err(map_port_error)
+    }
+
+    async fn complete_login_attempt(
+        &self,
+        auth: &AuthContext,
+        permit: openbot_application::account_bridge::AccountBridgeAttemptPermit,
+        completion: openbot_application::account_bridge::AccountBridgeLoginCompletion<'_>,
+    ) -> Result<
+        openbot_application::account_bridge::AccountBridgeConnectionRecord,
+        openbot_application::account_bridge::AccountBridgeAuthorityPortError,
+    > {
+        let attempt = permit
+            .into_inner::<CreatedBridgeLoginAttempt>()
+            .map_err(|_| {
+                openbot_application::account_bridge::AccountBridgeAuthorityPortError::Corrupt
+            })?;
+        let tokens = SensitiveAccountBridgeTokens::from_json_bytes(completion.token_set.expose())
+            .map_err(map_port_error)?;
+        let cancel = CancellationToken::new();
+        Self::complete_login_attempt(
+            self,
+            auth,
+            attempt,
+            CompleteBridgeLogin {
+                connection_name: completion.connection_name,
+                account_id: completion.account_id,
+                tokens: &tokens,
+                expires_at: completion.expires_at,
+            },
+            &cancel,
+            Instant::now() + OPERATION_MAX,
+        )
+        .await
+        .map(summary_to_record)
+        .map_err(map_port_error)
+    }
+
+    async fn list_connections(
+        &self,
+        auth: &AuthContext,
+    ) -> Result<
+        Vec<openbot_application::account_bridge::AccountBridgeConnectionRecord>,
+        openbot_application::account_bridge::AccountBridgeAuthorityPortError,
+    > {
+        let cancel = CancellationToken::new();
+        Self::list_connections(self, auth, &cancel, Instant::now() + OPERATION_MAX)
+            .await
+            .map(|rows| rows.into_iter().map(summary_to_record).collect())
+            .map_err(map_port_error)
+    }
+
+    async fn get_connection(
+        &self,
+        auth: &AuthContext,
+        connection_id: Uuid,
+    ) -> Result<
+        openbot_application::account_bridge::AccountBridgeConnectionRecord,
+        openbot_application::account_bridge::AccountBridgeAuthorityPortError,
+    > {
+        let cancel = CancellationToken::new();
+        Self::get_connection(
+            self,
+            auth,
+            connection_id,
+            &cancel,
+            Instant::now() + OPERATION_MAX,
+        )
+        .await
+        .map(summary_to_record)
+        .map_err(map_port_error)
+    }
+
+    async fn disconnect_local(
+        &self,
+        auth: &AuthContext,
+        connection_id: Uuid,
+        expected_revision: i64,
+    ) -> Result<
+        openbot_application::account_bridge::AccountBridgeDisconnectRecord,
+        openbot_application::account_bridge::AccountBridgeAuthorityPortError,
+    > {
+        let cancel = CancellationToken::new();
+        let outcome = Self::disconnect_local(
+            self,
+            auth,
+            connection_id,
+            Some(expected_revision),
+            &cancel,
+            Instant::now() + OPERATION_MAX,
+        )
+        .await
+        .map_err(map_port_error)?;
+        Ok(
+            openbot_application::account_bridge::AccountBridgeDisconnectRecord {
+                connection_id: outcome.connection_id,
+                connector: outcome.connector,
+                revision: outcome.revision,
+                credential_generation: outcome.credential_generation,
+                revoke_token_set: outcome
+                    .revoke_tokens
+                    .map(|tokens| SecretBytes::new(tokens.as_json_bytes().to_vec())),
+            },
+        )
+    }
+
+    async fn load_ready_credentials(
+        &self,
+        auth: &AuthContext,
+        connection_id: Uuid,
+        expected_revision: Option<i64>,
+    ) -> Result<
+        openbot_application::account_bridge::AccountBridgeReadyCredentials,
+        openbot_application::account_bridge::AccountBridgeAuthorityPortError,
+    > {
+        let cancel = CancellationToken::new();
+        let (summary, opened) = Self::load_ready_credentials(
+            self,
+            auth,
+            connection_id,
+            expected_revision,
+            &cancel,
+            Instant::now() + OPERATION_MAX,
+        )
+        .await
+        .map_err(map_port_error)?;
+        Ok(
+            openbot_application::account_bridge::AccountBridgeReadyCredentials {
+                connection: summary_to_record(summary),
+                token_set: SecretBytes::new(opened.tokens.as_json_bytes().to_vec()),
+                expires_at: opened.expires_at,
+            },
+        )
+    }
+
+    async fn begin_refresh(
+        &self,
+        auth: &AuthContext,
+        connection_id: Uuid,
+        expected_revision: i64,
+    ) -> Result<
+        openbot_application::account_bridge::AccountBridgeRefreshStart,
+        openbot_application::account_bridge::AccountBridgeAuthorityPortError,
+    > {
+        let cancel = CancellationToken::new();
+        let (session, opened) = Self::begin_refresh(
+            self,
+            auth,
+            connection_id,
+            expected_revision,
+            &cancel,
+            Instant::now() + OPERATION_MAX,
+        )
+        .await
+        .map_err(map_port_error)?;
+        Ok(
+            openbot_application::account_bridge::AccountBridgeRefreshStart {
+                session: Box::new(session),
+                current_token_set: SecretBytes::new(opened.tokens.as_json_bytes().to_vec()),
+                expires_at: opened.expires_at,
+            },
+        )
+    }
+
+    async fn refresh_model_catalog(
+        &self,
+        auth: &AuthContext,
+        connection_id: Uuid,
+        expected_revision: i64,
+        items: &[openbot_application::account_bridge::AccountBridgeCatalogItemInput],
+    ) -> Result<
+        openbot_application::account_bridge::AccountBridgeCatalogRefreshRecord,
+        openbot_application::account_bridge::AccountBridgeAuthorityPortError,
+    > {
+        let cancel = CancellationToken::new();
+        let mapped: Vec<AccountBridgeCatalogInput> = items
+            .iter()
+            .map(|item| AccountBridgeCatalogInput {
+                model: item.model.clone(),
+                name: item.name.clone(),
+            })
+            .collect();
+        let summary = Self::refresh_model_catalog(
+            self,
+            auth,
+            connection_id,
+            expected_revision,
+            &mapped,
+            &cancel,
+            Instant::now() + OPERATION_MAX,
+        )
+        .await
+        .map_err(map_port_error)?;
+        Ok(
+            openbot_application::account_bridge::AccountBridgeCatalogRefreshRecord {
+                connection_revision: summary.connection_revision,
+                active_count: summary.active_count,
+                retired_count: summary.retired_count,
+                refreshed_at: summary.refreshed_at,
+            },
+        )
+    }
+
+    async fn list_model_catalog(
+        &self,
+        auth: &AuthContext,
+        connection_id: Option<Uuid>,
+        include_retired: bool,
+        after_model_id: Option<&str>,
+        limit: u32,
+    ) -> Result<
+        Vec<openbot_application::account_bridge::AccountBridgeCatalogRow>,
+        openbot_application::account_bridge::AccountBridgeAuthorityPortError,
+    > {
+        let cancel = CancellationToken::new();
+        let entries = Self::list_model_catalog(
+            self,
+            auth,
+            AccountBridgeCatalogQuery {
+                connection_id,
+                include_retired,
+                after_model_id,
+                limit,
+            },
+            &cancel,
+            Instant::now() + OPERATION_MAX,
+        )
+        .await
+        .map_err(map_port_error)?;
+        Ok(entries
+            .into_iter()
+            .map(
+                |entry| openbot_application::account_bridge::AccountBridgeCatalogRow {
+                    model_id: entry.model_id,
+                    connection_id: entry.connection_id,
+                    connection_revision: entry.connection_revision,
+                    connector: entry.connector,
+                    model: entry.model,
+                    name: entry.name,
+                    catalog_revision: entry.catalog_revision,
+                    retired: entry.retired,
+                    enabled: entry.enabled,
+                    refreshed_at: entry.refreshed_at,
+                },
+            )
+            .collect())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
