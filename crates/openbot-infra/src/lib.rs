@@ -80,6 +80,8 @@
 //! 接上；真实 Agent consumer/provider producer、remember tool/Memory GUI 仍归后续 G3/G4/G6。
 
 #[cfg(feature = "server-runtime")]
+pub mod account_bridge_egress;
+#[cfg(feature = "server-runtime")]
 pub mod agent_audit;
 #[cfg(feature = "server-runtime")]
 pub mod agent_callback;

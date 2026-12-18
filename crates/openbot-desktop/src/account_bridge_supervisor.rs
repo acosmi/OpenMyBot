@@ -3,13 +3,14 @@
 //!
 //! Each Desktop Local installation runs at most one account bridge subprocess. File digests under
 //! `account-bridge/` are verified from the release manifest before any process is spawned, child
-//! environments are cleared to a fixed five-variable allowlist without proxy variables, `hello` /
-//! `hello_ok` verifies exact plugin version and six-connector set equality within
-//! [`openbot_account_bridge::HELLO_TIMEOUT`], `stderr` retains at most the trailing 2 KiB in
-//! memory with redacted `Debug` output and never enters ordinary logs or disk, crashes tear down in
-//! flight requests without replay and restart on the next demand with an incremented generation,
-//! and application shutdown sends `shutdown` with a 2-second grace before `SIGKILL`ing the child
-//! process group.
+//! environments are cleared to a fixed five-variable allowlist without proxy variables, each child
+//! generation receives a dedicated per-instance loopback [`AccountBridgeEgress`] proxy with a fresh
+//! 256-bit password in `hello.egressProxy`, `hello` / `hello_ok` verifies exact plugin version and
+//! six-connector set equality within [`openbot_account_bridge::HELLO_TIMEOUT`], `stderr` retains at
+//! most the trailing 2 KiB in memory with redacted `Debug` output and never enters ordinary logs or
+//! disk, crashes tear down in-flight requests and the retired generation's egress proxy without
+//! replay while archiving per-connection destination/byte records across restarts, and application
+//! shutdown sends `shutdown` with a 2-second grace before `SIGKILL`ing the child process group.
 
 use std::collections::BTreeMap;
 #[cfg(any(feature = "desktop-launcher", test))]
@@ -29,8 +30,13 @@ use openbot_account_bridge::HELLO_TIMEOUT;
 use openbot_account_bridge::PROTOCOL;
 use openbot_account_bridge::frame::{FrameError, decode, encode, read_frame, write_frame};
 use openbot_account_bridge::protocol::{
-    Connector, EgressProxy, HostFrame, PluginFrame, ProtocolName,
+    Connector, EgressProxy, HostFrame, PluginFrame, ProtocolName, ProxyCredential,
 };
+use openbot_infra::account_bridge_egress::AccountBridgeEgress;
+use openbot_infra::net::scope_gateway::GATEWAY_RECORD_CAP;
+pub use openbot_infra::net::scope_gateway::GatewayConnectionRecord;
+#[cfg(test)]
+use openbot_infra::net::scope_gateway::GatewayError;
 use rustix::process::{Pid, Signal, kill_process_group};
 #[cfg(any(feature = "desktop-launcher", test))]
 use serde::{Deserialize, Serialize};
@@ -342,6 +348,8 @@ impl fmt::Debug for StderrTail {
 pub enum AccountBridgeBlockedReason {
     /// On-disk files or digests under `account-bridge/` failed verification before spawn.
     DigestMismatch,
+    /// Starting the dedicated per-instance loopback egress proxy failed before spawn.
+    EgressFailed,
     /// Creating the child OS process failed.
     SpawnFailed,
     /// `hello_ok` did not arrive within [`openbot_account_bridge::HELLO_TIMEOUT`].
@@ -533,12 +541,57 @@ impl AccountBridgeInferStream {
     }
 }
 
+#[derive(Default)]
+struct ArchivedRecords {
+    records: Vec<GatewayConnectionRecord>,
+    dropped: u64,
+}
+
+impl ArchivedRecords {
+    fn append(&mut self, incoming: Vec<GatewayConnectionRecord>, incoming_dropped: u64) {
+        self.dropped = self.dropped.saturating_add(incoming_dropped);
+        for record in incoming {
+            if self.records.len() < GATEWAY_RECORD_CAP {
+                self.records.push(record);
+            } else {
+                self.dropped = self.dropped.saturating_add(1);
+            }
+        }
+    }
+}
+
+async fn retire_standalone_egress(
+    egress: AccountBridgeEgress,
+    archived_records: &std::sync::Mutex<ArchivedRecords>,
+) {
+    if let Ok((records, dropped)) = egress.shutdown().await
+        && let Ok(mut archive) = archived_records.lock()
+    {
+        archive.append(records, dropped);
+    }
+}
+
+async fn retire_instance_egress(
+    egress_slot: &Mutex<Option<AccountBridgeEgress>>,
+    archived_records: &std::sync::Mutex<ArchivedRecords>,
+) {
+    let mut guard = egress_slot.lock().await;
+    if let Some(egress) = guard.take()
+        && let Ok((records, dropped)) = egress.shutdown().await
+        && let Ok(mut archive) = archived_records.lock()
+    {
+        archive.append(records, dropped);
+    }
+}
+
 struct RunningInstance {
     generation: u64,
     pid: u32,
     pgid: Pid,
     stdin: Mutex<Option<ChildStdin>>,
     child: Mutex<Option<Child>>,
+    egress: Arc<Mutex<Option<AccountBridgeEgress>>>,
+    archived_records: Arc<std::sync::Mutex<ArchivedRecords>>,
     pending: Arc<std::sync::Mutex<PendingState>>,
     stderr_buf: Arc<std::sync::Mutex<Vec<u8>>>,
     stderr_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -573,9 +626,12 @@ impl RunningInstance {
             if let Some(handle) = self.stderr_task.lock().await.take() {
                 let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
             }
+            retire_instance_egress(&self.egress, &self.archived_records).await;
             return false;
         }
         let Some(child) = child_guard.as_mut() else {
+            drop(child_guard);
+            retire_instance_egress(&self.egress, &self.archived_records).await;
             return false;
         };
         match child.try_wait() {
@@ -588,6 +644,7 @@ impl RunningInstance {
                 if let Some(handle) = self.stderr_task.lock().await.take() {
                     let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
                 }
+                retire_instance_egress(&self.egress, &self.archived_records).await;
                 let exit = InstanceExit {
                     generation: self.generation,
                     stderr_tail: self.stderr_snapshot(),
@@ -652,6 +709,7 @@ impl RunningInstance {
         if let Some(handle) = self.stdout_task.lock().await.take() {
             let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
         }
+        retire_instance_egress(&self.egress, &self.archived_records).await;
         let exit = InstanceExit {
             generation: self.generation,
             stderr_tail: self.stderr_snapshot(),
@@ -667,11 +725,22 @@ struct SupervisorSlot {
     running: Option<Arc<RunningInstance>>,
 }
 
+#[cfg(test)]
+type TestEgressFactory = Arc<
+    dyn Fn() -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<AccountBridgeEgress, GatewayError>> + Send>,
+        > + Send
+        + Sync,
+>;
+
 /// Single-instance host supervisor for the built-in account bridge subprocess plugin
 /// (spec revision R486).
 pub struct AccountBridgeSupervisor {
     release: VerifiedAccountBridge,
     slot: Mutex<SupervisorSlot>,
+    archived_records: Arc<std::sync::Mutex<ArchivedRecords>>,
+    #[cfg(test)]
+    custom_egress: Option<TestEgressFactory>,
 }
 
 impl fmt::Debug for AccountBridgeSupervisor {
@@ -682,7 +751,7 @@ impl fmt::Debug for AccountBridgeSupervisor {
 
 impl AccountBridgeSupervisor {
     /// Create an idle supervisor bound to a verified `account_bridge` release segment. No child
-    /// process is spawned until the first request or [`Self::ensure_started`] call.
+    /// process or egress proxy is started until the first request or [`Self::ensure_started`] call.
     pub fn new(release: VerifiedAccountBridge) -> Self {
         Self {
             release,
@@ -690,6 +759,28 @@ impl AccountBridgeSupervisor {
                 next_generation: 1,
                 running: None,
             }),
+            archived_records: Arc::new(std::sync::Mutex::new(ArchivedRecords::default())),
+            #[cfg(test)]
+            custom_egress: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn new_with_egress_for_test<F, Fut>(release: VerifiedAccountBridge, factory: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<AccountBridgeEgress, GatewayError>>
+            + Send
+            + 'static,
+    {
+        Self {
+            release,
+            slot: Mutex::new(SupervisorSlot {
+                next_generation: 1,
+                running: None,
+            }),
+            archived_records: Arc::new(std::sync::Mutex::new(ArchivedRecords::default())),
+            custom_egress: Some(Arc::new(move || Box::pin(factory()))),
         }
     }
 
@@ -710,13 +801,43 @@ impl AccountBridgeSupervisor {
         None
     }
 
-    /// Ensure the single plugin child is running, spawning and completing `hello` / `hello_ok` on
-    /// first demand or after a prior child exit.
-    pub async fn ensure_started(
-        &self,
-        egress_proxy: &EgressProxy,
-    ) -> Result<AccountBridgeInstanceInfo, AccountBridgeError> {
-        let instance = self.ensure_instance(egress_proxy).await?;
+    /// Return all completed per-connection egress proxy records across retired and currently live
+    /// plugin generations, together with the total number of records dropped due to
+    /// [`GATEWAY_RECORD_CAP`] (spec revision R486).
+    pub async fn connection_records(&self) -> (Vec<GatewayConnectionRecord>, u64) {
+        let slot = self.slot.lock().await;
+        if let Some(instance) = &slot.running {
+            let egress_guard = instance.egress.lock().await;
+            let (mut records, mut dropped) = self
+                .archived_records
+                .lock()
+                .map(|archive| (archive.records.clone(), archive.dropped))
+                .unwrap_or_default();
+            if let Some(live_egress) = egress_guard.as_ref() {
+                let (live_records, live_dropped) = live_egress.connection_records();
+                dropped = dropped.saturating_add(live_dropped);
+                for record in live_records {
+                    if records.len() < GATEWAY_RECORD_CAP {
+                        records.push(record);
+                    } else {
+                        dropped = dropped.saturating_add(1);
+                    }
+                }
+            }
+            (records, dropped)
+        } else {
+            self.archived_records
+                .lock()
+                .map(|archive| (archive.records.clone(), archive.dropped))
+                .unwrap_or_default()
+        }
+    }
+
+    /// Ensure the single plugin child is running, starting a dedicated per-instance loopback
+    /// [`AccountBridgeEgress`] proxy and completing `hello` / `hello_ok` on first demand or after
+    /// a prior child exit.
+    pub async fn ensure_started(&self) -> Result<AccountBridgeInstanceInfo, AccountBridgeError> {
+        let instance = self.ensure_instance().await?;
         Ok(AccountBridgeInstanceInfo {
             generation: instance.generation,
             pid: instance.pid,
@@ -727,13 +848,12 @@ impl AccountBridgeSupervisor {
     /// attributed reply frame on the same plugin generation.
     pub async fn request(
         &self,
-        egress_proxy: &EgressProxy,
         credential_load: Option<HostFrame>,
         request: HostFrame,
     ) -> Result<(u64, PluginFrame), AccountBridgeError> {
         let req_id = unary_request_id(&request)?.to_owned();
         let (load_id, frames) = encode_request_batch(credential_load, &request, &req_id)?;
-        let instance = self.ensure_instance(egress_proxy).await?;
+        let instance = self.ensure_instance().await?;
         let (tx, rx) = oneshot::channel();
         {
             let mut pending =
@@ -799,7 +919,6 @@ impl AccountBridgeSupervisor {
     /// and return its generation and frame stream.
     pub async fn infer_stream(
         &self,
-        egress_proxy: &EgressProxy,
         credential_load: Option<HostFrame>,
         infer: HostFrame,
     ) -> Result<(u64, AccountBridgeInferStream), AccountBridgeError> {
@@ -811,7 +930,7 @@ impl AccountBridgeSupervisor {
         }
         let req_id = request_id.clone();
         let (load_id, frames) = encode_request_batch(credential_load, &infer, &req_id)?;
-        let instance = self.ensure_instance(egress_proxy).await?;
+        let instance = self.ensure_instance().await?;
         let (tx, rx) = mpsc::unbounded_channel();
         {
             let mut pending =
@@ -910,19 +1029,37 @@ impl AccountBridgeSupervisor {
     }
 
     pub(crate) async fn shutdown_with_grace(&self, grace: Duration) {
-        let running = {
-            let mut slot = self.slot.lock().await;
-            slot.running.take()
-        };
-        if let Some(instance) = running {
+        let mut slot = self.slot.lock().await;
+        if let Some(instance) = slot.running.take() {
             instance.stop_with_grace(grace).await;
         }
     }
 
-    async fn ensure_instance(
-        &self,
-        egress_proxy: &EgressProxy,
-    ) -> Result<Arc<RunningInstance>, AccountBridgeError> {
+    async fn start_egress(&self) -> Result<AccountBridgeEgress, AccountBridgeError> {
+        #[cfg(test)]
+        if let Some(factory) = &self.custom_egress {
+            return factory()
+                .await
+                .map_err(|_| AccountBridgeError::SourceBlocked {
+                    reason: AccountBridgeBlockedReason::EgressFailed,
+                    stderr_tail: StderrTail::default(),
+                });
+        }
+        let vendor_hosts: Vec<(String, u16)> = self
+            .release
+            .vendor_hosts
+            .iter()
+            .map(|entry| (entry.host.clone(), entry.port))
+            .collect();
+        AccountBridgeEgress::start(&vendor_hosts)
+            .await
+            .map_err(|_| AccountBridgeError::SourceBlocked {
+                reason: AccountBridgeBlockedReason::EgressFailed,
+                stderr_tail: StderrTail::default(),
+            })
+    }
+
+    async fn ensure_instance(&self) -> Result<Arc<RunningInstance>, AccountBridgeError> {
         let mut slot = self.slot.lock().await;
         if let Some(existing) = &slot.running {
             if existing.probe_live().await {
@@ -936,8 +1073,15 @@ impl AccountBridgeSupervisor {
                 stderr_tail: StderrTail::default(),
             });
         }
+        let egress = self.start_egress().await?;
         let generation = slot.next_generation;
-        let instance = spawn_and_handshake(&self.release, egress_proxy, generation).await?;
+        let instance = spawn_and_handshake(
+            &self.release,
+            egress,
+            Arc::clone(&self.archived_records),
+            generation,
+        )
+        .await?;
         slot.next_generation = slot.next_generation.saturating_add(1);
         slot.running = Some(Arc::clone(&instance));
         Ok(instance)
@@ -968,21 +1112,48 @@ fn configure_plugin_command(
 
 async fn spawn_and_handshake(
     release: &VerifiedAccountBridge,
-    egress_proxy: &EgressProxy,
+    egress: AccountBridgeEgress,
+    archived_records: Arc<std::sync::Mutex<ArchivedRecords>>,
     generation: u64,
 ) -> Result<Arc<RunningInstance>, AccountBridgeError> {
+    let binding = egress.binding();
+    let egress_proxy = EgressProxy {
+        url: egress.listener_url(),
+        username: binding.username().to_owned(),
+        credential: ProxyCredential(binding.expose_password().to_owned()),
+    };
+    let hello_payload = match encode(&HostFrame::Hello {
+        protocol: ProtocolName,
+        plugin_version: release.plugin_version.clone(),
+        connectors: ENABLED_CONNECTORS.to_vec(),
+        egress_proxy,
+    }) {
+        Ok(payload) => payload,
+        Err(err) => {
+            retire_standalone_egress(egress, &archived_records).await;
+            return Err(err.into());
+        }
+    };
+
     let mut cmd = Command::new(&release.executable);
     configure_plugin_command(
         &mut cmd,
         std::env::var_os("HOME"),
         std::env::var_os("TMPDIR"),
     );
-    let mut child = cmd.spawn().map_err(|_| AccountBridgeError::SourceBlocked {
-        reason: AccountBridgeBlockedReason::SpawnFailed,
-        stderr_tail: StderrTail::default(),
-    })?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(_) => {
+            retire_standalone_egress(egress, &archived_records).await;
+            return Err(AccountBridgeError::SourceBlocked {
+                reason: AccountBridgeBlockedReason::SpawnFailed,
+                stderr_tail: StderrTail::default(),
+            });
+        }
+    };
     let Some(pid) = child.id() else {
         let _ = child.wait().await;
+        retire_standalone_egress(egress, &archived_records).await;
         return Err(AccountBridgeError::SourceBlocked {
             reason: AccountBridgeBlockedReason::SpawnFailed,
             stderr_tail: StderrTail::default(),
@@ -991,6 +1162,7 @@ async fn spawn_and_handshake(
     let Some(pgid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
         let _ = child.start_kill();
         let _ = child.wait().await;
+        retire_standalone_egress(egress, &archived_records).await;
         return Err(AccountBridgeError::SourceBlocked {
             reason: AccountBridgeBlockedReason::SpawnFailed,
             stderr_tail: StderrTail::default(),
@@ -999,6 +1171,7 @@ async fn spawn_and_handshake(
     let Some(mut stdin) = child.stdin.take() else {
         let _ = kill_process_group(pgid, Signal::KILL);
         let _ = child.wait().await;
+        retire_standalone_egress(egress, &archived_records).await;
         return Err(AccountBridgeError::SourceBlocked {
             reason: AccountBridgeBlockedReason::SpawnFailed,
             stderr_tail: StderrTail::default(),
@@ -1007,6 +1180,7 @@ async fn spawn_and_handshake(
     let Some(stdout) = child.stdout.take() else {
         let _ = kill_process_group(pgid, Signal::KILL);
         let _ = child.wait().await;
+        retire_standalone_egress(egress, &archived_records).await;
         return Err(AccountBridgeError::SourceBlocked {
             reason: AccountBridgeBlockedReason::SpawnFailed,
             stderr_tail: StderrTail::default(),
@@ -1015,6 +1189,7 @@ async fn spawn_and_handshake(
     let Some(stderr) = child.stderr.take() else {
         let _ = kill_process_group(pgid, Signal::KILL);
         let _ = child.wait().await;
+        retire_standalone_egress(egress, &archived_records).await;
         return Err(AccountBridgeError::SourceBlocked {
             reason: AccountBridgeBlockedReason::SpawnFailed,
             stderr_tail: StderrTail::default(),
@@ -1026,13 +1201,6 @@ async fn spawn_and_handshake(
     )));
     let stderr_task = tokio::spawn(drain_stderr_tail(stderr, Arc::clone(&stderr_buf)));
     let mut stdout = BufReader::new(stdout);
-
-    let hello_payload = encode(&HostFrame::Hello {
-        protocol: ProtocolName,
-        plugin_version: release.plugin_version.clone(),
-        connectors: ENABLED_CONNECTORS.to_vec(),
-        egress_proxy: egress_proxy.clone(),
-    })?;
 
     let handshake = tokio::time::timeout(HELLO_TIMEOUT, async {
         write_frame(&mut stdin, &hello_payload)
@@ -1076,6 +1244,7 @@ async fn spawn_and_handshake(
         let _ = kill_process_group(pgid, Signal::KILL);
         let _ = child.wait().await;
         let _ = tokio::time::timeout(Duration::from_millis(200), stderr_task).await;
+        retire_standalone_egress(egress, &archived_records).await;
         let tail = stderr_buf
             .lock()
             .map(|buf| StderrTail(buf.clone()))
@@ -1086,15 +1255,20 @@ async fn spawn_and_handshake(
         });
     }
 
+    let egress = Arc::new(Mutex::new(Some(egress)));
     let pending = Arc::new(std::sync::Mutex::new(PendingState::default()));
     let stderr_task = Arc::new(Mutex::new(Some(stderr_task)));
     let stdout_task = tokio::spawn(run_stdout_router(
         stdout,
-        generation,
-        pgid,
-        Arc::clone(&pending),
-        Arc::clone(&stderr_buf),
-        Arc::clone(&stderr_task),
+        StdoutRouterContext {
+            generation,
+            pgid,
+            egress: Arc::clone(&egress),
+            archived_records: Arc::clone(&archived_records),
+            pending: Arc::clone(&pending),
+            stderr_buf: Arc::clone(&stderr_buf),
+            stderr_task: Arc::clone(&stderr_task),
+        },
     ));
 
     Ok(Arc::new(RunningInstance {
@@ -1103,6 +1277,8 @@ async fn spawn_and_handshake(
         pgid,
         stdin: Mutex::new(Some(stdin)),
         child: Mutex::new(Some(child)),
+        egress,
+        archived_records,
         pending,
         stderr_buf,
         stderr_task,
@@ -1135,20 +1311,23 @@ fn push_stderr_tail(tail: &mut Vec<u8>, chunk: &[u8]) {
     }
 }
 
-async fn run_stdout_router(
-    mut stdout: BufReader<ChildStdout>,
+struct StdoutRouterContext {
     generation: u64,
     pgid: Pid,
+    egress: Arc<Mutex<Option<AccountBridgeEgress>>>,
+    archived_records: Arc<std::sync::Mutex<ArchivedRecords>>,
     pending: Arc<std::sync::Mutex<PendingState>>,
     stderr_buf: Arc<std::sync::Mutex<Vec<u8>>>,
     stderr_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
-) {
+}
+
+async fn run_stdout_router(mut stdout: BufReader<ChildStdout>, ctx: StdoutRouterContext) {
     let mut protocol_violation = false;
     loop {
         match read_frame(&mut stdout).await {
             Ok(Some(payload)) => match decode::<PluginFrame>(&payload) {
                 Ok(frame) => {
-                    if !dispatch_plugin_frame(&pending, frame) {
+                    if !dispatch_plugin_frame(&ctx.pending, frame) {
                         protocol_violation = true;
                         break;
                     }
@@ -1166,18 +1345,20 @@ async fn run_stdout_router(
         }
     }
     if protocol_violation {
-        let _ = kill_process_group(pgid, Signal::KILL);
+        let _ = kill_process_group(ctx.pgid, Signal::KILL);
     }
-    if let Some(handle) = stderr_task.lock().await.take() {
+    if let Some(handle) = ctx.stderr_task.lock().await.take() {
         let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
     }
-    let tail = stderr_buf
+    retire_instance_egress(&ctx.egress, &ctx.archived_records).await;
+    let tail = ctx
+        .stderr_buf
         .lock()
         .map(|buf| StderrTail(buf.clone()))
         .unwrap_or_default();
-    if let Ok(mut guard) = pending.lock() {
+    if let Ok(mut guard) = ctx.pending.lock() {
         guard.close_and_fail_all(InstanceExit {
-            generation,
+            generation: ctx.generation,
             stderr_tail: tail,
         });
     }
@@ -1434,12 +1615,38 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use openbot_account_bridge::error::ErrorCode;
-    use openbot_account_bridge::protocol::{InferOutcome, ProxyCredential, TokenSet};
+    use openbot_account_bridge::protocol::{InferOutcome, TokenSet};
+    use openbot_infra::net::safe_http::{
+        CidrAllowlist, DnsResolver, DnsUnavailable, EgressPolicy, SafeDialer,
+    };
     use serde_json::{Map, Value, json};
+    use tokio::io::AsyncWriteExt as _;
+    use tokio::net::TcpListener;
 
     const FAKE_MODE_ENV: &str = "WROK_FAKE_BRIDGE_MODE";
     const ENV_SNAPSHOT_ENV: &str = "WROK_FAKE_BRIDGE_ENV_SNAPSHOT";
     const CHILD_PID_FILE_ENV: &str = "WROK_FAKE_BRIDGE_SUBCHILD_PID_FILE";
+    const EGRESS_PROBE_ENV: &str = "WROK_FAKE_BRIDGE_EGRESS_PROBE";
+
+    struct StaticLoopbackDns(std::net::SocketAddr);
+
+    #[async_trait::async_trait]
+    impl DnsResolver for StaticLoopbackDns {
+        async fn resolve(
+            &self,
+            _host: &str,
+            _port: u16,
+        ) -> Result<Vec<std::net::SocketAddr>, DnsUnavailable> {
+            Ok(vec![self.0])
+        }
+    }
+
+    fn loopback_test_dialer(addr: std::net::SocketAddr) -> SafeDialer {
+        SafeDialer::with_resolver(
+            EgressPolicy::new(CidrAllowlist::parse_exact(vec!["127.0.0.1/32"]).unwrap()),
+            Arc::new(StaticLoopbackDns(addr)),
+        )
+    }
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -1460,14 +1667,6 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn dummy_proxy() -> EgressProxy {
-        EgressProxy {
-            url: "http://127.0.0.1:43129".to_owned(),
-            username: "scope".to_owned(),
-            credential: ProxyCredential("unit-test-secret-credential".to_owned()),
         }
     }
 
@@ -1533,8 +1732,13 @@ mod tests {
             let mut output = tokio::fs::File::from_std(std_out);
             match mode.as_str() {
                 "normal" => {
-                    let _ = openbot_account_bridge::fake_plugin::run(&mut input, &mut output, None)
-                        .await;
+                    let probe = std::env::var(EGRESS_PROBE_ENV).ok();
+                    let _ = openbot_account_bridge::fake_plugin::run(
+                        &mut input,
+                        &mut output,
+                        probe.as_deref(),
+                    )
+                    .await;
                     0
                 }
                 "custom-routing" => {
@@ -1793,7 +1997,7 @@ mod tests {
         fs::write(&bin_path, &mutated).unwrap();
 
         let supervisor = AccountBridgeSupervisor::new(verified);
-        let err = supervisor.ensure_started(&dummy_proxy()).await.unwrap_err();
+        let err = supervisor.ensure_started().await.unwrap_err();
         assert!(matches!(
             err,
             AccountBridgeError::SourceBlocked {
@@ -1845,7 +2049,7 @@ mod tests {
             let (segment, _) = write_fake_bundle(&temp.0, mode, None);
             let verified = segment.verify_tree(&temp.0).unwrap();
             let supervisor = AccountBridgeSupervisor::new(verified);
-            let err = supervisor.ensure_started(&dummy_proxy()).await.unwrap_err();
+            let err = supervisor.ensure_started().await.unwrap_err();
             match err {
                 AccountBridgeError::SourceBlocked { reason, .. } => {
                     assert_eq!(reason, expected_reason);
@@ -1863,7 +2067,7 @@ mod tests {
         let verified = segment.verify_tree(&temp.0).unwrap();
         let supervisor = AccountBridgeSupervisor::new(verified);
         let started = Instant::now();
-        let err = supervisor.ensure_started(&dummy_proxy()).await.unwrap_err();
+        let err = supervisor.ensure_started().await.unwrap_err();
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_secs(4), "elapsed={elapsed:?}");
         assert!(matches!(
@@ -1882,8 +2086,8 @@ mod tests {
         let temp_ok = TempDir::new();
         let (seg_ok, _) = write_fake_bundle(&temp_ok.0, "normal", None);
         let sup_ok = AccountBridgeSupervisor::new(seg_ok.verify_tree(&temp_ok.0).unwrap());
-        let first = sup_ok.ensure_started(&dummy_proxy()).await.unwrap();
-        let second = sup_ok.ensure_started(&dummy_proxy()).await.unwrap();
+        let first = sup_ok.ensure_started().await.unwrap();
+        let second = sup_ok.ensure_started().await.unwrap();
         assert_eq!(first, second);
         assert_eq!(first.generation, 1);
 
@@ -1903,10 +2107,7 @@ mod tests {
                 .unwrap()
                 .clone(),
         };
-        let (generation, mut stream) = sup_ok
-            .infer_stream(&dummy_proxy(), Some(load), infer)
-            .await
-            .unwrap();
+        let (generation, mut stream) = sup_ok.infer_stream(Some(load), infer).await.unwrap();
         assert_eq!(generation, 1);
         let mut event_count = 0_usize;
         let mut saw_completed = false;
@@ -1929,12 +2130,11 @@ mod tests {
         let temp_crash = TempDir::new();
         let (seg_crash, bin_crash) = write_fake_bundle(&temp_crash.0, "crash-with-stderr", None);
         let sup_crash = AccountBridgeSupervisor::new(seg_crash.verify_tree(&temp_crash.0).unwrap());
-        let info1 = sup_crash.ensure_started(&dummy_proxy()).await.unwrap();
+        let info1 = sup_crash.ensure_started().await.unwrap();
         assert_eq!(info1.generation, 1);
 
         let err = sup_crash
             .request(
-                &dummy_proxy(),
                 None,
                 HostFrame::Usage {
                     request_id: "req-crash".to_owned(),
@@ -1961,7 +2161,7 @@ mod tests {
         // Still idle until next demand; swap to a working bundle with updated manifest and verify
         // restart bumps generation on the same supervisor when the binary stays intact.
         let _ = bin_crash;
-        let info2 = sup_crash.ensure_started(&dummy_proxy()).await.unwrap();
+        let info2 = sup_crash.ensure_started().await.unwrap();
         assert_eq!(info2.generation, 2);
         assert_ne!(info2.pid, info1.pid);
         sup_crash.shutdown().await;
@@ -1977,7 +2177,6 @@ mod tests {
         // shared plugin instance when the paired Usage reply arrives afterward.
         let (generation, rejected) = supervisor
             .request(
-                &dummy_proxy(),
                 Some(HostFrame::CredentialLoad {
                     request_id: "load-bad".to_owned(),
                     connection_id: "reject-me".to_owned(),
@@ -2007,7 +2206,6 @@ mod tests {
         // child environment captured before our test wrapper added its mode variable.
         let (gen2, ok_reply) = supervisor
             .request(
-                &dummy_proxy(),
                 Some(HostFrame::CredentialLoad {
                     request_id: "load-good".to_owned(),
                     connection_id: "conn-ok".to_owned(),
@@ -2061,7 +2259,7 @@ mod tests {
             Some((CHILD_PID_FILE_ENV, pid_file.to_str().unwrap())),
         );
         let supervisor = AccountBridgeSupervisor::new(segment.verify_tree(&temp.0).unwrap());
-        let info = supervisor.ensure_started(&dummy_proxy()).await.unwrap();
+        let info = supervisor.ensure_started().await.unwrap();
         let subchild_pid: u32 = fs::read_to_string(&pid_file)
             .unwrap()
             .trim()
@@ -2089,7 +2287,6 @@ mod tests {
 
         let (generation, mut stream) = supervisor
             .infer_stream(
-                &dummy_proxy(),
                 None,
                 HostFrame::Infer {
                     request_id: "infer-burst-250".to_owned(),
@@ -2127,5 +2324,197 @@ mod tests {
         assert_eq!(received_seqs, (0..250_u64).collect::<Vec<_>>());
         assert_eq!(output_tokens, Some(250));
         supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn fake_plugin_egresses_through_hello_proxy_and_records_admitted_and_denied_targets() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let upstream_port = upstream_addr.port();
+        let accepted = Arc::new(AtomicU64::new(0));
+        let accepted_task = Arc::clone(&accepted);
+        let upstream_task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = upstream.accept().await {
+                accepted_task.fetch_add(1, Ordering::SeqCst);
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        // 1. Positive path: real child `fake_plugin::run` reads `hello.egressProxy`, CONNECTs to an
+        // allowlisted vendor host, survives crash-and-restart with a fresh per-instance proxy, and
+        // retains per-connection destination records across generations without gap or duplication.
+        let temp_allow = TempDir::new();
+        let allow_target = format!("api.openai.com:{upstream_port}");
+        let (seg_allow, _) = write_fake_bundle(
+            &temp_allow.0,
+            "normal",
+            Some((EGRESS_PROBE_ENV, &allow_target)),
+        );
+        let verified_allow = seg_allow.verify_tree(&temp_allow.0).unwrap();
+        let sup_allow =
+            AccountBridgeSupervisor::new_with_egress_for_test(verified_allow, move || {
+                let hosts = vec![
+                    ("api.openai.com".to_owned(), upstream_port),
+                    ("api.anthropic.com".to_owned(), upstream_port),
+                ];
+                async move {
+                    AccountBridgeEgress::start_with_dialer(
+                        loopback_test_dialer(upstream_addr),
+                        &hosts,
+                    )
+                    .await
+                }
+            });
+
+        let info1 = sup_allow.ensure_started().await.unwrap();
+        assert_eq!(info1.generation, 1);
+        let (gen1, reply1) = sup_allow
+            .request(
+                None,
+                HostFrame::Models {
+                    request_id: "models-allow-1".to_owned(),
+                    connection_id: "conn-1".to_owned(),
+                    credential_generation: 1,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(gen1, 1);
+        assert!(matches!(reply1, PluginFrame::ModelsResult { .. }));
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        // Force-kill generation 1 to verify automatic egress retirement + cross-generation archive.
+        let pgid1 = Pid::from_raw(i32::try_from(info1.pid).unwrap()).unwrap();
+        let _ = kill_process_group(pgid1, Signal::KILL);
+        for _ in 0..50 {
+            if sup_allow.current_generation().await.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sup_allow.current_generation().await, None);
+
+        let (gen2, reply2) = sup_allow
+            .request(
+                None,
+                HostFrame::Models {
+                    request_id: "models-allow-2".to_owned(),
+                    connection_id: "conn-1".to_owned(),
+                    credential_generation: 1,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(gen2, 2);
+        assert!(matches!(reply2, PluginFrame::ModelsResult { .. }));
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        sup_allow.shutdown().await;
+
+        let (records, dropped) = sup_allow.connection_records().await;
+        assert_eq!(dropped, 0);
+        assert_eq!(
+            records,
+            vec![
+                GatewayConnectionRecord {
+                    host: "api.openai.com".to_owned(),
+                    port: upstream_port,
+                    admitted: true,
+                    bytes_up: 0,
+                    bytes_down: 0,
+                },
+                GatewayConnectionRecord {
+                    host: "api.openai.com".to_owned(),
+                    port: upstream_port,
+                    admitted: true,
+                    bytes_up: 0,
+                    bytes_down: 0,
+                },
+            ]
+        );
+
+        // 2. Negative path: non-allowlisted target is refused at the proxy with 403 before dialing
+        // upstream, fake_plugin surfaces `upstream_unavailable`, and the refused record is logged.
+        let temp_deny = TempDir::new();
+        let deny_target = format!("evil.example.com:{upstream_port}");
+        let (seg_deny, _) = write_fake_bundle(
+            &temp_deny.0,
+            "normal",
+            Some((EGRESS_PROBE_ENV, &deny_target)),
+        );
+        let verified_deny = seg_deny.verify_tree(&temp_deny.0).unwrap();
+        let sup_deny =
+            AccountBridgeSupervisor::new_with_egress_for_test(verified_deny, move || {
+                let hosts = vec![
+                    ("api.openai.com".to_owned(), upstream_port),
+                    ("api.anthropic.com".to_owned(), upstream_port),
+                ];
+                async move {
+                    AccountBridgeEgress::start_with_dialer(
+                        loopback_test_dialer(upstream_addr),
+                        &hosts,
+                    )
+                    .await
+                }
+            });
+
+        let (gen_deny, reply_deny) = sup_deny
+            .request(
+                None,
+                HostFrame::Models {
+                    request_id: "models-deny".to_owned(),
+                    connection_id: "conn-1".to_owned(),
+                    credential_generation: 1,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(gen_deny, 1);
+        match reply_deny {
+            PluginFrame::Error {
+                code: ErrorCode::UpstreamUnavailable,
+                message,
+                ..
+            } => {
+                assert!(
+                    message.contains("403"),
+                    "unexpected error message: {message}"
+                );
+            }
+            other => panic!("expected UpstreamUnavailable for denied host, got {other:?}"),
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        sup_deny.shutdown().await;
+
+        let (deny_records, deny_dropped) = sup_deny.connection_records().await;
+        assert_eq!(deny_dropped, 0);
+        assert_eq!(
+            deny_records,
+            vec![GatewayConnectionRecord {
+                host: "evil.example.com".to_owned(),
+                port: upstream_port,
+                admitted: false,
+                bytes_up: 0,
+                bytes_down: 0,
+            }]
+        );
+
+        // 3. Egress startup failure refuses spawn cleanly as `EgressFailed`.
+        let temp_fail = TempDir::new();
+        let (seg_fail, _) = write_fake_bundle(&temp_fail.0, "normal", None);
+        let verified_fail = seg_fail.verify_tree(&temp_fail.0).unwrap();
+        let sup_fail = AccountBridgeSupervisor::new_with_egress_for_test(verified_fail, || async {
+            Err(GatewayError::Unavailable)
+        });
+        let err = sup_fail.ensure_started().await.unwrap_err();
+        assert!(matches!(
+            err,
+            AccountBridgeError::SourceBlocked {
+                reason: AccountBridgeBlockedReason::EgressFailed,
+                ..
+            }
+        ));
+        assert_eq!(sup_fail.current_generation().await, None);
+
+        upstream_task.abort();
     }
 }

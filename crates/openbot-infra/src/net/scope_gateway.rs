@@ -1,6 +1,7 @@
-//! One Rust-owned, revocable network capability per browser scope. This adapter is not a tool
-//! authorizer: ComputerManager must own one instance per verified scope/generation and retire it
-//! with that authority. No request can supply an actor, tenant, policy or alternate resolver.
+//! One Rust-owned, revocable network capability per browser scope or subprocess plugin instance
+//! (spec revision R486). This adapter is not a tool authorizer: the host must own one instance per
+//! verified scope/generation and retire it with that authority. No request can supply an actor,
+//! tenant, policy or alternate resolver.
 
 use std::collections::BTreeSet;
 use std::convert::Infallible;
@@ -8,8 +9,8 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -38,6 +39,9 @@ const HEADER_BYTES: usize = 32 * 1024;
 const HEADER_COUNT: usize = 64;
 const COPY_BYTES: usize = 16 * 1024;
 const PROXY_USERNAME: &str = "scope";
+
+/// Maximum per-connection destination records retained per gateway scope (spec revision R486).
+pub const GATEWAY_RECORD_CAP: usize = 65_536;
 type ProxyBody = UnsyncBoxBody<Bytes, GatewayError>;
 type Tunnel = Pin<Box<dyn Future<Output = Result<(), GatewayError>> + Send>>;
 
@@ -106,6 +110,7 @@ pub struct GatewayPolicy {
     allow: Option<Vec<GatewayHostRule>>,
     deny: Vec<GatewayHostRule>,
     ports: BTreeSet<u16>,
+    exact_endpoints: Option<BTreeSet<(String, u16)>>,
     requirements: BTreeSet<EgressRequirement>,
 }
 
@@ -131,6 +136,41 @@ impl GatewayPolicy {
             allow,
             deny,
             ports,
+            exact_endpoints: None,
+            requirements,
+        })
+    }
+
+    /// Build a closed exact `(domain, port)` destination set without wildcards or IP literals
+    /// (spec revision R486).
+    pub fn exact_domain_destinations<I, S>(pairs: I) -> Result<Self, GatewayError>
+    where
+        I: IntoIterator<Item = (S, u16)>,
+        S: AsRef<str>,
+    {
+        let mut exact_endpoints = BTreeSet::new();
+        let mut ports = BTreeSet::new();
+        for (raw_host, port) in pairs {
+            let raw = raw_host.as_ref();
+            if port == 0 || !valid_exact_domain_host(raw) {
+                return Err(GatewayError::Invalid);
+            }
+            let host = canonical_host(raw)?;
+            if !exact_endpoints.insert((host, port)) || exact_endpoints.len() > 256 {
+                return Err(GatewayError::Invalid);
+            }
+            ports.insert(port);
+        }
+        if exact_endpoints.is_empty() || ports.len() > 64 {
+            return Err(GatewayError::Invalid);
+        }
+        let mut requirements = BTreeSet::new();
+        requirements.insert(EgressRequirement::DestinationOnly);
+        Ok(Self {
+            allow: None,
+            deny: Vec::new(),
+            ports,
+            exact_endpoints: Some(exact_endpoints),
             requirements,
         })
     }
@@ -185,8 +225,14 @@ impl GatewayPolicy {
         let Some(host) = url.host_str() else {
             return false;
         };
-        self.ports
-            .contains(&url.port_or_known_default().unwrap_or(0))
+        let port = url.port_or_known_default().unwrap_or(0);
+        if let Some(exact) = &self.exact_endpoints {
+            let Ok(canonical) = canonical_host(host) else {
+                return false;
+            };
+            return exact.contains(&(canonical, port));
+        }
+        self.ports.contains(&port)
             && !self.deny.iter().any(|rule| rule.matches(host))
             && self
                 .allow
@@ -293,7 +339,7 @@ impl std::fmt::Debug for GatewayBinding {
     }
 }
 
-/// Bounded counters contain no destination or request content.
+/// Bounded aggregate counters contain no destination or request content.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GatewayStats {
     /// Currently owned sockets.
@@ -306,6 +352,31 @@ pub struct GatewayStats {
     pub refused_requests: u64,
     /// Payload bytes admitted for forwarding across both directions (not a wire receipt).
     pub forwarded_bytes: u64,
+}
+
+/// Per-connection destination and directional payload byte summary (spec revision R486).
+///
+/// Structurally limited to canonical destination host, TCP port, admission outcome, and
+/// directional payload byte totals; request paths, query strings, headers, credentials, and
+/// payload content are never recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GatewayConnectionRecord {
+    /// Canonical destination host parsed from an authenticated proxy request.
+    pub host: String,
+    /// Destination TCP port parsed from an authenticated proxy request.
+    pub port: u16,
+    /// Whether policy and `SafeDialer` checks admitted the upstream connection.
+    pub admitted: bool,
+    /// Downstream-to-upstream payload bytes forwarded after admission.
+    pub bytes_up: u64,
+    /// Upstream-to-downstream payload bytes forwarded after admission.
+    pub bytes_down: u64,
+}
+
+#[derive(Default)]
+struct RecordLog {
+    records: Vec<GatewayConnectionRecord>,
+    dropped: u64,
 }
 
 #[derive(Default)]
@@ -333,7 +404,30 @@ struct Shared {
     auth_digest: [u8; 32],
     cancel: watch::Sender<bool>,
     counters: Counters,
+    records: Mutex<RecordLog>,
     rate: Mutex<Bucket>,
+}
+
+impl Shared {
+    fn push_record(&self, record: GatewayConnectionRecord) {
+        let mut log = self
+            .records
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if log.records.len() < GATEWAY_RECORD_CAP {
+            log.records.push(record);
+        } else {
+            log.dropped = log.dropped.saturating_add(1);
+        }
+    }
+
+    fn snapshot_records(&self) -> (Vec<GatewayConnectionRecord>, u64) {
+        let log = self
+            .records
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (log.records.clone(), log.dropped)
+    }
 }
 struct Bucket {
     credit: u128,
@@ -411,6 +505,7 @@ impl ScopedEgressGateway {
             auth_digest,
             cancel,
             counters: Counters::default(),
+            records: Mutex::new(RecordLog::default()),
             rate: Mutex::new(Bucket {
                 credit: u128::from(budget.burst_bytes) * 1_000_000_000,
                 updated: Instant::now(),
@@ -444,13 +539,28 @@ impl ScopedEgressGateway {
             forwarded_bytes: c.bytes.load(Ordering::Relaxed),
         }
     }
-    /// Retire all traffic and await listener/connection cleanup.
-    pub async fn shutdown(mut self) -> Result<(), GatewayError> {
+    /// Snapshot completed per-connection destination records and the dropped overflow count
+    /// (spec revision R486).
+    #[must_use]
+    pub fn connection_records(&self) -> (Vec<GatewayConnectionRecord>, u64) {
+        self.shared.snapshot_records()
+    }
+
+    /// Retire all traffic, await listener and connection teardown, and return the final drained
+    /// per-connection records and overflow count (spec revision R486).
+    pub async fn shutdown_with_records(
+        mut self,
+    ) -> Result<(Vec<GatewayConnectionRecord>, u64), GatewayError> {
         self.shared.cancel.send_replace(true);
         if let Some(task) = self.task.take() {
             task.await.map_err(|_| GatewayError::Unavailable)?;
         }
-        Ok(())
+        Ok(self.shared.snapshot_records())
+    }
+
+    /// Retire all traffic and await listener/connection cleanup.
+    pub async fn shutdown(self) -> Result<(), GatewayError> {
+        self.shutdown_with_records().await.map(|_| ())
     }
 }
 impl Drop for ScopedEgressGateway {
@@ -492,15 +602,48 @@ impl Drop for Active {
     }
 }
 
+struct ConnectionTracker {
+    host: String,
+    port: u16,
+    admitted: AtomicBool,
+    bytes_up: AtomicU64,
+    bytes_down: AtomicU64,
+    flushed: AtomicBool,
+}
+
+impl ConnectionTracker {
+    fn add_bytes(&self, upstream_direction: bool, bytes: u64) {
+        if upstream_direction {
+            self.bytes_up.fetch_add(bytes, Ordering::Relaxed);
+        } else {
+            self.bytes_down.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+}
+
 struct Connection {
     scope: Arc<Shared>,
     activity: watch::Sender<Instant>,
+    tracker: OnceLock<Arc<ConnectionTracker>>,
     tunnel: Mutex<Option<Tunnel>>,
     driver: Mutex<Option<JoinHandle<()>>>,
 }
 impl Connection {
     fn touch(&self) {
         self.activity.send_replace(Instant::now());
+    }
+    fn flush_record(&self) {
+        if let Some(tracker) = self.tracker.get()
+            && !tracker.flushed.swap(true, Ordering::AcqRel)
+        {
+            self.scope.push_record(GatewayConnectionRecord {
+                host: tracker.host.clone(),
+                port: tracker.port,
+                admitted: tracker.admitted.load(Ordering::Acquire),
+                bytes_up: tracker.bytes_up.load(Ordering::Acquire),
+                bytes_down: tracker.bytes_down.load(Ordering::Acquire),
+            });
+        }
     }
     fn install_tunnel(&self, tunnel: Tunnel) -> Result<(), GatewayError> {
         let mut slot = self.tunnel.lock().map_err(|_| GatewayError::Closed)?;
@@ -524,6 +667,7 @@ impl Connection {
 }
 impl Drop for Connection {
     fn drop(&mut self) {
+        self.flush_record();
         if let Some(driver) = self
             .driver
             .get_mut()
@@ -540,6 +684,7 @@ async fn serve(socket: TcpStream, shared: Arc<Shared>) -> Result<(), GatewayErro
     let connection = Arc::new(Connection {
         scope: shared.clone(),
         activity,
+        tracker: OnceLock::new(),
         tunnel: Mutex::new(None),
         driver: Mutex::new(None),
     });
@@ -579,6 +724,7 @@ async fn serve(socket: TcpStream, shared: Arc<Shared>) -> Result<(), GatewayErro
         }
     };
     connection.stop_driver().await;
+    connection.flush_record();
     result
 }
 
@@ -688,6 +834,19 @@ async fn handle_authenticated(
     let is_connect = request.method() == Method::CONNECT;
     let target = parse_target(request.uri(), is_connect)?;
     validate_host(request.headers(), &target)?;
+    let target_host = canonical_host(target.host_str().ok_or(GatewayError::Invalid)?)?;
+    let target_port = target
+        .port_or_known_default()
+        .ok_or(GatewayError::Invalid)?;
+    let tracker = Arc::new(ConnectionTracker {
+        host: target_host,
+        port: target_port,
+        admitted: AtomicBool::new(false),
+        bytes_up: AtomicU64::new(0),
+        bytes_down: AtomicU64::new(0),
+        flushed: AtomicBool::new(false),
+    });
+    let _ = connection.tracker.set(Arc::clone(&tracker));
     if !shared.policy.permits(&target) {
         return Err(GatewayError::Denied);
     }
@@ -719,21 +878,30 @@ async fn handle_authenticated(
     .await
     .map_err(|_| GatewayError::Unavailable)?
     .map_err(map_dial_error)?;
+    tracker.admitted.store(true, Ordering::Release);
     connection.touch();
     if is_connect {
         let upgrade = hyper::upgrade::on(&mut request);
         let state = shared.clone();
         let activity = connection.activity.clone();
+        let tunnel_tracker = Arc::clone(&tracker);
         connection.install_tunnel(Box::pin(async move {
             let downstream = tokio::time::timeout(state.budget.handshake, upgrade)
                 .await
                 .map_err(|_| GatewayError::Unavailable)?
                 .map_err(|_| GatewayError::Unavailable)?;
-            pump(TokioIo::new(downstream), hop.into_tunnel(), state, activity).await
+            pump(
+                TokioIo::new(downstream),
+                hop.into_tunnel(),
+                state,
+                activity,
+                Some(tunnel_tracker),
+            )
+            .await
         }))?;
         return Ok(response(StatusCode::OK));
     }
-    forward_http(request, headers, hop, connection, websocket).await
+    forward_http(request, headers, hop, connection, websocket, tracker).await
 }
 
 fn map_dial_error(error: SafeHttpError) -> GatewayError {
@@ -800,6 +968,29 @@ fn canonical_host(value: &str) -> Result<String, GatewayError> {
         }
         ip => Ok(ip.to_string()),
     }
+}
+
+fn valid_exact_domain_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    let mut labels = 0_usize;
+    let mut last_has_alpha = false;
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return false;
+        }
+        labels += 1;
+        last_has_alpha = label.bytes().any(|b| b.is_ascii_lowercase());
+    }
+    labels >= 2 && last_has_alpha
 }
 
 fn validate_host(headers: &HeaderMap, target: &Url) -> Result<(), GatewayError> {
@@ -950,6 +1141,7 @@ async fn forward_http(
     hop: ProxyHop,
     connection: Arc<Connection>,
     websocket: bool,
+    tracker: Arc<ConnectionTracker>,
 ) -> Result<Response<ProxyBody>, GatewayError> {
     let shared = &connection.scope;
     let downstream_upgrade = websocket.then(|| hyper::upgrade::on(&mut request));
@@ -966,6 +1158,7 @@ async fn forward_http(
         shared.budget.request_bytes,
         shared.clone(),
         connection.activity.clone(),
+        Some((Arc::clone(&tracker), true)),
     ));
     *outgoing.method_mut() = parts.method;
     *outgoing.uri_mut() = path;
@@ -1022,6 +1215,7 @@ async fn forward_http(
             http::header::CONNECTION,
             HeaderValue::from_static("upgrade"),
         );
+        let tunnel_tracker = Arc::clone(&tracker);
         connection.install_tunnel(Box::pin(async move {
             let (left, right) = tokio::time::timeout(state.budget.handshake, async {
                 tokio::try_join!(downstream, upstream_upgrade)
@@ -1029,7 +1223,14 @@ async fn forward_http(
             .await
             .map_err(|_| GatewayError::Unavailable)?
             .map_err(|_| GatewayError::Unavailable)?;
-            pump(TokioIo::new(left), TokioIo::new(right), state, activity).await
+            pump(
+                TokioIo::new(left),
+                TokioIo::new(right),
+                state,
+                activity,
+                Some(tunnel_tracker),
+            )
+            .await
         }))?;
         return Ok(response);
     }
@@ -1046,6 +1247,7 @@ async fn forward_http(
         shared.budget.response_bytes,
         shared.clone(),
         connection.activity.clone(),
+        Some((tracker, false)),
     ));
     *response.status_mut() = parts.status;
     *response.headers_mut() = parts.headers;
@@ -1060,12 +1262,14 @@ struct BodyState {
     done: bool,
     shared: Arc<Shared>,
     activity: watch::Sender<Instant>,
+    tracker: Option<(Arc<ConnectionTracker>, bool)>,
 }
 fn bounded_body(
     body: Incoming,
     remaining: usize,
     shared: Arc<Shared>,
     activity: watch::Sender<Instant>,
+    tracker: Option<(Arc<ConnectionTracker>, bool)>,
 ) -> ProxyBody {
     if body.is_end_stream() {
         return Full::new(Bytes::new())
@@ -1080,6 +1284,7 @@ fn bounded_body(
             done: false,
             shared,
             activity,
+            tracker,
         },
         |mut state| async move {
             if state.done {
@@ -1096,6 +1301,9 @@ fn bounded_body(
                             .counters
                             .bytes
                             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                        if let Some((tracker, is_up)) = &state.tracker {
+                            tracker.add_bytes(*is_up, bytes.len() as u64);
+                        }
                         return Ok(Some(Frame::data(bytes)));
                     }
                     let Some(frame) =
@@ -1208,6 +1416,7 @@ async fn pump<A, B>(
     b: B,
     shared: Arc<Shared>,
     activity: watch::Sender<Instant>,
+    tracker: Option<Arc<ConnectionTracker>>,
 ) -> Result<(), GatewayError>
 where
     A: AsyncRead + AsyncWrite + Unpin + Send,
@@ -1216,9 +1425,18 @@ where
     let (ar, aw) = tokio::io::split(a);
     let (br, bw) = tokio::io::split(b);
     let total = Arc::new(AtomicU64::new(0));
+    let up_tracker = tracker.as_ref().map(|t| (Arc::clone(t), true));
+    let down_tracker = tracker.map(|t| (t, false));
     tokio::try_join!(
-        copy(ar, bw, shared.clone(), activity.clone(), total.clone()),
-        copy(br, aw, shared, activity, total)
+        copy(
+            ar,
+            bw,
+            shared.clone(),
+            activity.clone(),
+            total.clone(),
+            up_tracker,
+        ),
+        copy(br, aw, shared, activity, total, down_tracker)
     )?;
     Ok(())
 }
@@ -1228,6 +1446,7 @@ async fn copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     shared: Arc<Shared>,
     activity: watch::Sender<Instant>,
     total: Arc<AtomicU64>,
+    tracker: Option<(Arc<ConnectionTracker>, bool)>,
 ) -> Result<(), GatewayError> {
     let mut bytes = Zeroizing::new([0_u8; COPY_BYTES]);
     loop {
@@ -1259,6 +1478,9 @@ async fn copy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             .counters
             .bytes
             .fetch_add(count as u64, Ordering::Relaxed);
+        if let Some((tracker, is_up)) = &tracker {
+            tracker.add_bytes(*is_up, count as u64);
+        }
         activity.send_replace(Instant::now());
     }
 }
