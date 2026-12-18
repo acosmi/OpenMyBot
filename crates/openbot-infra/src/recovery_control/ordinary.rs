@@ -1191,6 +1191,7 @@ impl OrdinaryInitializationSession {
             && version != native::NATIVE_0053_VERSION
             && version != native::NATIVE_0054_VERSION
             && version != native::NATIVE_0055_VERSION
+            && version != native::NATIVE_0056_VERSION
             && version != native::NATIVE_LATEST_VERSION
         {
             return Err(invalid());
@@ -1236,6 +1237,7 @@ impl OrdinaryInitializationSession {
                                 native::NATIVE_0053_VERSION => native::validate_custom_model_v2_layout_in_transaction(transaction, native::NATIVE_0053_VERSION, 41).await,
                                 native::NATIVE_0054_VERSION => native::validate_custom_model_v2_layout_in_transaction(transaction, native::NATIVE_0054_VERSION, 42).await,
                                 native::NATIVE_0055_VERSION => native::validate_custom_model_v2_layout_in_transaction(transaction, native::NATIVE_0055_VERSION, 43).await,
+                                native::NATIVE_0056_VERSION => native::validate_custom_model_v2_layout_in_transaction(transaction, native::NATIVE_0056_VERSION, 44).await,
                                 _ => native::validate_custom_model_v2_in_transaction(transaction).await,
                             }
                         }).await);
@@ -1249,7 +1251,7 @@ impl OrdinaryInitializationSession {
                             self.local_effect_before()?;
                             if self.local_sql.row.as_ref().and_then(|r| r.as_ref().ok()).and_then(|r| r.as_ref().ok()).ok_or_else(invalid)?.try_get::<_,bool>(0).map_err(|_| invalid())? { return Err(invalid()); }
                         }
-                        // A strict prior layout (52, 53, 54 or 55) upgrades through every registered increment.
+                        // A strict prior layout (52, 53, 54, 55 or 56) upgrades through every registered increment.
                         type PendingMigration = (i32, &'static str, &'static str, fn() -> String);
                         let pending: &[PendingMigration] = match version {
                             native::NATIVE_0052_VERSION => &[
@@ -1257,18 +1259,25 @@ impl OrdinaryInitializationSession {
                                 (native::NATIVE_0054_VERSION, native::NATIVE_0054_NAME, native::NATIVE_0054_SQL, native::native_0054_checksum),
                                 (native::NATIVE_0055_VERSION, native::NATIVE_0055_NAME, native::NATIVE_0055_SQL, native::native_0055_checksum),
                                 (native::NATIVE_0056_VERSION, native::NATIVE_0056_NAME, native::NATIVE_0056_SQL, native::native_0056_checksum),
+                                (native::NATIVE_0057_VERSION, native::NATIVE_0057_NAME, native::NATIVE_0057_SQL, native::native_0057_checksum),
                             ],
                             native::NATIVE_0053_VERSION => &[
                                 (native::NATIVE_0054_VERSION, native::NATIVE_0054_NAME, native::NATIVE_0054_SQL, native::native_0054_checksum),
                                 (native::NATIVE_0055_VERSION, native::NATIVE_0055_NAME, native::NATIVE_0055_SQL, native::native_0055_checksum),
                                 (native::NATIVE_0056_VERSION, native::NATIVE_0056_NAME, native::NATIVE_0056_SQL, native::native_0056_checksum),
+                                (native::NATIVE_0057_VERSION, native::NATIVE_0057_NAME, native::NATIVE_0057_SQL, native::native_0057_checksum),
                             ],
                             native::NATIVE_0054_VERSION => &[
                                 (native::NATIVE_0055_VERSION, native::NATIVE_0055_NAME, native::NATIVE_0055_SQL, native::native_0055_checksum),
                                 (native::NATIVE_0056_VERSION, native::NATIVE_0056_NAME, native::NATIVE_0056_SQL, native::native_0056_checksum),
+                                (native::NATIVE_0057_VERSION, native::NATIVE_0057_NAME, native::NATIVE_0057_SQL, native::native_0057_checksum),
                             ],
                             native::NATIVE_0055_VERSION => &[
                                 (native::NATIVE_0056_VERSION, native::NATIVE_0056_NAME, native::NATIVE_0056_SQL, native::native_0056_checksum),
+                                (native::NATIVE_0057_VERSION, native::NATIVE_0057_NAME, native::NATIVE_0057_SQL, native::native_0057_checksum),
+                            ],
+                            native::NATIVE_0056_VERSION => &[
+                                (native::NATIVE_0057_VERSION, native::NATIVE_0057_NAME, native::NATIVE_0057_SQL, native::native_0057_checksum),
                             ],
                             _ => &[],
                         };
@@ -1468,7 +1477,7 @@ impl OrdinaryInitializationSession {
         let actual_version: i32 = row.try_get("version").map_err(|_| invalid())?;
         let migration_digest: String = row.try_get("checksum").map_err(|_| invalid())?;
         if actual_version != native::NATIVE_LATEST_VERSION
-            || migration_digest != native::native_0056_checksum()
+            || migration_digest != native::native_0057_checksum()
         {
             return Err(invalid());
         }

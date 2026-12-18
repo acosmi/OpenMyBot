@@ -194,7 +194,7 @@ pub const NATIVE_0030_NAME: &str = "native_0030_personal_model_connections";
 pub const NATIVE_0030_SQL: &str = include_str!("../../sql/native_0030.sql");
 
 /// 当前二进制认识的最新 native schema 版本。
-pub const NATIVE_LATEST_VERSION: i32 = NATIVE_0056_VERSION;
+pub const NATIVE_LATEST_VERSION: i32 = NATIVE_0057_VERSION;
 
 /// Immutable explicit custom-model run binding version.
 pub const NATIVE_0031_VERSION: i32 = 31;
@@ -375,6 +375,13 @@ pub const NATIVE_0056_VERSION: i32 = 56;
 pub const NATIVE_0056_NAME: &str = "native_0056_model_v2_sources";
 /// Exact expand-only 0056 SQL source.
 pub const NATIVE_0056_SQL: &str = include_str!("../../sql/native_0056_model_v2_sources.sql");
+
+/// Account bridge authority, login attempts, persisted model catalog, and V2 snapshot CHECK expansion (spec revision R486).
+pub const NATIVE_0057_VERSION: i32 = 57;
+/// 0057 stable migration name.
+pub const NATIVE_0057_NAME: &str = "native_0057_account_bridge";
+/// Exact expand-only 0057 SQL source.
+pub const NATIVE_0057_SQL: &str = include_str!("../../sql/native_0057_account_bridge.sql");
 
 /// 当前二进制钉住的 native migration 数量。
 pub const NATIVE_MIGRATION_COUNT: usize = MIGRATIONS.len();
@@ -610,6 +617,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
         version: NATIVE_0056_VERSION,
         name: NATIVE_0056_NAME,
         sql: NATIVE_0056_SQL,
+    },
+    MigrationSpec {
+        version: NATIVE_0057_VERSION,
+        name: NATIVE_0057_NAME,
+        sql: NATIVE_0057_SQL,
     },
 ];
 
@@ -920,6 +932,12 @@ pub fn native_0055_checksum() -> String {
 #[must_use]
 pub fn native_0056_checksum() -> String {
     Sha256Digest::of(NATIVE_0056_SQL.as_bytes()).to_hex()
+}
+
+/// Checksum of the actual registered 0057 SQL bytes.
+#[must_use]
+pub fn native_0057_checksum() -> String {
+    Sha256Digest::of(NATIVE_0057_SQL.as_bytes()).to_hex()
 }
 
 /// SHA-256 of the registered sandbox editing migration.
@@ -1316,6 +1334,9 @@ pub(crate) async fn apply_through_in_transaction(
         validate_custom_model_v2_layout_in_transaction(transaction, NATIVE_0055_VERSION, 43)
             .await?;
     } else if max_version == NATIVE_0056_VERSION {
+        validate_custom_model_v2_layout_in_transaction(transaction, NATIVE_0056_VERSION, 44)
+            .await?;
+    } else if max_version == NATIVE_0057_VERSION {
         validate_custom_model_v2_in_transaction(transaction).await?;
     }
     Ok(if applied == 0 {
@@ -1473,7 +1494,7 @@ pub(crate) async fn validate_gateway_authorization_journal_in_transaction(
         )
         .await
         .map_err(|source| InfraError::query("核验原事务授权 journal native 前缀", source))?;
-    if NATIVE_MIGRATION_COUNT != 44 || rows.len() != NATIVE_MIGRATION_COUNT {
+    if NATIVE_MIGRATION_COUNT != 45 || rows.len() != NATIVE_MIGRATION_COUNT {
         return Err(invalid());
     }
     for (index, row) in rows.iter().enumerate() {
@@ -1498,7 +1519,7 @@ pub(crate) async fn validate_gateway_authorization_journal_in_transaction(
             return Err(invalid());
         }
     }
-    if MIGRATIONS.last().map(|migration| migration.version) != Some(NATIVE_0056_VERSION) {
+    if MIGRATIONS.last().map(|migration| migration.version) != Some(NATIVE_0057_VERSION) {
         return Err(invalid());
     }
     super::gateway_authorization_schema::verify_in_transaction(tx).await?;
@@ -1694,7 +1715,7 @@ pub(crate) async fn validate_thread_origin_in_transaction(
         )
         .await
         .map_err(|source| InfraError::query("核验原事务历史来源 native 前缀", source))?;
-    if NATIVE_MIGRATION_COUNT != 44 || rows.len() != NATIVE_MIGRATION_COUNT {
+    if NATIVE_MIGRATION_COUNT != 45 || rows.len() != NATIVE_MIGRATION_COUNT {
         return Err(invalid());
     }
     for (index, row) in rows.iter().enumerate() {
@@ -1719,7 +1740,7 @@ pub(crate) async fn validate_thread_origin_in_transaction(
             return Err(invalid());
         }
     }
-    if MIGRATIONS.last().map(|migration| migration.version) != Some(NATIVE_0056_VERSION) {
+    if MIGRATIONS.last().map(|migration| migration.version) != Some(NATIVE_0057_VERSION) {
         return Err(invalid());
     }
     super::thread_origin_schema::verify_in_transaction(tx).await?;
@@ -1935,6 +1956,18 @@ mod tests {
                         )
                     }),
             )
+            .chain(
+                statement_lines(NATIVE_0057_SQL)
+                    // Only the registered R486 CHECK widenings of run_model_selection_v2_snapshots.
+                    .filter(|line| {
+                        !matches!(
+                            *line,
+                            "DROP CONSTRAINT run_model_selection_v2_snapshots_source_check,"
+                                | "DROP CONSTRAINT run_model_selection_v2_snapshots_model_id_shape,"
+                                | "DROP CONSTRAINT run_model_selection_v2_snapshots_credential_policy_check,"
+                        )
+                    }),
+            )
             // Only the exact registered catalog trigger body is excluded from top-level checks.
             .chain(
                 catalog_sql_parts
@@ -2039,6 +2072,31 @@ mod tests {
             1
         );
         assert_eq!(NATIVE_0056_SQL.matches("CREATE TABLE public.").count(), 1);
+        assert_eq!(
+            NATIVE_0057_SQL
+                .matches("DROP CONSTRAINT run_model_selection_v2_snapshots_source_check,")
+                .count(),
+            1
+        );
+        assert_eq!(
+            NATIVE_0057_SQL
+                .matches("DROP CONSTRAINT run_model_selection_v2_snapshots_model_id_shape,")
+                .count(),
+            1
+        );
+        assert_eq!(
+            NATIVE_0057_SQL
+                .matches(
+                    "DROP CONSTRAINT run_model_selection_v2_snapshots_credential_policy_check,"
+                )
+                .count(),
+            1
+        );
+        assert_eq!(NATIVE_0057_SQL.matches("CREATE TABLE public.").count(), 5);
+        assert!(NATIVE_0057_SQL.contains("account_bridge_connections_state_shape"));
+        assert!(NATIVE_0057_SQL.contains("account_bridge_operations_state_shape"));
+        assert!(NATIVE_0057_SQL.contains("account_bridge_login_attempts_expiry_window"));
+        assert!(NATIVE_0057_SQL.contains("account_bridge_model_catalogs_model_id_shape"));
     }
 
     #[test]
@@ -2131,6 +2189,7 @@ mod tests {
                 .chain(statement_lines(NATIVE_0048_SQL))
                 .chain(statement_lines(NATIVE_0049_SQL))
                 .chain(statement_lines(NATIVE_0056_SQL))
+                .chain(statement_lines(NATIVE_0057_SQL))
                 .chain(
                     NATIVE_0050_SQL
                         .split("$$")
@@ -2240,7 +2299,7 @@ mod tests {
         assert_ne!(native_0035_checksum(), native_0036_checksum());
         assert_eq!(native_0037_checksum().len(), 64);
         assert_ne!(native_0036_checksum(), native_0037_checksum());
-        assert_eq!(MIGRATIONS.len(), 44);
+        assert_eq!(MIGRATIONS.len(), 45);
         assert_eq!(native_0038_checksum().len(), 64);
         assert_ne!(native_0037_checksum(), native_0038_checksum());
         assert_eq!(native_0039_checksum().len(), 64);
@@ -2299,10 +2358,18 @@ mod tests {
             native_0056_checksum(),
             "d3abcc0f945929b24790cab45e5d6513394a86615af43b9e4a7a2d20df8fce3d",
         );
+        assert_eq!(native_0057_checksum().len(), 64);
+        assert_ne!(native_0056_checksum(), native_0057_checksum());
+        assert_eq!(
+            native_0057_checksum(),
+            "f3006b53f2f7c0351a69fe2c13f8c519dbff56a8bf18136e44ba7f1a76c662b0",
+        );
         assert_eq!(MIGRATIONS[42].version, NATIVE_0055_VERSION);
-        assert_eq!(NATIVE_MIGRATION_COUNT, 44);
-        assert_eq!(MIGRATIONS[43].version, NATIVE_LATEST_VERSION);
+        assert_eq!(MIGRATIONS[43].version, NATIVE_0056_VERSION);
         assert_eq!(MIGRATIONS[43].name, NATIVE_0056_NAME);
+        assert_eq!(NATIVE_MIGRATION_COUNT, 45);
+        assert_eq!(MIGRATIONS[44].version, NATIVE_LATEST_VERSION);
+        assert_eq!(MIGRATIONS[44].name, NATIVE_0057_NAME);
         assert_eq!(NATIVE_0052_SQL.matches("$$").count(), 22);
         assert_eq!(NATIVE_0052_SQL.matches("ALTER TABLE openbot_internal.thread_history_clear_intents\n DROP CONSTRAINT thread_history_clear_intents_kind_check;").count(), 1);
         assert_eq!(NATIVE_0052_SQL.matches("ADD CONSTRAINT thread_history_clear_intents_kind_check CHECK(intent_kind IN('stop_clear','maintenance_clear'));").count(), 1);
@@ -2319,10 +2386,12 @@ mod tests {
             native_0055_checksum(),
             "c5f2fcc58b50218c087fbf3860ca9dd6e937ddd4439a70ea57e3fb1952b10273"
         );
-        assert_eq!(MIGRATIONS.len(), 44);
+        assert_eq!(MIGRATIONS.len(), 45);
         assert_eq!(MIGRATIONS[42].name, NATIVE_0055_NAME);
         assert_eq!(MIGRATIONS[43].name, NATIVE_0056_NAME);
         assert_eq!(native_0056_checksum(), hex(NATIVE_0056_SQL.as_bytes()));
+        assert_eq!(MIGRATIONS[44].name, NATIVE_0057_NAME);
+        assert_eq!(native_0057_checksum(), hex(NATIVE_0057_SQL.as_bytes()));
         assert_eq!(NATIVE_0052_SQL.len(), 60390);
         assert_eq!(
             hex(NATIVE_0052_SQL.as_bytes()),

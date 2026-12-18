@@ -6,6 +6,7 @@
 mod enrollment;
 pub(crate) use enrollment::EnrollmentAdoption;
 mod fence;
+pub(crate) mod shared;
 mod store;
 pub(crate) use store::reconfirm_ready_binding;
 mod strict;
@@ -72,6 +73,20 @@ pub enum GatewayAuthorityError {
     Corrupt,
     #[error("gateway_authority_account_protocol")]
     AccountProtocol,
+}
+
+impl From<shared::StrictStoreError> for GatewayAuthorityError {
+    fn from(error: shared::StrictStoreError) -> Self {
+        match error {
+            shared::StrictStoreError::NotVisible => Self::NotVisible,
+            shared::StrictStoreError::Conflict => Self::Conflict,
+            shared::StrictStoreError::Unavailable => Self::Unavailable,
+            shared::StrictStoreError::Cancelled => Self::Cancelled,
+            shared::StrictStoreError::Timeout => Self::Timeout,
+            shared::StrictStoreError::ReconciliationRequired => Self::ReconciliationRequired,
+            shared::StrictStoreError::Corrupt => Self::Corrupt,
+        }
+    }
 }
 
 #[derive(Clone)]

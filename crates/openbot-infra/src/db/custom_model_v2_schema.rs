@@ -11,23 +11,29 @@ const REGISTERED_0047_SCHEMA: &str =
     include_str!("../../../../fixtures/db/custom-model-v2-snapshots-0047.json");
 const REGISTERED_0056_SCHEMA: &str =
     include_str!("../../../../fixtures/db/custom-model-v2-snapshots-0056.json");
+const REGISTERED_0057_SCHEMA: &str =
+    include_str!("../../../../fixtures/db/custom-model-v2-snapshots-0057.json");
 /// The registered oracle trees, each parsed once per process and borrowed by
-/// every observation (spec revision R484 ¶7984; extended for R489).
+/// every observation (spec revision R484 ¶7984; extended for R489 and R486).
 static REGISTERED_0047: std::sync::LazyLock<Option<Value>> =
     std::sync::LazyLock::new(|| serde_json::from_str(REGISTERED_0047_SCHEMA).ok());
 static REGISTERED_0056: std::sync::LazyLock<Option<Value>> =
     std::sync::LazyLock::new(|| serde_json::from_str(REGISTERED_0056_SCHEMA).ok());
+static REGISTERED_0057: std::sync::LazyLock<Option<Value>> =
+    std::sync::LazyLock::new(|| serde_json::from_str(REGISTERED_0057_SCHEMA).ok());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SnapshotLayout {
     Legacy0047,
-    Current0056,
+    Prior0056,
+    Current0057,
 }
 
 fn layout_for_version(version: i32) -> Result<SnapshotLayout, InfraError> {
     match version {
         native::NATIVE_0047_VERSION..=native::NATIVE_0055_VERSION => Ok(SnapshotLayout::Legacy0047),
-        native::NATIVE_0056_VERSION => Ok(SnapshotLayout::Current0056),
+        native::NATIVE_0056_VERSION => Ok(SnapshotLayout::Prior0056),
+        native::NATIVE_0057_VERSION => Ok(SnapshotLayout::Current0057),
         _ => Err(corrupt("custom_model_v2_schema_invalid")),
     }
 }
@@ -698,7 +704,7 @@ fn check_snapshot_contract(
                 "run_model_selection_v2_snapshots_credential_policy_check",
             ],
         },
-        SnapshotLayout::Current0056 => SnapshotShape {
+        SnapshotLayout::Prior0056 | SnapshotLayout::Current0057 => SnapshotShape {
             attrs: 22,
             checks: 15,
             names: &[
@@ -1156,7 +1162,8 @@ fn compare_registered(
 ) -> Result<(), InfraError> {
     let expected = match layout {
         SnapshotLayout::Legacy0047 => REGISTERED_0047.as_ref(),
-        SnapshotLayout::Current0056 => REGISTERED_0056.as_ref(),
+        SnapshotLayout::Prior0056 => REGISTERED_0056.as_ref(),
+        SnapshotLayout::Current0057 => REGISTERED_0057.as_ref(),
     }
     .ok_or_else(|| corrupt("oracle"))?;
     let expected_keys = obj(expected)?
@@ -1194,7 +1201,7 @@ pub async fn capture(client: &Client) -> Result<CustomModelV2SchemaFacts, InfraE
         .and_then(|rel| rel["attributeCount"].as_u64())
     {
         Some(21) => SnapshotLayout::Legacy0047,
-        Some(22) => SnapshotLayout::Current0056,
+        Some(22) => SnapshotLayout::Current0057,
         _ => return Err(corrupt("facts")),
     };
     normalize_owner_relative(raw, layout)
@@ -1226,11 +1233,12 @@ pub(crate) async fn verify_for_version_in_transaction(
     compare_registered(&observation_on(tx, layout).await?, layout)
 }
 
-/// Combined registered oracle text length (0047 + 0056); both resident trees
+/// Combined registered oracle text length (0047 + 0056 + 0057); all resident trees
 /// are paid once per restore operation.
 #[cfg(all(feature = "server-runtime", target_os = "macos"))]
-pub(crate) const ORACLE_BYTES: u64 =
-    (REGISTERED_0047_SCHEMA.len() + REGISTERED_0056_SCHEMA.len()) as u64;
+pub(crate) const ORACLE_BYTES: u64 = (REGISTERED_0047_SCHEMA.len()
+    + REGISTERED_0056_SCHEMA.len()
+    + REGISTERED_0057_SCHEMA.len()) as u64;
 
 /// Payload text length one [`verify_in_transaction`] observes, measured on
 /// the same transaction before it runs.

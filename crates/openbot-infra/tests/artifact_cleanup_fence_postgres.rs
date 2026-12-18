@@ -416,7 +416,7 @@ async fn native_0045_desktop_canary_preflight_accepts_fresh_and_upgrade_read_onl
                 openbot_infra::db::desktop_vault_canary::verify_current_layout(&pool)
                     .await
                     .unwrap();
-                assert_old_oracles(&pool, include_str!("../../../fixtures/db/schema-0056.json"))
+                assert_old_oracles(&pool, include_str!("../../../fixtures/db/schema-0057.json"))
                     .await;
                 let client = pool.get().await.unwrap();
                 assert_eq!(ledger(&client).await, before_ledger);
@@ -437,7 +437,7 @@ async fn fresh_and_upgrade_catalogs_match_frozen_cleanup_oracle() {
         "../../../fixtures/db/artifact-cleanup-fences-0045.json"
     ))
     .unwrap();
-    assert_eq!(native::NATIVE_LATEST_VERSION, native::NATIVE_0056_VERSION);
+    assert_eq!(native::NATIVE_LATEST_VERSION, native::NATIVE_0057_VERSION);
     for upgrade in [false, true] {
         let expected = expected.clone();
         harness::with_temp_database(
@@ -506,16 +506,16 @@ async fn fresh_and_upgrade_catalogs_match_frozen_cleanup_oracle() {
                 let current = ledger(&client).await;
                 assert_eq!(
                     current.iter().map(|row| row.0).collect::<Vec<_>>(),
-                    (13..=native::NATIVE_0056_VERSION).collect::<Vec<_>>()
+                    (13..=native::NATIVE_0057_VERSION).collect::<Vec<_>>()
                 );
-                assert_eq!(current.last().unwrap().1, native::NATIVE_0056_NAME);
+                assert_eq!(current.last().unwrap().1, native::NATIVE_0057_NAME);
                 assert_eq!(
                     current.last().unwrap().2,
-                    format!("{:x}", Sha256::digest(native::NATIVE_0056_SQL.as_bytes()))
+                    format!("{:x}", Sha256::digest(native::NATIVE_0057_SQL.as_bytes()))
                 );
                 if upgrade {
                     assert_eq!(&current[..old_ledger.len()], old_ledger.as_slice());
-                    assert_eq!(current.len(), old_ledger.len() + 12);
+                    assert_eq!(current.len(), old_ledger.len() + 13);
                     assert_eq!(
                         current[old_ledger.len()..]
                             .iter()
@@ -534,6 +534,7 @@ async fn fresh_and_upgrade_catalogs_match_frozen_cleanup_oracle() {
                             native::NATIVE_0054_VERSION,
                             native::NATIVE_0055_VERSION,
                             native::NATIVE_0056_VERSION,
+                            native::NATIVE_0057_VERSION,
                         ]
                     );
                     assert_eq!(legacy_rows(&client).await, old_rows);
@@ -556,7 +557,7 @@ async fn fresh_and_upgrade_catalogs_match_frozen_cleanup_oracle() {
                 assert_eq!(ledger(&client).await, current);
                 assert_eq!(business_rows(&client).await, before);
                 drop(client);
-                assert_old_oracles(&pool, include_str!("../../../fixtures/db/schema-0056.json"))
+                assert_old_oracles(&pool, include_str!("../../../fixtures/db/schema-0057.json"))
                     .await;
                 artifact_administration::verify_artifact_registration_schema(&pool)
                     .await

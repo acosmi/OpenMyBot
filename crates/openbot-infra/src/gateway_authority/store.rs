@@ -1,22 +1,18 @@
-use std::io::{self, Write};
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
-use crate::db::pool::DatabasePool as Pool;
-use deadpool_postgres::ClientWrapper;
-use openbot_contracts::auth::{AuthContext, Role};
+use openbot_contracts::auth::AuthContext;
 use openbot_domain::audit::{
     event::{AuditEvent, AuditEventType},
     payload::{AuditFact, AuditIdentifier, AuditLabel, AuditPayload},
 };
-use openbot_domain::vault::{SecretBytes, SecretKind, SecretPrincipal, ServiceId};
+use openbot_domain::vault::{SecretBytes, SecretKind, SecretPrincipal};
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
-use tokio_postgres::{Row, types::ToSql};
+use tokio_postgres::Row;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroize::Zeroize as _;
@@ -25,16 +21,23 @@ use zeroize::Zeroizing;
 use crate::repo::audit::{append_event_in_transaction, next_event_coordinates};
 use crate::vault::CredentialRecordVault;
 
+pub(super) use super::shared::DetachedSession;
+use super::shared::{
+    self, AuthorityRowScope, BoundedCountWriter, OperationRow, SDK_GATEWAY_TABLES,
+};
 use super::{GatewayAuthorityError, Scope};
 
 const SQL_TIMEOUT: Duration = Duration::from_secs(5);
-const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
-static SESSION_PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
 
-fn permits() -> Arc<Semaphore> {
-    SESSION_PERMITS
-        .get_or_init(|| Arc::new(Semaphore::new(8)))
-        .clone()
+fn row_scope(scope: &Scope) -> AuthorityRowScope<'_> {
+    AuthorityRowScope {
+        auth: &scope.auth,
+        deployment: &scope.deployment,
+        tenant: &scope.tenant,
+        connection_id: scope.connection_id,
+        expected_revision: scope.expected_revision,
+        auth_generation: scope.auth_generation,
+    }
 }
 
 /// Borrow the original shared eight permits; acquisition caller supplies one absolute subcap.
@@ -42,259 +45,9 @@ pub(super) async fn acquire_enrollment_session_permit(
     cancel: &CancellationToken,
     acquisition_deadline: Instant,
 ) -> Result<OwnedSemaphorePermit, GatewayAuthorityError> {
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => Err(GatewayAuthorityError::Cancelled),
-        () = tokio::time::sleep_until(acquisition_deadline) => Err(GatewayAuthorityError::Timeout),
-        permit = permits().acquire_owned() => permit.map_err(|_| GatewayAuthorityError::Unavailable),
-    }
-}
-
-pub(super) struct DetachedSession {
-    client: tokio::sync::Mutex<Option<ClientWrapper>>,
-    permit: Mutex<Option<OwnedSemaphorePermit>>,
-    in_transaction: AtomicBool,
-    closing: AtomicBool,
-}
-
-impl DetachedSession {
-    pub(super) async fn acquire(
-        pool: &Pool,
-        cancel: &CancellationToken,
-        deadline: Instant,
-    ) -> Result<Arc<Self>, GatewayAuthorityError> {
-        let sql_deadline = deadline.min(Instant::now() + SQL_TIMEOUT);
-        let permit = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(GatewayAuthorityError::Cancelled),
-            _ = tokio::time::sleep_until(sql_deadline) => return Err(GatewayAuthorityError::Timeout),
-            permit = permits().acquire_owned() => permit.map_err(|_| GatewayAuthorityError::Unavailable)?,
-        };
-        let pooled = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(GatewayAuthorityError::Cancelled),
-            _ = tokio::time::sleep_until(sql_deadline) => return Err(GatewayAuthorityError::Timeout),
-            client = pool.get() => client.map_err(|_| GatewayAuthorityError::Unavailable)?,
-        };
-        let client = crate::db::pool::PooledClient::take(pooled);
-        let session = Arc::new(Self {
-            client: tokio::sync::Mutex::new(Some(client)),
-            permit: Mutex::new(Some(permit)),
-            in_transaction: AtomicBool::new(false),
-            closing: AtomicBool::new(false),
-        });
-        session
-            .batch_execute(
-                "SET statement_timeout='5000ms';SET lock_timeout='5000ms';SET idle_in_transaction_session_timeout='15000ms'",
-                cancel,
-                sql_deadline,
-            )
-            .await?;
-        Ok(session)
-    }
-
-    async fn run<T>(
-        self: &Arc<Self>,
-        cancel: &CancellationToken,
-        deadline: Instant,
-        future: impl std::future::Future<Output = Result<T, tokio_postgres::Error>>,
-    ) -> Result<T, GatewayAuthorityError> {
-        if self.closing.load(Ordering::SeqCst) {
-            return Err(GatewayAuthorityError::ReconciliationRequired);
-        }
-        let result = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(GatewayAuthorityError::Cancelled),
-            _ = tokio::time::sleep_until(deadline.min(Instant::now()+SQL_TIMEOUT)) => Err(GatewayAuthorityError::Timeout),
-            result = future => result.map_err(|_| GatewayAuthorityError::Unavailable),
-        };
-        if matches!(
-            &result,
-            Err(GatewayAuthorityError::Cancelled
-                | GatewayAuthorityError::Timeout
-                | GatewayAuthorityError::Unavailable)
-        ) {
-            self.schedule_close();
-        }
-        result
-    }
-
-    pub(super) async fn lock_client(
-        self: &Arc<Self>,
-        cancel: &CancellationToken,
-        deadline: Instant,
-    ) -> Result<tokio::sync::MutexGuard<'_, Option<ClientWrapper>>, GatewayAuthorityError> {
-        if self.closing.load(Ordering::SeqCst) {
-            return Err(GatewayAuthorityError::ReconciliationRequired);
-        }
-        let result = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(GatewayAuthorityError::Cancelled),
-            _ = tokio::time::sleep_until(deadline.min(Instant::now() + SQL_TIMEOUT)) => Err(GatewayAuthorityError::Timeout),
-            guard = self.client.lock() => Ok(guard),
-        };
-        if matches!(
-            &result,
-            Err(GatewayAuthorityError::Cancelled | GatewayAuthorityError::Timeout)
-        ) {
-            self.schedule_close();
-        }
-        result
-    }
-
-    pub(super) async fn batch_execute(
-        self: &Arc<Self>,
-        sql: &str,
-        cancel: &CancellationToken,
-        deadline: Instant,
-    ) -> Result<(), GatewayAuthorityError> {
-        let guard = self.lock_client(cancel, deadline).await?;
-        let client = guard.as_ref().ok_or(GatewayAuthorityError::Unavailable)?;
-        self.run(cancel, deadline, client.batch_execute(sql)).await
-    }
-
-    pub(super) async fn query_opt(
-        self: &Arc<Self>,
-        sql: &str,
-        params: &[&(dyn ToSql + Sync)],
-        cancel: &CancellationToken,
-        deadline: Instant,
-    ) -> Result<Option<Row>, GatewayAuthorityError> {
-        let guard = self.lock_client(cancel, deadline).await?;
-        let client = guard.as_ref().ok_or(GatewayAuthorityError::Unavailable)?;
-        self.run(cancel, deadline, client.query_opt(sql, params))
-            .await
-    }
-
-    pub(super) async fn begin(
-        self: &Arc<Self>,
-        cancel: &CancellationToken,
-        deadline: Instant,
-    ) -> Result<(), GatewayAuthorityError> {
-        if self.in_transaction.swap(true, Ordering::SeqCst) {
-            return Err(GatewayAuthorityError::ReconciliationRequired);
-        }
-        if let Err(error) = self.batch_execute("BEGIN", cancel, deadline).await {
-            self.in_transaction.store(false, Ordering::SeqCst);
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    pub(super) async fn rollback(
-        self: &Arc<Self>,
-        cancel: &CancellationToken,
-        deadline: Instant,
-    ) -> Result<(), GatewayAuthorityError> {
-        if !self.in_transaction.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        let result = self.batch_execute("ROLLBACK", cancel, deadline).await;
-        if result.is_ok() {
-            self.in_transaction.store(false, Ordering::SeqCst);
-        }
-        result.map_err(|_| GatewayAuthorityError::ReconciliationRequired)
-    }
-
-    pub(super) async fn advisory_lock(
-        self: &Arc<Self>,
-        key: i64,
-        cancel: &CancellationToken,
-        deadline: Instant,
-    ) -> Result<(), GatewayAuthorityError> {
-        if self.closing.load(Ordering::SeqCst) {
-            return Err(GatewayAuthorityError::ReconciliationRequired);
-        }
-        if Instant::now() >= deadline {
-            self.schedule_close();
-            return Err(GatewayAuthorityError::Timeout);
-        }
-        self.batch_execute(
-            "SET statement_timeout = 0; SET lock_timeout = 0",
-            cancel,
-            deadline,
-        )
-        .await?;
-        let guard = self.lock_client(cancel, deadline).await?;
-        let Some(client) = guard.as_ref() else {
-            drop(guard);
-            self.schedule_close();
-            return Err(GatewayAuthorityError::Unavailable);
-        };
-        let params: [&(dyn ToSql + Sync); 1] = [&key];
-        let wait_result = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(GatewayAuthorityError::Cancelled),
-            _ = tokio::time::sleep_until(deadline) => Err(GatewayAuthorityError::Timeout),
-            result = client.query_one("SELECT pg_advisory_lock($1)", &params) => {
-                result.map(|_| ()).map_err(|_| GatewayAuthorityError::Unavailable)
-            }
-        };
-        drop(guard);
-        if let Err(error) = wait_result {
-            self.schedule_close();
-            return Err(error);
-        }
-        if let Err(error) = self
-            .batch_execute(
-                "SET statement_timeout='5000ms';SET lock_timeout='5000ms'",
-                cancel,
-                deadline,
-            )
-            .await
-        {
-            self.schedule_close();
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    pub(super) async fn verify_actor(
-        self: &Arc<Self>,
-        auth: &AuthContext,
-        cancel: &CancellationToken,
-        deadline: Instant,
-        lock: bool,
-    ) -> Result<i64, GatewayAuthorityError> {
-        if !(auth.has_role(Role::User) || auth.has_role(Role::Admin)) {
-            return Err(GatewayAuthorityError::NotVisible);
-        }
-        let generation = i64::try_from(auth.auth_generation().get())
-            .map_err(|_| GatewayAuthorityError::NotVisible)?;
-        let suffix = if lock { " FOR SHARE OF u" } else { "" };
-        let row = self
-            .query_opt(
-                &format!("SELECT coalesce(u.auth_generation,0) AS auth_generation FROM public.users u WHERE u.id=$1 AND coalesce(u.auth_generation,0)=$2 AND EXISTS(SELECT 1 FROM public.user_roles r WHERE r.user_id=u.id AND r.role IN ('user','admin')) AND NOT EXISTS(SELECT 1 FROM public.revoked_access a WHERE a.email=lower(u.email)){suffix}"),
-                &[&auth.actor().as_str(), &generation],
-                cancel,
-                deadline,
-            )
-            .await?
-            .ok_or(GatewayAuthorityError::NotVisible)?;
-        row.try_get("auth_generation")
-            .map_err(|_| GatewayAuthorityError::Corrupt)
-    }
-
-    pub(super) fn schedule_close(self: &Arc<Self>) {
-        if self.closing.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let session = Arc::clone(self);
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let close = async {
-                    let client = session.client.lock().await.take();
-                    drop(client);
-                    session
-                        .permit
-                        .lock()
-                        .ok()
-                        .and_then(|mut permit| permit.take());
-                };
-                let _ = tokio::time::timeout(CLEANUP_TIMEOUT, close).await;
-            });
-        }
-    }
+    shared::acquire_session_permit(cancel, acquisition_deadline)
+        .await
+        .map_err(Into::into)
 }
 
 async fn bounded_operation<T>(
@@ -303,32 +56,24 @@ async fn bounded_operation<T>(
     deadline: Instant,
     future: impl std::future::Future<Output = Result<T, GatewayAuthorityError>>,
 ) -> Result<T, GatewayAuthorityError> {
-    let result = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(GatewayAuthorityError::Cancelled),
-        _ = tokio::time::sleep_until(deadline) => Err(GatewayAuthorityError::Timeout),
-        result = future => result,
-    };
-    if matches!(
-        &result,
-        Err(GatewayAuthorityError::Cancelled
-            | GatewayAuthorityError::Timeout
-            | GatewayAuthorityError::Unavailable
-            | GatewayAuthorityError::CommitUnknown)
-    ) {
-        session.schedule_close();
-    }
-    result
-}
-
-impl Drop for DetachedSession {
-    fn drop(&mut self) {
-        let client = self.client.get_mut().take();
-        drop(client);
-        if let Ok(mut permit) = self.permit.lock() {
-            permit.take();
-        }
-    }
+    shared::bounded_operation(
+        session,
+        cancel,
+        deadline,
+        || GatewayAuthorityError::Cancelled,
+        || GatewayAuthorityError::Timeout,
+        |error| {
+            matches!(
+                error,
+                GatewayAuthorityError::Cancelled
+                    | GatewayAuthorityError::Timeout
+                    | GatewayAuthorityError::Unavailable
+                    | GatewayAuthorityError::CommitUnknown
+            )
+        },
+        future,
+    )
+    .await
 }
 
 #[derive(Serialize)]
@@ -425,38 +170,11 @@ impl Drop for SensitiveTokens {
     }
 }
 
-struct CountWriter {
-    bytes: usize,
-}
-
-impl Write for CountWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.bytes = self
-            .bytes
-            .checked_add(buf.len())
-            .filter(|value| *value <= 65_536)
-            .ok_or_else(|| io::Error::other("bounded token envelope"))?;
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 pub(super) struct ConnectionRow {
     pub(super) credential_generation: i64,
     pub(super) state: String,
     pub(super) current_secret_id: Option<Uuid>,
     pub(super) pending_operation_id: Option<Uuid>,
-}
-
-pub(super) struct OperationRow {
-    pub(super) id: Uuid,
-    pub(super) from_generation: i64,
-    pub(super) to_generation: i64,
-    pub(super) state: String,
-    pub(super) candidate_secret_id: Option<Uuid>,
-    pub(super) token_admitted_at: Option<OffsetDateTime>,
 }
 
 pub(super) fn validate_token(
@@ -500,7 +218,7 @@ pub(super) fn validate_token_shape(
 }
 
 fn principal(connection: Uuid) -> SecretPrincipal {
-    SecretPrincipal::Service(ServiceId::new(connection.to_string()))
+    shared::vault_service_principal(connection)
 }
 
 pub(super) fn seal_tokens(
@@ -529,7 +247,7 @@ pub(super) fn seal_tokens(
             server_url: &tokens.server_url,
         },
     };
-    let mut count = CountWriter { bytes: 0 };
+    let mut count = BoundedCountWriter::new(65_536);
     serde_json::to_writer(&mut count, &envelope)
         .map_err(|_| GatewayAuthorityError::InvalidInput)?;
     let mut encoded = Zeroizing::new(Vec::with_capacity(count.bytes));
@@ -665,34 +383,17 @@ pub(super) async fn load_operation(
     id: Uuid,
     for_update: bool,
 ) -> Result<OperationRow, GatewayAuthorityError> {
-    let lock = if for_update {
-        " FOR UPDATE"
-    } else {
-        " FOR SHARE"
-    };
-    let row = session.query_opt(&format!("SELECT id,from_generation,to_generation,state,candidate_secret_id,token_admitted_at FROM public.sdk_gateway_operations WHERE id=$1 AND connection_id=$2 AND deployment_id=$3 AND tenant_id=$4 AND owner_user_id=$5 AND expected_revision=$6 AND auth_generation=$7{lock}"),
-        &[&id,&scope.connection_id,&scope.deployment.as_str(),&scope.tenant.as_str(),&scope.auth.actor().as_str(),&scope.expected_revision,&scope.auth_generation],&scope.cancel,scope.deadline).await?
-        .ok_or(GatewayAuthorityError::Corrupt)?;
-    Ok(OperationRow {
-        id: row
-            .try_get("id")
-            .map_err(|_| GatewayAuthorityError::Corrupt)?,
-        from_generation: row
-            .try_get("from_generation")
-            .map_err(|_| GatewayAuthorityError::Corrupt)?,
-        to_generation: row
-            .try_get("to_generation")
-            .map_err(|_| GatewayAuthorityError::Corrupt)?,
-        state: row
-            .try_get("state")
-            .map_err(|_| GatewayAuthorityError::Corrupt)?,
-        candidate_secret_id: row
-            .try_get("candidate_secret_id")
-            .map_err(|_| GatewayAuthorityError::Corrupt)?,
-        token_admitted_at: row
-            .try_get("token_admitted_at")
-            .map_err(|_| GatewayAuthorityError::Corrupt)?,
-    })
+    shared::load_operation_row(
+        SDK_GATEWAY_TABLES,
+        session,
+        &row_scope(scope),
+        id,
+        for_update,
+        &scope.cancel,
+        scope.deadline,
+    )
+    .await
+    .map_err(Into::into)
 }
 
 pub(super) async fn load_secret(
@@ -701,11 +402,17 @@ pub(super) async fn load_secret(
     id: Uuid,
     generation: i64,
 ) -> Result<String, GatewayAuthorityError> {
-    let row = session.query_opt("SELECT encrypted_value FROM public.sdk_gateway_secrets WHERE id=$1 AND connection_id=$2 AND deployment_id=$3 AND tenant_id=$4 AND owner_user_id=$5 AND credential_generation=$6 AND retired_at IS NULL FOR SHARE",
-        &[&id,&scope.connection_id,&scope.deployment.as_str(),&scope.tenant.as_str(),&scope.auth.actor().as_str(),&generation],&scope.cancel,scope.deadline).await?
-        .ok_or(GatewayAuthorityError::Corrupt)?;
-    row.try_get("encrypted_value")
-        .map_err(|_| GatewayAuthorityError::Corrupt)
+    shared::load_secret_ciphertext(
+        SDK_GATEWAY_TABLES,
+        session,
+        &row_scope(scope),
+        id,
+        generation,
+        &scope.cancel,
+        scope.deadline,
+    )
+    .await
+    .map_err(Into::into)
 }
 
 pub(crate) async fn reconfirm_ready_binding(
@@ -847,38 +554,25 @@ async fn append_audit(
     audit_key: &[u8],
     change: &'static str,
 ) -> Result<(), GatewayAuthorityError> {
-    let (id, created_at) = next_event_coordinates(tx)
-        .await
-        .map_err(|_| GatewayAuthorityError::Unavailable)?;
-    let event = AuditEvent {
-        id,
-        actor: Some(auth.actor().clone()),
-        event_type: AuditEventType::parse("configuration.changed")
-            .ok_or(GatewayAuthorityError::Corrupt)?,
-        target_kind: AuditLabel::new("sdk_gateway_connection"),
-        target_id: Some(
-            AuditIdentifier::new(connection_id.to_string())
-                .map_err(|_| GatewayAuthorityError::Corrupt)?,
-        ),
-        payload: AuditPayload::from_facts(vec![AuditFact::ConfigurationChange(AuditLabel::new(
-            change,
-        ))])
-        .map_err(|_| GatewayAuthorityError::Corrupt)?,
-        created_at,
-    };
-    append_event_in_transaction(tx, &event, audit_key)
-        .await
-        .map(|_| ())
-        .map_err(|_| GatewayAuthorityError::Unavailable)
+    shared::append_authority_audit_tx(
+        tx,
+        auth,
+        SDK_GATEWAY_TABLES.audit_target_kind,
+        connection_id,
+        audit_key,
+        change,
+    )
+    .await
+    .map_err(Into::into)
 }
 
 async fn verify_actor_tx(
     tx: &deadpool_postgres::Transaction<'_>,
     scope: &Scope,
 ) -> Result<(), GatewayAuthorityError> {
-    let row = tx.query_opt("SELECT u.id FROM public.users u WHERE u.id=$1 AND coalesce(u.auth_generation,0)=$2 AND EXISTS(SELECT 1 FROM public.user_roles r WHERE r.user_id=u.id AND r.role IN ('user','admin')) AND NOT EXISTS(SELECT 1 FROM public.revoked_access a WHERE a.email=lower(u.email)) FOR SHARE OF u",
-        &[&scope.auth.actor().as_str(),&scope.auth_generation]).await.map_err(|_|GatewayAuthorityError::Unavailable)?;
-    row.map(|_| ()).ok_or(GatewayAuthorityError::NotVisible)
+    shared::verify_actor_tx(tx, &scope.auth, scope.auth_generation)
+        .await
+        .map_err(Into::into)
 }
 
 fn binding_matches(row: &Row, scope: &Scope) -> Result<bool, GatewayAuthorityError> {
@@ -1004,12 +698,20 @@ async fn begin_rotation_inner(
         .map_err(|_| GatewayAuthorityError::Unavailable)?
         .try_get(0)
         .map_err(|_| GatewayAuthorityError::Corrupt)?;
-    tx.execute("INSERT INTO public.sdk_gateway_operations(id,connection_id,deployment_id,tenant_id,owner_user_id,expected_revision,auth_generation,from_generation,to_generation,state,candidate_secret_id,token_admitted_at,created_at,updated_at,completed_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',NULL,NULL,$10,$10,NULL)",
-        &[&operation_id,&scope.connection_id,&scope.deployment.as_str(),&scope.tenant.as_str(),&scope.auth.actor().as_str(),&revision,&scope.auth_generation,&from,&to,&now]).await.map_err(|_|GatewayAuthorityError::Unavailable)?;
-    let affected=tx.execute("UPDATE public.sdk_gateway_connections SET state='rotation_pending',pending_operation_id=$2,updated_at=$3 WHERE id=$1 AND deployment_id=$4 AND tenant_id=$5 AND owner_user_id=$6 AND enabled AND deleted_at IS NULL AND revision=$7 AND auth_generation=$8 AND credential_generation=$9 AND state='ready' AND current_secret_id IS NOT NULL AND pending_operation_id IS NULL",&[&scope.connection_id,&operation_id,&now,&scope.deployment.as_str(),&scope.tenant.as_str(),&scope.auth.actor().as_str(),&scope.expected_revision,&scope.auth_generation,&from]).await.map_err(|_|GatewayAuthorityError::Unavailable)?;
-    if affected != 1 {
-        return Err(GatewayAuthorityError::Conflict);
-    }
+    let row_scope = AuthorityRowScope {
+        expected_revision: revision,
+        ..row_scope(scope)
+    };
+    shared::insert_pending_rotation_tx(
+        SDK_GATEWAY_TABLES,
+        &tx,
+        &row_scope,
+        operation_id,
+        from,
+        to,
+        now,
+    )
+    .await?;
     append_audit(
         &tx,
         &scope.auth,
@@ -1075,10 +777,15 @@ async fn admit_token_send_inner(
     {
         return Err(GatewayAuthorityError::Conflict);
     }
-    let affected=tx.execute("UPDATE public.sdk_gateway_operations SET token_admitted_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1 AND connection_id=$2 AND deployment_id=$3 AND tenant_id=$4 AND owner_user_id=$5 AND expected_revision=$6 AND auth_generation=$7 AND from_generation=$8 AND to_generation=$9 AND state='pending' AND candidate_secret_id IS NULL AND token_admitted_at IS NULL",&[&operation_id,&scope.connection_id,&scope.deployment.as_str(),&scope.tenant.as_str(),&scope.auth.actor().as_str(),&scope.expected_revision,&scope.auth_generation,&credential_generation,&to_generation]).await.map_err(|_|GatewayAuthorityError::Unavailable)?;
-    if affected != 1 {
-        return Err(GatewayAuthorityError::ReconciliationRequired);
-    }
+    shared::admit_operation_send_tx(
+        SDK_GATEWAY_TABLES,
+        &tx,
+        &row_scope(scope),
+        operation_id,
+        credential_generation,
+        to_generation,
+    )
+    .await?;
     append_audit(
         &tx,
         &scope.auth,
@@ -1134,27 +841,13 @@ async fn stage_rotation_inner(
     {
         return Err(GatewayAuthorityError::Conflict);
     }
-    let locked_op=tx.query_opt("SELECT from_generation,to_generation,state,candidate_secret_id,token_admitted_at FROM public.sdk_gateway_operations WHERE id=$1 AND connection_id=$2 AND deployment_id=$3 AND tenant_id=$4 AND owner_user_id=$5 AND expected_revision=$6 AND auth_generation=$7 FOR UPDATE",&[&operation_id,&scope.connection_id,&scope.deployment.as_str(),&scope.tenant.as_str(),&scope.auth.actor().as_str(),&scope.expected_revision,&scope.auth_generation]).await.map_err(|_|GatewayAuthorityError::Unavailable)?.ok_or(GatewayAuthorityError::Corrupt)?;
-    let locked_from: i64 = locked_op
-        .try_get("from_generation")
-        .map_err(|_| GatewayAuthorityError::Corrupt)?;
-    let locked_to: i64 = locked_op
-        .try_get("to_generation")
-        .map_err(|_| GatewayAuthorityError::Corrupt)?;
-    let locked_state: String = locked_op
-        .try_get("state")
-        .map_err(|_| GatewayAuthorityError::Corrupt)?;
-    let locked_candidate: Option<Uuid> = locked_op
-        .try_get("candidate_secret_id")
-        .map_err(|_| GatewayAuthorityError::Corrupt)?;
-    let locked_admitted: Option<OffsetDateTime> = locked_op
-        .try_get("token_admitted_at")
-        .map_err(|_| GatewayAuthorityError::Corrupt)?;
-    if locked_from != op.from_generation
-        || locked_to != op.to_generation
-        || locked_state != "pending"
-        || locked_candidate.is_some()
-        || locked_admitted.is_none()
+    let locked_op =
+        shared::load_operation_tx(SDK_GATEWAY_TABLES, &tx, &row_scope(scope), operation_id).await?;
+    if locked_op.from_generation != op.from_generation
+        || locked_op.to_generation != op.to_generation
+        || locked_op.state != "pending"
+        || locked_op.candidate_secret_id.is_some()
+        || locked_op.token_admitted_at.is_none()
     {
         return Err(GatewayAuthorityError::ReconciliationRequired);
     }
@@ -1164,11 +857,18 @@ async fn stage_rotation_inner(
         .map_err(|_| GatewayAuthorityError::Unavailable)?
         .try_get(0)
         .map_err(|_| GatewayAuthorityError::Corrupt)?;
-    tx.execute("INSERT INTO public.sdk_gateway_secrets(id,connection_id,deployment_id,tenant_id,owner_user_id,credential_generation,encrypted_value,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",&[&secret_id,&scope.connection_id,&scope.deployment.as_str(),&scope.tenant.as_str(),&scope.auth.actor().as_str(),&op.to_generation,&encrypted,&now]).await.map_err(|_|GatewayAuthorityError::Unavailable)?;
-    let affected=tx.execute("UPDATE public.sdk_gateway_operations SET state='staged',candidate_secret_id=$2,updated_at=$3 WHERE id=$1 AND connection_id=$4 AND deployment_id=$5 AND tenant_id=$6 AND owner_user_id=$7 AND expected_revision=$8 AND auth_generation=$9 AND from_generation=$10 AND to_generation=$11 AND state='pending' AND token_admitted_at IS NOT NULL AND candidate_secret_id IS NULL",&[&operation_id,&secret_id,&now,&scope.connection_id,&scope.deployment.as_str(),&scope.tenant.as_str(),&scope.auth.actor().as_str(),&scope.expected_revision,&scope.auth_generation,&op.from_generation,&op.to_generation]).await.map_err(|_|GatewayAuthorityError::Unavailable)?;
-    if affected != 1 {
-        return Err(GatewayAuthorityError::ReconciliationRequired);
-    }
+    shared::stage_candidate_secret_tx(
+        SDK_GATEWAY_TABLES,
+        &tx,
+        &row_scope(scope),
+        operation_id,
+        secret_id,
+        op.from_generation,
+        op.to_generation,
+        &encrypted,
+        now,
+    )
+    .await?;
     append_audit(
         &tx,
         &scope.auth,
@@ -1259,27 +959,13 @@ async fn finalize_rotation_inner(
     {
         return Err(GatewayAuthorityError::Conflict);
     }
-    let op=tx.query_opt("SELECT state,candidate_secret_id,to_generation,from_generation,token_admitted_at FROM public.sdk_gateway_operations WHERE id=$1 AND connection_id=$2 AND deployment_id=$3 AND tenant_id=$4 AND owner_user_id=$5 AND expected_revision=$6 AND auth_generation=$7 FOR UPDATE",&[&operation_id,&scope.connection_id,&scope.deployment.as_str(),&scope.tenant.as_str(),&scope.auth.actor().as_str(),&scope.expected_revision,&scope.auth_generation]).await.map_err(|_|GatewayAuthorityError::Unavailable)?.ok_or(GatewayAuthorityError::Corrupt)?;
-    let os: String = op
-        .try_get("state")
-        .map_err(|_| GatewayAuthorityError::Corrupt)?;
-    let candidate: Option<Uuid> = op
-        .try_get("candidate_secret_id")
-        .map_err(|_| GatewayAuthorityError::Corrupt)?;
-    let ot: i64 = op
-        .try_get("to_generation")
-        .map_err(|_| GatewayAuthorityError::Corrupt)?;
-    let of: i64 = op
-        .try_get("from_generation")
-        .map_err(|_| GatewayAuthorityError::Corrupt)?;
-    let admitted: Option<OffsetDateTime> = op
-        .try_get("token_admitted_at")
-        .map_err(|_| GatewayAuthorityError::Corrupt)?;
-    if os != "staged"
-        || candidate != Some(secret_id)
-        || ot != to_generation
-        || of != from
-        || admitted.is_none()
+    let op =
+        shared::load_operation_tx(SDK_GATEWAY_TABLES, &tx, &row_scope(scope), operation_id).await?;
+    if op.state != "staged"
+        || op.candidate_secret_id != Some(secret_id)
+        || op.to_generation != to_generation
+        || op.from_generation != from
+        || op.token_admitted_at.is_none()
     {
         return Err(GatewayAuthorityError::ReconciliationRequired);
     }
@@ -1289,19 +975,19 @@ async fn finalize_rotation_inner(
         .map_err(|_| GatewayAuthorityError::Unavailable)?
         .try_get(0)
         .map_err(|_| GatewayAuthorityError::Corrupt)?;
-    let affected=tx.execute("UPDATE public.sdk_gateway_operations SET state='committed',updated_at=$2,completed_at=$2 WHERE id=$1 AND connection_id=$3 AND deployment_id=$4 AND tenant_id=$5 AND owner_user_id=$6 AND expected_revision=$7 AND auth_generation=$8 AND from_generation=$9 AND to_generation=$10 AND state='staged' AND candidate_secret_id=$11 AND token_admitted_at IS NOT NULL",&[&operation_id,&now,&scope.connection_id,&scope.deployment.as_str(),&scope.tenant.as_str(),&scope.auth.actor().as_str(),&scope.expected_revision,&scope.auth_generation,&from,&to_generation,&secret_id]).await.map_err(|_|GatewayAuthorityError::Unavailable)?;
-    if affected != 1 {
-        return Err(GatewayAuthorityError::ReconciliationRequired);
-    }
     let old = old.ok_or(GatewayAuthorityError::Corrupt)?;
-    let affected=tx.execute("UPDATE public.sdk_gateway_connections SET state='ready',current_secret_id=$2,credential_generation=$3,pending_operation_id=NULL,updated_at=$4 WHERE id=$1 AND deployment_id=$5 AND tenant_id=$6 AND owner_user_id=$7 AND enabled AND deleted_at IS NULL AND revision=$8 AND auth_generation=$9 AND state='rotation_pending' AND current_secret_id=$10 AND credential_generation=$11 AND pending_operation_id=$12",&[&scope.connection_id,&secret_id,&to_generation,&now,&scope.deployment.as_str(),&scope.tenant.as_str(),&scope.auth.actor().as_str(),&scope.expected_revision,&scope.auth_generation,&old,&from,&operation_id]).await.map_err(|_|GatewayAuthorityError::Unavailable)?;
-    if affected != 1 {
-        return Err(GatewayAuthorityError::Conflict);
-    }
-    let affected=tx.execute("UPDATE public.sdk_gateway_secrets SET retired_at=$2 WHERE id=$1 AND connection_id=$3 AND deployment_id=$4 AND tenant_id=$5 AND owner_user_id=$6 AND credential_generation=$7 AND retired_at IS NULL",&[&old,&now,&scope.connection_id,&scope.deployment.as_str(),&scope.tenant.as_str(),&scope.auth.actor().as_str(),&from]).await.map_err(|_|GatewayAuthorityError::Unavailable)?;
-    if affected != 1 {
-        return Err(GatewayAuthorityError::Corrupt);
-    }
+    shared::finalize_rotation_tx(
+        SDK_GATEWAY_TABLES,
+        &tx,
+        &row_scope(scope),
+        operation_id,
+        old,
+        secret_id,
+        from,
+        to_generation,
+        now,
+    )
+    .await?;
     append_audit(
         &tx,
         &scope.auth,
@@ -1356,8 +1042,16 @@ async fn clear_credentials_inner(
         .map_err(|_| GatewayAuthorityError::Unavailable)?
         .try_get(0)
         .map_err(|_| GatewayAuthorityError::Corrupt)?;
-    tx.execute("UPDATE public.sdk_gateway_operations SET state='cleared',updated_at=$5,completed_at=coalesce(completed_at,$5) WHERE connection_id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4 AND state IN ('pending','staged')",&[&scope.connection_id,&scope.deployment.as_str(),&scope.tenant.as_str(),&scope.auth.actor().as_str(),&now]).await.map_err(|_|GatewayAuthorityError::Unavailable)?;
-    tx.execute("UPDATE public.sdk_gateway_secrets SET retired_at=coalesce(retired_at,$5) WHERE connection_id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4",&[&scope.connection_id,&scope.deployment.as_str(),&scope.tenant.as_str(),&scope.auth.actor().as_str(),&now]).await.map_err(|_|GatewayAuthorityError::Unavailable)?;
+    shared::clear_pending_operations_and_retire_secrets_tx(
+        SDK_GATEWAY_TABLES,
+        &tx,
+        scope.connection_id,
+        &scope.deployment,
+        &scope.tenant,
+        &scope.auth,
+        now,
+    )
+    .await?;
     let affected=tx.execute("UPDATE public.sdk_gateway_connections SET credential_generation=$2,state='missing',current_secret_id=NULL,pending_operation_id=NULL,updated_at=$3 WHERE id=$1 AND deployment_id=$4 AND tenant_id=$5 AND owner_user_id=$6 AND enabled AND deleted_at IS NULL AND revision=$7 AND auth_generation=$8 AND credential_generation=$9 AND state=$10",&[&scope.connection_id,&next,&now,&scope.deployment.as_str(),&scope.tenant.as_str(),&scope.auth.actor().as_str(),&scope.expected_revision,&scope.auth_generation,&generation,&state]).await.map_err(|_|GatewayAuthorityError::Unavailable)?;
     if affected != 1 {
         return Err(GatewayAuthorityError::Conflict);
@@ -1709,7 +1403,7 @@ pub(super) async fn read_enrollment_in_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openbot_contracts::auth::{AuthContextBuilder, AuthGeneration};
+    use openbot_contracts::auth::{AuthContextBuilder, AuthGeneration, Role};
     use openbot_contracts::ids::{ActorId, DeploymentId, TenantId};
     use openbot_domain::vault::{KeyVersion, WrappingKey};
 

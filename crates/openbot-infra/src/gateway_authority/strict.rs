@@ -5,13 +5,13 @@ use acosmi::{
     AuthorityResult, AuthorityState, HttpTransport, StrictTokenAuthority, TokenAuthorityError,
 };
 use async_trait::async_trait;
-use openbot_domain::audit::hash::Sha256Digest;
 use openbot_domain::vault::SecretBytes;
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::gateway_account::{GatewayAccountClient, GatewayAccountError};
 
+use super::shared;
 use super::store::{self, DetachedSession};
 use super::{GatewayAuthorityError, Scope};
 
@@ -360,18 +360,11 @@ impl Drop for StrictGuard {
 }
 
 fn advisory_key(connection: Uuid) -> i64 {
-    let mut bytes = b"wrokbot-sdk-token-lock-v1".to_vec();
-    bytes.extend_from_slice(connection.as_bytes());
-    let digest = Sha256Digest::of(&bytes);
-    i64::from_be_bytes(
-        digest.as_bytes()[..8]
-            .try_into()
-            .expect("eight digest bytes"),
-    )
+    shared::advisory_key(shared::SDK_GATEWAY_LOCK_DOMAIN, connection)
 }
 
-fn map(error: GatewayAuthorityError) -> TokenAuthorityError {
-    match error {
+fn map(error: impl Into<GatewayAuthorityError>) -> TokenAuthorityError {
+    match error.into() {
         GatewayAuthorityError::ReconciliationRequired
         | GatewayAuthorityError::CommitUnknown
         | GatewayAuthorityError::Conflict

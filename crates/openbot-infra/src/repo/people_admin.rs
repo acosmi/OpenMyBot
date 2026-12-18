@@ -424,6 +424,46 @@ pub(crate) async fn advance_generation(
         )
         .await
         .map_err(|error| InfraError::query("失效 subject SDK gateway authority", error))?;
+    transaction
+        .execute(
+            "UPDATE public.account_bridge_login_attempts \
+             SET state='cancelled',completed_at=coalesce(completed_at,clock_timestamp()),updated_at=clock_timestamp() \
+             WHERE owner_user_id=$1 AND state='pending'",
+            &[&subject.as_str()],
+        )
+        .await
+        .map_err(|error| InfraError::query("取消 subject 账户桥 pending login attempt", error))?;
+    transaction
+        .execute(
+            "UPDATE public.account_bridge_operations \
+             SET state='auth_required',updated_at=clock_timestamp(),completed_at=coalesce(completed_at,clock_timestamp()) \
+             WHERE owner_user_id=$1 AND state IN ('pending','staged')",
+            &[&subject.as_str()],
+        )
+        .await
+        .map_err(|error| InfraError::query("失效 subject 账户桥 pending operation", error))?;
+    transaction
+        .execute(
+            "UPDATE public.account_bridge_secrets \
+             SET retired_at=coalesce(retired_at,clock_timestamp()) \
+             WHERE owner_user_id=$1",
+            &[&subject.as_str()],
+        )
+        .await
+        .map_err(|error| InfraError::query("退休 subject 账户桥 credential", error))?;
+    transaction
+        .execute(
+            "UPDATE public.account_bridge_connections c \
+             SET credential_generation=GREATEST(\
+                 c.credential_generation,\
+                 coalesce((SELECT max(s.credential_generation) FROM public.account_bridge_secrets s WHERE s.connection_id=c.id),0),\
+                 coalesce((SELECT max(o.to_generation) FROM public.account_bridge_operations o WHERE o.connection_id=c.id),0)\
+             )+1,state='auth_required',current_secret_id=NULL,pending_operation_id=NULL,updated_at=clock_timestamp() \
+             WHERE c.owner_user_id=$1",
+            &[&subject.as_str()],
+        )
+        .await
+        .map_err(|error| InfraError::query("失效 subject 账户桥 authority", error))?;
     Ok(value)
 }
 

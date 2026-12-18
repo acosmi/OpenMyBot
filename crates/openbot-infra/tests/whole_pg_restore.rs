@@ -606,6 +606,9 @@ mod ordinary {
     /// consumer writes it, plus enough credential rows to cross one keyset page.
     struct Protected {
         sdk: Uuid,
+        account_bridge: Uuid,
+        account_bridge_connection: Uuid,
+        sdk_connection: Uuid,
         credential: Uuid,
     }
 
@@ -704,11 +707,21 @@ mod ordinary {
             .map_err(text)?;
         }
         let sdk = Uuid::new_v4();
-        for (table, id, retired, sealer) in [
-            ("model_connection_secrets", Uuid::new_v4(), true, &ours),
+        let sdk_connection = Uuid::new_v4();
+        let account_bridge = Uuid::new_v4();
+        let account_bridge_connection = Uuid::new_v4();
+        for (table, id, connection, retired, sealer) in [
+            (
+                "model_connection_secrets",
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                true,
+                &ours,
+            ),
             (
                 "sdk_gateway_secrets",
                 sdk,
+                sdk_connection,
                 false,
                 &if foreign_sdk {
                     vault(OTHER_KEK)
@@ -716,8 +729,14 @@ mod ordinary {
                     vault(key)
                 },
             ),
+            (
+                "account_bridge_secrets",
+                account_bridge,
+                account_bridge_connection,
+                false,
+                &ours,
+            ),
         ] {
-            let connection = Uuid::new_v4();
             let value = sealer
                 .seal(
                     &id,
@@ -727,16 +746,13 @@ mod ordinary {
                     &secret,
                 )
                 .map_err(text)?;
-            let generation = if table == "sdk_gateway_secrets" {
+            let has_generation = matches!(table, "sdk_gateway_secrets" | "account_bridge_secrets");
+            let generation = if has_generation {
                 ",credential_generation"
             } else {
                 ""
             };
-            let generation_value = if table == "sdk_gateway_secrets" {
-                ",1"
-            } else {
-                ""
-            };
+            let generation_value = if has_generation { ",1" } else { "" };
             c.execute(
                 &format!("INSERT INTO public.{table}(id,connection_id,deployment_id,tenant_id,owner_user_id,encrypted_value,created_at,retired_at{generation}) VALUES($1,$2,$3,$4,'owner',$5,now(),CASE WHEN $6 THEN now() END{generation_value})"),
                 &[&id, &connection, &DEP, &TENANT, &value, &retired],
@@ -775,7 +791,13 @@ mod ordinary {
         c.batch_execute("SET session_replication_role = origin")
             .await
             .map_err(text)?;
-        Ok(Protected { sdk, credential })
+        Ok(Protected {
+            sdk,
+            account_bridge,
+            account_bridge_connection,
+            sdk_connection,
+            credential,
+        })
     }
 
     async fn protected_bytes(p: &DatabasePool) -> TestResult<Vec<String>> {
@@ -785,6 +807,7 @@ mod ordinary {
             "SELECT encrypted_value FROM public.credentials ORDER BY id",
             "SELECT encrypted_value FROM public.model_connection_secrets ORDER BY id",
             "SELECT encrypted_value FROM public.sdk_gateway_secrets ORDER BY id",
+            "SELECT encrypted_value FROM public.account_bridge_secrets ORDER BY id",
             "SELECT coalesce(oidc_config,'') || coalesce(saml_config,'') FROM public.sso_providers ORDER BY id",
         ] {
             for row in c.query(sql, &[]).await.map_err(text)? {
@@ -842,7 +865,69 @@ mod ordinary {
                 protected_bytes(&p).await? == before,
                 "protected rows unchanged",
             )?;
-            let _ = protected.sdk;
+            // Also verify an account_bridge_secrets row under another KEK independently refuses
+            // adoption even after sdk_gateway_secrets is repaired under the active KEK.
+            let ours = CredentialRecordVault::single_key(
+                TenantId::new(TENANT),
+                KeyVersion::new(1),
+                WrappingKey::from_bytes(Vec::from(KEK)).unwrap(),
+            );
+            let other = CredentialRecordVault::single_key(
+                TenantId::new(TENANT),
+                KeyVersion::new(1),
+                WrappingKey::from_bytes(Vec::from(OTHER_KEK)).unwrap(),
+            );
+            let secret = SecretBytes::new(b"protected-secret".to_vec());
+            let valid_sdk = ours
+                .seal(
+                    &protected.sdk,
+                    SecretKind::Model,
+                    SecretPrincipal::Actor(openbot_contracts::ids::ActorId::new("owner")),
+                    SecretPrincipal::Service(ServiceId::new(protected.sdk_connection.to_string())),
+                    &secret,
+                )
+                .map_err(text)?;
+            let foreign_bridge = other
+                .seal(
+                    &protected.account_bridge,
+                    SecretKind::Model,
+                    SecretPrincipal::Actor(openbot_contracts::ids::ActorId::new("owner")),
+                    SecretPrincipal::Service(ServiceId::new(
+                        protected.account_bridge_connection.to_string(),
+                    )),
+                    &secret,
+                )
+                .map_err(text)?;
+            {
+                let c = p.get().await.map_err(text)?;
+                c.execute(
+                    "UPDATE public.sdk_gateway_secrets SET encrypted_value=$2 WHERE id=$1",
+                    &[&protected.sdk, &valid_sdk],
+                )
+                .await
+                .map_err(text)?;
+                c.execute(
+                    "UPDATE public.account_bridge_secrets SET encrypted_value=$2 WHERE id=$1",
+                    &[&protected.account_bridge, &foreign_bridge],
+                )
+                .await
+                .map_err(text)?;
+            }
+            let before_bridge = protected_bytes(&p).await?;
+            require(
+                refused(site.start(&config, &kek(KEK)).await)?
+                    == RecoveryControlFault::KeyUnverified,
+                "an account_bridge_secrets value under another KEK",
+            )?;
+            require(
+                site.head().is_none() && site.operations().is_empty(),
+                "no head, intent not consumed after foreign account_bridge secret",
+            )?;
+            require(canaries(&p).await?.is_empty(), "no canary")?;
+            require(
+                protected_bytes(&p).await? == before_bridge,
+                "protected rows unchanged after foreign account_bridge secret",
+            )?;
             Ok(())
         })
         .await;

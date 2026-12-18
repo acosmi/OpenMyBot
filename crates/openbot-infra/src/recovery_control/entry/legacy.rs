@@ -140,8 +140,12 @@ async fn verify_kek_values_before(
             break;
         }
     }
-    // model_connection_secrets and sdk_gateway_secrets: V2 only.
-    for table in ["model_connection_secrets", "sdk_gateway_secrets"] {
+    // model_connection_secrets, sdk_gateway_secrets, and account_bridge_secrets: V2 only.
+    for table in [
+        "model_connection_secrets",
+        "sdk_gateway_secrets",
+        "account_bridge_secrets",
+    ] {
         let sql = format!(
             "SELECT id, owner_user_id, connection_id::text AS connection, CASE WHEN pg_catalog.octet_length(encrypted_value) <= $3 THEN encrypted_value END AS value FROM public.{table} WHERE id > $1 ORDER BY id LIMIT $2"
         );
