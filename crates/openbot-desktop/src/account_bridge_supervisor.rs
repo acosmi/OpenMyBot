@@ -66,7 +66,6 @@ pub const ENABLED_CONNECTORS: [Connector; 6] = [
 const ACCOUNT_BRIDGE_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 const ACCOUNT_BRIDGE_MAX_ENTRIES: usize = 8192;
 const STREAM_HASH_BUFFER_BYTES: usize = 64 * 1024;
-const INFER_CHANNEL_CAPACITY: usize = 64;
 // Darwin fcntl.h: refuse final-component symlinks and non-blocking FIFO opens.
 const O_NOFOLLOW: i32 = 0x100;
 const O_NONBLOCK: i32 = 0x4;
@@ -399,7 +398,7 @@ struct InstanceExit {
 
 enum Waiter {
     Unary(oneshot::Sender<Result<PluginFrame, InstanceExit>>),
-    Infer(mpsc::Sender<Result<PluginFrame, InstanceExit>>),
+    Infer(mpsc::UnboundedSender<Result<PluginFrame, InstanceExit>>),
 }
 
 #[derive(Default)]
@@ -443,7 +442,7 @@ impl PendingState {
                     let _ = tx.send(Err(final_exit.clone()));
                 }
                 Waiter::Infer(tx) => {
-                    let _ = tx.try_send(Err(final_exit.clone()));
+                    let _ = tx.send(Err(final_exit.clone()));
                 }
             }
         }
@@ -481,7 +480,9 @@ impl Drop for PendingGuard {
 /// Streaming receiver for `infer_event` and terminal `infer_end` / `error` /
 /// `credential_rejected` frames of one `infer` request (spec revision R486).
 pub struct AccountBridgeInferStream {
-    rx: mpsc::Receiver<Result<PluginFrame, InstanceExit>>,
+    generation: u64,
+    stderr_buf: Arc<std::sync::Mutex<Vec<u8>>>,
+    rx: mpsc::UnboundedReceiver<Result<PluginFrame, InstanceExit>>,
     guard: PendingGuard,
     finished: bool,
 }
@@ -518,7 +519,15 @@ impl AccountBridgeInferStream {
             None => {
                 self.finished = true;
                 self.guard.disarm();
-                Ok(None)
+                let stderr_tail = self
+                    .stderr_buf
+                    .lock()
+                    .map(|buf| StderrTail(buf.clone()))
+                    .unwrap_or_default();
+                Err(AccountBridgeError::ProcessExited {
+                    generation: self.generation,
+                    stderr_tail,
+                })
             }
         }
     }
@@ -532,7 +541,7 @@ struct RunningInstance {
     child: Mutex<Option<Child>>,
     pending: Arc<std::sync::Mutex<PendingState>>,
     stderr_buf: Arc<std::sync::Mutex<Vec<u8>>>,
-    stderr_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    stderr_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     stdout_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -547,25 +556,37 @@ impl RunningInstance {
     }
 
     async fn probe_live(&self) -> bool {
-        if self
+        let already_closed = self
             .pending
             .lock()
             .map(|state| state.closed.is_some())
-            .unwrap_or(true)
-        {
+            .unwrap_or(true);
+        let mut child_guard = self.child.lock().await;
+        if already_closed {
+            if let Some(mut child) = child_guard.take() {
+                if matches!(child.try_wait(), Ok(None)) {
+                    let _ = kill_process_group(self.pgid, Signal::KILL);
+                }
+                let _ = child.wait().await;
+            }
+            drop(child_guard);
+            if let Some(handle) = self.stderr_task.lock().await.take() {
+                let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
+            }
             return false;
         }
-        let mut child_guard = self.child.lock().await;
         let Some(child) = child_guard.as_mut() else {
             return false;
         };
         match child.try_wait() {
             Ok(None) => true,
             Ok(Some(_)) | Err(_) => {
-                let _ = child_guard.take();
+                if let Some(mut child) = child_guard.take() {
+                    let _ = child.wait().await;
+                }
                 drop(child_guard);
                 if let Some(handle) = self.stderr_task.lock().await.take() {
-                    let _ = tokio::time::timeout(Duration::from_millis(100), handle).await;
+                    let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
                 }
                 let exit = InstanceExit {
                     generation: self.generation,
@@ -791,7 +812,7 @@ impl AccountBridgeSupervisor {
         let req_id = request_id.clone();
         let (load_id, frames) = encode_request_batch(credential_load, &infer, &req_id)?;
         let instance = self.ensure_instance(egress_proxy).await?;
-        let (tx, rx) = mpsc::channel(INFER_CHANNEL_CAPACITY);
+        let (tx, rx) = mpsc::unbounded_channel();
         {
             let mut pending =
                 instance
@@ -833,6 +854,8 @@ impl AccountBridgeSupervisor {
         Ok((
             instance.generation,
             AccountBridgeInferStream {
+                generation: instance.generation,
+                stderr_buf: Arc::clone(&instance.stderr_buf),
                 rx,
                 guard,
                 finished: false,
@@ -1064,12 +1087,14 @@ async fn spawn_and_handshake(
     }
 
     let pending = Arc::new(std::sync::Mutex::new(PendingState::default()));
+    let stderr_task = Arc::new(Mutex::new(Some(stderr_task)));
     let stdout_task = tokio::spawn(run_stdout_router(
         stdout,
         generation,
         pgid,
         Arc::clone(&pending),
         Arc::clone(&stderr_buf),
+        Arc::clone(&stderr_task),
     ));
 
     Ok(Arc::new(RunningInstance {
@@ -1080,7 +1105,7 @@ async fn spawn_and_handshake(
         child: Mutex::new(Some(child)),
         pending,
         stderr_buf,
-        stderr_task: Mutex::new(Some(stderr_task)),
+        stderr_task,
         stdout_task: Mutex::new(Some(stdout_task)),
     }))
 }
@@ -1116,6 +1141,7 @@ async fn run_stdout_router(
     pgid: Pid,
     pending: Arc<std::sync::Mutex<PendingState>>,
     stderr_buf: Arc<std::sync::Mutex<Vec<u8>>>,
+    stderr_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 ) {
     let mut protocol_violation = false;
     loop {
@@ -1141,6 +1167,9 @@ async fn run_stdout_router(
     }
     if protocol_violation {
         let _ = kill_process_group(pgid, Signal::KILL);
+    }
+    if let Some(handle) = stderr_task.lock().await.take() {
+        let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
     }
     let tail = stderr_buf
         .lock()
@@ -1193,11 +1222,11 @@ fn dispatch_plugin_frame(
         };
         match &entry.waiter {
             Waiter::Infer(tx) => {
-                // Only `Infer` owns streaming `infer_event` frames. If the receiver dropped, clean
-                // up so trailing frames are discarded cleanly.
+                // Only `Infer` owns streaming `infer_event` frames. `UnboundedSender::send` fails
+                // solely when the receiver has genuinely been dropped.
                 let sender = tx.clone();
                 drop(guard);
-                if sender.try_send(Ok(frame)).is_err()
+                if sender.send(Ok(frame)).is_err()
                     && let Ok(mut state) = pending.lock()
                 {
                     let _ = state.remove_entry(&primary_id);
@@ -1216,7 +1245,7 @@ fn dispatch_plugin_frame(
                 let _ = tx.send(Ok(frame));
             }
             Waiter::Infer(tx) => {
-                let _ = tx.try_send(Ok(frame));
+                let _ = tx.send(Ok(frame));
             }
         }
         true
@@ -1559,6 +1588,31 @@ mod tests {
                                     encode(&PluginFrame::UsageResult { request_id, usage })
                                         .unwrap();
                                 write_frame(&mut output, &payload).await.unwrap();
+                            }
+                            HostFrame::Infer { request_id, .. } => {
+                                for seq in 0..250_u64 {
+                                    let mut event = Map::new();
+                                    event.insert("seq".to_owned(), Value::from(seq));
+                                    let payload = encode(&PluginFrame::InferEvent {
+                                        request_id: request_id.clone(),
+                                        event,
+                                    })
+                                    .unwrap();
+                                    write_frame(&mut output, &payload).await.unwrap();
+                                }
+                                let end = encode(&PluginFrame::InferEnd {
+                                    request_id,
+                                    outcome: InferOutcome::Completed {
+                                        usage: openbot_account_bridge::protocol::Usage {
+                                            input_tokens: 12,
+                                            output_tokens: 250,
+                                            cache_read_input_tokens: 0,
+                                            cache_creation_input_tokens: 0,
+                                        },
+                                    },
+                                })
+                                .unwrap();
+                                write_frame(&mut output, &end).await.unwrap();
                             }
                             HostFrame::Shutdown {} => break,
                             _ => {}
@@ -2025,5 +2079,53 @@ mod tests {
         );
         assert!(!pid_is_alive(info.pid));
         assert!(!pid_is_alive(subchild_pid));
+    }
+
+    #[tokio::test]
+    async fn infer_stream_delivers_large_burst_above_64_frames_without_truncation() {
+        let temp = TempDir::new();
+        let (segment, _) = write_fake_bundle(&temp.0, "custom-routing", None);
+        let supervisor = AccountBridgeSupervisor::new(segment.verify_tree(&temp.0).unwrap());
+
+        let (generation, mut stream) = supervisor
+            .infer_stream(
+                &dummy_proxy(),
+                None,
+                HostFrame::Infer {
+                    request_id: "infer-burst-250".to_owned(),
+                    connection_id: "conn-burst".to_owned(),
+                    credential_generation: 1,
+                    body: json!({"model": "claude-sonnet-4", "messages": []})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(generation, 1);
+
+        // Allow the subprocess and stdout router to burst all 250 events + InferEnd before we read.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let mut received_seqs = Vec::new();
+        let mut output_tokens = None;
+        while let Some(frame) = stream.next_frame().await.unwrap() {
+            match frame {
+                PluginFrame::InferEvent { event, .. } => {
+                    received_seqs.push(event.get("seq").and_then(Value::as_u64).unwrap());
+                }
+                PluginFrame::InferEnd {
+                    outcome: InferOutcome::Completed { usage },
+                    ..
+                } => {
+                    output_tokens = Some(usage.output_tokens);
+                }
+                other => panic!("unexpected burst frame: {other:?}"),
+            }
+        }
+        assert_eq!(received_seqs, (0..250_u64).collect::<Vec<_>>());
+        assert_eq!(output_tokens, Some(250));
+        supervisor.shutdown().await;
     }
 }

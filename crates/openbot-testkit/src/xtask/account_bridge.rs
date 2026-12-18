@@ -393,21 +393,21 @@ mod macos {
         if !valid_lower_hex(&pins.source_commit, 40) || !valid_lower_hex(&pins.source_tree, 40) {
             bail!("account_bridge_pins_source_revision_invalid");
         }
-        if pins.build_recipe.is_empty()
-            || pins.build_recipe.len() > 512
-            || pins.build_recipe.starts_with('/')
-            || pins.build_recipe.contains('\\')
-            || pins.build_recipe.contains("..")
-            || !pins.build_recipe.contains(&pins.source_commit)
-            || pins.build_recipe.contains("://")
-            || pins
-                .build_recipe
-                .bytes()
-                .any(|b| !(0x20..=0x7e).contains(&b))
-        {
+        if !valid_build_recipe(&pins.build_recipe, &pins.source_commit) {
             bail!("account_bridge_pins_build_recipe_invalid");
         }
         validate_vendor_hosts(&pins.vendor_hosts)
+    }
+
+    fn valid_build_recipe(recipe: &str, source_commit: &str) -> bool {
+        !recipe.is_empty()
+            && recipe.len() <= 512
+            && !recipe.starts_with('/')
+            && !recipe.contains('\\')
+            && !recipe.contains("..")
+            && recipe.contains(source_commit)
+            && !recipe.contains("://")
+            && recipe.bytes().all(|b| (0x20..=0x7e).contains(&b))
     }
 
     fn validate_vendor_hosts(hosts: &[VendorHost]) -> Result<()> {
@@ -470,6 +470,7 @@ mod macos {
             || !valid_lower_hex(&record.sbom_sha256, 64)
             || !valid_lower_hex(&record.source_commit, 40)
             || !valid_lower_hex(&record.source_tree, 40)
+            || !valid_build_recipe(&record.build_recipe, &record.source_commit)
             || record.platform != "macos"
             || record.arch != std::env::consts::ARCH
             || !valid_relative_path(&record.executable)
@@ -1141,6 +1142,15 @@ targets = []
             assert!(record_signed(&app, &stage_rec, &signed_rec).is_err());
             assert!(!signed_rec.exists());
             fs::remove_file(&injected).unwrap();
+
+            // Tampered `build_recipe` in stage record must also be refused by `record-signed`.
+            let bad_stage_rec = temp.0.join("bad-stage-record.json");
+            let tampered = fs::read_to_string(&stage_rec)
+                .unwrap()
+                .replace("scripts/build-wrok-plugin.sh@", "/abs/path/recipe@");
+            fs::write(&bad_stage_rec, tampered).unwrap();
+            assert!(record_signed(&app, &bad_stage_rec, &signed_rec).is_err());
+            assert!(!signed_rec.exists());
 
             let segment = record_signed(&app, &stage_rec, &signed_rec).unwrap();
             assert_eq!(segment.root, "account-bridge");
