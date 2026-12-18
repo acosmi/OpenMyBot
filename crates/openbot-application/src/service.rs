@@ -268,6 +268,13 @@ pub const fn command_kind(command: &AppCommand) -> &'static str {
         AppCommand::ListCustomModelCatalog(_) => "list_custom_model_catalog",
         AppCommand::RefreshSdkGatewayModelCatalog(_) => "refresh_sdk_gateway_model_catalog",
         AppCommand::ListSdkGatewayModelCatalog(_) => "list_sdk_gateway_model_catalog",
+        AppCommand::ListAccountBridgeConnections => "list_account_bridge_connections",
+        AppCommand::BeginAccountBridgeLogin(_) => "begin_account_bridge_login",
+        AppCommand::GetAccountBridgeLogin { .. } => "get_account_bridge_login",
+        AppCommand::CancelAccountBridgeLogin { .. } => "cancel_account_bridge_login",
+        AppCommand::DisconnectAccountBridgeConnection(_) => "disconnect_account_bridge_connection",
+        AppCommand::RefreshAccountBridgeModelCatalog(_) => "refresh_account_bridge_model_catalog",
+        AppCommand::ListAccountBridgeModelCatalog(_) => "list_account_bridge_model_catalog",
         AppCommand::GetModelConnection { .. } => "get_model_connection",
         AppCommand::CreateModelConnection(_) => "create_model_connection",
         AppCommand::UpdateModelConnection { .. } => "update_model_connection",
@@ -682,6 +689,56 @@ mod tests {
                     },
                 ),
                 "list_sdk_gateway_model_catalog",
+            ),
+            (
+                AppCommand::ListAccountBridgeConnections,
+                "list_account_bridge_connections",
+            ),
+            (
+                AppCommand::BeginAccountBridgeLogin(
+                    openbot_contracts::account_bridge::BeginAccountBridgeLogin {
+                        connector: openbot_contracts::account_bridge::AccountBridgeConnector::Openai,
+                        connection_id: None,
+                        name: None,
+                    },
+                ),
+                "begin_account_bridge_login",
+            ),
+            (
+                AppCommand::GetAccountBridgeLogin {
+                    attempt_id: "01234567-89ab-7def-8123-456789abcdef".to_owned(),
+                },
+                "get_account_bridge_login",
+            ),
+            (
+                AppCommand::CancelAccountBridgeLogin {
+                    attempt_id: "01234567-89ab-7def-8123-456789abcdef".to_owned(),
+                },
+                "cancel_account_bridge_login",
+            ),
+            (
+                AppCommand::DisconnectAccountBridgeConnection(
+                    openbot_contracts::account_bridge::DisconnectAccountBridgeConnection {
+                        connection_id: "01234567-89ab-7def-8123-456789abcdef".to_owned(),
+                        expected_connection_revision: 1,
+                    },
+                ),
+                "disconnect_account_bridge_connection",
+            ),
+            (
+                AppCommand::RefreshAccountBridgeModelCatalog(
+                    openbot_contracts::account_bridge::RefreshAccountBridgeModelCatalog {
+                        connection_id: "01234567-89ab-7def-8123-456789abcdef".to_owned(),
+                        expected_connection_revision: 1,
+                    },
+                ),
+                "refresh_account_bridge_model_catalog",
+            ),
+            (
+                AppCommand::ListAccountBridgeModelCatalog(
+                    openbot_contracts::account_bridge::AccountBridgeModelCatalogPageRequest::default(),
+                ),
+                "list_account_bridge_model_catalog",
             ),
             (
                 AppCommand::ResolveRemoteInterrupt {

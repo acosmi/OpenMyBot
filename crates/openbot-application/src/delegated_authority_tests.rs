@@ -152,7 +152,7 @@ fn subscriptions() -> [SubscriptionRequest; 4] {
 }
 
 // Fixed independent expected inventory; no wildcard in the typed projection below.
-const EXPECTED_COMMANDS: [&str; 122] = [
+const EXPECTED_COMMANDS: [&str; 129] = [
     "GetRuntimeCapabilities",
     "SaveRunMessageTextArtifact",
     "GetArtifactMetadata",
@@ -168,6 +168,13 @@ const EXPECTED_COMMANDS: [&str; 122] = [
     "ListCustomModelCatalog",
     "RefreshSdkGatewayModelCatalog",
     "ListSdkGatewayModelCatalog",
+    "ListAccountBridgeConnections",
+    "BeginAccountBridgeLogin",
+    "GetAccountBridgeLogin",
+    "CancelAccountBridgeLogin",
+    "DisconnectAccountBridgeConnection",
+    "RefreshAccountBridgeModelCatalog",
+    "ListAccountBridgeModelCatalog",
     "GetModelConnection",
     "CreateModelConnection",
     "UpdateModelConnection",
@@ -294,6 +301,13 @@ fn variant_name(command: &AppCommand) -> &'static str {
         AppCommand::ListCustomModelCatalog(..) => "ListCustomModelCatalog",
         AppCommand::RefreshSdkGatewayModelCatalog(..) => "RefreshSdkGatewayModelCatalog",
         AppCommand::ListSdkGatewayModelCatalog(..) => "ListSdkGatewayModelCatalog",
+        AppCommand::ListAccountBridgeConnections => "ListAccountBridgeConnections",
+        AppCommand::BeginAccountBridgeLogin(..) => "BeginAccountBridgeLogin",
+        AppCommand::GetAccountBridgeLogin { .. } => "GetAccountBridgeLogin",
+        AppCommand::CancelAccountBridgeLogin { .. } => "CancelAccountBridgeLogin",
+        AppCommand::DisconnectAccountBridgeConnection(..) => "DisconnectAccountBridgeConnection",
+        AppCommand::RefreshAccountBridgeModelCatalog(..) => "RefreshAccountBridgeModelCatalog",
+        AppCommand::ListAccountBridgeModelCatalog(..) => "ListAccountBridgeModelCatalog",
         AppCommand::GetModelConnection { .. } => "GetModelConnection",
         AppCommand::CreateModelConnection(..) => "CreateModelConnection",
         AppCommand::UpdateModelConnection { .. } => "UpdateModelConnection",
@@ -464,6 +478,39 @@ fn commands() -> Vec<AppCommand> {
         AppCommand::ListSdkGatewayModelCatalog(SdkGatewayModelCatalogPageRequest {
             cursor: Some("invalid".into()),
         }),
+        AppCommand::ListAccountBridgeConnections,
+        AppCommand::BeginAccountBridgeLogin(
+            openbot_contracts::account_bridge::BeginAccountBridgeLogin {
+                connector: openbot_contracts::account_bridge::AccountBridgeConnector::Openai,
+                connection_id: Some(String::new()),
+                name: None,
+            },
+        ),
+        AppCommand::GetAccountBridgeLogin {
+            attempt_id: String::new(),
+        },
+        AppCommand::CancelAccountBridgeLogin {
+            attempt_id: String::new(),
+        },
+        AppCommand::DisconnectAccountBridgeConnection(
+            openbot_contracts::account_bridge::DisconnectAccountBridgeConnection {
+                connection_id: String::new(),
+                expected_connection_revision: -1,
+            },
+        ),
+        AppCommand::RefreshAccountBridgeModelCatalog(
+            openbot_contracts::account_bridge::RefreshAccountBridgeModelCatalog {
+                connection_id: String::new(),
+                expected_connection_revision: -1,
+            },
+        ),
+        AppCommand::ListAccountBridgeModelCatalog(
+            openbot_contracts::account_bridge::AccountBridgeModelCatalogPageRequest {
+                connection_id: Some(String::new()),
+                include_retired: false,
+                cursor: Some("invalid".into()),
+            },
+        ),
         AppCommand::GetModelConnection {
             connection_id: String::new(),
         },
@@ -981,6 +1028,65 @@ impl crate::sdk_gateway_model_catalog::SdkGatewayModelCatalog for Poison {
 }
 
 #[async_trait]
+impl crate::account_bridge::AccountBridgeAdministration for Poison {
+    async fn list_connections(
+        &self,
+        _auth: &AuthContext,
+    ) -> Result<openbot_contracts::account_bridge::AccountBridgeConnectionList, AppError> {
+        self.touched()
+    }
+
+    async fn begin_login(
+        &self,
+        _auth: &AuthContext,
+        _input: openbot_contracts::account_bridge::BeginAccountBridgeLogin,
+    ) -> Result<openbot_contracts::account_bridge::AccountBridgeLoginAttempt, AppError> {
+        self.touched()
+    }
+
+    async fn get_login(
+        &self,
+        _auth: &AuthContext,
+        _attempt_id: String,
+    ) -> Result<openbot_contracts::account_bridge::AccountBridgeLoginAttempt, AppError> {
+        self.touched()
+    }
+
+    async fn cancel_login(
+        &self,
+        _auth: &AuthContext,
+        _attempt_id: String,
+    ) -> Result<openbot_contracts::account_bridge::AccountBridgeLoginAttempt, AppError> {
+        self.touched()
+    }
+
+    async fn disconnect_connection(
+        &self,
+        _auth: &AuthContext,
+        _input: openbot_contracts::account_bridge::DisconnectAccountBridgeConnection,
+    ) -> Result<openbot_contracts::account_bridge::AccountBridgeConnectionDisconnected, AppError>
+    {
+        self.touched()
+    }
+
+    async fn refresh_model_catalog(
+        &self,
+        _auth: &AuthContext,
+        _input: openbot_contracts::account_bridge::RefreshAccountBridgeModelCatalog,
+    ) -> Result<openbot_contracts::account_bridge::AccountBridgeModelCatalogRefresh, AppError> {
+        self.touched()
+    }
+
+    async fn list_model_catalog(
+        &self,
+        _auth: &AuthContext,
+        _request: openbot_contracts::account_bridge::AccountBridgeModelCatalogPageRequest,
+    ) -> Result<openbot_contracts::account_bridge::AccountBridgeModelCatalogPage, AppError> {
+        self.touched()
+    }
+}
+
+#[async_trait]
 impl ToolControlPlane for Poison {
     async fn metadata(&self, _name: &ToolName) -> Result<ToolMetadata, ToolPortError> {
         self.touched()
@@ -1258,7 +1364,8 @@ fn guarded() -> (Guarded, Poison) {
         .with_threads(poison.clone())
         .with_component_administration(Arc::new(poison.clone()))
         .with_thread_history_deletion(Arc::new(poison.clone()))
-        .with_sdk_gateway_model_catalog(Arc::new(poison.clone()));
+        .with_sdk_gateway_model_catalog(Arc::new(poison.clone()))
+        .with_account_bridge(Arc::new(poison.clone()));
     (app, poison)
 }
 fn assert_untouched(app: &Guarded, poison: &Poison) {
@@ -1273,7 +1380,7 @@ fn assert_untouched(app: &Guarded, poison: &Poison) {
 async fn every_command_variant_refuses_unbound_delegation_before_dispatch() {
     let (app, poison) = guarded();
     let inventory = commands();
-    assert_eq!(inventory.len(), 122);
+    assert_eq!(inventory.len(), 129);
     assert_eq!(
         inventory.iter().map(variant_name).collect::<Vec<_>>(),
         EXPECTED_COMMANDS

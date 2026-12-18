@@ -67,6 +67,8 @@ pub enum ModelConnectionSource {
     Custom,
     /// Desktop Local SDK gateway connection.
     SdkGateway,
+    /// Desktop Local built-in account bridge connection.
+    AccountBridge,
 }
 
 /// Only implemented provider protocols; no gateway/account/local placeholders.

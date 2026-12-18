@@ -316,3 +316,103 @@ async fn owner_get_update_and_delete_use_closed_routes_and_no_store() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn server_exposes_no_account_bridge_http_routes_and_returns_503_for_all_seven_commands() {
+    use openbot_application::ApplicationService;
+    use openbot_contracts::account_bridge::{
+        AccountBridgeConnector, AccountBridgeModelCatalogPageRequest, BeginAccountBridgeLogin,
+        DisconnectAccountBridgeConnection, RefreshAccountBridgeModelCatalog,
+    };
+
+    let app_router = router(Connections::default(), true, true);
+    let id = "01950000-0000-7000-8000-000000000001";
+    for (method, uri, body) in [
+        ("GET", "/api/me/account-bridge-connections", String::new()),
+        (
+            "DELETE",
+            &format!("/api/me/account-bridge-connections/{id}"),
+            json!({"expectedConnectionRevision": 1}).to_string(),
+        ),
+        (
+            "POST",
+            "/api/me/account-bridge-logins",
+            json!({"connector": "openai"}).to_string(),
+        ),
+        (
+            "GET",
+            &format!("/api/me/account-bridge-logins/{id}"),
+            String::new(),
+        ),
+        (
+            "POST",
+            &format!("/api/me/account-bridge-logins/{id}/cancel"),
+            String::new(),
+        ),
+        (
+            "POST",
+            &format!("/api/me/account-bridge-connections/{id}/model-catalog/refresh"),
+            json!({"expectedConnectionRevision": 1}).to_string(),
+        ),
+        ("GET", "/api/me/account-bridge-model-catalog", String::new()),
+    ] {
+        let resp = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("origin", "https://app.example.test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "server must not expose {method} {uri}"
+        );
+    }
+
+    let service = OpenBotApplication::new(EmptyChannels);
+    let auth = AuthContext::for_test(
+        DeploymentId::new("dep"),
+        TenantId::new("tenant"),
+        ActorId::new("owner"),
+        [Role::User],
+        AuthGeneration::new(7),
+        false,
+    );
+    for command in [
+        AppCommand::ListAccountBridgeConnections,
+        AppCommand::BeginAccountBridgeLogin(BeginAccountBridgeLogin {
+            connector: AccountBridgeConnector::Openai,
+            connection_id: None,
+            name: None,
+        }),
+        AppCommand::GetAccountBridgeLogin {
+            attempt_id: id.to_owned(),
+        },
+        AppCommand::CancelAccountBridgeLogin {
+            attempt_id: id.to_owned(),
+        },
+        AppCommand::DisconnectAccountBridgeConnection(DisconnectAccountBridgeConnection {
+            connection_id: id.to_owned(),
+            expected_connection_revision: 1,
+        }),
+        AppCommand::RefreshAccountBridgeModelCatalog(RefreshAccountBridgeModelCatalog {
+            connection_id: id.to_owned(),
+            expected_connection_revision: 1,
+        }),
+        AppCommand::ListAccountBridgeModelCatalog(AccountBridgeModelCatalogPageRequest::default()),
+    ] {
+        assert_eq!(
+            service.execute(auth.clone(), command).await,
+            Err(AppError::DependencyUnavailable {
+                dependency: "account_bridge"
+            })
+        );
+    }
+}
