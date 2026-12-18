@@ -331,6 +331,7 @@ pub fn ApprovalPage() -> impl IntoView {
                     view! {
                         <EmptyState
                             heading_id="approval-empty-title"
+                            icon=Icon::Inbox
                             title=move || t_string!(i18n, admin.approval_empty_title)
                             body=move || t_string!(i18n, admin.approval_empty_body)
                         />

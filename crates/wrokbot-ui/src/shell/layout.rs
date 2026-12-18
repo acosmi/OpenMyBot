@@ -147,7 +147,7 @@ fn IconRail() -> impl IntoView {
                 title=move || t_string!(i18n, shell.nav_workbench).to_owned()
                 aria-current=move || is_workbench_route(&loc_chat.pathname.get()).then_some("page")
             >
-                <IconView icon=Icon::Bot size=IconSize::Navigation />
+                <IconView icon=Icon::MessageSquareText size=IconSize::Navigation />
             </a>
             <a
                 class="ob-rail-control"
@@ -156,7 +156,7 @@ fn IconRail() -> impl IntoView {
                 title=move || t_string!(i18n, admin.nav_approvals).to_owned()
                 aria-current=move || tab_current(&loc_approvals.pathname.get(), "/approvals", true).then_some("page")
             >
-                <IconView icon=Icon::ListChecks size=IconSize::Navigation />
+                <IconView icon=Icon::Inbox size=IconSize::Navigation />
             </a>
             <a
                 class="ob-rail-control"
@@ -165,7 +165,7 @@ fn IconRail() -> impl IntoView {
                 title=move || t_string!(i18n, shell.nav_agents).to_owned()
                 aria-current=move || tab_current(&loc_agents.pathname.get(), "/agents", true).then_some("page")
             >
-                <IconView icon=Icon::Users size=IconSize::Navigation />
+                <IconView icon=Icon::Sparkles size=IconSize::Navigation />
             </a>
             <a
                 class="ob-rail-control"
@@ -179,7 +179,7 @@ fn IconRail() -> impl IntoView {
                     .then_some("page")
                 }
             >
-                <IconView icon=Icon::Zap size=IconSize::Navigation />
+                <IconView icon=Icon::Blocks size=IconSize::Navigation />
             </a>
             <div class="ob-rail-footer">
                 <a
@@ -204,7 +204,7 @@ fn IconRail() -> impl IntoView {
                         title=move || t_string!(i18n, shell.nav_admin).to_owned()
                         aria-current=move || tab_current(&loc_admin.pathname.get(), "/admin", true).then_some("page")
                     >
-                        <IconView icon=Icon::ShieldLock size=IconSize::Navigation />
+                        <IconView icon=Icon::ShieldCheck size=IconSize::Navigation />
                     </a>
                 </Show>
                 <AccountMenu compact_rail=true />

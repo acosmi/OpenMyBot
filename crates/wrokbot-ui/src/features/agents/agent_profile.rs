@@ -9,6 +9,7 @@ use crate::api::{delete_agent, duplicate_agent, load_agent_with_abort_signal, se
 use crate::i18n::{t, t_string, use_i18n};
 use crate::primitives::{
     Avatar, AvatarSize, Badge, Button, ButtonSize, ButtonVariant, Notice, NoticeTone,
+    bot_mascot_src,
 };
 
 use super::{AgentEditor, CallbackTokenPanel};
@@ -146,6 +147,7 @@ pub fn AgentProfilePanel(
             }
             let avatar_seed = current.avatar_seed.clone();
             let avatar_name = current.name.clone();
+            let mascot = bot_mascot_src(&avatar_seed, Some(&avatar_name));
             let name = current.name.clone();
             let title = current.title.clone();
             let role_description = current.role_description.clone();
@@ -172,6 +174,7 @@ pub fn AgentProfilePanel(
                             <Avatar
                                 principal_id=avatar_seed
                                 name=avatar_name
+                                image_src=mascot
                                 size=AvatarSize::Large
                             />
                         </span>
@@ -375,9 +378,8 @@ impl AgentDetailReadAbort {
             .map_err(unavailable)?
             .dyn_into::<js_sys::Function>()
             .map_err(unavailable)?;
-        let controller: JsValue = js_sys::Reflect::construct(&constructor, &js_sys::Array::new())
-            .map_err(unavailable)?
-            .into();
+        let controller: JsValue =
+            js_sys::Reflect::construct(&constructor, &js_sys::Array::new()).map_err(unavailable)?;
         let signal = js_sys::Reflect::get(&controller, &"signal".into())
             .map_err(unavailable)?
             .dyn_into::<web_sys::AbortSignal>()

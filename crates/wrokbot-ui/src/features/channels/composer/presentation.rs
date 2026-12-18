@@ -5,7 +5,7 @@ use openbot_contracts::agent::AgentProfile;
 use crate::{
     i18n::{t, t_string, use_i18n},
     icons::Icon,
-    primitives::{Avatar, AvatarSize, IconSize, IconView},
+    primitives::{Avatar, AvatarSize, BrandMark, IconSize, IconView, bot_mascot_src},
 };
 
 /// Only an authorized, actually selected assistant receives an identity avatar.
@@ -21,8 +21,19 @@ pub(crate) fn AssistantIdentity(
         <header class="ob-assistant-identity" data-size=move || if compact.get().unwrap_or(false) { "active" } else { "empty" }>
             <div class="ob-assistant-identity-avatar" aria-hidden="true">
                 {move || profile.get().map_or_else(
-                    || view! { <IconView icon=Icon::Brain size=IconSize::Navigation /> }.into_any(),
-                    |agent| view! { <Avatar principal_id=agent.avatar_seed name=agent.name size=AvatarSize::Large /> }.into_any(),
+                    || view! { <BrandMark /> }.into_any(),
+                    |agent| {
+                        let mascot = bot_mascot_src(&agent.avatar_seed, Some(&agent.name));
+                        view! {
+                            <Avatar
+                                principal_id=agent.avatar_seed
+                                name=agent.name
+                                image_src=mascot
+                                size=AvatarSize::Large
+                            />
+                        }
+                        .into_any()
+                    },
                 )}
             </div>
             <div class="ob-assistant-identity-copy">

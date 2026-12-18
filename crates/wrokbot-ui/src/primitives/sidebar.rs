@@ -346,6 +346,9 @@ pub fn SidebarRow(
     /// Leading avatar seed; the avatar is named after the label.
     #[prop(optional, into)]
     avatar: Option<String>,
+    /// Optional same-origin avatar image URL paired with `avatar`.
+    #[prop(optional, into)]
+    avatar_src: Option<String>,
     /// Visible label.
     #[prop(into)]
     label: TextProp,
@@ -375,14 +378,24 @@ pub fn SidebarRow(
     if let Some(href) = &href {
         assert_same_origin_href(href);
     }
-    let lead = (icon, avatar.map(|seed| (seed, label.get().to_string())));
+    let lead = (
+        icon,
+        avatar.map(|seed| (seed, label.get().to_string(), avatar_src)),
+    );
     let title = label.clone();
     let content = move || {
         view! {
             {lead.0.map(|icon| view! { <IconView icon size=IconSize::Navigation /> })}
-            {lead.1.clone().map(|(seed, name)| view! {
+            {lead.1.clone().map(|(seed, name, image_src)| view! {
                 <span class="ob-sidebar-row-avatar" aria-hidden="true">
-                    <Avatar principal_id=seed name size=AvatarSize::Medium />
+                    {match image_src {
+                        Some(image_src) => view! {
+                            <Avatar principal_id=seed name image_src size=AvatarSize::Medium />
+                        }.into_any(),
+                        None => view! {
+                            <Avatar principal_id=seed name size=AvatarSize::Medium />
+                        }.into_any(),
+                    }}
                 </span>
             })}
             <span class="ob-sidebar-row-text">

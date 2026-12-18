@@ -28,7 +28,7 @@ pub fn AdminHomePage() -> impl IntoView {
                 />
                 <AdminOverviewRow
                     href="/admin/boundaries"
-                    icon=Icon::ShieldCheck
+                    icon=Icon::Shield
                     title=move || t_string!(i18n, boundaries.title).to_owned()
                     description=move || t_string!(i18n, boundaries.intro).to_owned()
                 />
@@ -70,13 +70,13 @@ pub fn AdminHomePage() -> impl IntoView {
                 />
                 <AdminOverviewRow
                     href="/admin/audit"
-                    icon=Icon::ListChecks
+                    icon=Icon::ScrollText
                     title=move || t_string!(i18n, admin.nav_audit).to_owned()
                     description=move || t_string!(i18n, admin.audit_intro).to_owned()
                 />
                 <AdminOverviewRow
                     href="/approvals"
-                    icon=Icon::ShieldCheck
+                    icon=Icon::Inbox
                     title=move || t_string!(i18n, admin.nav_approvals).to_owned()
                     description=move || t_string!(i18n, admin.approvals_intro).to_owned()
                 />

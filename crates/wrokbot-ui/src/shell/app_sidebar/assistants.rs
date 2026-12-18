@@ -13,7 +13,7 @@ use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;
 use crate::primitives::{
     Button, ButtonSize, ButtonVariant, IconSize, IconView, Notice, NoticePresentation, NoticeTone,
-    SidebarGroup, SidebarGroupLabel, SidebarNavList, SidebarRow,
+    SidebarGroup, SidebarGroupLabel, SidebarNavList, SidebarRow, bot_mascot_src,
 };
 
 /// Read only the authorized assistant directory, never selecting a fallback recipient.
@@ -72,10 +72,12 @@ fn AssistantRow(agent: AgentProfile, expanded: RwSignal<HashSet<BotId>>) -> impl
     let remote = agent.endpoint.is_some();
     let list_agent = agent.id.clone();
     let chevron_label = agent.name.clone();
+    let avatar_src = bot_mascot_src(&agent.avatar_seed, Some(&agent.name));
     href.map(move |href| view! {
         <SidebarRow
             href
             avatar=agent.avatar_seed
+            avatar_src=avatar_src
             label=agent.name
             current=shown
             actions=move || {

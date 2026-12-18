@@ -29,6 +29,7 @@ use crate::api::{
 };
 use crate::features::layout::{PageEmpty, PageHeader, PageRows, PageSection, PageShell, PageWidth};
 use crate::i18n::{t, t_string, use_i18n};
+use crate::icons::Icon;
 use crate::primitives::{
     Badge, BadgeTone, Button, ButtonSize, ButtonVariant, Dialog, DialogBody, DialogClose,
     DialogContent, DialogFooter, Field, Input, InputType, Label, Notice, NoticeTone, Switch,
@@ -382,7 +383,7 @@ pub fn MemoryPage() -> impl IntoView {
                         <Show
                             when=move || !memories.get().is_empty()
                             fallback=move || view! {
-                                <PageEmpty>{move || t!(i18n, memory.empty_body)}</PageEmpty>
+                                <PageEmpty icon=Icon::Brain>{move || t!(i18n, memory.empty_body)}</PageEmpty>
                             }
                         >
                             <PageRows>

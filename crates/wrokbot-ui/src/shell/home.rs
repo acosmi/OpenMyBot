@@ -35,7 +35,7 @@ use crate::features::layout::{PageShell, PageWidth};
 use crate::i18n::{t, t_string, use_i18n};
 use crate::primitives::{
     Avatar, AvatarSize, NoticeTone, Select, SelectContent, SelectItem, SelectTrigger, Textarea,
-    use_sidebar,
+    bot_mascot_src, use_sidebar,
 };
 use crate::shell::layout::set_shell_title;
 
@@ -533,6 +533,7 @@ pub fn HomePage() -> impl IntoView {
                                                     <Avatar
                                                         principal_id=avatar_seed.clone()
                                                         name=avatar_name.clone()
+                                                        image_src=bot_mascot_src(&avatar_seed, Some(&avatar_name))
                                                         size=AvatarSize::Small
                                                     />
                                                 </span>
