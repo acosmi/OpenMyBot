@@ -1163,7 +1163,8 @@ impl RunningSdkAgent {
             },
         )
         .unwrap();
-        let relay = RunRelay::start(runtime, agent.consumer());
+        let relay =
+            RunRelay::start_with_database(runtime, agent.consumer(), f.config.clone());
         Self {
             agent,
             relay,

@@ -899,18 +899,19 @@ async fn sdk_gateway_401_refresh_preserves_betas_single_usage_single_sampling_an
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires isolated PostgreSQL 17.11 and owned TLS; explicit include-ignored only"]
 async fn sdk_gateway_cancellation_deadlines_rotation_pending_and_error_mappings() {
     let admin = harness::admin_config("sdk_gateway_provider_errors_deadlines");
     harness::with_temp_database(&admin, "sdkgwprovidererrdl", |config| async move {
         let f = SdkProviderFixture::new(config).await;
 
-        let catalog_payload =
-            catalog_json(vec![model_entry("gpt-chat", "openai", base_caps()), model_entry("claude-msg", "anthropic", base_caps())]);
+        let catalog_payload = catalog_json(vec![
+            model_entry("gpt-chat", "openai", base_caps()),
+            model_entry("claude-msg", "anthropic", base_caps()),
+        ]);
 
-        // Gates for deterministic cancellation, stall, and deadline tests:
-        let cancel_body_gate = Arc::new(Semaphore::new(0));
+        // Gates for deterministic stall and deadline tests:
         let stall_body_gate = Arc::new(Semaphore::new(0));
         let token_mid_rotation_gate = Arc::new(Semaphore::new(0));
         let retry_post_deadline_gate = Arc::new(Semaphore::new(0));
@@ -927,7 +928,6 @@ async fn sdk_gateway_cancellation_deadlines_rotation_pending_and_error_mappings(
             Duration::from_secs(30),
             "data: [DONE]\n\n".to_owned(),
         )];
-        let _ = &cancel_body_gate;
 
         // Gateway `failed` SSE frame on Anthropic & OpenAI wires:
         let anthropic_failed_sse =
@@ -1200,7 +1200,7 @@ async fn sdk_gateway_cancellation_deadlines_rotation_pending_and_error_mappings(
             ))),
             None,
             f.noop_tools(),
-            Some(Duration::from_millis(550)),
+            Some(Duration::from_secs(3)),
             fast_retry(0),
         );
         let (c2_run, _, _) = f
@@ -1233,6 +1233,14 @@ async fn sdk_gateway_cancellation_deadlines_rotation_pending_and_error_mappings(
             assert_eq!(
                 c2_model_posts, 1,
                 "only the initial 401 POST may occur; zero retried model POSTs"
+            );
+            let c2_token_posts = captures[count_before_c2_run..count_after_c2_run]
+                .iter()
+                .filter(|c| c.method == "POST" && c.path == "/oauth/desktop/token")
+                .count();
+            assert_eq!(
+                c2_token_posts, 1,
+                "deadline must fire while parked inside the gated /oauth/desktop/token rotation request"
             );
         }
         let db = f.pool.get().await.unwrap();
@@ -1267,7 +1275,7 @@ async fn sdk_gateway_cancellation_deadlines_rotation_pending_and_error_mappings(
             ))),
             None,
             f.noop_tools(),
-            Some(Duration::from_millis(750)),
+            Some(Duration::from_secs(3)),
             fast_retry(0),
         );
         let (c3_run, _, _) = f
