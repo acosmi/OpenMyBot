@@ -217,11 +217,11 @@ fn SignInPage() -> impl IntoView {
             <main class="ob-auth-state" id="main-content" tabindex="-1">
                 <section class="ob-sign-card" aria-labelledby="sign-in-title">
                     <header class="ob-sign-header">
-                <crate::primitives::BrandMark sign_in=true/>
-                        <h1 class="ob-page-title" id="sign-in-title">
+                        <crate::primitives::BrandMark sign_in=true still=true/>
+                        <h1 class="text-xl font-semibold text-fg m-0" id="sign-in-title">
                             {move || t!(i18n, auth.sign_in_title)}
                         </h1>
-                        <p class="ob-page-intro">{move || t!(i18n, auth.sign_in_subtitle)}</p>
+                        <p class="text-sm text-fg-muted m-0">{move || t!(i18n, auth.sign_in_subtitle)}</p>
                     </header>
 
                     <div class="ob-sign-actions">
@@ -521,9 +521,9 @@ fn AuthStateCard(
         <main class="ob-auth-state" id="main-content" tabindex="-1">
             <section class="ob-sign-card" aria-labelledby="auth-state-title">
                 <header class="ob-sign-header">
-                <crate::primitives::BrandMark sign_in=true/>
-                    <h1 class="ob-page-title" id="auth-state-title">{move || title.get()}</h1>
-                    <p class="ob-page-intro">{move || body.get()}</p>
+                    <crate::primitives::BrandMark sign_in=true still=true/>
+                    <h1 class="text-xl font-semibold text-fg m-0" id="auth-state-title">{move || title.get()}</h1>
+                    <p class="text-sm text-fg-muted m-0">{move || body.get()}</p>
                 </header>
                 <div class="ob-sign-actions">{children()}</div>
             </section>

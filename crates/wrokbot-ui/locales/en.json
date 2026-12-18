@@ -84,7 +84,12 @@
     "search_toggle": "Filter loaded conversations",
     "account_menu": "Account and preferences",
     "tier_capabilities": "Capabilities",
-    "rail_label": "Quick navigation"
+    "rail_label": "Quick navigation",
+    "nav_workbench": "Chat",
+    "nav_capabilities": "Capabilities",
+    "toggle_third_pane": "Toggle workspace pane",
+    "expand_third_pane": "Expand pane",
+    "collapse_third_pane": "Restore pane width"
   },
   "auth": {
     "sign_in_title": "Sign in to Wrok Bot",
@@ -114,11 +119,11 @@
     "agents_load_error": "Could not load assistants.",
     "mention_results": "Assistants matching this mention",
     "mention_empty": "No assistants match this mention.",
-    "placeholder": "Ask anything, or bring an idea to life",
+    "placeholder": "Describe a task, type / for skills, @ to pick an assistant",
     "choose_agent": "Choose an assistant",
     "no_agents": "Add an assistant to start your first conversation.",
     "auto_assistant": "Choose an assistant automatically",
-    "auto_description": "Describe your task. Your assistant is selected when you send.",
+    "auto_description": "Automatically routes to the right assistant when sent",
     "suggestions_label": "Draft ideas",
     "suggestion_examine": "Clarify a problem",
     "suggestion_plan": "Make an actionable plan",
@@ -166,7 +171,7 @@
     "recipient_placeholder": "Pick an assistant",
     "recipient_empty": "No assistants match.",
     "recipient_load_error": "Could not load that assistant.",
-    "composer_placeholder": "Message your assistant",
+    "composer_placeholder": "Send a follow-up, or type / for skills",
     "composer_send": "Send",
     "composer_queue": "Queue message",
     "create_uncertain": "It is not confirmed whether the channel was created. To avoid a duplicate, this page will not send it again. Look for it in the channel list.",
@@ -321,7 +326,7 @@
   "settings": {
     "title": "Settings",
     "preferences_title": "Preferences",
-    "preferences_description": "Choose how Wrok Bot looks and reads for you. These preferences follow your account across devices in this deployment.",
+    "preferences_description": "Appearance, language, and per-run cost protection",
     "nav_general": "General",
     "nav_language": "Language",
     "nav_connected_accounts": "Tool connections",
@@ -370,7 +375,7 @@
   },
   "admin": {
     "title": "Admin",
-    "overview_intro": "Open the administrator surfaces that are implemented in this build.",
+    "overview_intro": "Manage members, boundaries, plugins, and audit logs",
     "gate_error": "Administrator access could not be verified.",
     "nav_overview": "Overview",
     "nav_people": "People",
@@ -591,7 +596,7 @@
     "screen": "Screen preview",
     "no_target_title": "No computer connected",
     "no_target_body": "This conversation has no authorized screen or control session. The display and controls become available after the computer service is connected.",
-    "activity_title": "Activity and output",
+    "activity_title": "Conversation tool history",
     "activity_description": "Recent historical tool records, up to 100 entries. They are not automatically results of the current run.",
     "admin_title": "Computers",
     "admin_description": "Manage computer resources, live sessions and control access.",
@@ -623,7 +628,12 @@
     "run_cancelled": "Execution cancelled; already committed effects are not reversed",
     "artifacts": "Artifacts",
     "artifacts_unavailable": "The artifact list is not connected yet. Chat text is not a stored file.",
-    "no_control_contract": "Computer control needs an authorized computer and an active takeover. Opening this panel does not create a computer."
+    "no_control_contract": "Computer control needs an authorized computer and an active takeover. Opening this panel does not create a computer.",
+    "tab_browser_computer": "Browser / Computer",
+    "tab_results": "Results",
+    "target_idle": "No authorized target",
+    "status_readonly": "Read-only",
+    "empty_hint": "No active browser or computer screen in this conversation."
   },
   "gallery": {
     "components_title": "Components gallery",
@@ -1045,7 +1055,7 @@
   "models": {
     "local_title": "Local capability",
     "local_description": "Local means the execution node, which can differ from the computer showing this page.",
-    "local_pending": "An authenticated HTTPS service can be added as a custom model. Unauthenticated loopback services and managed download, start, or stop controls are not available.",
+    "local_pending": "Authenticated HTTPS endpoints work via Custom API; loopback & managed local lifecycle are not enabled yet",
     "selection_unavailable_label": "Model selection unavailable",
     "selection_agent_conflict": "The model selection does not match the current assistant. Select a supported built-in assistant and choose the model again, or clear the selection.",
     "selection_unavailable_locked": "This model selection is not currently available.",
@@ -1053,14 +1063,14 @@
     "description": "Manage the model sources used by Wrok Bot. Model-service accounts are separate from your product sign-in.",
     "gateway": "SDK gateway",
     "gateway_description": "Connect a model gateway and view its available models and granted access.",
-    "gateway_pending": "Gateway connections are being integrated. The model catalogue is not available yet.",
+    "gateway_pending": "Gateway catalogue not connected yet",
     "gateway_connect": "Connect gateway",
     "custom": "Custom models",
     "custom_description": "Manage your own service URL, compatible protocol and model identifier.",
     "custom_add": "Add custom model",
     "bridge": "Model account connections",
     "bridge_description": "Connect existing model-service accounts and manage their sign-in, access and provider-reported usage separately.",
-    "bridge_pending": "Account connections are part of the first release; the connection flow is not ready yet.",
+    "bridge_pending": "Account bridge not connected yet",
     "bridge_connect": "Connect model account",
     "saved_boundary": "Saving updates configuration only. Availability is checked again when a conversation starts.",
     "load_failed": "Model connections could not be loaded. Refresh to try again.",
@@ -1178,6 +1188,8 @@
     "remote_assistant_unsupported": "A remote assistant cannot carry an explicit local model selection, so this entry cannot send to it. Switch to a built-in assistant.",
     "model_required": "Choose an enabled custom model before sending. The server only accepts an explicit custom model selection here.",
     "model_choose": "Choose a custom model (required)",
-    "model_repick": "The model catalogue changed; choose again"
+    "model_repick": "The model catalogue changed; choose again",
+    "pending_bar_summary": "{{ count }} waiting in queue",
+    "pending_bar_held": "{{ count }} paused"
   }
 }

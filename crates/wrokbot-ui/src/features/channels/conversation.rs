@@ -73,11 +73,13 @@ use crate::features::memory::remember::{RememberDialog, RememberReview, Remember
 use crate::features::threads::tool_name::read_tool_name;
 use crate::features::threads::tool_result::for_display;
 use crate::i18n::{Locale, t, t_string, td_string, use_i18n};
+use crate::icons::Icon;
 use crate::primitives::{
     Avatar, AvatarSize, Badge, BadgeTone, Bubble, BubbleKind, Button, ButtonSize, ButtonVariant,
-    Message, MessageAlign, MessageAvatar, MessageContent, MessageFooter, MessageHeader,
-    MessageScroller, MessageScrollerButton, MessageScrollerContent, MessageScrollerItem,
-    MessageScrollerViewport, Notice, NoticeTone, TechnicalDetails, Textarea, use_sidebar,
+    IconSize, IconView, Message, MessageAlign, MessageAvatar, MessageContent, MessageFooter,
+    MessageHeader, MessageScroller, MessageScrollerButton, MessageScrollerContent,
+    MessageScrollerItem, MessageScrollerViewport, Notice, NoticeTone, TechnicalDetails, Textarea,
+    use_sidebar,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -2187,16 +2189,6 @@ fn ConversationSurface(
                 <MessageScrollerViewport>
                     <MessageScrollerContent busy=busy>
                         <crate::features::approvals::InlineToolApprovals run=Signal::derive(move || { let state = state.get(); state.active_run_id.or_else(||state.observed_run.map(|row| row.run)) }) />
-                        <Show when=move || {
-                            !loading.get()
-                                && state.get().messages.is_empty()
-                                && state.get().streaming_text.is_empty()
-                                && !component_attention.has_for_run(state.get().active_run_id)
-                                && !remote_attention.has_for_run(state.get().active_run_id)
-                                && !tool_attention.has_for_run(state.get().active_run_id)
-                        }>
-                            <p class="ob-page-empty">{move || t!(i18n, channels.conversation_empty)}</p>
-                        </Show>
                         <For
                             each=move || state.get().messages
                             key=|message| (message.id.clone(), message.content.clone(), message.component.as_ref().and_then(|c| c.result.clone()), message.component.as_ref().and_then(|c| c.error_code.clone()), message.tool.as_ref().map(|tool| (tool.call_id.clone(),tool.agent_id.clone(),tool.result.clone(),tool.error_code.clone())))
@@ -2331,7 +2323,9 @@ fn ConversationSurface(
                                             >
                                                 <MessageContent>
                                                     <Bubble kind=BubbleKind::User>
-                                                        <div class="ob-skill-chips">{message.intent.selected_skill_slugs.into_iter().map(|slug| view! { <code>{format!("/{slug}")}</code> }).collect_view()}</div>
+                                                        {(!message.intent.selected_skill_slugs.is_empty()).then(|| view! {
+                                                            <div class="ob-skill-chips">{message.intent.selected_skill_slugs.into_iter().map(|slug| view! { <code>{format!("/{slug}")}</code> }).collect_view()}</div>
+                                                        })}
                                                         <p class="ob-transcript-text">{visible_text}</p>
                                                     </Bubble>
                                                     <MessageFooter>
@@ -2378,7 +2372,9 @@ fn ConversationSurface(
                                             >
                                                 <MessageContent>
                                                     <Bubble kind=BubbleKind::User>
-                                                        <div class="ob-skill-chips">{intent.selected_skill_slugs.into_iter().map(|slug| view! { <code>{format!("/{slug}")}</code> }).collect_view()}</div>
+                                                        {(!intent.selected_skill_slugs.is_empty()).then(|| view! {
+                                                            <div class="ob-skill-chips">{intent.selected_skill_slugs.into_iter().map(|slug| view! { <code>{format!("/{slug}")}</code> }).collect_view()}</div>
+                                                        })}
                                                         <p class="ob-transcript-text">{visible_text}</p>
                                                     </Bubble>
                                                     <MessageFooter>
@@ -2406,16 +2402,6 @@ fn ConversationSurface(
                             }}
                         </Notice>
                     </Show>
-                    {direct_work.get_value().map(|work| view! {
-                        <PendingInputsPanel
-                            thread=work.thread
-                            assistant=agent_name.clone()
-                            items=Signal::derive(move || pending_items.get())
-                            loading=Signal::derive(move || pending_loading.get())
-                            failed=Signal::derive(move || pending_failed.get())
-                            on_changed=refresh_pending
-                        />
-                    })}
                     </MessageScrollerContent>
                 </MessageScrollerViewport>
                 <MessageScrollerButton
@@ -2424,13 +2410,33 @@ fn ConversationSurface(
             </MessageScroller>
             <ComputerWorkspace activity=Signal::derive(move || {
                 state.get().messages.into_iter().filter(|m| matches!(m.kind, TranscriptKind::ToolCall | TranscriptKind::ToolResult | TranscriptKind::Component)).rev().take(100).map(|m| {
-                    let label = if m.kind == TranscriptKind::ToolResult { t_string!(i18n, channels.tool_result_label).to_owned() } else { m.content.chars().take(160).collect() };
+                    let label = if m.kind == TranscriptKind::ToolResult {
+                        t_string!(i18n, channels.tool_result_label).to_owned()
+                    } else if m.kind == TranscriptKind::ToolCall {
+                        if m.content.is_empty() {
+                            t_string!(i18n, channels.tool_unrecognized).to_owned()
+                        } else {
+                            read_tool_name(&m.content).label
+                        }
+                    } else {
+                        m.content.chars().take(160).collect()
+                    };
                     let output = m.tool.and_then(|tool|match (tool.error_code,tool.result) { (Some(code),result)=>Some(format!("{code}\n{}",result.unwrap_or_default())),(None,result)=>result }).or_else(||m.component.and_then(|c| c.result)).unwrap_or(m.content);
                     WorkspaceActivity { id: m.id, label, output }
                 }).collect()
             }) observation=Signal::derive(move || state.get().observed_run) thread=thread_id.into()/>
             <RememberDialog review=remember_review/>
             <div class="ob-conversation-input">
+                {direct_work.get_value().map(|work| view! {
+                    <PendingInputsPanel
+                        thread=work.thread
+                        assistant=streaming_agent_name.get_value()
+                        items=Signal::derive(move || pending_items.get())
+                        loading=Signal::derive(move || pending_loading.get())
+                        failed=Signal::derive(move || pending_failed.get())
+                        on_changed=refresh_pending
+                    />
+                })}
                 <StatusSlot notices/>
                 <super::composer::presentation::ComposerFrame active=true busy=Signal::derive(move || submitting.get())>
                 <Textarea
@@ -2464,33 +2470,66 @@ fn ConversationSurface(
 }
 
 #[component]
-fn ToolTranscriptCard(tool: TranscriptTool) -> impl IntoView {
+fn ToolTranscriptCard(activity_id: String, tool: TranscriptTool) -> impl IntoView {
     let i18n = use_i18n();
     let display = read_tool_name(&tool.name);
     let controls = expect_context::<WorkspaceControls>();
     let recorded = tool.result.is_some();
-    let error = tool.error_code.clone();
-    let failed = error.is_some();
+    let failed = tool.error_code.is_some();
     let data_call = tool.call_id.clone();
     let computer = tool.name.starts_with("computer_");
     let unnamed = tool.name.is_empty();
     let label = display.label;
-    let technical = [
-        tool.call_id,
-        tool.agent_id.map(|id| id.as_str().to_owned()),
-        error,
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>();
-    view! { <article class="ob-tool-card" data-tool-call=data_call data-tool-state=if failed { "review" } else if recorded { "recorded" } else { "waiting" }>
-        <header><strong>{move || if unnamed { t_string!(i18n, channels.tool_unrecognized).to_owned() } else { label.clone() }}</strong>{display.detail.map(|detail| view! { <span>{detail}</span> })}
-            <span class="ob-tool-state">{move || if failed { t_string!(i18n, channels.tool_record_error).to_owned() } else if recorded { t_string!(i18n, channels.tool_result_recorded).to_owned() } else { t_string!(i18n, channels.tool_waiting_result).to_owned() }}</span>
-            <Button variant=ButtonVariant::Ghost size=ButtonSize::Small on_activate=move |_| controls.show(if computer { WorkspaceTab::Computer } else { WorkspaceTab::Results })>{move || t!(i18n, gallery.details)}</Button>
-        </header>
-        {(!technical.is_empty()).then(|| view! { <div class="ob-tool-source"><TechnicalDetails copy=technical.join("\n")>{technical.into_iter().map(|value| view! { <code>{value}</code> }).collect_view()}</TechnicalDetails></div> })}
-        {tool.result.map(|result| view! { <details><summary>{move || t!(i18n, channels.tool_result_label)}</summary><pre>{result}</pre></details> })}
-    </article> }
+    let detail = display.detail;
+    let icon = if computer {
+        Icon::Monitor
+    } else if failed {
+        Icon::CircleAlert
+    } else if recorded {
+        Icon::CircleCheck
+    } else {
+        Icon::SquareTerminal
+    };
+    let tab = if computer {
+        WorkspaceTab::Computer
+    } else {
+        WorkspaceTab::Results
+    };
+    let open_id = StoredValue::new(activity_id);
+    view! {
+        <button
+            type="button"
+            class="ob-tool-strip"
+            data-tool-call=data_call
+            data-tool-state=if failed { "review" } else if recorded { "recorded" } else { "waiting" }
+            on:click=move |_| controls.show_activity(Some(open_id.get_value()), tab)
+        >
+            <IconView icon size=IconSize::Inline />
+            <span class="ob-tool-strip-name">
+                {move || if unnamed {
+                    t_string!(i18n, channels.tool_unrecognized).to_owned()
+                } else {
+                    match &detail {
+                        Some(server) => format!("{label} · {server}"),
+                        None => label.clone(),
+                    }
+                }}
+            </span>
+            <span class="ob-tool-state">
+                {move || if failed {
+                    t_string!(i18n, channels.tool_record_error).to_owned()
+                } else if recorded {
+                    t_string!(i18n, channels.tool_result_recorded).to_owned()
+                } else {
+                    t_string!(i18n, channels.tool_waiting_result).to_owned()
+                }}
+            </span>
+            <span class="ob-tool-strip-action inline-flex items-center gap-1">
+                {move || t!(i18n, gallery.details)}
+                <IconView icon=Icon::ChevronRight size=IconSize::Inline />
+            </span>
+        </button>
+    }
 }
 
 #[component]
@@ -2506,6 +2545,7 @@ fn TranscriptMessage(
 ) -> impl IntoView {
     let i18n = use_i18n();
     let artifact_message_id = message.id.clone();
+    let tool_activity_id = message.id.clone();
     let remember_source = StoredValue::new((message.id.clone(), message.content.clone()));
     let can_remember = memory_available
         && matches!(
@@ -2516,9 +2556,14 @@ fn TranscriptMessage(
     let remember = can_remember
         .then(|| UnsyncCallback::new(move |_| on_remember.run(remember_source.get_value())));
     let user = message.kind == TranscriptKind::User;
+    let is_tool = matches!(
+        message.kind,
+        TranscriptKind::ToolCall | TranscriptKind::ToolResult
+    );
     let kind = message.kind;
     let content = message.content;
     let tool = message.tool;
+    let selected_skills = message.selected_skill_slugs;
     let body = match message.component {
         Some(component) => view! {
             <ConversationComponent
@@ -2534,10 +2579,18 @@ fn TranscriptMessage(
             />
         }
         .into_any(),
-        None if tool.is_some() => view! { <ToolTranscriptCard tool=tool.expect("present tool projection")/> }.into_any(),
+        None if tool.is_some() => view! {
+            <ToolTranscriptCard
+                activity_id=tool_activity_id
+                tool=tool.expect("present tool projection")
+            />
+        }
+        .into_any(),
         None => view! {
             <Bubble kind=if user { BubbleKind::User } else { BubbleKind::Assistant }>
-                <div class="ob-skill-chips">{message.selected_skill_slugs.into_iter().map(|slug| view! { <code>{format!("/{slug}")}</code> }).collect_view()}</div>
+                {(!selected_skills.is_empty()).then(|| view! {
+                    <div class="ob-skill-chips">{selected_skills.into_iter().map(|slug| view! { <code>{format!("/{slug}")}</code> }).collect_view()}</div>
+                })}
                 {if kind == TranscriptKind::Assistant { view! { <MarkdownBody content/> }.into_any() } else { view! { <p class="ob-transcript-text">{content}</p> }.into_any() }}
             </Bubble>
         }
@@ -2545,6 +2598,7 @@ fn TranscriptMessage(
     };
     let avatar_seed = StoredValue::new(agent_seed);
     let avatar_name = StoredValue::new(agent_name);
+    let show_assistant_chrome = !user && !is_tool;
     let label = move || match kind {
         TranscriptKind::User => t_string!(i18n, channels.user_message_label).to_owned(),
         TranscriptKind::Assistant => t_string!(i18n, channels.assistant_message_label).to_owned(),
@@ -2557,36 +2611,34 @@ fn TranscriptMessage(
             message_id=transcript_dom_id(&message.id)
             scroll_anchor=user
         >
-            <Message
-                align=if user { MessageAlign::End } else { MessageAlign::Start }
-                aria_label=label
-            >
-                <MessageAvatar>
-                    <span aria-hidden="true">
-                        <Avatar
-                            principal_id=if user { "current-user".to_owned() } else { avatar_seed.get_value() }
-                            name=if user {
-                                t_string!(i18n, channels.you).to_owned()
-                            } else {
-                                avatar_name.get_value()
-                            }
-                            size=AvatarSize::Small
+            <div class="group">
+                <Message
+                    align=if user { MessageAlign::End } else { MessageAlign::Start }
+                    aria_label=label
+                >
+                    {show_assistant_chrome.then(|| view! {
+                        <MessageAvatar>
+                            <span aria-hidden="true">
+                                <Avatar
+                                    principal_id=avatar_seed.get_value()
+                                    name=avatar_name.get_value()
+                                    size=AvatarSize::Small
+                                />
+                            </span>
+                        </MessageAvatar>
+                    })}
+                    <MessageContent>
+                        {show_assistant_chrome.then(|| view! {
+                            <MessageHeader>{avatar_name.get_value()}</MessageHeader>
+                        })}
+                        {body}
+                        <MessageActions
+                            on_remember=remember
+                            artifact=user.then_some((artifact_message_id, artifact_source))
                         />
-                    </span>
-                </MessageAvatar>
-                <MessageContent>
-                    <MessageHeader>{move || if user {
-                        t_string!(i18n, channels.you).to_owned()
-                    } else {
-                        avatar_name.get_value()
-                    }}</MessageHeader>
-                    {body}
-                    <MessageActions
-                        on_remember=remember
-                        artifact=user.then_some((artifact_message_id, artifact_source))
-                    />
-                </MessageContent>
-            </Message>
+                    </MessageContent>
+                </Message>
+            </div>
         </MessageScrollerItem>
     }
 }

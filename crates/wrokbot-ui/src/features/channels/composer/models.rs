@@ -432,10 +432,7 @@ pub(crate) fn ModelPicker(state: ModelComposer, disabled: Signal<bool>) -> impl 
                             };
                             format!("{model} · {source_label} · {availability}")
                         });
-                        let label = move || {
-                            let summary = summary();
-                            presentation.with_value(|(_, _, name)| format!("{name} · {summary}"))
-                        };
+                        let label = move || presentation.with_value(|(_, _, name)| name.clone());
                         view! {
                             <SelectItem
                                 id=option_id

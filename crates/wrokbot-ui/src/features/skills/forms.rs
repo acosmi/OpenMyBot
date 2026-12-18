@@ -10,7 +10,8 @@ use crate::features::layout::{
 };
 use crate::i18n::{t, t_string, use_i18n};
 use crate::primitives::{
-    Button, ButtonVariant, Field, Input, Notice, NoticePresentation, NoticeTone, Textarea,
+    Button, ButtonSize, ButtonVariant, Field, Input, Notice, NoticePresentation, NoticeTone,
+    Textarea,
 };
 use crate::revision_editor::{Apply, AttemptToken, EditorCore, FailureClass, Phase};
 use leptos::prelude::*;
@@ -843,12 +844,32 @@ pub fn SkillDialogs(
                                         let granted=grant_set.contains(agent.id.as_str());
                                         let current_slug=skill.slug.clone();let agent_id=agent.id.as_str().to_owned();
 
-                                        view!{<div class="ob-plugin-grant"><div class="ob-plugin-copy"><strong>{agent.name}</strong><Show when=move ||!allowed><span class="text-fg-secondary">{move ||t!(i18n,skills.agent_read_only)}</span></Show></div>
-                                            <Button selected=granted disabled=Signal::derive(move || actions.busy.get() || !allowed) on_activate=move |_|{
-                                                let target=current_slug.clone();let id=agent_id.clone();attempted.set(true);
-                                                actions.launch(format!("skill-grant:{target}:{id}"),async move{api::set_grant(&target,&id,!granted).await},move |_|{});
-                                            }>{move ||if granted{t_string!(i18n,skills.revoke).to_owned()}else{t_string!(i18n,skills.grant).to_owned()}}</Button>
-                                        </div>}
+                                        view! {
+                                            <div class="ob-compact-row">
+                                                <div class="ob-compact-row-main">
+                                                    <strong class="text-sm font-semibold text-fg truncate">{agent.name}</strong>
+                                                    <Show when=move || !allowed>
+                                                        <span class="ob-compact-row-meta">{move || t!(i18n, skills.agent_read_only)}</span>
+                                                    </Show>
+                                                </div>
+                                                <div class="ob-compact-row-actions">
+                                                    <Button
+                                                        variant=ButtonVariant::Chip
+                                                        size=ButtonSize::Small
+                                                        selected=granted
+                                                        disabled=Signal::derive(move || actions.busy.get() || !allowed)
+                                                        on_activate=move |_| {
+                                                            let target = current_slug.clone();
+                                                            let id = agent_id.clone();
+                                                            attempted.set(true);
+                                                            actions.launch(format!("skill-grant:{target}:{id}"), async move { api::set_grant(&target, &id, !granted).await }, move |_| {});
+                                                        }
+                                                    >
+                                                        {move || if granted { t_string!(i18n, skills.revoke).to_owned() } else { t_string!(i18n, skills.grant).to_owned() }}
+                                                    </Button>
+                                                </div>
+                                            </div>
+                                        }
                                     }).collect_view()}
                                 </div>
                                 <Show when=move || { unavailable_count > 0 }><p class="text-fg-muted">{move ||t_string!(i18n,skills.unavailable_grants,count=unavailable_count).to_owned()}</p></Show>

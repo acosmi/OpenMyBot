@@ -11,17 +11,21 @@ mod remembered;
 pub(crate) mod submit;
 pub(crate) mod work;
 
+use leptos::ev::KeyboardEvent;
+use leptos::html;
 use leptos::prelude::*;
+use leptos_router::hooks::use_navigate;
 use openbot_contracts::command::{BotThreadSummary, ThreadForegroundRunState, ThreadStatusFilter};
 use openbot_contracts::ids::{BotId, ThreadId};
 
+use crate::api::bot_chat_href;
 #[cfg(target_arch = "wasm32")]
 use crate::api::{ApiError, complete_thread, list_bot_threads, set_thread_title};
 use crate::i18n::{Locale, t, t_string, td_string, use_i18n};
 use crate::icons::Icon;
 use crate::primitives::{
-    Button, ButtonSize, ButtonVariant, Field, IconSize, IconView, Input, Menu, MenuAlign,
-    MenuContent, MenuItem, MenuTrigger, Notice, NoticePresentation, NoticeTone, SidebarRow,
+    Button, ButtonSize, ButtonVariant, IconSize, IconView, Menu, MenuAlign, MenuContent, MenuItem,
+    MenuTrigger, Notice, NoticePresentation, NoticeTone, Timestamp, use_sidebar,
 };
 
 use self::attention::AttentionIndex;
@@ -41,11 +45,14 @@ enum WorkNotice {
     },
 }
 
-/// The work list of the assistant the `/bot` canvas shows, beneath its sidebar row.
+/// The work list of one assistant beneath its sidebar row.
 #[component]
 pub fn BotWorkList(
     /// The assistant whose conversations are listed.
     agent_id: BotId,
+    /// Optional case-insensitive title filter from the sidebar search field.
+    #[prop(optional, into)]
+    filter: MaybeProp<String>,
 ) -> impl IntoView {
     let i18n = use_i18n();
     let work = use_bot_work();
@@ -59,49 +66,59 @@ pub fn BotWorkList(
     let loading = RwSignal::new(true);
     let failed = RwSignal::new(false);
     let attention = RwSignal::new(AttentionIndex::default());
-    let selected = Signal::derive(move || work.thread.get().map(|thread| thread.id));
+    let selected_agent = agent_id.clone();
+    let selected = Signal::derive(move || {
+        (work.agent_id().as_ref() == Some(&selected_agent))
+            .then(|| work.thread.get().map(|thread| thread.id))
+            .flatten()
+    });
 
     // A newer read reruns this Effect, which cancels the previous task: a late page never lands.
     #[cfg(target_arch = "wasm32")]
-    Effect::new(move |_| {
-        work.changes.track();
-        reread.track();
-        let status = status.get();
-        let after = continue_after.get_untracked();
-        continue_after.set(None);
-        let agent_id = agent_id.clone();
-        loading.set(true);
-        failed.set(false);
-        leptos::task::spawn_local_scoped_with_cancellation(async move {
-            let page = list_bot_threads(&agent_id, status, after.as_deref()).await;
-            let index = attention::read_attention_index().await;
-            match page {
-                Ok(page) if after.is_some() => {
-                    // A conversation updated between two pages moves up; it is listed once.
-                    rows.update(|rows| {
-                        for row in page.threads {
-                            if !rows.iter().any(|known| known.thread_id == row.thread_id) {
-                                rows.push(row);
+    {
+        let fetch_agent = agent_id.clone();
+        Effect::new(move |_| {
+            work.changes.track();
+            reread.track();
+            let status = status.get();
+            let after = continue_after.get_untracked();
+            continue_after.set(None);
+            let agent_id = fetch_agent.clone();
+            loading.set(true);
+            failed.set(false);
+            leptos::task::spawn_local_scoped_with_cancellation(async move {
+                let page = list_bot_threads(&agent_id, status, after.as_deref()).await;
+                let index = attention::read_attention_index().await;
+                match page {
+                    Ok(page) if after.is_some() => {
+                        // A conversation updated between two pages moves up; it is listed once.
+                        rows.update(|rows| {
+                            for row in page.threads {
+                                if !rows.iter().any(|known| known.thread_id == row.thread_id) {
+                                    rows.push(row);
+                                }
                             }
-                        }
-                    });
-                    next_cursor.set(page.next_cursor);
-                    attention.set(index);
+                        });
+                        next_cursor.set(page.next_cursor);
+                        attention.set(index);
+                    }
+                    Ok(page) => {
+                        rows.set(page.threads);
+                        next_cursor.set(page.next_cursor);
+                        attention.set(index);
+                    }
+                    Err(_) => failed.set(true),
                 }
-                Ok(page) => {
-                    rows.set(page.threads);
-                    next_cursor.set(page.next_cursor);
-                    attention.set(index);
-                }
-                Err(_) => failed.set(true),
-            }
-            loading.set(false);
+                loading.set(false);
+            });
         });
-    });
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = agent_id;
-    // The top bar names the open conversation as this list reports it.
+    }
+    // Only the active assistant's list names the open conversation in the top bar.
+    let title_agent = agent_id.clone();
     Effect::new(move |_| {
+        if work.agent_id().as_ref() != Some(&title_agent) {
+            return;
+        }
         let open = selected.get();
         let title = rows.with(|rows| {
             rows.iter()
@@ -112,6 +129,13 @@ pub fn BotWorkList(
             work.thread_title.set(title);
         }
     });
+
+    let visible_rows = Memo::new(move |_| {
+        let query = filter.get().unwrap_or_default();
+        let locale = i18n.get_locale();
+        rows.with(|rows| filter_rows(rows, locale, &query))
+    });
+    let filter_active = Signal::derive(move || !filter.get().unwrap_or_default().trim().is_empty());
 
     let read_again = UnsyncCallback::new(move |_| {
         reread.update(|value| *value = value.saturating_add(1));
@@ -128,6 +152,7 @@ pub fn BotWorkList(
             }
         });
     };
+    let row_agent = StoredValue::new(agent_id);
 
     view! {
         <ul
@@ -137,10 +162,16 @@ pub fn BotWorkList(
             // Every visible fact is part of the key, so a renamed, completed or newly busy
             // conversation is shown again rather than keeping its earlier copy.
             <For
-                each=move || rows.get()
+                each=move || visible_rows.get()
                 key=|row| format!("{row:?}")
                 children=move |row| view! {
-                    <BotWorkRow row selected attention on_changed=read_again />
+                    <BotWorkRow
+                        agent_id=row_agent.get_value()
+                        row
+                        selected
+                        attention
+                        on_changed=read_again
+                    />
                 }
             />
         </ul>
@@ -155,11 +186,14 @@ pub fn BotWorkList(
                 </Button>
             </Notice>
         </Show>
-        <Show when=move || !loading.get() && !failed.get() && rows.get().is_empty()>
+        <Show when=move || !loading.get() && !failed.get() && rows.with(Vec::is_empty)>
             <p class="ob-sidebar-search-empty">{move || t!(i18n, bot_work.list_empty)}</p>
         </Show>
+        <Show when=move || !loading.get() && !failed.get() && !rows.with(Vec::is_empty) && visible_rows.with(Vec::is_empty)>
+            <p class="ob-sidebar-search-empty" role="status">{move || t!(i18n, common.no_results)}</p>
+        </Show>
         <div class="ob-sidebar-work-footer">
-            <Show when=move || next_cursor.get().is_some()>
+            <Show when=move || next_cursor.get().is_some() && !filter_active.get()>
                 <Button variant=ButtonVariant::Ghost size=ButtonSize::Small on_activate=load_more>
                     {move || t!(i18n, bot_work.load_more)}
                 </Button>
@@ -174,9 +208,11 @@ pub fn BotWorkList(
     }
 }
 
-/// One visible conversation row with its rename and complete actions in the row menu.
+/// One single-line conversation row with status dot, title, relative time, hover menu, and
+/// frameless inline rename.
 #[component]
 fn BotWorkRow(
+    agent_id: BotId,
     row: BotThreadSummary,
     selected: Signal<Option<ThreadId>>,
     attention: RwSignal<AttentionIndex>,
@@ -184,12 +220,48 @@ fn BotWorkRow(
 ) -> impl IntoView {
     let i18n = use_i18n();
     let work = use_bot_work();
+    let sidebar = use_sidebar();
+    let navigate = use_navigate();
     let thread = StoredValue::new(row.thread_id.clone());
+    let row_title = StoredValue::new(row.title.clone());
     let notice = RwSignal::new(None::<WorkNotice>);
     let renaming = RwSignal::new(false);
     let menu_open = RwSignal::new(false);
-    let title = RwSignal::new(row.title.clone().unwrap_or_default());
+    let title = RwSignal::new(row.title.unwrap_or_default());
     let busy = RwSignal::new(false);
+    let rename_input_ref = NodeRef::<html::Input>::new();
+    let rename_composing = StoredValue::new(false);
+
+    #[cfg(target_arch = "wasm32")]
+    Effect::new(move |_| {
+        if !renaming.get() {
+            return;
+        }
+        leptos::task::spawn_local_scoped_with_cancellation(async move {
+            leptos::task::tick().await;
+            if let Some(input) = rename_input_ref.get_untracked() {
+                let _ = input.focus();
+                input.select();
+            }
+        });
+    });
+
+    let activate_agent = StoredValue::new(agent_id);
+    let activate = UnsyncCallback::new(move |_| {
+        let thread_id = thread.get_value();
+        let target_agent = activate_agent.get_value();
+        if work.agent_id().as_ref() == Some(&target_agent) {
+            work.open(thread_id);
+        } else {
+            work.remember_for(&target_agent, &thread_id);
+            if let Ok(href) = bot_chat_href(target_agent.as_str()) {
+                navigate(&href, Default::default());
+            }
+        }
+        if sidebar.state() == "mobile-open" {
+            sidebar.toggle();
+        }
+    });
 
     let complete = UnsyncCallback::new(move |_| {
         if busy.get_untracked() {
@@ -253,97 +325,177 @@ fn BotWorkRow(
     let foreground_run = row.foreground.map(|foreground| foreground.run_id);
     let attention_count =
         Signal::derive(move || attention.with(|index| index.count_for(foreground_run.as_ref())));
-    let row_title = row.title;
     let pending_inputs = row.pending_inputs;
+    let dot_status =
+        Signal::derive(move || work_dot_status(foreground, pending_inputs, attention_count.get()));
+    let status_announcement = Signal::derive(move || {
+        non_idle_status_text(
+            i18n.get_locale(),
+            foreground,
+            pending_inputs,
+            attention_count.get(),
+        )
+    });
+    let is_current =
+        Signal::derive(move || thread.with_value(|thread| selected.get().as_ref() == Some(thread)));
+    let updated_at = row.updated_at;
     let archived = row.status == ThreadStatusFilter::Archived;
     let id_token = row.thread_id.as_str().to_owned();
-    let control_id = format!("bot-work-title-{id_token}");
+    let control_id = StoredValue::new(format!("bot-work-title-{id_token}"));
     let menu_id = format!("bot-work-menu-{id_token}");
 
     view! {
-        <SidebarRow
-            on_activate=UnsyncCallback::new(move |_| work.open(thread.get_value()))
-            label=move || title_text(i18n.get_locale(), row_title.as_deref())
-            secondary=Signal::derive(move || {
-                let locale = i18n.get_locale();
-                let state = foreground.map_or_else(
-                    || td_string!(locale, bot_work.state_idle).to_owned(),
-                    |state| foreground_label(locale, state),
-                );
-                if pending_inputs > 0 {
-                    format!("{state} · {}", td_string!(locale, bot_work.pending_count, count = pending_inputs))
-                } else {
-                    state
-                }
-            })
-            time=Some(row.updated_at)
-            badge=Signal::derive(move || {
-                let count = attention_count.get();
-                (count != 0).then(|| t_string!(i18n, bot_work.attention_count, count = count).to_string())
-            })
-            current=Signal::derive(move || thread.with_value(|thread| selected.get().as_ref() == Some(thread)))
-            actions=move || view! {
-                <Menu id=menu_id.as_str() open=menu_open align=MenuAlign::End>
-                    <MenuTrigger disabled=busy>
-                        <IconView icon=Icon::Ellipsis size=IconSize::Inline />
-                        <span class="ob-visually-hidden">{move || t!(i18n, common.more_actions)}</span>
-                    </MenuTrigger>
-                    <MenuContent>
-                        <MenuItem disabled=busy on_select=move |_| renaming.set(true)>
-                            {move || t!(i18n, bot_work.rename)}
-                        </MenuItem>
-                        // An archived conversation is already complete.
-                        {(!archived).then(|| view! {
-                            <MenuItem disabled=busy on_select=complete>
-                                {move || t!(i18n, bot_work.complete)}
-                            </MenuItem>
-                        })}
-                    </MenuContent>
-                </Menu>
-            }
-            below=move || {
-                let control_id = control_id.clone();
-                view! {
-                <Show when=move || notice.get().is_some()>
-                    <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>
-                        {move || notice.get().map(|notice| work_notice_text(i18n.get_locale(), notice))}
-                    </Notice>
-                </Show>
-                <Show when=move || renaming.get()>
-                    <div class="ob-bot-work-rename">
-                        <Field
-                            control_id=control_id.clone()
-                            label=move || t_string!(i18n, bot_work.rename).to_owned()
-                        >
-                            <Input
-                                value=title
+        <li class="ob-sidebar-row">
+            <div class="ob-sidebar-row-line group">
+                <Show
+                    when=move || !renaming.get()
+                    fallback=move || view! {
+                        <div class="ob-sidebar-row-main">
+                            <span class="ob-work-dot" data-status=move || dot_status.get() aria-hidden="true"></span>
+                            <input
+                                id=control_id.get_value()
+                                type="text"
+                                class="ob-bot-work-inline-input"
+                                aria-label=move || t_string!(i18n, bot_work.rename).to_owned()
                                 placeholder=move || t_string!(i18n, bot_work.title_placeholder).to_owned()
-                                on_submit=rename
+                                prop:value=move || title.get()
+                                disabled=move || busy.get()
+                                node_ref=rename_input_ref
+                                on:input=move |event| title.set(event_target_value(&event))
+                                on:compositionstart=move |_| rename_composing.set_value(true)
+                                on:compositionend=move |_| rename_composing.set_value(false)
+                                on:keydown=move |event: KeyboardEvent| {
+                                    if rename_composing.get_value() {
+                                        return;
+                                    }
+                                    match event.key().as_str() {
+                                        "Enter" => {
+                                            event.prevent_default();
+                                            rename.run(());
+                                        }
+                                        "Escape" => {
+                                            event.prevent_default();
+                                            renaming.set(false);
+                                            title.set(row_title.get_value().unwrap_or_default());
+                                        }
+                                        _ => {}
+                                    }
+                                }
                             />
-                        </Field>
-                        <div class="ob-bot-work-rename-actions">
-                            <Button
-                                variant=ButtonVariant::Primary
-                                size=ButtonSize::Small
-                                disabled=busy
-                                on_activate=rename
-                            >
-                                {move || t!(i18n, common.save)}
-                            </Button>
-                            <Button
-                                variant=ButtonVariant::Ghost
-                                size=ButtonSize::Small
-                                on_activate=move |_| renaming.set(false)
-                            >
-                                {move || t!(i18n, common.cancel)}
-                            </Button>
                         </div>
-                    </div>
+                    }
+                >
+                    <button
+                        type="button"
+                        class="ob-sidebar-row-main"
+                        title=move || row_title.with_value(|title| title_text(i18n.get_locale(), title.as_deref()))
+                        aria-current=move || is_current.get().then_some("page")
+                        on:click=move |_| activate.run(())
+                    >
+                        <span class="ob-work-dot" data-status=move || dot_status.get() aria-hidden="true"></span>
+                        <span class="ob-sidebar-row-text">
+                            <span class="ob-sidebar-row-label">
+                                {move || row_title.with_value(|title| title_text(i18n.get_locale(), title.as_deref()))}
+                            </span>
+                        </span>
+                        {move || status_announcement.get().map(|text| view! {
+                            <span class="ob-visually-hidden">{text}</span>
+                        })}
+                        <span class="ob-sidebar-row-time"><Timestamp at=updated_at /></span>
+                    </button>
                 </Show>
-                }
-            }
-        />
+                <span class="ob-sidebar-row-actions opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100">
+                    <Menu id=menu_id.as_str() open=menu_open align=MenuAlign::End>
+                        <MenuTrigger disabled=busy>
+                            <IconView icon=Icon::Ellipsis size=IconSize::Inline />
+                            <span class="ob-visually-hidden">{move || t!(i18n, common.more_actions)}</span>
+                        </MenuTrigger>
+                        <MenuContent>
+                            <MenuItem
+                                disabled=busy
+                                on_select=move |_| {
+                                    title.set(row_title.get_value().unwrap_or_default());
+                                    renaming.set(true);
+                                }
+                            >
+                                {move || t!(i18n, bot_work.rename)}
+                            </MenuItem>
+                            // An archived conversation is already complete.
+                            {(!archived).then(|| view! {
+                                <MenuItem disabled=busy on_select=complete>
+                                    {move || t!(i18n, bot_work.complete)}
+                                </MenuItem>
+                            })}
+                        </MenuContent>
+                    </Menu>
+                </span>
+            </div>
+            <Show when=move || notice.get().is_some()>
+                <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>
+                    {move || notice.get().map(|notice| work_notice_text(i18n.get_locale(), notice))}
+                </Notice>
+            </Show>
+        </li>
     }
+}
+
+/// Filter loaded work rows by their localized visible title.
+fn filter_rows(rows: &[BotThreadSummary], locale: Locale, query: &str) -> Vec<BotThreadSummary> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return rows.to_vec();
+    }
+    rows.iter()
+        .filter(|row| {
+            title_text(locale, row.title.as_deref())
+                .to_lowercase()
+                .contains(&needle)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Closed status token for `.ob-work-dot[data-status]`.
+fn work_dot_status(
+    foreground: Option<ThreadForegroundRunState>,
+    pending_inputs: u32,
+    attention_count: usize,
+) -> &'static str {
+    if attention_count > 0 || foreground == Some(ThreadForegroundRunState::ReconciliationRequired) {
+        "attention"
+    } else if foreground.is_some() || pending_inputs > 0 {
+        "running"
+    } else {
+        "idle"
+    }
+}
+
+/// Accessible non-idle status summary; idle rows emit no redundant state text.
+fn non_idle_status_text(
+    locale: Locale,
+    foreground: Option<ThreadForegroundRunState>,
+    pending_inputs: u32,
+    attention_count: usize,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if attention_count > 0 {
+        parts.push(td_string!(
+            locale,
+            bot_work.attention_count,
+            count = attention_count
+        ));
+    }
+    if let Some(state) = foreground {
+        parts.push(foreground_label(locale, state));
+    }
+    if pending_inputs > 0 {
+        parts.push(td_string!(
+            locale,
+            bot_work.pending_count,
+            count = pending_inputs
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// The visible title of a conversation; one that was never renamed has the default title.
@@ -447,5 +599,53 @@ mod tests {
              so it cannot be completed yet."
         );
         assert!(!without_foreground.contains("Idle"));
+    }
+
+    #[test]
+    fn work_dot_status_prioritizes_attention_then_running_and_never_emits_idle_copy() {
+        assert_eq!(work_dot_status(None, 0, 0), "idle");
+        assert_eq!(non_idle_status_text(Locale::en, None, 0, 0), None);
+        assert_eq!(
+            work_dot_status(Some(ThreadForegroundRunState::Running), 0, 0),
+            "running"
+        );
+        assert_eq!(work_dot_status(None, 2, 0), "running");
+        assert_eq!(
+            work_dot_status(Some(ThreadForegroundRunState::ReconciliationRequired), 0, 0),
+            "attention"
+        );
+        assert_eq!(
+            work_dot_status(Some(ThreadForegroundRunState::Running), 1, 1),
+            "attention"
+        );
+    }
+
+    #[test]
+    fn filter_rows_matches_titles_case_insensitively_including_default_title() {
+        let rows = vec![
+            BotThreadSummary {
+                thread_id: ThreadId::new("t-1"),
+                title: Some("Quarterly Budget".to_owned()),
+                status: ThreadStatusFilter::Active,
+                updated_at: time::OffsetDateTime::UNIX_EPOCH,
+                foreground: None,
+                pending_inputs: 0,
+            },
+            BotThreadSummary {
+                thread_id: ThreadId::new("t-2"),
+                title: None,
+                status: ThreadStatusFilter::Active,
+                updated_at: time::OffsetDateTime::UNIX_EPOCH,
+                foreground: None,
+                pending_inputs: 0,
+            },
+        ];
+        assert_eq!(filter_rows(&rows, Locale::en, "  ").len(), 2);
+        let budget = filter_rows(&rows, Locale::en, "budget");
+        assert_eq!(budget.len(), 1);
+        assert_eq!(budget[0].thread_id, ThreadId::new("t-1"));
+        let untitled = filter_rows(&rows, Locale::en, "UNTITLED");
+        assert_eq!(untitled.len(), 1);
+        assert_eq!(untitled[0].thread_id, ThreadId::new("t-2"));
     }
 }

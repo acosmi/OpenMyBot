@@ -294,7 +294,7 @@ pub fn ConnectedAccountDetailPage() -> impl IntoView {
                                     <Button
                                         id=CONNECT_BUTTON_ID
                                         variant=ButtonVariant::Primary
-                                        size=ButtonSize::Medium
+                                        size=ButtonSize::Small
                                         disabled=Signal::derive(move || {
                                             action_pending.get() || write_lock.get() || !oauth_available.get()
                                         })

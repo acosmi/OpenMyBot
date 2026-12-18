@@ -33,7 +33,7 @@ pub fn AgentCard(
                 <Avatar
                     principal_id=avatar_seed
                     name=avatar_name
-                    size=AvatarSize::Large
+                    size=AvatarSize::Medium
                 />
             </span>
             <span class="ob-agent-card-copy">

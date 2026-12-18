@@ -69,7 +69,6 @@ struct SidebarContext {
     mobile_description: TextProp,
     on_collapsed_change: Option<UnsyncCallback<bool>>,
     trigger_ref: NodeRef<html::Button>,
-    rail_trigger_ref: NodeRef<html::Button>,
 }
 
 /// Read-only/control handle for shell composition below [`SidebarProvider`].
@@ -79,10 +78,6 @@ pub struct SidebarController {
 }
 
 impl SidebarController {
-    /// The separately mounted desktop rail toggle is a visible return-focus target.
-    pub fn rail_trigger_ref(&self) -> NodeRef<html::Button> {
-        self.context.rail_trigger_ref
-    }
     /// Current responsive presentation.
     pub fn viewport(&self) -> SidebarViewport {
         self.context.viewport.get()
@@ -160,7 +155,6 @@ pub fn SidebarProvider(
         mobile_description,
         on_collapsed_change,
         trigger_ref: NodeRef::new(),
-        rail_trigger_ref: NodeRef::new(),
     };
     install_viewport_observer(context.clone());
     install_shortcut(context.clone());
@@ -259,6 +253,10 @@ fn close_mobile_on_navigation(event: leptos::ev::MouseEvent, open: RwSignal<bool
 pub fn SidebarTrigger(
     #[prop(optional, into)] id: Option<String>,
     #[prop(into)] aria_label: TextProp,
+    /// When true, this trigger collapses from inside the expanded sidebar and does not claim
+    /// the top-bar return-focus ref.
+    #[prop(optional)]
+    secondary: bool,
 ) -> impl IntoView {
     if let Some(id) = &id {
         assert_dom_id(id);
@@ -271,7 +269,11 @@ pub fn SidebarTrigger(
     let controls_context = context.clone();
     let expanded_context = context.clone();
     let click_context = context.clone();
-    let trigger_node = context.trigger_ref;
+    let trigger_node = if secondary {
+        NodeRef::new()
+    } else {
+        context.trigger_ref
+    };
     view! {
         <button
             id=id
@@ -469,6 +471,9 @@ fn toggle_sidebar(context: SidebarContext) {
             if let Some(callback) = context.on_collapsed_change {
                 callback.run(collapsed);
             }
+            if collapsed {
+                focus_sidebar_trigger_later(context);
+            }
         }
         SidebarViewport::Compact => {
             let closing = context.mobile_open.get_untracked();
@@ -552,12 +557,7 @@ fn focus_sidebar_trigger_later(context: SidebarContext) {
     #[cfg(target_arch = "wasm32")]
     leptos::task::spawn_local_scoped_with_cancellation(async move {
         leptos::task::tick().await;
-        let target = if context.viewport.get_untracked() == SidebarViewport::Compact {
-            context.trigger_ref
-        } else {
-            context.rail_trigger_ref
-        };
-        if let Some(trigger) = target.get() {
+        if let Some(trigger) = context.trigger_ref.get() {
             _ = web_sys::HtmlElement::focus(&trigger);
         }
     });

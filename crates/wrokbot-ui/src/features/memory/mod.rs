@@ -31,8 +31,8 @@ use crate::features::layout::{PageEmpty, PageHeader, PageRows, PageSection, Page
 use crate::i18n::{t, t_string, use_i18n};
 use crate::primitives::{
     Badge, BadgeTone, Button, ButtonSize, ButtonVariant, Dialog, DialogBody, DialogClose,
-    DialogContent, DialogFooter, Field, Input, InputType, Notice, NoticeTone, Switch, Textarea,
-    Timestamp,
+    DialogContent, DialogFooter, Field, Input, InputType, Label, Notice, NoticeTone, Switch,
+    Textarea, Timestamp,
 };
 
 /// Native memory list and control destination required by v3 §3.1 item 7.
@@ -351,18 +351,25 @@ pub fn MemoryPage() -> impl IntoView {
                         heading_id="memory-control-title"
                         title=move || t_string!(i18n, memory.control_title).to_owned()
                     >
-                        <div class="ob-memory-control">
-                            <Field
-                                control_id="memory-writes-enabled"
-                                label=move || t_string!(i18n, memory.control_label).to_owned()
-                                description=move || t_string!(i18n, memory.control_description).to_owned()
-                                disabled=Signal::derive(move || control_pending.get() || control_lock.get())
-                            >
-                                <Switch
-                                    checked=writes_enabled
-                                    on_change=save_control
-                                />
-                            </Field>
+                        <div class="ob-settings-preference-list">
+                            <div class="ob-settings-preference-row">
+                                <div class="ob-compact-row-main">
+                                    <Label for_id="memory-writes-enabled">
+                                        {move || t!(i18n, memory.control_label)}
+                                    </Label>
+                                    <span class="ob-compact-row-meta">
+                                        {move || t!(i18n, memory.control_description)}
+                                    </span>
+                                </div>
+                                <div class="ob-compact-row-actions">
+                                    <Switch
+                                        id="memory-writes-enabled"
+                                        checked=writes_enabled
+                                        disabled=Signal::derive(move || control_pending.get() || control_lock.get())
+                                        on_change=save_control
+                                    />
+                                </div>
+                            </div>
                         </div>
                         <Show when=move || control_error.get()>
                             <Notice tone=NoticeTone::Error>{move || t!(i18n, memory.control_error)}</Notice>
@@ -547,26 +554,50 @@ fn MemorySearch(
         <PageSection
             heading_id="memory-search-title"
             title=move || t_string!(i18n, memory.search_placeholder).to_owned()
+            description=move || t_string!(i18n, memory.search_scope_help).to_owned()
         >
-            <Field
-                control_id="memory-search-query"
-                label=move || t_string!(i18n, memory.search_placeholder).to_owned()
-                description=move || t_string!(i18n, memory.search_scope_help).to_owned()
-                invalid=Signal::derive(move || invalid.get())
-                error=move || t_string!(i18n, memory.search_invalid).to_owned()
-            >
-                <Input value=query input_type=InputType::Search on_submit=search />
-            </Field>
-            <div class="ob-memory-actions">
-                <Button id="memory-search-submit" size=ButtonSize::Small loading=pending
-                    on_activate=move |_| search.run(())>
-                    {move || if failed.get() { t_string!(i18n, common.retry).to_owned() } else { t_string!(i18n, memory.search_placeholder).to_owned() }}
-                </Button>
-                <Button id="memory-search-clear" size=ButtonSize::Small variant=ButtonVariant::Ghost
-                    on_activate=move |_| query.set(String::new())>
-                    {move || t!(i18n, common.clear)}
-                </Button>
+            <div class="flex flex-wrap items-center gap-2 mt-3">
+                <div class="flex-1 min-w-0">
+                    <Input
+                        id="memory-search-query"
+                        value=query
+                        input_type=InputType::Search
+                        aria_label=move || t_string!(i18n, memory.search_placeholder).to_owned()
+                        placeholder=move || t_string!(i18n, memory.search_placeholder).to_owned()
+                        invalid=Signal::derive(move || invalid.get())
+                        on_submit=search
+                    />
+                </div>
+                <div class="ob-compact-row-actions">
+                    <Button
+                        id="memory-search-submit"
+                        variant=ButtonVariant::Chip
+                        size=ButtonSize::Small
+                        loading=pending
+                        on_activate=move |_| search.run(())
+                    >
+                        {move || if failed.get() {
+                            t_string!(i18n, common.retry).to_owned()
+                        } else {
+                            t_string!(i18n, memory.search_placeholder).to_owned()
+                        }}
+                    </Button>
+                    <Button
+                        id="memory-search-clear"
+                        size=ButtonSize::Small
+                        variant=ButtonVariant::Ghost
+                        disabled=Signal::derive(move || query.get().is_empty())
+                        on_activate=move |_| query.set(String::new())
+                    >
+                        {move || t!(i18n, common.clear)}
+                    </Button>
+                </div>
             </div>
+            <Show when=move || invalid.get()>
+                <p id="memory-search-query-error" class="ob-field-error mt-2" role="alert">
+                    {move || t!(i18n, memory.search_invalid)}
+                </p>
+            </Show>
             <Show when=move || failed.get()>
                 <Notice tone=NoticeTone::Error>{move || t!(i18n, memory.load_error)}</Notice>
             </Show>
@@ -643,18 +674,55 @@ fn MemoryRow(
         memory_dom_id(&memory_id)
     };
     let correct_id = correct_trigger_id(&memory_id);
+    let has_actions = !read_only && (show_correct || show_forbid || show_delete);
     view! {
         <article id=dom_id class="ob-memory-row" data-memory-status=status_name(status)
             data-memory-readonly=read_only.then_some("true") tabindex="-1">
-            <div class="ob-memory-row-header">
-                <Badge tone=status_tone(status)>{move || status_label(i18n, status)}</Badge>
-                <span>{move || kind_label(i18n, kind)}</span>
-                <span>{move || sensitivity_label(i18n, sensitivity)}</span>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="ob-memory-row-header">
+                    <Badge tone=status_tone(status)>{move || status_label(i18n, status)}</Badge>
+                    <span>{move || kind_label(i18n, kind)}</span>
+                    <span>"·"</span>
+                    <span>{move || sensitivity_label(i18n, sensitivity)}</span>
+                    <span>"·"</span>
+                    <span class="ob-memory-scope">{move || scope_label(i18n, &scope)}</span>
+                </div>
+                {has_actions.then(|| view! {
+                    <div class="ob-compact-row-actions">
+                        <Show when=move || show_correct>
+                            <Button
+                                id=correct_id.clone()
+                                variant=ButtonVariant::Ghost
+                                size=ButtonSize::Small
+                                aria_label=correct_label
+                                disabled=Signal::derive(move || busy.get() || !writes_enabled.get())
+                                on_activate=move |_| on_correct.run(correct_record.get_value())
+                            >{move || t!(i18n, memory.correct_entry)}</Button>
+                        </Show>
+                        <Show when=move || show_forbid>
+                            <Button
+                                variant=ButtonVariant::Ghost
+                                size=ButtonSize::Small
+                                aria_label=forbid_label
+                                disabled=busy
+                                on_activate=move |_| on_mutate.run((forbid_id.get_value(), MemoryMutation::Forbid))
+                            >{move || t!(i18n, memory.forbid_entry)}</Button>
+                        </Show>
+                        <Show when=move || show_delete>
+                            <Button
+                                variant=ButtonVariant::DangerText
+                                size=ButtonSize::Small
+                                aria_label=delete_label
+                                disabled=busy
+                                on_activate=move |_| on_mutate.run((delete_id.get_value(), MemoryMutation::Delete))
+                            >{move || t!(i18n, memory.delete_entry)}</Button>
+                        </Show>
+                    </div>
+                })}
             </div>
             <p class="ob-memory-content">
                 {move || content.clone().unwrap_or_else(|| t_string!(i18n, memory.content_erased).to_owned())}
             </p>
-            <p class="ob-memory-scope">{move || scope_label(i18n, &scope)}</p>
             <div class="ob-memory-provenance">
                 <span>{move || t!(i18n, memory.created)} " " <Timestamp at=created_at /></span>
                 <span>{move || t_string!(i18n, memory.origin, value = origin_label(i18n, origin)).to_owned()}</span>
@@ -676,36 +744,6 @@ fn MemoryRow(
                     />
                 </ul>
             </Show>
-            <div class="ob-memory-actions">
-                <Show when=move || !read_only && show_correct>
-                    <Button
-                        id=correct_id.clone()
-                        variant=ButtonVariant::Ghost
-                        size=ButtonSize::Small
-                        aria_label=correct_label
-                        disabled=Signal::derive(move || busy.get() || !writes_enabled.get())
-                        on_activate=move |_| on_correct.run(correct_record.get_value())
-                    >{move || t!(i18n, memory.correct_entry)}</Button>
-                </Show>
-                <Show when=move || !read_only && show_forbid>
-                    <Button
-                        variant=ButtonVariant::Ghost
-                        size=ButtonSize::Small
-                        aria_label=forbid_label
-                        disabled=busy
-                        on_activate=move |_| on_mutate.run((forbid_id.get_value(), MemoryMutation::Forbid))
-                    >{move || t!(i18n, memory.forbid_entry)}</Button>
-                </Show>
-                <Show when=move || !read_only && show_delete>
-                    <Button
-                        variant=ButtonVariant::DangerText
-                        size=ButtonSize::Small
-                        aria_label=delete_label
-                        disabled=busy
-                        on_activate=move |_| on_mutate.run((delete_id.get_value(), MemoryMutation::Delete))
-                    >{move || t!(i18n, memory.delete_entry)}</Button>
-                </Show>
-            </div>
         </article>
     }
 }

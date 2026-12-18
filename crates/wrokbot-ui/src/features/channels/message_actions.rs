@@ -31,9 +31,11 @@ pub(crate) fn MessageActions(
         <Show when=move || on_remember.is_some() || saving_offered.get()>
             <MessageFooter>
                 {on_remember.map(|run| view! {
-                    <Button variant=ButtonVariant::Ghost size=ButtonSize::Small on_activate=run>
-                        {move || t!(i18n, memory.remember_action)}
-                    </Button>
+                    <span class="opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 hover:opacity-100 focus-within:opacity-100">
+                        <Button variant=ButtonVariant::Ghost size=ButtonSize::Small on_activate=run>
+                            {move || t!(i18n, memory.remember_action)}
+                        </Button>
+                    </span>
                 })}
                 <Show when=move || saving_offered.get()>
                     {move || artifact.get_value().map(|(message_id, source)| view! {

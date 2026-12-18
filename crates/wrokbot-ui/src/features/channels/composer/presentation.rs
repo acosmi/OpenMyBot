@@ -55,10 +55,37 @@ pub(crate) fn DraftSuggestions(
 ) -> impl IntoView {
     let i18n = use_i18n();
     view! {
-        <div class="ob-draft-suggestions" aria-label=move || t_string!(i18n, home.suggestions_label).to_owned()>
-            <button type="button" disabled=move || disabled.get() on:click=move |_| on_choose.run(t_string!(i18n, home.suggestion_examine).to_owned())>{move || t!(i18n, home.suggestion_examine)}</button>
-            <button type="button" disabled=move || disabled.get() on:click=move |_| on_choose.run(t_string!(i18n, home.suggestion_plan).to_owned())>{move || t!(i18n, home.suggestion_plan)}</button>
-            <button type="button" disabled=move || disabled.get() on:click=move |_| on_choose.run(t_string!(i18n, home.suggestion_review).to_owned())>{move || t!(i18n, home.suggestion_review)}</button>
+        <div
+            class="ob-suggestion-list"
+            aria-label=move || t_string!(i18n, home.suggestions_label).to_owned()
+        >
+            <button
+                type="button"
+                class="ob-suggestion-item"
+                disabled=move || disabled.get()
+                on:click=move |_| on_choose.run(t_string!(i18n, home.suggestion_examine).to_owned())
+            >
+                <span>{move || t!(i18n, home.suggestion_examine)}</span>
+                <IconView icon=Icon::ArrowUpRight size=IconSize::Inline />
+            </button>
+            <button
+                type="button"
+                class="ob-suggestion-item"
+                disabled=move || disabled.get()
+                on:click=move |_| on_choose.run(t_string!(i18n, home.suggestion_plan).to_owned())
+            >
+                <span>{move || t!(i18n, home.suggestion_plan)}</span>
+                <IconView icon=Icon::ArrowUpRight size=IconSize::Inline />
+            </button>
+            <button
+                type="button"
+                class="ob-suggestion-item"
+                disabled=move || disabled.get()
+                on:click=move |_| on_choose.run(t_string!(i18n, home.suggestion_review).to_owned())
+            >
+                <span>{move || t!(i18n, home.suggestion_review)}</span>
+                <IconView icon=Icon::ArrowUpRight size=IconSize::Inline />
+            </button>
         </div>
     }
 }
