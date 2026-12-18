@@ -416,3 +416,89 @@ async fn server_exposes_no_account_bridge_http_routes_and_returns_503_for_all_se
         );
     }
 }
+
+#[tokio::test]
+async fn server_exposes_no_sdk_gateway_login_http_routes_and_returns_503_for_all_five_commands() {
+    use openbot_application::ApplicationService;
+    use openbot_contracts::sdk_gateway_login::{
+        BeginSdkGatewayLogin, DisconnectSdkGatewayConnection,
+    };
+
+    let app_router = router(Connections::default(), true, true);
+    let id = "01950000-0000-7000-8000-000000000001";
+    for (method, uri, body) in [
+        (
+            "POST",
+            "/api/me/sdk-gateway-logins",
+            json!({"name": "Work"}).to_string(),
+        ),
+        (
+            "GET",
+            &format!("/api/me/sdk-gateway-logins/{id}"),
+            String::new(),
+        ),
+        (
+            "POST",
+            &format!("/api/me/sdk-gateway-logins/{id}/cancel"),
+            String::new(),
+        ),
+        ("GET", "/api/me/sdk-gateway-connections", String::new()),
+        (
+            "POST",
+            &format!("/api/me/sdk-gateway-connections/{id}/disconnect"),
+            json!({"expectedRevision": 1}).to_string(),
+        ),
+    ] {
+        let resp = app_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("origin", "https://app.example.test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "server must not expose {method} {uri}"
+        );
+    }
+
+    let service = OpenBotApplication::new(EmptyChannels);
+    let auth = AuthContext::for_test(
+        DeploymentId::new("dep"),
+        TenantId::new("tenant"),
+        ActorId::new("owner"),
+        [Role::User],
+        AuthGeneration::new(7),
+        false,
+    );
+    for command in [
+        AppCommand::BeginSdkGatewayLogin(BeginSdkGatewayLogin {
+            name: "Work".to_owned(),
+        }),
+        AppCommand::GetSdkGatewayLogin {
+            login_id: id.to_owned(),
+        },
+        AppCommand::CancelSdkGatewayLogin {
+            login_id: id.to_owned(),
+        },
+        AppCommand::ListSdkGatewayConnections,
+        AppCommand::DisconnectSdkGatewayConnection(DisconnectSdkGatewayConnection {
+            connection_id: id.to_owned(),
+            expected_revision: 1,
+        }),
+    ] {
+        assert_eq!(
+            service.execute(auth.clone(), command).await,
+            Err(AppError::DependencyUnavailable {
+                dependency: "sdk_gateway_login"
+            })
+        );
+    }
+}

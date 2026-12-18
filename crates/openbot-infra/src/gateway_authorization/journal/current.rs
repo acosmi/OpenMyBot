@@ -59,7 +59,9 @@ fn check_attachment(
         || binding.kind() != observation.kind()
         || !matches!(
             observation.kind(),
-            HostRequestBindingKind::ServerSession | HostRequestBindingKind::ServerSingleUserOwner
+            HostRequestBindingKind::ServerSession
+                | HostRequestBindingKind::ServerSingleUserOwner
+                | HostRequestBindingKind::DesktopWindow
         )
     {
         return Err(Error::new(Kind::Refused));
@@ -247,7 +249,31 @@ fn decode_actor(
             }
             Ok(None)
         }
-        HostRequestBindingKind::DesktopWindow => Err(Error::new(Kind::Refused)),
+        HostRequestBindingKind::DesktopWindow => {
+            if !auth.is_single_user()
+                || observation.server_session_epoch().is_some()
+                || roles.as_slice() != ["admin"]
+                || auth.actor().as_str()
+                    != crate::auth::single_user::desktop_local::DESKTOP_LOCAL_ACTOR_ID
+                || column::<Option<String>>(row, "current_email")?.as_deref()
+                    != Some(crate::auth::single_user::desktop_local::DESKTOP_LOCAL_EMAIL)
+            {
+                return Err(Error::new(Kind::Refused));
+            }
+            let current = AuthContextBuilder::from_verified_session(
+                auth.deployment().clone(),
+                auth.tenant().clone(),
+                auth.actor().clone(),
+                AuthGeneration::new(generation),
+                true,
+            )
+            .with_roles([Role::Admin, Role::User])
+            .build();
+            if current != *auth {
+                return Err(Error::new(Kind::Refused));
+            }
+            Ok(None)
+        }
     }
 }
 pub(super) fn verify_tail(

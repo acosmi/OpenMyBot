@@ -105,6 +105,7 @@ pub mod run_terminal;
 pub mod runtime_capabilities;
 pub mod sandboxed_components;
 pub mod screen_sessions;
+pub mod sdk_gateway_login;
 pub mod sdk_gateway_model_catalog;
 pub mod service;
 pub mod tenant;

@@ -1340,6 +1340,7 @@ impl GatewayAuthorizationJournal {
                 attached.kind(),
                 openbot_contracts::request_binding::HostRequestBindingKind::ServerSession
                     | openbot_contracts::request_binding::HostRequestBindingKind::ServerSingleUserOwner
+                    | openbot_contracts::request_binding::HostRequestBindingKind::DesktopWindow
             )
             || !issuer.observation().is_current()
             || !issuer.owns_identity(&binding.identity)
@@ -1430,6 +1431,7 @@ impl GatewayAuthorizationJournal {
                 attached.kind(),
                 openbot_contracts::request_binding::HostRequestBindingKind::ServerSession
                     | openbot_contracts::request_binding::HostRequestBindingKind::ServerSingleUserOwner
+                    | openbot_contracts::request_binding::HostRequestBindingKind::DesktopWindow
             )
             || !issuer.observation().is_current()
             || !issuer.owns_identity(&binding.identity)
@@ -1548,6 +1550,7 @@ impl GatewayAuthorizationJournal {
                 attached.kind(),
                 openbot_contracts::request_binding::HostRequestBindingKind::ServerSession
                     | openbot_contracts::request_binding::HostRequestBindingKind::ServerSingleUserOwner
+                    | openbot_contracts::request_binding::HostRequestBindingKind::DesktopWindow
             )
             || !issuer.observation().is_current()
             || !issuer.owns_identity(&binding.identity)

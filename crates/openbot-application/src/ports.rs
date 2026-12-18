@@ -26,6 +26,9 @@ use openbot_domain::routing::RoutingReasonCode;
 use time::OffsetDateTime;
 
 use crate::cursor::ChannelCursor;
+pub use crate::sdk_gateway_login::{
+    NoSdkGatewayLoginAdministration, SdkGatewayLoginAdministration,
+};
 pub use crate::sdk_gateway_model_catalog::{
     NoSdkGatewayModelCatalog, SdkGatewayModelCatalog, SdkGatewayModelCatalogError,
 };

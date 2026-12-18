@@ -3,6 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use openbot_contracts::auth::AuthContext;
+use openbot_contracts::sdk_gateway_login::{
+    MAX_SDK_GATEWAY_CONNECTIONS, SdkGatewayConnectionList, SdkGatewayConnectionState,
+    SdkGatewayConnectionSummary, SdkGatewayDisconnected, SdkGatewayVendorRevocation,
+};
 use openbot_domain::audit::{
     event::{AuditEvent, AuditEventType},
     payload::{AuditFact, AuditIdentifier, AuditLabel, AuditPayload},
@@ -1184,9 +1188,11 @@ async fn enrollment_sql<T, E>(
     }
 }
 
-async fn append_enrollment_audit_before(
+async fn append_enrollment_audit_event(
     tx: &tokio_postgres::Transaction<'_>,
     scope: &Scope,
+    target_id: Uuid,
+    change: &'static str,
     audit_key: &[u8],
 ) -> Result<(), GatewayAuthorityError> {
     // Keep the original two audit utilities and fixed facts, each bounded by the original cap.
@@ -1201,11 +1207,11 @@ async fn append_enrollment_audit_before(
             .ok_or(GatewayAuthorityError::Corrupt)?,
         target_kind: AuditLabel::new("sdk_gateway_connection"),
         target_id: Some(
-            AuditIdentifier::new(scope.connection_id.to_string())
+            AuditIdentifier::new(target_id.to_string())
                 .map_err(|_| GatewayAuthorityError::Corrupt)?,
         ),
         payload: AuditPayload::from_facts(vec![AuditFact::ConfigurationChange(AuditLabel::new(
-            "gateway_connection_enrolled",
+            change,
         ))])
         .map_err(|_| GatewayAuthorityError::Corrupt)?,
         created_at,
@@ -1219,29 +1225,109 @@ async fn append_enrollment_audit_before(
     .map(|_| ())
 }
 
-// Exact fixed R367 inserts; only this connection INSERT's typed23505 maps Conflict.
-const ENROLLMENT_CONNECTION_INSERT: &str = "INSERT INTO public.sdk_gateway_connections(id,deployment_id,tenant_id,owner_user_id,name,issuer,client_id,account_id,organization_id,auth_contract_version,error_contract_version,enabled,revision,credential_generation,auth_generation,state,current_secret_id,pending_operation_id,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,2,1,true,1,1,$10,'ready',$11,NULL,$12,$12)";
-const ENROLLMENT_SECRET_INSERT: &str = "INSERT INTO public.sdk_gateway_secrets(id,connection_id,deployment_id,tenant_id,owner_user_id,credential_generation,encrypted_value,created_at) VALUES($1,$2,$3,$4,$5,1,$6,$7)";
-const ENROLLMENT_CONNECTION_READBACK: &str = "SELECT name,issuer,client_id,account_id,organization_id,auth_contract_version,error_contract_version,revision,credential_generation,auth_generation,state,current_secret_id,pending_operation_id FROM public.sdk_gateway_connections WHERE id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4 AND enabled AND deleted_at IS NULL";
-const ENROLLMENT_SECRET_READBACK: &str = "SELECT encrypted_value FROM public.sdk_gateway_secrets WHERE id=$1 AND connection_id=$2 AND deployment_id=$3 AND tenant_id=$4 AND owner_user_id=$5 AND credential_generation=1 AND retired_at IS NULL";
+/// Exact committed connection coordinates produced by one enrollment write transaction (`spec revision R490`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CommittedAdoption {
+    pub(crate) connection_id: Uuid,
+    pub(crate) name: String,
+    pub(crate) revision: i64,
+    pub(crate) credential_generation: i64,
+    pub(crate) secret_id: Uuid,
+    pub(crate) replaced_connection_id: Option<Uuid>,
+}
 
-pub(super) async fn insert_enrollment_in_transaction(
+// Exact fixed R367/R490 inserts; only connection INSERT's typed 23505 maps Conflict.
+const ENROLLMENT_CONNECTION_INSERT: &str = "INSERT INTO public.sdk_gateway_connections(id,deployment_id,tenant_id,owner_user_id,name,issuer,client_id,account_id,organization_id,auth_contract_version,error_contract_version,enabled,revision,credential_generation,auth_generation,state,current_secret_id,pending_operation_id,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,2,1,true,1,1,$10,'ready',$11,NULL,$12,$12)";
+const ENROLLMENT_SECRET_INSERT: &str = "INSERT INTO public.sdk_gateway_secrets(id,connection_id,deployment_id,tenant_id,owner_user_id,credential_generation,encrypted_value,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)";
+const ENROLLMENT_CONNECTION_READBACK: &str = "SELECT name,issuer,client_id,account_id,organization_id,auth_contract_version,error_contract_version,revision,credential_generation,auth_generation,state,current_secret_id,pending_operation_id FROM public.sdk_gateway_connections WHERE id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4 AND enabled AND deleted_at IS NULL";
+const ENROLLMENT_SECRET_READBACK: &str = "SELECT encrypted_value FROM public.sdk_gateway_secrets WHERE id=$1 AND connection_id=$2 AND deployment_id=$3 AND tenant_id=$4 AND owner_user_id=$5 AND credential_generation=$6 AND retired_at IS NULL";
+
+async fn disconnect_existing_in_enrollment_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    scope: &Scope,
+    existing_id: Uuid,
+    existing_revision: i64,
+    now: OffsetDateTime,
+    audit_key: &[u8],
+) -> Result<(), GatewayAuthorityError> {
+    enrollment_sql(
+        scope,
+        tx.execute(
+            "UPDATE public.sdk_gateway_secrets SET retired_at=$5 \
+             WHERE connection_id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4 \
+               AND retired_at IS NULL",
+            &[
+                &existing_id,
+                &scope.deployment.as_str(),
+                &scope.tenant.as_str(),
+                &scope.auth.actor().as_str(),
+                &now,
+            ],
+        ),
+        |_| GatewayAuthorityError::Unavailable,
+    )
+    .await?;
+    enrollment_sql(
+        scope,
+        tx.execute(
+            "UPDATE public.sdk_gateway_operations \
+             SET state='cleared',completed_at=coalesce(completed_at,$5),updated_at=$5 \
+             WHERE connection_id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4 \
+               AND state IN ('pending','staged')",
+            &[
+                &existing_id,
+                &scope.deployment.as_str(),
+                &scope.tenant.as_str(),
+                &scope.auth.actor().as_str(),
+                &now,
+            ],
+        ),
+        |_| GatewayAuthorityError::Unavailable,
+    )
+    .await?;
+    let affected = enrollment_sql(
+        scope,
+        tx.execute(
+            "UPDATE public.sdk_gateway_connections \
+             SET deleted_at=$5,enabled=false,revision=revision+1,updated_at=$5 \
+             WHERE id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4 \
+               AND deleted_at IS NULL AND revision=$6",
+            &[
+                &existing_id,
+                &scope.deployment.as_str(),
+                &scope.tenant.as_str(),
+                &scope.auth.actor().as_str(),
+                &now,
+                &existing_revision,
+            ],
+        ),
+        |_| GatewayAuthorityError::Unavailable,
+    )
+    .await?;
+    if affected != 1 {
+        return Err(GatewayAuthorityError::Corrupt);
+    }
+    append_enrollment_audit_event(
+        tx,
+        scope,
+        existing_id,
+        "gateway_connection_deleted",
+        audit_key,
+    )
+    .await
+}
+
+async fn insert_new_connection_in_tx(
     tx: &tokio_postgres::Transaction<'_>,
     vault: &CredentialRecordVault,
     audit_key: &[u8],
     scope: &Scope,
     name: &str,
     tokens: &acosmi::TokenSet,
+    now: OffsetDateTime,
 ) -> Result<Uuid, GatewayAuthorityError> {
     let secret_id = Uuid::now_v7();
     let encrypted = seal_tokens(vault, secret_id, scope, 1, tokens)?;
-    let now: OffsetDateTime =
-        enrollment_sql(scope, tx.query_one("SELECT clock_timestamp()", &[]), |_| {
-            GatewayAuthorityError::Unavailable
-        })
-        .await?
-        .try_get(0)
-        .map_err(|_| GatewayAuthorityError::Corrupt)?;
     let inserted = enrollment_sql(
         scope,
         tx.execute(
@@ -1283,6 +1369,7 @@ pub(super) async fn insert_enrollment_in_transaction(
                 &scope.deployment.as_str(),
                 &scope.tenant.as_str(),
                 &scope.auth.actor().as_str(),
+                &1_i64,
                 &encrypted,
                 &now,
             ],
@@ -1303,6 +1390,7 @@ pub(super) async fn insert_enrollment_in_transaction(
                 &scope.deployment.as_str(),
                 &scope.tenant.as_str(),
                 &scope.auth.actor().as_str(),
+                &1_i64,
             ],
         ),
         |_| GatewayAuthorityError::Unavailable,
@@ -1315,24 +1403,326 @@ pub(super) async fn insert_enrollment_in_transaction(
     if !token_bytes_equal(&verified, tokens) {
         return Err(GatewayAuthorityError::Corrupt);
     }
-    append_enrollment_audit_before(tx, scope, audit_key).await?;
+    append_enrollment_audit_event(
+        tx,
+        scope,
+        scope.connection_id,
+        "gateway_connection_enrolled",
+        audit_key,
+    )
+    .await?;
     Ok(secret_id)
+}
+
+pub(super) async fn adopt_enrollment_in_transaction(
+    tx: &tokio_postgres::Transaction<'_>,
+    vault: &CredentialRecordVault,
+    audit_key: &[u8],
+    scope: &Scope,
+    name: &str,
+    tokens: &acosmi::TokenSet,
+    restore_cohort: Option<openbot_contracts::recovery::RestoreCohortRef>,
+) -> Result<CommittedAdoption, GatewayAuthorityError> {
+    let now: OffsetDateTime =
+        enrollment_sql(scope, tx.query_one("SELECT clock_timestamp()", &[]), |_| {
+            GatewayAuthorityError::Unavailable
+        })
+        .await?
+        .try_get(0)
+        .map_err(|_| GatewayAuthorityError::Corrupt)?;
+    let existing_rows = enrollment_sql(
+        scope,
+        tx.query(
+            "SELECT id,name,organization_id,revision,credential_generation \
+             FROM public.sdk_gateway_connections \
+             WHERE deployment_id=$1 AND tenant_id=$2 AND owner_user_id=$3 \
+               AND issuer=$4 AND account_id=$5 AND deleted_at IS NULL \
+             FOR UPDATE",
+            &[
+                &scope.deployment.as_str(),
+                &scope.tenant.as_str(),
+                &scope.auth.actor().as_str(),
+                &scope.issuer,
+                &scope.account_id,
+            ],
+        ),
+        |_| GatewayAuthorityError::Unavailable,
+    )
+    .await?;
+    if existing_rows.len() > 1 {
+        return Err(GatewayAuthorityError::Corrupt);
+    }
+    let Some(existing) = existing_rows.into_iter().next() else {
+        let secret_id =
+            insert_new_connection_in_tx(tx, vault, audit_key, scope, name, tokens, now).await?;
+        return Ok(CommittedAdoption {
+            connection_id: scope.connection_id,
+            name: name.to_owned(),
+            revision: 1,
+            credential_generation: 1,
+            secret_id,
+            replaced_connection_id: None,
+        });
+    };
+
+    let existing_id: Uuid = existing
+        .try_get("id")
+        .map_err(|_| GatewayAuthorityError::Corrupt)?;
+    let existing_name: String = existing
+        .try_get("name")
+        .map_err(|_| GatewayAuthorityError::Corrupt)?;
+    let existing_org: Option<String> = existing
+        .try_get("organization_id")
+        .map_err(|_| GatewayAuthorityError::Corrupt)?;
+    let existing_revision: i64 = existing
+        .try_get("revision")
+        .map_err(|_| GatewayAuthorityError::Corrupt)?;
+    let existing_cred_gen: i64 = existing
+        .try_get("credential_generation")
+        .map_err(|_| GatewayAuthorityError::Corrupt)?;
+    if existing_revision <= 0 || existing_cred_gen <= 0 {
+        return Err(GatewayAuthorityError::Corrupt);
+    }
+
+    let source_ref = existing_id.to_string();
+    let reconfirm_deadline = scope
+        .deadline
+        .into_std()
+        .min(std::time::Instant::now() + SQL_TIMEOUT);
+    let reconfirmed = match enrollment_sql(
+        scope,
+        async {
+            Ok::<_, std::convert::Infallible>(
+                crate::restore_reconfirmation::require_confirmed_before(
+                    tx,
+                    crate::restore_reconfirmation::RequirementSource {
+                        cohort: restore_cohort,
+                        kind: crate::restore_reconfirmation::RequirementKind::SdkSecret,
+                        source_ref: &source_ref,
+                    },
+                    reconfirm_deadline,
+                )
+                .await,
+            )
+        },
+        |never| match never {},
+    )
+    .await?
+    {
+        Ok(()) => true,
+        Err(crate::restore_reconfirmation::RestoreReconfirmationError::NotConfirmed) => false,
+        Err(_) => return Err(GatewayAuthorityError::Unavailable),
+    };
+
+    if !reconfirmed {
+        // Case (c): restore-unconfirmed connection is disconnected in the same transaction,
+        // and a fresh connection is enrolled under the attempt reservation UUID.
+        disconnect_existing_in_enrollment_tx(
+            tx,
+            scope,
+            existing_id,
+            existing_revision,
+            now,
+            audit_key,
+        )
+        .await?;
+        let secret_id =
+            insert_new_connection_in_tx(tx, vault, audit_key, scope, name, tokens, now).await?;
+        return Ok(CommittedAdoption {
+            connection_id: scope.connection_id,
+            name: name.to_owned(),
+            revision: 1,
+            credential_generation: 1,
+            secret_id,
+            replaced_connection_id: Some(existing_id),
+        });
+    }
+
+    // Case (b): same-ID in-place re-authorization preserving name and advancing generation.
+    let target_revision = if existing_org == scope.organization_id {
+        existing_revision
+    } else {
+        existing_revision
+            .checked_add(1)
+            .ok_or(GatewayAuthorityError::Corrupt)?
+    };
+    let max_pending_to_gen: i64 = enrollment_sql(
+        scope,
+        tx.query_one(
+            "SELECT coalesce(max(to_generation), 0) \
+             FROM public.sdk_gateway_operations \
+             WHERE connection_id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4 \
+               AND state IN ('pending','staged')",
+            &[
+                &existing_id,
+                &scope.deployment.as_str(),
+                &scope.tenant.as_str(),
+                &scope.auth.actor().as_str(),
+            ],
+        ),
+        |_| GatewayAuthorityError::Unavailable,
+    )
+    .await?
+    .try_get(0)
+    .map_err(|_| GatewayAuthorityError::Corrupt)?;
+    let target_cred_gen = existing_cred_gen
+        .max(max_pending_to_gen)
+        .checked_add(1)
+        .ok_or(GatewayAuthorityError::Corrupt)?;
+
+    enrollment_sql(
+        scope,
+        tx.execute(
+            "UPDATE public.sdk_gateway_secrets SET retired_at=$5 \
+             WHERE connection_id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4 \
+               AND retired_at IS NULL",
+            &[
+                &existing_id,
+                &scope.deployment.as_str(),
+                &scope.tenant.as_str(),
+                &scope.auth.actor().as_str(),
+                &now,
+            ],
+        ),
+        |_| GatewayAuthorityError::Unavailable,
+    )
+    .await?;
+    enrollment_sql(
+        scope,
+        tx.execute(
+            "UPDATE public.sdk_gateway_operations \
+             SET state='cleared',completed_at=coalesce(completed_at,$5),updated_at=$5 \
+             WHERE connection_id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4 \
+               AND state IN ('pending','staged')",
+            &[
+                &existing_id,
+                &scope.deployment.as_str(),
+                &scope.tenant.as_str(),
+                &scope.auth.actor().as_str(),
+                &now,
+            ],
+        ),
+        |_| GatewayAuthorityError::Unavailable,
+    )
+    .await?;
+
+    let committed_scope = Scope {
+        connection_id: existing_id,
+        expected_revision: target_revision,
+        ..scope.clone()
+    };
+    let secret_id = Uuid::now_v7();
+    let encrypted = seal_tokens(vault, secret_id, &committed_scope, target_cred_gen, tokens)?;
+    let inserted = enrollment_sql(
+        scope,
+        tx.execute(
+            ENROLLMENT_SECRET_INSERT,
+            &[
+                &secret_id,
+                &existing_id,
+                &scope.deployment.as_str(),
+                &scope.tenant.as_str(),
+                &scope.auth.actor().as_str(),
+                &target_cred_gen,
+                &encrypted,
+                &now,
+            ],
+        ),
+        |_| GatewayAuthorityError::Unavailable,
+    )
+    .await?;
+    if inserted != 1 {
+        return Err(GatewayAuthorityError::Corrupt);
+    }
+    let updated = enrollment_sql(
+        scope,
+        tx.execute(
+            "UPDATE public.sdk_gateway_connections \
+             SET client_id=$5,organization_id=$6,enabled=true,revision=$7,\
+                 credential_generation=$8,auth_generation=$9,state='ready',\
+                 current_secret_id=$10,pending_operation_id=NULL,updated_at=$11 \
+             WHERE id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4 \
+               AND deleted_at IS NULL AND revision=$12",
+            &[
+                &existing_id,
+                &scope.deployment.as_str(),
+                &scope.tenant.as_str(),
+                &scope.auth.actor().as_str(),
+                &scope.client_id,
+                &scope.organization_id,
+                &target_revision,
+                &target_cred_gen,
+                &scope.auth_generation,
+                &secret_id,
+                &now,
+                &existing_revision,
+            ],
+        ),
+        |_| GatewayAuthorityError::Unavailable,
+    )
+    .await?;
+    if updated != 1 {
+        return Err(GatewayAuthorityError::Corrupt);
+    }
+    let stored: String = enrollment_sql(
+        scope,
+        tx.query_one(
+            ENROLLMENT_SECRET_READBACK,
+            &[
+                &secret_id,
+                &existing_id,
+                &scope.deployment.as_str(),
+                &scope.tenant.as_str(),
+                &scope.auth.actor().as_str(),
+                &target_cred_gen,
+            ],
+        ),
+        |_| GatewayAuthorityError::Unavailable,
+    )
+    .await?
+    .try_get(0)
+    .map_err(|_| GatewayAuthorityError::Corrupt)?;
+    let verified = open_tokens(vault, secret_id, &stored, &committed_scope, target_cred_gen)
+        .map_err(|_| GatewayAuthorityError::Corrupt)?;
+    if !token_bytes_equal(&verified, tokens) {
+        return Err(GatewayAuthorityError::Corrupt);
+    }
+    append_enrollment_audit_event(
+        tx,
+        scope,
+        existing_id,
+        "gateway_connection_reauthorized",
+        audit_key,
+    )
+    .await?;
+    Ok(CommittedAdoption {
+        connection_id: existing_id,
+        name: existing_name,
+        revision: target_revision,
+        credential_generation: target_cred_gen,
+        secret_id,
+        replaced_connection_id: None,
+    })
 }
 
 pub(super) async fn read_enrollment_in_transaction(
     tx: &tokio_postgres::Transaction<'_>,
     vault: &CredentialRecordVault,
     scope: &Scope,
-    name: &str,
-    secret_id: Uuid,
+    committed: &CommittedAdoption,
     original_tokens: &acosmi::TokenSet,
 ) -> Result<(), GatewayAuthorityError> {
+    let committed_scope = Scope {
+        connection_id: committed.connection_id,
+        expected_revision: committed.revision,
+        ..scope.clone()
+    };
     let row = enrollment_sql(
         scope,
         tx.query_opt(
             ENROLLMENT_CONNECTION_READBACK,
             &[
-                &scope.connection_id,
+                &committed.connection_id,
                 &scope.deployment.as_str(),
                 &scope.tenant.as_str(),
                 &scope.auth.actor().as_str(),
@@ -1342,11 +1732,11 @@ pub(super) async fn read_enrollment_in_transaction(
     )
     .await?
     .ok_or(GatewayAuthorityError::Corrupt)?;
-    if !binding_matches(&row, scope)?
+    if !binding_matches(&row, &committed_scope)?
         || row
             .try_get::<_, String>("name")
             .map_err(|_| GatewayAuthorityError::Corrupt)?
-            != name
+            != committed.name
         || row
             .try_get::<_, i16>("auth_contract_version")
             .map_err(|_| GatewayAuthorityError::Corrupt)?
@@ -1358,7 +1748,7 @@ pub(super) async fn read_enrollment_in_transaction(
         || row
             .try_get::<_, i64>("credential_generation")
             .map_err(|_| GatewayAuthorityError::Corrupt)?
-            != 1
+            != committed.credential_generation
         || row
             .try_get::<_, String>("state")
             .map_err(|_| GatewayAuthorityError::Corrupt)?
@@ -1366,7 +1756,7 @@ pub(super) async fn read_enrollment_in_transaction(
         || row
             .try_get::<_, Option<Uuid>>("current_secret_id")
             .map_err(|_| GatewayAuthorityError::Corrupt)?
-            != Some(secret_id)
+            != Some(committed.secret_id)
         || row
             .try_get::<_, Option<Uuid>>("pending_operation_id")
             .map_err(|_| GatewayAuthorityError::Corrupt)?
@@ -1374,13 +1764,14 @@ pub(super) async fn read_enrollment_in_transaction(
     {
         return Err(GatewayAuthorityError::Corrupt);
     }
-    let stored: String = enrollment_sql(
+    let active_secrets: i64 = enrollment_sql(
         scope,
-        tx.query_opt(
-            ENROLLMENT_SECRET_READBACK,
+        tx.query_one(
+            "SELECT count(*) FROM public.sdk_gateway_secrets \
+             WHERE connection_id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4 \
+               AND retired_at IS NULL",
             &[
-                &secret_id,
-                &scope.connection_id,
+                &committed.connection_id,
                 &scope.deployment.as_str(),
                 &scope.tenant.as_str(),
                 &scope.auth.actor().as_str(),
@@ -1389,15 +1780,420 @@ pub(super) async fn read_enrollment_in_transaction(
         |_| GatewayAuthorityError::Unavailable,
     )
     .await?
+    .try_get(0)
+    .map_err(|_| GatewayAuthorityError::Corrupt)?;
+    let open_ops: i64 = enrollment_sql(
+        scope,
+        tx.query_one(
+            "SELECT count(*) FROM public.sdk_gateway_operations \
+             WHERE connection_id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4 \
+               AND state IN ('pending','staged')",
+            &[
+                &committed.connection_id,
+                &scope.deployment.as_str(),
+                &scope.tenant.as_str(),
+                &scope.auth.actor().as_str(),
+            ],
+        ),
+        |_| GatewayAuthorityError::Unavailable,
+    )
+    .await?
+    .try_get(0)
+    .map_err(|_| GatewayAuthorityError::Corrupt)?;
+    if active_secrets != 1 || open_ops != 0 {
+        return Err(GatewayAuthorityError::Corrupt);
+    }
+    if let Some(replaced_id) = committed.replaced_connection_id {
+        let replaced = enrollment_sql(
+            scope,
+            tx.query_opt(
+                "SELECT deleted_at,enabled FROM public.sdk_gateway_connections \
+                 WHERE id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4",
+                &[
+                    &replaced_id,
+                    &scope.deployment.as_str(),
+                    &scope.tenant.as_str(),
+                    &scope.auth.actor().as_str(),
+                ],
+            ),
+            |_| GatewayAuthorityError::Unavailable,
+        )
+        .await?
+        .ok_or(GatewayAuthorityError::Corrupt)?;
+        let deleted_at: Option<OffsetDateTime> = replaced
+            .try_get("deleted_at")
+            .map_err(|_| GatewayAuthorityError::Corrupt)?;
+        let enabled: bool = replaced
+            .try_get("enabled")
+            .map_err(|_| GatewayAuthorityError::Corrupt)?;
+        if deleted_at.is_none() || enabled {
+            return Err(GatewayAuthorityError::Corrupt);
+        }
+    }
+    let stored: String = enrollment_sql(
+        scope,
+        tx.query_opt(
+            ENROLLMENT_SECRET_READBACK,
+            &[
+                &committed.secret_id,
+                &committed.connection_id,
+                &scope.deployment.as_str(),
+                &scope.tenant.as_str(),
+                &scope.auth.actor().as_str(),
+                &committed.credential_generation,
+            ],
+        ),
+        |_| GatewayAuthorityError::Unavailable,
+    )
+    .await?
     .ok_or(GatewayAuthorityError::Corrupt)?
     .try_get(0)
     .map_err(|_| GatewayAuthorityError::Corrupt)?;
-    let verified = open_tokens(vault, secret_id, &stored, scope, 1)
-        .map_err(|_| GatewayAuthorityError::Corrupt)?;
+    let verified = open_tokens(
+        vault,
+        committed.secret_id,
+        &stored,
+        &committed_scope,
+        committed.credential_generation,
+    )
+    .map_err(|_| GatewayAuthorityError::Corrupt)?;
     if !token_bytes_equal(&verified, original_tokens) {
         return Err(GatewayAuthorityError::Corrupt);
     }
     Ok(())
+}
+
+async fn bounded_db<T, E>(
+    deadline: std::time::Instant,
+    future: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, GatewayAuthorityError> {
+    if std::time::Instant::now() >= deadline {
+        return Err(GatewayAuthorityError::Timeout);
+    }
+    tokio::time::timeout_at(Instant::from_std(deadline), future)
+        .await
+        .map_err(|_| GatewayAuthorityError::Timeout)?
+        .map_err(|_| GatewayAuthorityError::Unavailable)
+}
+
+async fn set_local_timeouts_db(
+    tx: &tokio_postgres::Transaction<'_>,
+    deadline: std::time::Instant,
+) -> Result<(), GatewayAuthorityError> {
+    let remaining_ms = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .as_millis()
+        .clamp(1, 10_000);
+    let statement = format!(
+        "SET LOCAL lock_timeout = '{remaining_ms}ms'; SET LOCAL statement_timeout = '{remaining_ms}ms';"
+    );
+    bounded_db(deadline, tx.batch_execute(&statement)).await
+}
+
+pub(super) async fn list_connections_for_actor(
+    pool: &crate::db::pool::DatabasePool,
+    deployment: &openbot_contracts::ids::DeploymentId,
+    tenant: &openbot_contracts::ids::TenantId,
+    origin: &str,
+    recovery_gate: &crate::recovery_control::RecoveryReadGate,
+    auth: &AuthContext,
+) -> Result<SdkGatewayConnectionList, GatewayAuthorityError> {
+    let expected_actor_gen = i64::try_from(auth.auth_generation().get())
+        .map_err(|_| GatewayAuthorityError::NotVisible)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let admission = recovery_gate
+        .borrow_worker_before(deadline)
+        .await
+        .map_err(|_| GatewayAuthorityError::Unavailable)?;
+    let mut client = bounded_db(deadline, pool.get()).await?;
+    let tx = bounded_db(deadline, client.build_transaction().read_only(true).start()).await?;
+    set_local_timeouts_db(&tx, deadline).await?;
+
+    let result = async {
+        let actor_row = bounded_db(
+            deadline,
+            tx.query_opt(
+                "SELECT u.auth_generation, \
+                        EXISTS(SELECT 1 FROM public.revoked_access ra WHERE ra.email = lower(u.email)) AS denied, \
+                        EXISTS(SELECT 1 FROM public.user_roles ur WHERE ur.user_id = u.id AND ur.role::text IN ('user', 'admin')) AS has_role \
+                 FROM public.users u WHERE u.id = $1",
+                &[&auth.actor().as_str()],
+            ),
+        )
+        .await?
+        .ok_or(GatewayAuthorityError::NotVisible)?;
+        let current_actor_gen: i64 = actor_row
+            .try_get("auth_generation")
+            .map_err(|_| GatewayAuthorityError::Corrupt)?;
+        let denied: bool = actor_row
+            .try_get("denied")
+            .map_err(|_| GatewayAuthorityError::Corrupt)?;
+        let has_role: bool = actor_row
+            .try_get("has_role")
+            .map_err(|_| GatewayAuthorityError::Corrupt)?;
+        if denied || !has_role || current_actor_gen != expected_actor_gen {
+            return Err(GatewayAuthorityError::NotVisible);
+        }
+
+        let limit = i64::try_from(MAX_SDK_GATEWAY_CONNECTIONS + 1)
+            .map_err(|_| GatewayAuthorityError::Corrupt)?;
+        let rows = bounded_db(
+            deadline,
+            tx.query(
+                "SELECT sc.id, sc.revision, sc.name, sc.state, sc.enabled, \
+                        sc.auth_generation, sc.issuer, \
+                        coalesce(op.created_at < statement_timestamp() - interval '60 seconds', true) AS rotation_stalled \
+                 FROM public.sdk_gateway_connections sc \
+                 LEFT JOIN public.sdk_gateway_operations op \
+                   ON op.id = sc.pending_operation_id \
+                  AND op.connection_id = sc.id \
+                  AND op.deployment_id = sc.deployment_id \
+                  AND op.tenant_id = sc.tenant_id \
+                  AND op.owner_user_id = sc.owner_user_id \
+                 WHERE sc.deployment_id = $1 \
+                   AND sc.tenant_id = $2 \
+                   AND sc.owner_user_id = $3 \
+                   AND sc.deleted_at IS NULL \
+                 ORDER BY sc.created_at ASC, sc.id ASC \
+                 LIMIT $4",
+                &[
+                    &deployment.as_str(),
+                    &tenant.as_str(),
+                    &auth.actor().as_str(),
+                    &limit,
+                ],
+            ),
+        )
+        .await?;
+
+        let truncated = rows.len() > MAX_SDK_GATEWAY_CONNECTIONS;
+        let mut connections = Vec::with_capacity(rows.len().min(MAX_SDK_GATEWAY_CONNECTIONS));
+        for row in rows.into_iter().take(MAX_SDK_GATEWAY_CONNECTIONS) {
+            let id: Uuid = row
+                .try_get("id")
+                .map_err(|_| GatewayAuthorityError::Corrupt)?;
+            let revision: i64 = row
+                .try_get("revision")
+                .map_err(|_| GatewayAuthorityError::Corrupt)?;
+            let name: String = row
+                .try_get("name")
+                .map_err(|_| GatewayAuthorityError::Corrupt)?;
+            let state_raw: String = row
+                .try_get("state")
+                .map_err(|_| GatewayAuthorityError::Corrupt)?;
+            let enabled: bool = row
+                .try_get("enabled")
+                .map_err(|_| GatewayAuthorityError::Corrupt)?;
+            let conn_auth_gen: i64 = row
+                .try_get("auth_generation")
+                .map_err(|_| GatewayAuthorityError::Corrupt)?;
+            let issuer: String = row
+                .try_get("issuer")
+                .map_err(|_| GatewayAuthorityError::Corrupt)?;
+            let rotation_stalled: bool = row
+                .try_get("rotation_stalled")
+                .map_err(|_| GatewayAuthorityError::Corrupt)?;
+            let state = SdkGatewayConnectionState::parse(&state_raw)
+                .ok_or(GatewayAuthorityError::Corrupt)?;
+            let id_str = id.to_string();
+            let confirmed = match crate::restore_reconfirmation::require_confirmed_before(
+                &*tx,
+                crate::restore_reconfirmation::RequirementSource {
+                    cohort: admission.restore_cohort(),
+                    kind: crate::restore_reconfirmation::RequirementKind::SdkSecret,
+                    source_ref: &id_str,
+                },
+                deadline.min(admission.deadline()),
+            )
+            .await
+            {
+                Ok(()) => true,
+                Err(crate::restore_reconfirmation::RestoreReconfirmationError::NotConfirmed) => {
+                    false
+                }
+                Err(_) => return Err(GatewayAuthorityError::Unavailable),
+            };
+            let operable_credentials =
+                enabled && conn_auth_gen == current_actor_gen && issuer == origin && confirmed;
+            let needs_login = match state {
+                SdkGatewayConnectionState::Ready => !operable_credentials,
+                SdkGatewayConnectionState::RotationPending => {
+                    !(operable_credentials && !rotation_stalled)
+                }
+                SdkGatewayConnectionState::Missing | SdkGatewayConnectionState::AuthRequired => {
+                    true
+                }
+            };
+            connections.push(SdkGatewayConnectionSummary {
+                connection_id: id_str,
+                revision,
+                name,
+                state,
+                enabled,
+                needs_login,
+            });
+        }
+        Ok(SdkGatewayConnectionList {
+            connections,
+            truncated,
+        })
+    }
+    .await;
+
+    let _ = tx.rollback().await;
+    result
+}
+
+/// Single-transaction local disconnect for all four connection states without touching Vault or
+/// strict token authority (`spec revision R490`).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn disconnect_connection_for_actor(
+    pool: &crate::db::pool::DatabasePool,
+    deployment: &openbot_contracts::ids::DeploymentId,
+    tenant: &openbot_contracts::ids::TenantId,
+    audit_key: &[u8],
+    recovery_gate: &crate::recovery_control::RecoveryReadGate,
+    auth: &AuthContext,
+    connection_id: Uuid,
+    expected_revision: i64,
+) -> Result<SdkGatewayDisconnected, GatewayAuthorityError> {
+    if expected_revision <= 0 {
+        return Err(GatewayAuthorityError::InvalidInput);
+    }
+    let expected_actor_gen = i64::try_from(auth.auth_generation().get())
+        .map_err(|_| GatewayAuthorityError::NotVisible)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let _admission = recovery_gate
+        .borrow_worker_before(deadline)
+        .await
+        .map_err(|_| GatewayAuthorityError::Unavailable)?;
+    let mut client = bounded_db(deadline, pool.get()).await?;
+    let tx = bounded_db(deadline, client.build_transaction().start()).await?;
+    set_local_timeouts_db(&tx, deadline).await?;
+
+    let write = async {
+        shared::verify_actor_tx(&tx, auth, expected_actor_gen)
+            .await
+            .map_err(GatewayAuthorityError::from)?;
+        let row = bounded_db(
+            deadline,
+            tx.query_opt(
+                "SELECT revision FROM public.sdk_gateway_connections \
+                 WHERE id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4 \
+                   AND deleted_at IS NULL FOR UPDATE",
+                &[
+                    &connection_id,
+                    &deployment.as_str(),
+                    &tenant.as_str(),
+                    &auth.actor().as_str(),
+                ],
+            ),
+        )
+        .await?
+        .ok_or(GatewayAuthorityError::NotVisible)?;
+        let revision: i64 = row
+            .try_get("revision")
+            .map_err(|_| GatewayAuthorityError::Corrupt)?;
+        if revision != expected_revision {
+            return Err(GatewayAuthorityError::Conflict);
+        }
+        let now: OffsetDateTime =
+            bounded_db(deadline, tx.query_one("SELECT clock_timestamp()", &[]))
+                .await?
+                .try_get(0)
+                .map_err(|_| GatewayAuthorityError::Corrupt)?;
+        bounded_db(
+            deadline,
+            tx.execute(
+                "UPDATE public.sdk_gateway_secrets SET retired_at=$5 \
+                 WHERE connection_id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4 \
+                   AND retired_at IS NULL",
+                &[
+                    &connection_id,
+                    &deployment.as_str(),
+                    &tenant.as_str(),
+                    &auth.actor().as_str(),
+                    &now,
+                ],
+            ),
+        )
+        .await?;
+        bounded_db(
+            deadline,
+            tx.execute(
+                "UPDATE public.sdk_gateway_operations \
+                 SET state='cleared',completed_at=coalesce(completed_at,$5),updated_at=$5 \
+                 WHERE connection_id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4 \
+                   AND state IN ('pending','staged')",
+                &[
+                    &connection_id,
+                    &deployment.as_str(),
+                    &tenant.as_str(),
+                    &auth.actor().as_str(),
+                    &now,
+                ],
+            ),
+        )
+        .await?;
+        let affected = bounded_db(
+            deadline,
+            tx.execute(
+                "UPDATE public.sdk_gateway_connections \
+                 SET deleted_at=$5,enabled=false,revision=revision+1,updated_at=$5 \
+                 WHERE id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4 \
+                   AND deleted_at IS NULL AND revision=$6",
+                &[
+                    &connection_id,
+                    &deployment.as_str(),
+                    &tenant.as_str(),
+                    &auth.actor().as_str(),
+                    &now,
+                    &expected_revision,
+                ],
+            ),
+        )
+        .await?;
+        if affected != 1 {
+            return Err(GatewayAuthorityError::Conflict);
+        }
+        let (event_id, created_at) = bounded_db(deadline, next_event_coordinates(&tx)).await?;
+        let event = AuditEvent {
+            id: event_id,
+            actor: Some(auth.actor().clone()),
+            event_type: AuditEventType::parse("configuration.changed")
+                .ok_or(GatewayAuthorityError::Corrupt)?,
+            target_kind: AuditLabel::new("sdk_gateway_connection"),
+            target_id: Some(
+                AuditIdentifier::new(connection_id.to_string())
+                    .map_err(|_| GatewayAuthorityError::Corrupt)?,
+            ),
+            payload: AuditPayload::from_facts(vec![AuditFact::ConfigurationChange(
+                AuditLabel::new("gateway_connection_deleted"),
+            )])
+            .map_err(|_| GatewayAuthorityError::Corrupt)?,
+            created_at,
+        };
+        bounded_db(
+            deadline,
+            append_event_in_transaction(&tx, &event, audit_key),
+        )
+        .await?;
+        Ok::<(), GatewayAuthorityError>(())
+    }
+    .await;
+
+    if let Err(error) = write {
+        let _ = tx.rollback().await;
+        return Err(error);
+    }
+    tokio::time::timeout_at(Instant::from_std(deadline), tx.commit())
+        .await
+        .map_err(|_| GatewayAuthorityError::CommitUnknown)?
+        .map_err(|_| GatewayAuthorityError::CommitUnknown)?;
+    Ok(SdkGatewayDisconnected {
+        connection_id: connection_id.to_string(),
+        vendor_revocation: SdkGatewayVendorRevocation::NotAttempted,
+    })
 }
 
 #[cfg(test)]

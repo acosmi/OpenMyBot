@@ -232,7 +232,9 @@ impl<'a> Current<'a> {
             .map_err(host_error)?;
         if !matches!(
             observation.kind(),
-            HostRequestBindingKind::ServerSession | HostRequestBindingKind::ServerSingleUserOwner
+            HostRequestBindingKind::ServerSession
+                | HostRequestBindingKind::ServerSingleUserOwner
+                | HostRequestBindingKind::DesktopWindow
         ) || observation.kind() != attached.kind()
             || !issuer.owns_identity(observation.identity())
             || !observation.identity().same_binding(&self.binding.identity)

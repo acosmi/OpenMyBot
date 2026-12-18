@@ -18,6 +18,7 @@ pub(crate) struct EnrollmentAdoption<'a> {
     accounts: &'a PostgresGatewayAccounts,
     current: &'a EnrollmentCurrent<'a>,
     auth: &'a AuthContext,
+    reservation_id: Uuid,
     name: &'a str,
     tokens: &'a acosmi::TokenSet,
     scope: Scope,
@@ -130,6 +131,7 @@ impl PostgresGatewayAccounts {
             accounts: self,
             current,
             auth,
+            reservation_id: connection_id,
             name,
             tokens,
             scope,
@@ -139,58 +141,62 @@ impl PostgresGatewayAccounts {
 
 impl EnrollmentAdoption<'_> {
     // Exact registered consuming bridge; no SQL, clock, owner or public constructor.
-    pub(crate) fn finish(self) -> Result<super::GatewayConnectionReceipt, GatewayAuthorityError> {
+    pub(crate) fn finish(
+        self,
+        committed: &store::CommittedAdoption,
+    ) -> Result<super::GatewayConnectionReceipt, GatewayAuthorityError> {
         self.current
-            .check_adoption_inputs(self.auth, self.scope.connection_id, self.tokens)
+            .check_adoption_inputs(self.auth, self.reservation_id, self.tokens)
             .map_err(|_| GatewayAuthorityError::NotVisible)?;
         Ok(super::GatewayConnectionReceipt {
-            id: self.scope.connection_id,
-            revision: 1,
-            credential_generation: 1,
+            id: committed.connection_id,
+            revision: committed.revision,
+            credential_generation: committed.credential_generation,
         })
     }
 
     pub(crate) async fn insert(
         &self,
         tx: &tokio_postgres::Transaction<'_>,
-    ) -> Result<Uuid, GatewayAuthorityError> {
+        restore_cohort: Option<openbot_contracts::recovery::RestoreCohortRef>,
+    ) -> Result<store::CommittedAdoption, GatewayAuthorityError> {
         self.current
-            .check_adoption_inputs(self.auth, self.scope.connection_id, self.tokens)
+            .check_adoption_inputs(self.auth, self.reservation_id, self.tokens)
             .map_err(|_| GatewayAuthorityError::NotVisible)?;
-        let id = store::insert_enrollment_in_transaction(
+        let committed = store::adopt_enrollment_in_transaction(
             tx,
             &self.accounts.vault,
             self.accounts.audit_key.expose(),
             &self.scope,
             self.name,
             self.tokens,
+            restore_cohort,
         )
         .await?;
         self.current
-            .check_adoption_inputs(self.auth, self.scope.connection_id, self.tokens)
+            .check_adoption_inputs(self.auth, self.reservation_id, self.tokens)
             .map_err(|_| GatewayAuthorityError::NotVisible)?;
-        Ok(id)
+        Ok(committed)
     }
 
     pub(crate) async fn readback(
         &self,
         tx: &tokio_postgres::Transaction<'_>,
-        secret_id: Uuid,
+        committed: &store::CommittedAdoption,
     ) -> Result<(), GatewayAuthorityError> {
         self.current
-            .check_adoption_inputs(self.auth, self.scope.connection_id, self.tokens)
+            .check_adoption_inputs(self.auth, self.reservation_id, self.tokens)
             .map_err(|_| GatewayAuthorityError::NotVisible)?;
         store::read_enrollment_in_transaction(
             tx,
             &self.accounts.vault,
             &self.scope,
-            self.name,
-            secret_id,
+            committed,
             self.tokens,
         )
         .await?;
         self.current
-            .check_adoption_inputs(self.auth, self.scope.connection_id, self.tokens)
+            .check_adoption_inputs(self.auth, self.reservation_id, self.tokens)
             .map_err(|_| GatewayAuthorityError::NotVisible)?;
         Ok(())
     }

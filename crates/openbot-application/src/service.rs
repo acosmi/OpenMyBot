@@ -268,6 +268,11 @@ pub const fn command_kind(command: &AppCommand) -> &'static str {
         AppCommand::ListCustomModelCatalog(_) => "list_custom_model_catalog",
         AppCommand::RefreshSdkGatewayModelCatalog(_) => "refresh_sdk_gateway_model_catalog",
         AppCommand::ListSdkGatewayModelCatalog(_) => "list_sdk_gateway_model_catalog",
+        AppCommand::BeginSdkGatewayLogin(_) => "begin_sdk_gateway_login",
+        AppCommand::GetSdkGatewayLogin { .. } => "get_sdk_gateway_login",
+        AppCommand::CancelSdkGatewayLogin { .. } => "cancel_sdk_gateway_login",
+        AppCommand::ListSdkGatewayConnections => "list_sdk_gateway_connections",
+        AppCommand::DisconnectSdkGatewayConnection(_) => "disconnect_sdk_gateway_connection",
         AppCommand::ListAccountBridgeConnections => "list_account_bridge_connections",
         AppCommand::BeginAccountBridgeLogin(_) => "begin_account_bridge_login",
         AppCommand::GetAccountBridgeLogin { .. } => "get_account_bridge_login",
@@ -689,6 +694,39 @@ mod tests {
                     },
                 ),
                 "list_sdk_gateway_model_catalog",
+            ),
+            (
+                AppCommand::BeginSdkGatewayLogin(
+                    openbot_contracts::sdk_gateway_login::BeginSdkGatewayLogin {
+                        name: "Work".to_owned(),
+                    },
+                ),
+                "begin_sdk_gateway_login",
+            ),
+            (
+                AppCommand::GetSdkGatewayLogin {
+                    login_id: "01234567-89ab-7def-8123-456789abcdef".to_owned(),
+                },
+                "get_sdk_gateway_login",
+            ),
+            (
+                AppCommand::CancelSdkGatewayLogin {
+                    login_id: "01234567-89ab-7def-8123-456789abcdef".to_owned(),
+                },
+                "cancel_sdk_gateway_login",
+            ),
+            (
+                AppCommand::ListSdkGatewayConnections,
+                "list_sdk_gateway_connections",
+            ),
+            (
+                AppCommand::DisconnectSdkGatewayConnection(
+                    openbot_contracts::sdk_gateway_login::DisconnectSdkGatewayConnection {
+                        connection_id: "01234567-89ab-7def-8123-456789abcdef".to_owned(),
+                        expected_revision: 1,
+                    },
+                ),
+                "disconnect_sdk_gateway_connection",
             ),
             (
                 AppCommand::ListAccountBridgeConnections,

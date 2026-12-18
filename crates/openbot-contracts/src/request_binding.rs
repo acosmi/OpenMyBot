@@ -445,7 +445,9 @@ impl GatewayAuthorizationCallbackUrlInvocation<'_> {
     ) -> Result<(), HostRequestBindingError> {
         if !matches!(
             self.identity.kind,
-            HostRequestBindingKind::ServerSession | HostRequestBindingKind::ServerSingleUserOwner
+            HostRequestBindingKind::ServerSession
+                | HostRequestBindingKind::ServerSingleUserOwner
+                | HostRequestBindingKind::DesktopWindow
         ) || !self.issuer.observation().is_current()
             || !original_issuer.observation().is_current()
             || !self.issuer.owns_identity(self.identity)
@@ -503,6 +505,7 @@ impl<'a> GatewayAuthorizationHostObservation<'a> {
             (HostRequestBindingKind::ServerSession, Epoch::Session(original), Some(borrowed))
                 if original == borrowed.epoch => {}
             (HostRequestBindingKind::ServerSingleUserOwner, Epoch::SingleUser, None) => {}
+            (HostRequestBindingKind::DesktopWindow, Epoch::Window { .. }, None) => {}
             _ => return Err(HostRequestBindingError::NotCurrent),
         }
         Ok(Self {
@@ -541,7 +544,9 @@ impl<'a> GatewayAuthorizationHostObservation<'a> {
             .ok_or(HostRequestBindingError::Missing)?;
         if !matches!(
             self.kind,
-            HostRequestBindingKind::ServerSession | HostRequestBindingKind::ServerSingleUserOwner
+            HostRequestBindingKind::ServerSession
+                | HostRequestBindingKind::ServerSingleUserOwner
+                | HostRequestBindingKind::DesktopWindow
         ) || self.identity.owner.closed.load(Ordering::SeqCst)
             || self.identity.facts != AuthFacts::of(auth)
             || !self.identity.same_binding(binding.identity())
@@ -592,7 +597,7 @@ impl<'a> GatewayAuthorizationHostObservation<'a> {
             .map(|epoch| BorrowedServerSessionEpoch { epoch: epoch.epoch })
     }
 
-    /// Session Hosts require their original SQL facts; SingleUser Hosts require None.
+    /// Session Hosts require their original SQL facts; SingleUser and DesktopWindow Hosts require None.
     pub fn witness(
         &self,
         auth: &AuthContext,
@@ -603,6 +608,25 @@ impl<'a> GatewayAuthorizationHostObservation<'a> {
             return Err(HostRequestBindingError::NotCurrent);
         }
         self.factory.witness(auth, session, deadline)
+    }
+
+    /// Unwrap a verified `DesktopWindow` observation so the window guard can re-wrap both the
+    /// lifetime tail factory and the synchronous callback port without losing either.
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn into_desktop_window_parts(
+        self,
+    ) -> Result<
+        (
+            Box<dyn GatewayAuthorizationHostTailFactory + 'a>,
+            Option<Box<dyn GatewayAuthorizationCallbackUrlPort + 'a>>,
+        ),
+        HostRequestBindingError,
+    > {
+        if self.kind != HostRequestBindingKind::DesktopWindow || self.epoch.is_some() {
+            return Err(HostRequestBindingError::NotCurrent);
+        }
+        Ok((self.factory, self.callback_port))
     }
 }
 

@@ -713,7 +713,9 @@ fn current_sync(
         .map_err(|error| CallbackError::callback_journal(host_error(error)))?;
     if !matches!(
         observation.kind(),
-        HostRequestBindingKind::ServerSession | HostRequestBindingKind::ServerSingleUserOwner
+        HostRequestBindingKind::ServerSession
+            | HostRequestBindingKind::ServerSingleUserOwner
+            | HostRequestBindingKind::DesktopWindow
     ) || observation.kind() != binding.kind()
         || !issuer.owns_identity(observation.identity())
         || !observation

@@ -8,7 +8,7 @@ pub(crate) use enrollment::EnrollmentAdoption;
 mod fence;
 pub(crate) mod shared;
 mod store;
-pub(crate) use store::reconfirm_ready_binding;
+pub(crate) use store::{CommittedAdoption, reconfirm_ready_binding};
 mod strict;
 
 use std::fmt;
@@ -219,6 +219,86 @@ impl PostgresGatewayAccounts {
     /// The same gate for the enrollment header fences built outside this owner.
     pub(crate) fn recovery_gate(&self) -> crate::recovery_control::RecoveryReadGate {
         self.recovery_gate.clone()
+    }
+
+    /// Canonical HTTPS gateway origin configured for this authority.
+    #[must_use]
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// Construct a fenced transport factory bound to the same reviewed dialer and desktop OAuth endpoints.
+    pub(crate) fn transport_factory(
+        &self,
+    ) -> Result<GatewayTransportFactory, GatewayAuthorityError> {
+        let oauth = GatewayOAuthEndpoints::new(
+            GatewayOAuthProfile::Desktop,
+            &format!("{}/oauth/desktop/register", self.origin),
+            &format!("{}/oauth/desktop/token", self.origin),
+            Some(&format!("{}/oauth/desktop/revoke", self.origin)),
+        )
+        .map_err(|_| GatewayAuthorityError::InvalidInput)?;
+        let endpoints = VerifiedGatewayEndpoints::new(&self.origin, None, Some(oauth))
+            .map_err(|_| GatewayAuthorityError::InvalidInput)?
+            .with_account_profile()
+            .map_err(|_| GatewayAuthorityError::InvalidInput)?;
+        Ok(GatewayTransportFactory::new(
+            self.dialer.clone(),
+            endpoints,
+            GatewayTransportLimits::new(Duration::from_secs(30), 64 * 1024 * 1024)
+                .map_err(|_| GatewayAuthorityError::InvalidInput)?,
+        ))
+    }
+
+    /// Construct a bounded account metadata client over the sole reviewed transport without exposing SDK types.
+    pub(crate) fn discovery_client(
+        &self,
+        authority: Arc<dyn crate::gateway_transport::GatewayHttpAuthority>,
+        outcomes: Arc<dyn GatewayHttpOutcomes>,
+        deadline: Instant,
+    ) -> Result<GatewayAccountClient, GatewayAuthorityError> {
+        let transport = self.transport(authority, outcomes, deadline)?;
+        GatewayAccountClient::new(&self.origin, transport).map_err(map_account)
+    }
+
+    /// List up to 100 non-deleted SDK gateway connections owned by `auth` (`spec revision R490`).
+    pub async fn list_connections(
+        &self,
+        auth: &AuthContext,
+    ) -> Result<openbot_contracts::sdk_gateway_login::SdkGatewayConnectionList, GatewayAuthorityError>
+    {
+        self.check_auth(auth)?;
+        store::list_connections_for_actor(
+            &self.pool,
+            &self.deployment,
+            &self.tenant,
+            &self.origin,
+            &self.recovery_gate,
+            auth,
+        )
+        .await
+    }
+
+    /// Locally disconnect one SDK gateway connection in a single transaction without Vault access (`spec revision R490`).
+    pub async fn disconnect_connection(
+        &self,
+        auth: &AuthContext,
+        connection_id: Uuid,
+        expected_revision: i64,
+    ) -> Result<openbot_contracts::sdk_gateway_login::SdkGatewayDisconnected, GatewayAuthorityError>
+    {
+        self.check_auth(auth)?;
+        store::disconnect_connection_for_actor(
+            &self.pool,
+            &self.deployment,
+            &self.tenant,
+            self.audit_key.expose(),
+            &self.recovery_gate,
+            auth,
+            connection_id,
+            expected_revision,
+        )
+        .await
     }
 
     pub fn prepare_enrollment(

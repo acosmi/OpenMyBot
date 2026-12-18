@@ -1039,6 +1039,10 @@ pub struct DesktopLocalRuntimeConfig {
     capture_request: Option<crate::desktop_release::ReviewedNormalCaptureRequest>,
     #[cfg(test)]
     sdk_gateway_test_override: Option<(String, openbot_infra::net::safe_http::SafeDialer)>,
+    #[cfg(test)]
+    sdk_gateway_callback_receiver_override: Option<
+        Arc<dyn openbot_contracts::request_binding::GatewayAuthorizationCallbackUrlReceiver>,
+    >,
 }
 
 impl DesktopLocalRuntimeConfig {
@@ -1076,6 +1080,8 @@ impl DesktopLocalRuntimeConfig {
             capture_request: None,
             #[cfg(test)]
             sdk_gateway_test_override: None,
+            #[cfg(test)]
+            sdk_gateway_callback_receiver_override: None,
         }
     }
 
@@ -1087,6 +1093,18 @@ impl DesktopLocalRuntimeConfig {
         dialer: openbot_infra::net::safe_http::SafeDialer,
     ) -> Self {
         self.sdk_gateway_test_override = Some((origin, dialer));
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_test_sdk_gateway_callback_receiver(
+        mut self,
+        receiver: Arc<
+            dyn openbot_contracts::request_binding::GatewayAuthorizationCallbackUrlReceiver,
+        >,
+    ) -> Self {
+        self.sdk_gateway_callback_receiver_override = Some(receiver);
         self
     }
 
@@ -2196,6 +2214,8 @@ pub(crate) struct PreparedDesktopLocalRuntime {
         Arc<openbot_infra::gateway_authority::PostgresGatewayAccounts>,
         String,
     )>,
+    #[cfg(test)]
+    model_dataset_binding: Arc<openbot_infra::model_dataset::PostgresModelDatasetBinding>,
 }
 
 #[cfg(test)]
@@ -2227,6 +2247,12 @@ impl PreparedDesktopLocalRuntime {
         String,
     )> {
         self.sdk_gateway_accounts.as_ref()
+    }
+
+    pub(crate) fn model_dataset_binding(
+        &self,
+    ) -> &Arc<openbot_infra::model_dataset::PostgresModelDatasetBinding> {
+        &self.model_dataset_binding
     }
 
     pub(crate) fn shutdown(self) -> DesktopLocalShutdownWaiter {
@@ -3022,6 +3048,8 @@ pub(crate) async fn prepare_desktop_local_runtime(
         mut capture_request,
         #[cfg(test)]
         sdk_gateway_test_override,
+        #[cfg(test)]
+        mut sdk_gateway_callback_receiver_override,
     } = config;
     let DesktopLocalReleaseInput {
         ui,
@@ -4219,7 +4247,11 @@ pub(crate) async fn prepare_desktop_local_runtime(
                 openbot_infra::net::safe_http::EgressPolicy::default(),
             ),
         );
-        Some(DesktopSdkGatewayAssemblyInput { origin, dialer })
+        Some(DesktopSdkGatewayAssemblyInput {
+            origin,
+            dialer,
+            installation_id: data_plane.authority().instance_id().to_owned(),
+        })
     } else {
         None
     };
@@ -4503,6 +4535,53 @@ pub(crate) async fn prepare_desktop_local_runtime(
         )
         .await);
     }
+    #[cfg(target_os = "macos")]
+    if let (Some(journal), Some((_, gateway_origin))) = (
+        &assembly.sdk_gateway_authorization_journal,
+        &assembly.sdk_gateway_accounts,
+    ) {
+        #[cfg(test)]
+        let receiver: Result<
+            Arc<dyn openbot_contracts::request_binding::GatewayAuthorizationCallbackUrlReceiver>,
+            openbot_contracts::HostRequestBindingError,
+        > = match sdk_gateway_callback_receiver_override.take() {
+            Some(override_receiver) => Ok(override_receiver),
+            None => crate::sdk_gateway_login::DesktopSdkGatewayCallbackUrlReceiver::new(
+                gateway_origin,
+            )
+            .map(|r| {
+                Arc::new(r)
+                    as Arc<
+                        dyn openbot_contracts::request_binding::GatewayAuthorizationCallbackUrlReceiver,
+                    >
+            }),
+        };
+        #[cfg(not(test))]
+        let receiver: Result<
+            Arc<dyn openbot_contracts::request_binding::GatewayAuthorizationCallbackUrlReceiver>,
+            openbot_contracts::HostRequestBindingError,
+        > = crate::sdk_gateway_login::DesktopSdkGatewayCallbackUrlReceiver::new(gateway_origin)
+            .map(|r| {
+                Arc::new(r)
+                    as Arc<
+                        dyn openbot_contracts::request_binding::GatewayAuthorizationCallbackUrlReceiver,
+                    >
+            });
+        let installed = receiver.and_then(|receiver| {
+            current_identity_source.install_gateway_authorization_journal(journal, receiver)
+        });
+        if installed.is_err() {
+            return Err(cleanup_agent_host(
+                data_plane,
+                assembly,
+                agent_host,
+                DesktopLocalRuntimeError::Host,
+                #[cfg(all(feature = "desktop-launcher", target_os = "macos"))]
+                recovery_runtime.take(),
+            )
+            .await);
+        }
+    }
     let protocol = match opened_protocol {
         Ok(protocol) => {
             #[cfg(unix)]
@@ -4554,6 +4633,27 @@ pub(crate) async fn prepare_desktop_local_runtime(
                     )
                     .await);
                 }
+            };
+            #[cfg(target_os = "macos")]
+            let protocol = if assembly.sdk_gateway_authorization_journal.is_some() {
+                match protocol
+                    .with_gateway_authorization_identity_source(current_identity_source.clone())
+                {
+                    Ok(protocol) => protocol,
+                    Err(_) => {
+                        return Err(cleanup_agent_host(
+                            data_plane,
+                            assembly,
+                            agent_host,
+                            DesktopLocalRuntimeError::Host,
+                            #[cfg(all(feature = "desktop-launcher", target_os = "macos"))]
+                            recovery_runtime.take(),
+                        )
+                        .await);
+                    }
+                }
+            } else {
+                protocol
             };
             #[cfg(target_os = "macos")]
             let protocol =
@@ -4653,6 +4753,8 @@ pub(crate) async fn prepare_desktop_local_runtime(
     let application = Arc::clone(&assembly.application);
     #[cfg(test)]
     let sdk_gateway_accounts_for_tests = assembly.sdk_gateway_accounts.clone();
+    #[cfg(test)]
+    let model_dataset_binding_for_tests = Arc::clone(&assembly.model_dataset_binding);
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     let artifact_administration_for_tests = Arc::clone(&artifact_administration);
     #[cfg(all(
@@ -4751,6 +4853,8 @@ pub(crate) async fn prepare_desktop_local_runtime(
         artifact_administration: artifact_administration_for_tests,
         #[cfg(test)]
         sdk_gateway_accounts: sdk_gateway_accounts_for_tests,
+        #[cfg(test)]
+        model_dataset_binding: model_dataset_binding_for_tests,
         #[cfg(test)]
         pool: test_pool,
     })

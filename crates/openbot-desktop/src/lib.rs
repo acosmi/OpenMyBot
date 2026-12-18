@@ -154,7 +154,10 @@ pub mod postgres_sidecar;
 pub mod preferences;
 #[cfg(all(feature = "desktop-launcher", target_os = "macos"))]
 pub mod recovery;
+#[cfg(feature = "desktop-local-runtime")]
+pub(crate) mod sdk_gateway_login;
 pub mod session;
+pub(crate) mod system_browser;
 pub mod transport;
 pub mod window;
 

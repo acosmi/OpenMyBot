@@ -148,6 +148,8 @@ pub struct OpenBotApplication<
     automation_definitions: Option<std::sync::Arc<dyn crate::automation::AutomationDefinitions>>,
     sdk_gateway_model_catalog:
         Option<std::sync::Arc<dyn crate::sdk_gateway_model_catalog::SdkGatewayModelCatalog>>,
+    sdk_gateway_login:
+        Option<std::sync::Arc<dyn crate::sdk_gateway_login::SdkGatewayLoginAdministration>>,
     account_bridge: Option<std::sync::Arc<dyn crate::account_bridge::AccountBridgeAdministration>>,
     runtime_capabilities:
         Option<std::sync::Arc<dyn crate::runtime_capabilities::RuntimeCapabilitiesCollector>>,
@@ -207,6 +209,7 @@ impl<R>
             delegation_runtime: None,
             automation_definitions: None,
             sdk_gateway_model_catalog: None,
+            sdk_gateway_login: None,
             account_bridge: None,
             runtime_capabilities: None,
             heartbeat_period: DEFAULT_HEARTBEAT_PERIOD,
@@ -250,6 +253,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             delegation_runtime: self.delegation_runtime,
             automation_definitions: self.automation_definitions,
             sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
+            sdk_gateway_login: self.sdk_gateway_login,
             account_bridge: self.account_bridge,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
@@ -291,6 +295,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             delegation_runtime: self.delegation_runtime,
             automation_definitions: self.automation_definitions,
             sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
+            sdk_gateway_login: self.sdk_gateway_login,
             account_bridge: self.account_bridge,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
@@ -332,6 +337,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             delegation_runtime: self.delegation_runtime,
             automation_definitions: self.automation_definitions,
             sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
+            sdk_gateway_login: self.sdk_gateway_login,
             account_bridge: self.account_bridge,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
@@ -377,6 +383,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             delegation_runtime: self.delegation_runtime,
             automation_definitions: self.automation_definitions,
             sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
+            sdk_gateway_login: self.sdk_gateway_login,
             account_bridge: self.account_bridge,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
@@ -418,6 +425,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             delegation_runtime: self.delegation_runtime,
             automation_definitions: self.automation_definitions,
             sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
+            sdk_gateway_login: self.sdk_gateway_login,
             account_bridge: self.account_bridge,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
@@ -459,6 +467,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             delegation_runtime: self.delegation_runtime,
             automation_definitions: self.automation_definitions,
             sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
+            sdk_gateway_login: self.sdk_gateway_login,
             account_bridge: self.account_bridge,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
@@ -503,6 +512,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             delegation_runtime: self.delegation_runtime,
             automation_definitions: self.automation_definitions,
             sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
+            sdk_gateway_login: self.sdk_gateway_login,
             account_bridge: self.account_bridge,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
@@ -712,6 +722,16 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
         self
     }
 
+    /// Attach Desktop Local SDK gateway login administration; absence fails closed (503).
+    #[must_use]
+    pub fn with_sdk_gateway_login(
+        mut self,
+        service: std::sync::Arc<dyn crate::sdk_gateway_login::SdkGatewayLoginAdministration>,
+    ) -> Self {
+        self.sdk_gateway_login = Some(service);
+        self
+    }
+
     /// Attach Desktop Local built-in Account Bridge administration; absence fails closed (503).
     #[must_use]
     pub fn with_account_bridge(
@@ -788,6 +808,47 @@ where
                 )
                 .await?,
             )),
+            AppCommand::BeginSdkGatewayLogin(input) => Ok(AppReply::SdkGatewayLogin(
+                crate::sdk_gateway_login::begin_sdk_gateway_login(
+                    self.sdk_gateway_login.as_deref(),
+                    auth,
+                    input,
+                )
+                .await?,
+            )),
+            AppCommand::GetSdkGatewayLogin { login_id } => Ok(AppReply::SdkGatewayLogin(
+                crate::sdk_gateway_login::get_sdk_gateway_login(
+                    self.sdk_gateway_login.as_deref(),
+                    auth,
+                    login_id,
+                )
+                .await?,
+            )),
+            AppCommand::CancelSdkGatewayLogin { login_id } => Ok(AppReply::SdkGatewayLogin(
+                crate::sdk_gateway_login::cancel_sdk_gateway_login(
+                    self.sdk_gateway_login.as_deref(),
+                    auth,
+                    login_id,
+                )
+                .await?,
+            )),
+            AppCommand::ListSdkGatewayConnections => Ok(AppReply::SdkGatewayConnections(
+                crate::sdk_gateway_login::list_sdk_gateway_connections(
+                    self.sdk_gateway_login.as_deref(),
+                    auth,
+                )
+                .await?,
+            )),
+            AppCommand::DisconnectSdkGatewayConnection(input) => {
+                Ok(AppReply::SdkGatewayDisconnected(
+                    crate::sdk_gateway_login::disconnect_sdk_gateway_connection(
+                        self.sdk_gateway_login.as_deref(),
+                        auth,
+                        input,
+                    )
+                    .await?,
+                ))
+            }
             AppCommand::ListAccountBridgeConnections => Ok(AppReply::AccountBridgeConnections(
                 crate::account_bridge::list_account_bridge_connections(
                     self.account_bridge.as_deref(),
@@ -2589,6 +2650,56 @@ mod tests {
                 reply,
                 Err(AppError::DependencyUnavailable {
                     dependency: "account_bridge",
+                })
+            );
+            assert_eq!(span.value_of("operation"), Some(expected_op));
+        }
+    }
+
+    #[test]
+    fn unassembled_sdk_gateway_login_commands_return_503_dependency_unavailable() {
+        use openbot_contracts::sdk_gateway_login::{
+            BeginSdkGatewayLogin, DisconnectSdkGatewayConnection,
+        };
+        let service = OpenBotApplication::new(FakeChannelReader::empty());
+        let id = "01234567-89ab-7def-8123-456789abcdef".to_owned();
+        let cases = [
+            (
+                AppCommand::BeginSdkGatewayLogin(BeginSdkGatewayLogin {
+                    name: "Work".to_owned(),
+                }),
+                "begin_sdk_gateway_login",
+            ),
+            (
+                AppCommand::GetSdkGatewayLogin {
+                    login_id: id.clone(),
+                },
+                "get_sdk_gateway_login",
+            ),
+            (
+                AppCommand::CancelSdkGatewayLogin {
+                    login_id: id.clone(),
+                },
+                "cancel_sdk_gateway_login",
+            ),
+            (
+                AppCommand::ListSdkGatewayConnections,
+                "list_sdk_gateway_connections",
+            ),
+            (
+                AppCommand::DisconnectSdkGatewayConnection(DisconnectSdkGatewayConnection {
+                    connection_id: id,
+                    expected_revision: 1,
+                }),
+                "disconnect_sdk_gateway_connection",
+            ),
+        ];
+        for (command, expected_op) in cases {
+            let (reply, span) = capture(service.execute(auth_for("actor-1"), command));
+            assert_eq!(
+                reply,
+                Err(AppError::DependencyUnavailable {
+                    dependency: "sdk_gateway_login",
                 })
             );
             assert_eq!(span.value_of("operation"), Some(expected_op));
