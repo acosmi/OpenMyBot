@@ -72,6 +72,10 @@ use crate::sandboxed::{
     SandboxedComponents, SaveSandboxedComponentRequest,
 };
 use crate::screen::{ScreenSessionRequest, ScreenSessionTicket};
+use crate::sdk_gateway_login::{
+    BeginSdkGatewayLogin, DisconnectSdkGatewayConnection, SdkGatewayConnectionList,
+    SdkGatewayDisconnected, SdkGatewayLogin,
+};
 use crate::sdk_gateway_model_catalog::{
     RefreshSdkGatewayModelCatalog, SdkGatewayModelCatalogPage, SdkGatewayModelCatalogPageRequest,
     SdkGatewayModelCatalogRefresh,
@@ -246,6 +250,24 @@ pub enum AppCommand {
     RefreshSdkGatewayModelCatalog(RefreshSdkGatewayModelCatalog),
     /// List the current actor's persisted SDK gateway model catalog page.
     ListSdkGatewayModelCatalog(SdkGatewayModelCatalogPageRequest),
+    /// Begin a host-memory Desktop Local SDK gateway login task (`spec revision R490`).
+    BeginSdkGatewayLogin(BeginSdkGatewayLogin),
+    /// Poll one host-memory Desktop Local SDK gateway login task (`spec revision R490`).
+    #[serde(rename_all = "camelCase")]
+    GetSdkGatewayLogin {
+        /// Host-minted login task UUID.
+        login_id: String,
+    },
+    /// Cancel one host-memory Desktop Local SDK gateway login task (`spec revision R490`).
+    #[serde(rename_all = "camelCase")]
+    CancelSdkGatewayLogin {
+        /// Host-minted login task UUID.
+        login_id: String,
+    },
+    /// List the current actor's non-deleted SDK gateway connections (`spec revision R490`).
+    ListSdkGatewayConnections,
+    /// Locally disconnect one SDK gateway connection without vendor revocation (`spec revision R490`).
+    DisconnectSdkGatewayConnection(DisconnectSdkGatewayConnection),
     /// List the current actor's non-deleted built-in account bridge connections.
     ListAccountBridgeConnections,
     /// Begin a host-minted built-in account bridge login attempt.
@@ -1021,6 +1043,12 @@ pub enum AppReply {
     SdkGatewayModelCatalogRefresh(SdkGatewayModelCatalogRefresh),
     /// [`AppCommand::ListSdkGatewayModelCatalog`] response.
     SdkGatewayModelCatalog(SdkGatewayModelCatalogPage),
+    /// [`AppCommand::BeginSdkGatewayLogin`], [`AppCommand::GetSdkGatewayLogin`], or [`AppCommand::CancelSdkGatewayLogin`] response.
+    SdkGatewayLogin(SdkGatewayLogin),
+    /// [`AppCommand::ListSdkGatewayConnections`] response.
+    SdkGatewayConnections(SdkGatewayConnectionList),
+    /// [`AppCommand::DisconnectSdkGatewayConnection`] response.
+    SdkGatewayDisconnected(SdkGatewayDisconnected),
     /// [`AppCommand::ListAccountBridgeConnections`] response.
     AccountBridgeConnections(AccountBridgeConnectionList),
     /// [`AppCommand::BeginAccountBridgeLogin`], [`AppCommand::GetAccountBridgeLogin`], or [`AppCommand::CancelAccountBridgeLogin`] response.

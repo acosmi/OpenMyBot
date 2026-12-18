@@ -25,6 +25,14 @@ pub(crate) struct PostgresLocalConfirmationAuthority {
     thread_history_authority: std::sync::OnceLock<
         std::sync::Weak<openbot_infra::thread_history_authority::PostgresThreadHistoryAuthority>,
     >,
+    gateway_authorization_journal:
+        std::sync::OnceLock<std::sync::Weak<openbot_infra::GatewayAuthorizationJournal>>,
+    gateway_authorization_receiver: std::sync::OnceLock<
+        std::sync::Arc<
+            dyn openbot_contracts::request_binding::GatewayAuthorizationCallbackUrlReceiver,
+        >,
+    >,
+    gateway_authorization_issuer: std::sync::OnceLock<openbot_contracts::RequestBindingIssuer>,
 }
 
 #[cfg(feature = "desktop-local-runtime")]
@@ -47,6 +55,9 @@ impl PostgresLocalConfirmationAuthority {
             remember_preferences: std::sync::OnceLock::new(),
             thread_history_authority: std::sync::OnceLock::new(),
             custom_model_catalog_inventory: std::sync::OnceLock::new(),
+            gateway_authorization_journal: std::sync::OnceLock::new(),
+            gateway_authorization_receiver: std::sync::OnceLock::new(),
+            gateway_authorization_issuer: std::sync::OnceLock::new(),
         }
     }
 
@@ -114,6 +125,28 @@ impl PostgresLocalConfirmationAuthority {
             .map_err(|_| openbot_contracts::HostRequestBindingError::Unavailable)
     }
 
+    pub(crate) fn install_gateway_authorization_journal(
+        &self,
+        journal: &std::sync::Arc<openbot_infra::GatewayAuthorizationJournal>,
+        receiver: std::sync::Arc<
+            dyn openbot_contracts::request_binding::GatewayAuthorizationCallbackUrlReceiver,
+        >,
+    ) -> Result<(), openbot_contracts::HostRequestBindingError> {
+        let original = self.installation.auth_context();
+        if self.gateway_authorization_journal.get().is_some()
+            || self.gateway_authorization_receiver.get().is_some()
+            || !journal.matches_pool_scope(&self.pool, original.deployment(), original.tenant())
+        {
+            return Err(openbot_contracts::HostRequestBindingError::Unavailable);
+        }
+        self.gateway_authorization_journal
+            .set(std::sync::Arc::downgrade(journal))
+            .map_err(|_| openbot_contracts::HostRequestBindingError::Unavailable)?;
+        self.gateway_authorization_receiver
+            .set(receiver)
+            .map_err(|_| openbot_contracts::HostRequestBindingError::Unavailable)
+    }
+
     pub(crate) fn enroll_custom_model_catalog_window_issuer(
         &self,
         issuer: &openbot_contracts::RequestBindingIssuer,
@@ -165,6 +198,27 @@ impl PostgresLocalConfirmationAuthority {
             return Err(openbot_contracts::HostRequestBindingError::Unavailable);
         }
         authority.enroll_host_issuer(issuer)
+    }
+
+    pub(crate) fn enroll_gateway_authorization_window_issuer(
+        &self,
+        issuer: &openbot_contracts::RequestBindingIssuer,
+    ) -> Result<(), openbot_contracts::HostRequestBindingError> {
+        let journal = self
+            .gateway_authorization_journal
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or(openbot_contracts::HostRequestBindingError::Unavailable)?;
+        let original = self.installation.auth_context();
+        if !journal.matches_pool_scope(&self.pool, original.deployment(), original.tenant())
+            || !issuer.observation().is_current()
+        {
+            return Err(openbot_contracts::HostRequestBindingError::Unavailable);
+        }
+        journal.enroll_host_issuer(issuer)?;
+        self.gateway_authorization_issuer
+            .set(issuer.clone())
+            .map_err(|_| openbot_contracts::HostRequestBindingError::Unavailable)
     }
 
     pub(crate) fn artifact_read_lifecycle(
@@ -536,6 +590,86 @@ impl openbot_contracts::HostRequestBindingGuard for PostgresLocalConfirmationAut
             binding.identity().clone(),
             None,
             Box::new(factory),
+        )
+    }
+    fn borrow_gateway_authorization_host_before<'a>(
+        &'a self,
+        auth: &'a AuthContext,
+        target: &'a dyn openbot_contracts::request_binding::GatewayAuthorizationHostTarget,
+        deadline: std::time::Instant,
+    ) -> Result<
+        openbot_contracts::request_binding::GatewayAuthorizationHostObservation<'a>,
+        openbot_contracts::HostRequestBindingError,
+    > {
+        use openbot_contracts::request_binding::{
+            GatewayAuthorizationHostObservation, GatewayAuthorizationHostTailWitness,
+            HostRequestBindingError, HostRequestBindingKind,
+        };
+        if std::time::Instant::now() >= deadline {
+            return Err(HostRequestBindingError::Unavailable);
+        }
+        let installation = self.installation.auth_context();
+        if !auth.is_single_user()
+            || auth.deployment() != installation.deployment()
+            || auth.tenant() != installation.tenant()
+            || auth.actor() != installation.actor()
+            || auth.roles() != installation.roles()
+        {
+            return Err(HostRequestBindingError::NotCurrent);
+        }
+        let journal = self
+            .gateway_authorization_journal
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or(HostRequestBindingError::Unavailable)?;
+        let receiver = self
+            .gateway_authorization_receiver
+            .get()
+            .cloned()
+            .ok_or(HostRequestBindingError::Unavailable)?;
+        let issuer = self
+            .gateway_authorization_issuer
+            .get()
+            .cloned()
+            .ok_or(HostRequestBindingError::Unavailable)?;
+        if !journal.matches_pool_scope(&self.pool, installation.deployment(), installation.tenant())
+            || !journal.matches_host_target(target)
+            || !target.matches_auth(auth)
+            || !issuer.observation().is_current()
+        {
+            return Err(HostRequestBindingError::Unavailable);
+        }
+        let binding = auth
+            .request_binding()
+            .ok_or(HostRequestBindingError::Missing)?;
+        if binding.kind() != HostRequestBindingKind::DesktopWindow
+            || !issuer.owns_identity(binding.identity())
+        {
+            return Err(HostRequestBindingError::NotCurrent);
+        }
+        let factory = LocalGatewayAuthorizationTail {
+            journal: std::sync::Arc::downgrade(&journal),
+            pool: self.pool.clone(),
+            installation: self.installation.clone(),
+            issuer: issuer.clone(),
+            original: auth.clone(),
+        };
+        GatewayAuthorizationHostTailWitness::verify_current(&factory, auth, deadline)?;
+        let port = LocalGatewayAuthorizationCallbackPort {
+            journal: std::sync::Arc::downgrade(&journal),
+            pool: self.pool.clone(),
+            installation: self.installation.clone(),
+            issuer,
+            identity: binding.identity().clone(),
+            original: auth.clone(),
+            receiver,
+        };
+        GatewayAuthorizationHostObservation::with_callback_port(
+            HostRequestBindingKind::DesktopWindow,
+            binding.identity().clone(),
+            None,
+            Box::new(factory),
+            Box::new(port),
         )
     }
     fn verify_source_run_artifact_ids_current_before<'a>(
@@ -963,5 +1097,148 @@ impl openbot_contracts::request_binding::ArtifactCleanupHostTailWitness
             return Err(HostRequestBindingError::Unavailable);
         }
         Ok(())
+    }
+}
+
+#[cfg(feature = "desktop-local-runtime")]
+#[derive(Clone)]
+struct LocalGatewayAuthorizationTail {
+    journal: std::sync::Weak<openbot_infra::GatewayAuthorizationJournal>,
+    pool: openbot_infra::db::pool::DatabasePool,
+    installation: openbot_infra::auth::single_user::desktop_local::DesktopLocalAuthority,
+    issuer: openbot_contracts::RequestBindingIssuer,
+    original: AuthContext,
+}
+#[cfg(feature = "desktop-local-runtime")]
+impl openbot_contracts::request_binding::GatewayAuthorizationHostTailFactory
+    for LocalGatewayAuthorizationTail
+{
+    fn witness(
+        &self,
+        auth: &AuthContext,
+        session: Option<openbot_contracts::request_binding::GatewayAuthorizationSessionFacts>,
+        deadline: std::time::Instant,
+    ) -> Result<
+        Box<dyn openbot_contracts::request_binding::GatewayAuthorizationHostTailWitness>,
+        openbot_contracts::HostRequestBindingError,
+    > {
+        if session.is_some() {
+            return Err(openbot_contracts::HostRequestBindingError::NotCurrent);
+        }
+        openbot_contracts::request_binding::GatewayAuthorizationHostTailWitness::verify_current(
+            self, auth, deadline,
+        )?;
+        Ok(Box::new(self.clone()))
+    }
+}
+#[cfg(feature = "desktop-local-runtime")]
+impl openbot_contracts::request_binding::GatewayAuthorizationHostTailWitness
+    for LocalGatewayAuthorizationTail
+{
+    fn verify_current(
+        &self,
+        auth: &AuthContext,
+        deadline: std::time::Instant,
+    ) -> Result<(), openbot_contracts::HostRequestBindingError> {
+        use openbot_contracts::request_binding::{HostRequestBindingError, HostRequestBindingKind};
+        if !self.issuer.observation().is_current()
+            || auth != &self.original
+            || !self
+                .original
+                .request_binding()
+                .zip(auth.request_binding())
+                .is_some_and(|(a, b)| {
+                    a.identity().same_binding(b.identity())
+                        && b.kind() == HostRequestBindingKind::DesktopWindow
+                        && self.issuer.owns_identity(b.identity())
+                })
+        {
+            return Err(HostRequestBindingError::NotCurrent);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(HostRequestBindingError::Unavailable);
+        }
+        let journal = self
+            .journal
+            .upgrade()
+            .ok_or(HostRequestBindingError::NotCurrent)?;
+        let installation = self.installation.auth_context();
+        if !journal.matches_pool_scope(&self.pool, installation.deployment(), installation.tenant())
+        {
+            return Err(HostRequestBindingError::Unavailable);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "desktop-local-runtime")]
+struct LocalGatewayAuthorizationCallbackPort {
+    journal: std::sync::Weak<openbot_infra::GatewayAuthorizationJournal>,
+    pool: openbot_infra::db::pool::DatabasePool,
+    installation: openbot_infra::auth::single_user::desktop_local::DesktopLocalAuthority,
+    issuer: openbot_contracts::RequestBindingIssuer,
+    identity: openbot_contracts::request_binding::HostRequestBindingIdentity,
+    original: AuthContext,
+    receiver: std::sync::Arc<
+        dyn openbot_contracts::request_binding::GatewayAuthorizationCallbackUrlReceiver,
+    >,
+}
+#[cfg(feature = "desktop-local-runtime")]
+impl LocalGatewayAuthorizationCallbackPort {
+    fn check(
+        &self,
+        auth: &AuthContext,
+        target: &dyn openbot_contracts::request_binding::GatewayAuthorizationHostTarget,
+        deadline: std::time::Instant,
+    ) -> Result<(), openbot_contracts::HostRequestBindingError> {
+        use openbot_contracts::request_binding::{HostRequestBindingError, HostRequestBindingKind};
+        if std::time::Instant::now() >= deadline {
+            return Err(HostRequestBindingError::Unavailable);
+        }
+        if auth != &self.original
+            || !self.issuer.observation().is_current()
+            || !target.matches_auth(auth)
+        {
+            return Err(HostRequestBindingError::NotCurrent);
+        }
+        let binding = auth
+            .request_binding()
+            .ok_or(HostRequestBindingError::Missing)?;
+        if binding.kind() != HostRequestBindingKind::DesktopWindow
+            || !self.issuer.owns_identity(binding.identity())
+            || !self.identity.same_binding(binding.identity())
+        {
+            return Err(HostRequestBindingError::NotCurrent);
+        }
+        let journal = self
+            .journal
+            .upgrade()
+            .ok_or(HostRequestBindingError::Unavailable)?;
+        let installation = self.installation.auth_context();
+        if !journal.matches_pool_scope(&self.pool, installation.deployment(), installation.tenant())
+            || !journal.matches_host_target(target)
+        {
+            return Err(HostRequestBindingError::Unavailable);
+        }
+        Ok(())
+    }
+}
+#[cfg(feature = "desktop-local-runtime")]
+impl openbot_contracts::request_binding::GatewayAuthorizationCallbackUrlPort
+    for LocalGatewayAuthorizationCallbackPort
+{
+    fn handoff(
+        &self,
+        auth: &AuthContext,
+        target: &dyn openbot_contracts::request_binding::GatewayAuthorizationHostTarget,
+        invocation: openbot_contracts::request_binding::GatewayAuthorizationCallbackUrlInvocation<
+            '_,
+        >,
+        deadline: std::time::Instant,
+    ) -> Result<(), openbot_contracts::HostRequestBindingError> {
+        self.check(auth, target, deadline)?;
+        let result = invocation.deliver_to(&self.issuer, &self.identity, self.receiver.as_ref());
+        self.check(auth, target, deadline)?;
+        result
     }
 }

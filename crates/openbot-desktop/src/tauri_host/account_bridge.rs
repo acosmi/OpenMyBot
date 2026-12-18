@@ -2,10 +2,6 @@
 //! administration and persisted model catalog queries (`spec revision R486`).
 
 use std::io::{self, Write};
-#[cfg(target_os = "macos")]
-use std::process::Stdio;
-#[cfg(target_os = "macos")]
-use std::time::Duration;
 
 use async_trait::async_trait;
 use openbot_application::account_bridge::{
@@ -30,9 +26,6 @@ const CONNECTIONS_PATH: &str = "/api/me/account-bridge-connections";
 const LOGINS_PATH: &str = "/api/me/account-bridge-logins";
 const CATALOG_PATH: &str = "/api/me/account-bridge-model-catalog";
 
-#[cfg(target_os = "macos")]
-const BROWSER_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// Native host browser opener using `/usr/bin/open` directly without a shell and with a 5-second
 /// wait ceiling on macOS; fail-closed on unsupported targets.
 #[derive(Clone, Copy, Debug, Default)]
@@ -44,29 +37,11 @@ impl AccountBridgeBrowserOpener for SystemBrowserOpener {
         if !validate_account_bridge_https_url(https_url) {
             return Err(AccountBridgeBrowserOpenError::Unavailable);
         }
-        #[cfg(target_os = "macos")]
-        {
-            let mut child = tokio::process::Command::new("/usr/bin/open")
-                .arg(https_url)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|_| AccountBridgeBrowserOpenError::Unavailable)?;
-            match tokio::time::timeout(BROWSER_OPEN_TIMEOUT, child.wait()).await {
-                Ok(Ok(status)) if status.success() => Ok(()),
-                _ => {
-                    let _ = child.kill().await;
-                    Err(AccountBridgeBrowserOpenError::Unavailable)
-                }
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = https_url;
-            Err(AccountBridgeBrowserOpenError::Unavailable)
-        }
+        crate::system_browser::open_https_url_in_system_browser_sync(
+            https_url,
+            crate::system_browser::SYSTEM_BROWSER_OPEN_TIMEOUT,
+        )
+        .map_err(|_| AccountBridgeBrowserOpenError::Unavailable)
     }
 }
 

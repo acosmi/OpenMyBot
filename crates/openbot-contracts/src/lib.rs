@@ -106,6 +106,7 @@ pub mod revision;
 pub mod runtime_capabilities;
 pub mod sandboxed;
 pub mod screen;
+pub mod sdk_gateway_login;
 pub mod sdk_gateway_model_catalog;
 mod secret_text;
 pub mod telemetry;

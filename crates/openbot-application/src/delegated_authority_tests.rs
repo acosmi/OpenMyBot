@@ -152,7 +152,7 @@ fn subscriptions() -> [SubscriptionRequest; 4] {
 }
 
 // Fixed independent expected inventory; no wildcard in the typed projection below.
-const EXPECTED_COMMANDS: [&str; 129] = [
+const EXPECTED_COMMANDS: [&str; 134] = [
     "GetRuntimeCapabilities",
     "SaveRunMessageTextArtifact",
     "GetArtifactMetadata",
@@ -168,6 +168,11 @@ const EXPECTED_COMMANDS: [&str; 129] = [
     "ListCustomModelCatalog",
     "RefreshSdkGatewayModelCatalog",
     "ListSdkGatewayModelCatalog",
+    "BeginSdkGatewayLogin",
+    "GetSdkGatewayLogin",
+    "CancelSdkGatewayLogin",
+    "ListSdkGatewayConnections",
+    "DisconnectSdkGatewayConnection",
     "ListAccountBridgeConnections",
     "BeginAccountBridgeLogin",
     "GetAccountBridgeLogin",
@@ -301,6 +306,11 @@ fn variant_name(command: &AppCommand) -> &'static str {
         AppCommand::ListCustomModelCatalog(..) => "ListCustomModelCatalog",
         AppCommand::RefreshSdkGatewayModelCatalog(..) => "RefreshSdkGatewayModelCatalog",
         AppCommand::ListSdkGatewayModelCatalog(..) => "ListSdkGatewayModelCatalog",
+        AppCommand::BeginSdkGatewayLogin(..) => "BeginSdkGatewayLogin",
+        AppCommand::GetSdkGatewayLogin { .. } => "GetSdkGatewayLogin",
+        AppCommand::CancelSdkGatewayLogin { .. } => "CancelSdkGatewayLogin",
+        AppCommand::ListSdkGatewayConnections => "ListSdkGatewayConnections",
+        AppCommand::DisconnectSdkGatewayConnection(..) => "DisconnectSdkGatewayConnection",
         AppCommand::ListAccountBridgeConnections => "ListAccountBridgeConnections",
         AppCommand::BeginAccountBridgeLogin(..) => "BeginAccountBridgeLogin",
         AppCommand::GetAccountBridgeLogin { .. } => "GetAccountBridgeLogin",
@@ -478,6 +488,24 @@ fn commands() -> Vec<AppCommand> {
         AppCommand::ListSdkGatewayModelCatalog(SdkGatewayModelCatalogPageRequest {
             cursor: Some("invalid".into()),
         }),
+        AppCommand::BeginSdkGatewayLogin(
+            openbot_contracts::sdk_gateway_login::BeginSdkGatewayLogin {
+                name: String::new(),
+            },
+        ),
+        AppCommand::GetSdkGatewayLogin {
+            login_id: String::new(),
+        },
+        AppCommand::CancelSdkGatewayLogin {
+            login_id: String::new(),
+        },
+        AppCommand::ListSdkGatewayConnections,
+        AppCommand::DisconnectSdkGatewayConnection(
+            openbot_contracts::sdk_gateway_login::DisconnectSdkGatewayConnection {
+                connection_id: String::new(),
+                expected_revision: -1,
+            },
+        ),
         AppCommand::ListAccountBridgeConnections,
         AppCommand::BeginAccountBridgeLogin(
             openbot_contracts::account_bridge::BeginAccountBridgeLogin {
@@ -1028,6 +1056,48 @@ impl crate::sdk_gateway_model_catalog::SdkGatewayModelCatalog for Poison {
 }
 
 #[async_trait]
+impl crate::sdk_gateway_login::SdkGatewayLoginAdministration for Poison {
+    async fn begin_login(
+        &self,
+        _auth: &AuthContext,
+        _input: openbot_contracts::sdk_gateway_login::BeginSdkGatewayLogin,
+    ) -> Result<openbot_contracts::sdk_gateway_login::SdkGatewayLogin, AppError> {
+        self.touched()
+    }
+
+    async fn get_login(
+        &self,
+        _auth: &AuthContext,
+        _login_id: String,
+    ) -> Result<openbot_contracts::sdk_gateway_login::SdkGatewayLogin, AppError> {
+        self.touched()
+    }
+
+    async fn cancel_login(
+        &self,
+        _auth: &AuthContext,
+        _login_id: String,
+    ) -> Result<openbot_contracts::sdk_gateway_login::SdkGatewayLogin, AppError> {
+        self.touched()
+    }
+
+    async fn list_connections(
+        &self,
+        _auth: &AuthContext,
+    ) -> Result<openbot_contracts::sdk_gateway_login::SdkGatewayConnectionList, AppError> {
+        self.touched()
+    }
+
+    async fn disconnect_connection(
+        &self,
+        _auth: &AuthContext,
+        _input: openbot_contracts::sdk_gateway_login::DisconnectSdkGatewayConnection,
+    ) -> Result<openbot_contracts::sdk_gateway_login::SdkGatewayDisconnected, AppError> {
+        self.touched()
+    }
+}
+
+#[async_trait]
 impl crate::account_bridge::AccountBridgeAdministration for Poison {
     async fn list_connections(
         &self,
@@ -1365,6 +1435,7 @@ fn guarded() -> (Guarded, Poison) {
         .with_component_administration(Arc::new(poison.clone()))
         .with_thread_history_deletion(Arc::new(poison.clone()))
         .with_sdk_gateway_model_catalog(Arc::new(poison.clone()))
+        .with_sdk_gateway_login(Arc::new(poison.clone()))
         .with_account_bridge(Arc::new(poison.clone()));
     (app, poison)
 }
@@ -1380,7 +1451,7 @@ fn assert_untouched(app: &Guarded, poison: &Poison) {
 async fn every_command_variant_refuses_unbound_delegation_before_dispatch() {
     let (app, poison) = guarded();
     let inventory = commands();
-    assert_eq!(inventory.len(), 129);
+    assert_eq!(inventory.len(), 134);
     assert_eq!(
         inventory.iter().map(variant_name).collect::<Vec<_>>(),
         EXPECTED_COMMANDS

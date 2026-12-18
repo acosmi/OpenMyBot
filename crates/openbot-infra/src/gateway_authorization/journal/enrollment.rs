@@ -231,7 +231,9 @@ impl<'a> EnrollmentCurrent<'a> {
             .map_err(host_error)?;
         if !matches!(
             observation.kind(),
-            HostRequestBindingKind::ServerSession | HostRequestBindingKind::ServerSingleUserOwner
+            HostRequestBindingKind::ServerSession
+                | HostRequestBindingKind::ServerSingleUserOwner
+                | HostRequestBindingKind::DesktopWindow
         ) || observation.kind() != attached.kind()
             || !issuer.owns_identity(observation.identity())
             || !observation
@@ -877,7 +879,11 @@ async fn write_adoption(
     current: &EnrollmentCurrent<'_>,
     accounts: &PostgresGatewayAccounts,
     adoption: &crate::gateway_authority::EnrollmentAdoption<'_>,
-) -> (Result<Uuid, Kind>, WriteTerminal, Cleanup) {
+) -> (
+    Result<crate::gateway_authority::CommittedAdoption, Kind>,
+    WriteTerminal,
+    Cleanup,
+) {
     let original = match current.deadline() {
         Ok(cap) => cap,
         Err(e) => {
@@ -897,6 +903,14 @@ async fn write_adoption(
     let mut begin_unknown = false;
     let result = async {
         let gate = current.gate().map_err(|e| map_journal(e, false))?;
+        let admission = current
+            .pg(
+                accounts
+                    .recovery_gate()
+                    .borrow_worker_before(original.into_std()),
+                |_| Kind::Unavailable,
+            )
+            .await?;
         let observation = current
             .pg(
                 current::borrow_current(current.journal, current.auth, &gate),
@@ -906,9 +920,9 @@ async fn write_adoption(
         let tx = begin_tracked(current, &mut client, false, &mut begin_unknown).await?;
         let operation = async {
             let tail = validate_attempt(current, &gate, &tx, &observation, false).await?;
-            let secret = current
+            let committed = current
                 .io(
-                    adoption.insert(tx.as_transaction()),
+                    adoption.insert(tx.as_transaction(), admission.restore_cohort()),
                     map_authority,
                     original,
                 )
@@ -916,10 +930,10 @@ async fn write_adoption(
             current::verify_tail(tail.as_ref(), current.auth, &gate)
                 .map_err(|e| map_journal(e, false))?;
             current.check().map_err(|e| map_journal(e, false))?;
-            Ok::<_, Kind>((secret, tail))
+            Ok::<_, Kind>((committed, tail))
         }
         .await;
-        let (secret, tail) = match operation {
+        let (committed, tail) = match operation {
             Ok(value) => value,
             Err(error) => {
                 let cap = child_cap(original, Duration::from_secs(1));
@@ -944,7 +958,7 @@ async fn write_adoption(
         current::verify_tail(tail.as_ref(), current.auth, &gate)
             .map_err(|e| map_journal(e, false))?;
         current.check().map_err(|e| map_journal(e, false))?;
-        Ok(secret)
+        Ok(committed)
     }
     .await;
     let cleanup = retire(
@@ -963,7 +977,7 @@ async fn read_adoption(
     current: &EnrollmentCurrent<'_>,
     accounts: &PostgresGatewayAccounts,
     adoption: &crate::gateway_authority::EnrollmentAdoption<'_>,
-    secret: Uuid,
+    committed: &crate::gateway_authority::CommittedAdoption,
 ) -> (Result<(), Kind>, Ack, Cleanup) {
     let original = match current.deadline() {
         Ok(cap) => cap,
@@ -995,7 +1009,7 @@ async fn read_adoption(
             let tail = validate_attempt(current, &gate, &tx, &observation, true).await?;
             current
                 .io(
-                    adoption.readback(tx.as_transaction(), secret),
+                    adoption.readback(tx.as_transaction(), committed),
                     map_authority,
                     original,
                 )
@@ -1136,8 +1150,8 @@ pub(super) async fn enroll(
     let (written, write, cleanup) = write_adoption(&current, accounts, &adoption).await;
     facts.write = write;
     facts.observe(cleanup);
-    let secret = written.map_err(|e| facts.error(Stage::Write, e))?;
-    let (readback, ack, cleanup) = read_adoption(&current, accounts, &adoption, secret).await;
+    let committed = written.map_err(|e| facts.error(Stage::Write, e))?;
+    let (readback, ack, cleanup) = read_adoption(&current, accounts, &adoption, &committed).await;
     facts.readback = ack;
     facts.observe(cleanup);
     readback.map_err(|e| facts.error(Stage::Readback, e))?;
@@ -1153,7 +1167,7 @@ pub(super) async fn enroll(
         .check()
         .map_err(|e| facts.error(Stage::FinalHandoff, map_journal(e, false)))?;
     let receipt = adoption
-        .finish()
+        .finish(&committed)
         .map_err(|e| facts.error(Stage::FinalHandoff, map_authority(e)))?;
     current
         .check()

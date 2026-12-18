@@ -14,6 +14,7 @@ mod local_confirmation;
 mod memories;
 mod model_connections;
 pub(crate) mod runtime_capabilities;
+mod sdk_gateway_login;
 mod sdk_gateway_model_catalog;
 mod session_status;
 mod window_chrome;
@@ -83,8 +84,11 @@ use openbot_contracts::request_binding::{
 };
 
 use openbot_contracts::request_binding::{
-    ThreadHistoryHostObservation, ThreadHistoryHostTailFactory, ThreadHistoryHostTailWitness,
-    ThreadHistoryHostTarget, ThreadHistorySessionFacts,
+    GatewayAuthorizationCallbackUrlInvocation, GatewayAuthorizationCallbackUrlPort,
+    GatewayAuthorizationHostObservation, GatewayAuthorizationHostTailFactory,
+    GatewayAuthorizationHostTailWitness, GatewayAuthorizationHostTarget,
+    GatewayAuthorizationSessionFacts, ThreadHistoryHostObservation, ThreadHistoryHostTailFactory,
+    ThreadHistoryHostTailWitness, ThreadHistoryHostTarget, ThreadHistorySessionFacts,
 };
 use openbot_contracts::sandboxed::{
     SandboxedComponentRevisionRequest, SaveSandboxedComponentRequest,
@@ -766,6 +770,67 @@ impl HostRequestBindingGuard for WindowRequestBindingGuard {
         )
     }
 
+    fn borrow_gateway_authorization_host_before<'a>(
+        &'a self,
+        auth: &'a AuthContext,
+        target: &'a dyn GatewayAuthorizationHostTarget,
+        deadline: Instant,
+    ) -> Result<GatewayAuthorizationHostObservation<'a>, HostRequestBindingError> {
+        self.check_window(auth)?;
+        if deadline <= Instant::now() {
+            return Err(HostRequestBindingError::Unavailable);
+        }
+        let binding = auth
+            .request_binding()
+            .ok_or(HostRequestBindingError::Missing)?;
+        if !self
+            .issuer
+            .matches_desktop_window_epoch(binding.identity(), &self.label, self.id)
+        {
+            return Err(HostRequestBindingError::NotCurrent);
+        }
+        let source = self
+            .source
+            .as_ref()
+            .ok_or(HostRequestBindingError::Unavailable)?;
+        let inner = source.borrow_gateway_authorization_host_before(auth, target, deadline)?;
+        self.check_window(auth)?;
+        if inner.kind() != HostRequestBindingKind::DesktopWindow
+            || !inner.identity().same_binding(binding.identity())
+            || inner.server_session_epoch().is_some()
+        {
+            return Err(HostRequestBindingError::NotCurrent);
+        }
+        if deadline <= Instant::now() {
+            return Err(HostRequestBindingError::Unavailable);
+        }
+        let (inner_factory, inner_port) = inner.into_desktop_window_parts()?;
+        let factory = Box::new(WindowGatewayAuthorizationTailFactory {
+            window: self.repository_tail_source(),
+            original: binding.identity().clone(),
+            inner: inner_factory,
+        });
+        match inner_port {
+            Some(port) => GatewayAuthorizationHostObservation::with_callback_port(
+                HostRequestBindingKind::DesktopWindow,
+                binding.identity().clone(),
+                None,
+                factory,
+                Box::new(WindowGatewayAuthorizationCallbackPort {
+                    window: self.repository_tail_source(),
+                    original: binding.identity().clone(),
+                    inner: port,
+                }),
+            ),
+            None => GatewayAuthorizationHostObservation::from_trusted_host(
+                HostRequestBindingKind::DesktopWindow,
+                binding.identity().clone(),
+                None,
+                factory,
+            ),
+        }
+    }
+
     fn verify_source_run_artifact_ids_current_before<'a>(
         &'a self,
         auth: &'a AuthContext,
@@ -1146,6 +1211,114 @@ struct WindowThreadHistoryTailFactory<'a> {
     window: WindowRequestBindingGuard,
     original: HostRequestBindingIdentity,
     inner: ThreadHistoryHostObservation<'a>,
+}
+struct WindowGatewayAuthorizationTailFactory<'a> {
+    window: WindowRequestBindingGuard,
+    original: HostRequestBindingIdentity,
+    inner: Box<dyn GatewayAuthorizationHostTailFactory + 'a>,
+}
+struct WindowGatewayAuthorizationTail {
+    window: WindowRequestBindingGuard,
+    original: HostRequestBindingIdentity,
+    inner: Box<dyn GatewayAuthorizationHostTailWitness>,
+}
+struct WindowGatewayAuthorizationCallbackPort<'a> {
+    window: WindowRequestBindingGuard,
+    original: HostRequestBindingIdentity,
+    inner: Box<dyn GatewayAuthorizationCallbackUrlPort + 'a>,
+}
+impl GatewayAuthorizationHostTailFactory for WindowGatewayAuthorizationTailFactory<'_> {
+    fn witness(
+        &self,
+        auth: &AuthContext,
+        session: Option<GatewayAuthorizationSessionFacts>,
+        deadline: Instant,
+    ) -> Result<Box<dyn GatewayAuthorizationHostTailWitness>, HostRequestBindingError> {
+        self.window.check_window(auth)?;
+        if session.is_some()
+            || !auth
+                .request_binding()
+                .is_some_and(|binding| self.original.same_binding(binding.identity()))
+        {
+            return Err(HostRequestBindingError::NotCurrent);
+        }
+        if deadline <= Instant::now() {
+            return Err(HostRequestBindingError::Unavailable);
+        }
+        let inner = self.inner.witness(auth, None, deadline)?;
+        let witness = WindowGatewayAuthorizationTail {
+            window: self.window.repository_tail_source(),
+            original: self.original.clone(),
+            inner,
+        };
+        witness.verify_current(auth, deadline)?;
+        Ok(Box::new(witness))
+    }
+}
+impl GatewayAuthorizationHostTailWitness for WindowGatewayAuthorizationTail {
+    fn verify_current(
+        &self,
+        auth: &AuthContext,
+        deadline: Instant,
+    ) -> Result<(), HostRequestBindingError> {
+        self.window.check_window(auth)?;
+        if !auth.request_binding().is_some_and(|binding| {
+            self.original.same_binding(binding.identity())
+                && self.window.issuer.matches_desktop_window_epoch(
+                    binding.identity(),
+                    &self.window.label,
+                    self.window.id,
+                )
+        }) {
+            return Err(HostRequestBindingError::NotCurrent);
+        }
+        if deadline <= Instant::now() {
+            return Err(HostRequestBindingError::Unavailable);
+        }
+        self.inner.verify_current(auth, deadline)?;
+        self.window.check_window(auth)?;
+        if deadline <= Instant::now() {
+            return Err(HostRequestBindingError::Unavailable);
+        }
+        Ok(())
+    }
+}
+impl GatewayAuthorizationCallbackUrlPort for WindowGatewayAuthorizationCallbackPort<'_> {
+    fn handoff(
+        &self,
+        auth: &AuthContext,
+        target: &dyn GatewayAuthorizationHostTarget,
+        invocation: GatewayAuthorizationCallbackUrlInvocation<'_>,
+        deadline: Instant,
+    ) -> Result<(), HostRequestBindingError> {
+        self.window.check_window(auth)?;
+        if !auth.request_binding().is_some_and(|binding| {
+            self.original.same_binding(binding.identity())
+                && self.window.issuer.matches_desktop_window_epoch(
+                    binding.identity(),
+                    &self.window.label,
+                    self.window.id,
+                )
+        }) {
+            return Err(HostRequestBindingError::NotCurrent);
+        }
+        if deadline <= Instant::now() {
+            return Err(HostRequestBindingError::Unavailable);
+        }
+        let result = self.inner.handoff(auth, target, invocation, deadline);
+        self.window.check_window(auth)?;
+        if !auth.request_binding().is_some_and(|binding| {
+            self.original.same_binding(binding.identity())
+                && self.window.issuer.matches_desktop_window_epoch(
+                    binding.identity(),
+                    &self.window.label,
+                    self.window.id,
+                )
+        }) {
+            return Err(HostRequestBindingError::NotCurrent);
+        }
+        result
+    }
 }
 impl RememberPreferenceHostTailFactory for WindowRememberPreferenceTailFactory<'_> {
     fn witness(
@@ -1549,6 +1722,27 @@ impl DesktopTauriProtocol {
     }
 
     #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
+    pub(crate) fn with_gateway_authorization_identity_source(
+        self,
+        source: Arc<crate::local_confirmation_authority::PostgresLocalConfirmationAuthority>,
+    ) -> Result<Self, HostRequestBindingError> {
+        let expected: Arc<dyn HostRequestBindingGuard> = source.clone();
+        if self
+            .current_identity_source
+            .as_ref()
+            .is_some_and(|current| !Arc::ptr_eq(current, &expected))
+            || self
+                .local_capability_authority
+                .as_ref()
+                .is_some_and(|current| !Arc::ptr_eq(current, &source))
+        {
+            return Err(HostRequestBindingError::Unavailable);
+        }
+        source.enroll_gateway_authorization_window_issuer(&self.request_binding_issuer)?;
+        Ok(self.with_current_identity_source(source))
+    }
+
+    #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
     pub(crate) fn with_thread_history_identity_source(
         self,
         source: Arc<crate::local_confirmation_authority::PostgresLocalConfirmationAuthority>,
@@ -1936,6 +2130,9 @@ impl DesktopTauriProtocol {
             return self
                 .sdk_gateway_model_catalog_refresh(label, request, authority, raw_connection_id)
                 .await;
+        }
+        if sdk_gateway_login::owns_path(&path) {
+            return self.sdk_gateway_login(label, request, authority).await;
         }
         if account_bridge::owns_path(&path) {
             return self.account_bridge(label, request, authority).await;
@@ -9944,3 +10141,7 @@ mod artifact_deletion_local_tests;
 #[cfg(all(test, feature = "desktop-local-runtime", target_os = "macos"))]
 #[path = "tauri_host/sdk_gateway_v2_tests.rs"]
 mod sdk_gateway_v2_tests;
+
+#[cfg(all(test, feature = "desktop-local-runtime", target_os = "macos"))]
+#[path = "tauri_host/sdk_gateway_login_tests.rs"]
+mod sdk_gateway_login_tests;

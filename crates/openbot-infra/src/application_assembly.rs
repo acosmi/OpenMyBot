@@ -92,12 +92,14 @@ impl core::fmt::Debug for ChannelRoutingProviderInput {
     }
 }
 
-/// Desktop Local SDK Gateway composition input (`spec revision R489`).
+/// Desktop Local SDK Gateway composition input (`spec revision R489`/`R490`).
 pub struct DesktopSdkGatewayAssemblyInput {
     /// Canonical HTTPS gateway origin (production passes [`crate::gateway_authority::DEFAULT_SDK_GATEWAY_ORIGIN`]).
     pub origin: String,
     /// Reviewed safe dialer used for fenced gateway operations.
     pub dialer: SafeDialer,
+    /// Persistent 64-hex Desktop Local installation identifier (`desktop-instance-v1`).
+    pub installation_id: String,
 }
 
 impl core::fmt::Debug for DesktopSdkGatewayAssemblyInput {
@@ -250,6 +252,12 @@ pub struct PostgresApplicationAssembly {
         Arc<crate::gateway_authority::PostgresGatewayAccounts>,
         String,
     )>,
+    /// Desktop Local SDK Gateway authorization journal (`spec revision R490`); `None` on Server and when release budgets are incomplete.
+    pub sdk_gateway_authorization_journal:
+        Option<Arc<crate::gateway_authorization::journal::GatewayAuthorizationJournal>>,
+    sdk_gateway_journal_runtime:
+        Option<Arc<crate::gateway_authorization::journal::GatewayAuthorizationJournalRuntimeOwner>>,
+    sdk_gateway_login: Option<Arc<crate::sdk_gateway_login::PostgresSdkGatewayLoginService>>,
     terminal_runtime: Option<Arc<PostgresRunRuntime>>,
     capture_facts_closed: bool,
     #[cfg(all(feature = "server-runtime", target_os = "macos"))]
@@ -313,6 +321,12 @@ impl PostgresApplicationAssembly {
                 self.capture_facts_closed = true;
             }
             facts.drain().await;
+        }
+        if let Some(runtime_owner) = &self.sdk_gateway_journal_runtime {
+            runtime_owner.close();
+        }
+        if let Some(login) = &self.sdk_gateway_login {
+            login.shutdown().await;
         }
         let stopped = self
             .mcp_revocation_reconciler
@@ -476,22 +490,45 @@ async fn assemble_with_automation(
         )
         .map_err(|_| fail("sdk_gateway_origin"))?,
     };
-    let sdk_gateway_accounts = match sdk_gateway {
-        Some(config) => Some(Arc::new(
-            crate::gateway_authority::PostgresGatewayAccounts::new(
-                pool.clone(),
-                credential_vault.clone(),
-                deployment.clone(),
-                tenant.clone(),
-                SecretBytes::new(audit_key.to_vec()),
-                config.dialer,
-                &sdk_gateway_origin,
-                recovery_gate.clone(),
-            )
-            .map_err(|_| fail("sdk_gateway_accounts"))?,
-        )),
-        None => None,
-    };
+    let (sdk_gateway_accounts, sdk_gateway_journal_runtime, sdk_gateway_authorization_journal) =
+        match sdk_gateway {
+            Some(config) => {
+                let accounts = Arc::new(
+                    crate::gateway_authority::PostgresGatewayAccounts::new(
+                        pool.clone(),
+                        credential_vault.clone(),
+                        deployment.clone(),
+                        tenant.clone(),
+                        SecretBytes::new(audit_key.to_vec()),
+                        config.dialer,
+                        &sdk_gateway_origin,
+                        recovery_gate.clone(),
+                    )
+                    .map_err(|_| fail("sdk_gateway_accounts"))?,
+                );
+                let journal_runtime = Arc::new(
+                    crate::gateway_authorization::journal::GatewayAuthorizationJournalRuntimeOwner::new(
+                        pool.clone(),
+                        deployment.clone(),
+                        tenant.clone(),
+                        &config.installation_id,
+                    )
+                    .map_err(|_| fail("sdk_gateway_journal_runtime"))?,
+                );
+                let journal = Arc::new(
+                    crate::gateway_authorization::journal::GatewayAuthorizationJournal::new(
+                        pool.clone(),
+                        deployment.clone(),
+                        tenant.clone(),
+                        SecretBytes::new(audit_key.to_vec()),
+                        &journal_runtime,
+                    )
+                    .map_err(|_| fail("sdk_gateway_authorization_journal"))?,
+                );
+                (Some(accounts), Some(journal_runtime), Some(journal))
+            }
+            None => (None, None, None),
+        };
     let model_dataset_binding = Arc::new(
         PostgresModelDatasetBinding::unbound(pool.clone(), deployment.clone(), tenant.clone())
             .map_err(|_| fail("model_dataset_binding"))?,
@@ -724,6 +761,25 @@ async fn assemble_with_automation(
         )),
         None => None,
     };
+    let sdk_gateway_login = match (
+        &sdk_gateway_accounts,
+        &sdk_gateway_authorization_journal,
+        &sdk_gateway_model_catalog,
+    ) {
+        (Some(accounts), Some(journal), Some(catalog)) => Some(Arc::new(
+            crate::sdk_gateway_login::PostgresSdkGatewayLoginService::new(
+                deployment.clone(),
+                tenant.clone(),
+                Arc::clone(accounts),
+                Arc::clone(journal),
+                Arc::clone(catalog)
+                    as Arc<
+                        dyn openbot_application::sdk_gateway_model_catalog::SdkGatewayModelCatalog,
+                    >,
+            ),
+        )),
+        _ => None,
+    };
     let channels = ChannelRepo::new(pool.clone());
     let runtime_capability_facts = runtime_capabilities
         .as_ref()
@@ -833,6 +889,11 @@ async fn assemble_with_automation(
         Some(catalog) => application.with_sdk_gateway_model_catalog(catalog),
         None => application,
     };
+    let application = match &sdk_gateway_login {
+        Some(login) => application.with_sdk_gateway_login(Arc::clone(login)
+            as Arc<dyn openbot_application::sdk_gateway_login::SdkGatewayLoginAdministration>),
+        None => application,
+    };
     let application = match runtime_capability_collector {
         Some(collector) => application.with_runtime_capabilities(collector),
         None => application,
@@ -861,6 +922,9 @@ async fn assemble_with_automation(
         delegated_entry,
         automation_delivery,
         sdk_gateway_accounts: sdk_gateway_accounts.map(|accounts| (accounts, sdk_gateway_origin)),
+        sdk_gateway_authorization_journal,
+        sdk_gateway_journal_runtime,
+        sdk_gateway_login,
         remote_interrupts,
         mcp_catalog,
         components,
