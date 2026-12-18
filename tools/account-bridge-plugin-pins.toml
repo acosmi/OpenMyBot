@@ -1,0 +1,19 @@
+# Account bridge subprocess plugin input pins (spec revision R486).
+#
+# `protocol` and `protocol_fixture_sha256` are paired with `crates/openbot-account-bridge` and
+# `fixtures/account-bridge/protocol-1/`. Until the built plugin artifact and SBOM external inputs
+# arrive, `targets` stays empty and the artifact-bound metadata fields remain empty; `cargo xtask
+# account-bridge stage` verifies the protocol fixture digest first and then fails with
+# `account_bridge_no_pinned_target`.
+
+schema = "wrokbot-account-bridge-plugin-pins"
+schema_version = 1
+plugin_version = ""
+protocol = "wrokbot-account-bridge/1"
+protocol_fixture_sha256 = "0928d15b8f790c178ddcac6261936efd27623be5908089252fd669c9b2a1e65f"
+sbom_sha256 = ""
+source_commit = ""
+source_tree = ""
+build_recipe = ""
+vendor_hosts = []
+targets = []

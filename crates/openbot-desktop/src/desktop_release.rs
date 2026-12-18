@@ -24,6 +24,8 @@ use openbot_infra::recovery_control::{OrdinaryStartupBounds, TrustedHostRecovery
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::account_bridge_supervisor::{AccountBridgeManifestSegment, AccountBridgeVerifyError};
+pub use crate::account_bridge_supervisor::{VerifiedAccountBridge, VerifiedVendorHost};
 use crate::postgres_sidecar::{
     PostgresBundleDigest, ReviewedPostgresKeyStoreService, ReviewedPostgresSigningIdentity,
     VerifiedPostgresBundle,
@@ -147,6 +149,23 @@ struct ReleaseManifest {
     normal_capture: CaptureField,
     #[serde(default)]
     recovery_control: RecoveryControlField,
+    #[serde(default)]
+    account_bridge: AccountBridgeField,
+}
+
+/// Schema 4 carries the built-in account bridge plugin inventory (spec revision R486);
+/// schemas 1 through 3 omit the key.
+#[derive(Default)]
+enum AccountBridgeField {
+    #[default]
+    Missing,
+    Present(AccountBridgeManifestSegment),
+}
+
+impl<'de> Deserialize<'de> for AccountBridgeField {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        AccountBridgeManifestSegment::deserialize(d).map(Self::Present)
+    }
 }
 
 /// Schema 3 carries the recovery control of the release; schemas 1 and 2 omit the key.
@@ -222,19 +241,30 @@ impl ReleaseManifest {
                 (
                     &manifest.schema_version,
                     &manifest.normal_capture,
-                    &manifest.recovery_control
+                    &manifest.recovery_control,
+                    &manifest.account_bridge,
                 ),
-                (1, CaptureField::Missing, RecoveryControlField::Missing)
-                    | (
-                        2,
-                        CaptureField::Null | CaptureField::Request(_),
-                        RecoveryControlField::Missing
-                    )
-                    | (
-                        3,
-                        CaptureField::Null | CaptureField::Request(_),
-                        RecoveryControlField::Present(_)
-                    )
+                (
+                    1,
+                    CaptureField::Missing,
+                    RecoveryControlField::Missing,
+                    AccountBridgeField::Missing,
+                ) | (
+                    2,
+                    CaptureField::Null | CaptureField::Request(_),
+                    RecoveryControlField::Missing,
+                    AccountBridgeField::Missing,
+                ) | (
+                    3,
+                    CaptureField::Null | CaptureField::Request(_),
+                    RecoveryControlField::Present(_),
+                    AccountBridgeField::Missing,
+                ) | (
+                    4,
+                    CaptureField::Null | CaptureField::Request(_),
+                    RecoveryControlField::Present(_),
+                    AccountBridgeField::Present(_),
+                )
             )
             || manifest.product_name != PRODUCT_NAME
             || manifest.bundle_identifier != BUNDLE_IDENTIFIER
@@ -260,6 +290,11 @@ impl ReleaseManifest {
             && (recovery.version != 1 || recovery.host_limits.clone().checked().is_err())
         {
             return Err(DesktopReleaseError::Manifest);
+        }
+        if let AccountBridgeField::Present(account_bridge) = &manifest.account_bridge {
+            account_bridge
+                .validate_manifest()
+                .map_err(|_| DesktopReleaseError::Manifest)?;
         }
         manifest.ui.inventory(static_asset_max_bytes)?;
         let tenant_inventory = manifest.tenant.inventory(|_| TENANT_FILE_MAX_BYTES)?;
@@ -351,6 +386,7 @@ pub struct VerifiedDesktopRelease {
     tenant: VerifiedTenantTemplate,
     capture: Option<ReviewedNormalCaptureRequest>,
     pub(crate) recovery: Option<DesktopRecoveryBootstrap>,
+    pub(crate) account_bridge: Option<VerifiedAccountBridge>,
     pub(crate) original_release: Option<(File, OsString, File)>,
     #[cfg(test)]
     pub(crate) restore_test_store: Option<Arc<dyn OsSecretStore>>,
@@ -365,6 +401,12 @@ impl core::fmt::Debug for VerifiedDesktopRelease {
 }
 
 impl VerifiedDesktopRelease {
+    /// Borrow the verified built-in account bridge release segment when present
+    /// (`schema_version >= 4`, spec revision R486).
+    pub fn account_bridge(&self) -> Option<&VerifiedAccountBridge> {
+        self.account_bridge.as_ref()
+    }
+
     /// Transfer this verified release and its original request to one bounded
     /// restore owner. No process, SQL or secret-store effect starts here.
     pub fn begin_restore(
@@ -431,6 +473,15 @@ impl VerifiedDesktopRelease {
             .map_err(|_| DesktopReleaseError::Resource)?;
         let tenant_files = verify_tree(root, &manifest.tenant, |_| TENANT_FILE_MAX_BYTES)?;
         let tenant = VerifiedTenantTemplate::new(root.join(&manifest.tenant.root), tenant_files)?;
+        let account_bridge = match manifest.account_bridge {
+            AccountBridgeField::Present(account_bridge) => {
+                Some(account_bridge.verify_tree(root).map_err(|err| match err {
+                    AccountBridgeVerifyError::Manifest => DesktopReleaseError::Manifest,
+                    AccountBridgeVerifyError::Resource => DesktopReleaseError::Resource,
+                })?)
+            }
+            AccountBridgeField::Missing => None,
+        };
         let signer = ReviewedPostgresSigningIdentity::from_reviewed_release(
             manifest.postgres.signing_identity,
         )
@@ -484,6 +535,7 @@ impl VerifiedDesktopRelease {
             tenant,
             capture,
             recovery,
+            account_bridge,
             original_release: Some((parent, component, original_root)),
             #[cfg(test)]
             restore_test_store: None,
@@ -1414,5 +1466,216 @@ mod tests {
                 "allow-wrok-bot-window-chrome"
             ])
         );
+    }
+
+    fn recovery_control_fixture() -> Value {
+        let host = serde_json::to_value(TrustedHostRecoveryLimits {
+            max_request_bytes: 65_536,
+            max_activation_bytes: 262_144,
+            max_journal_frame_bytes: 65_536,
+            max_journal_bytes: 1 << 20,
+            max_journal_records: 128,
+            max_runtime_record_bytes: 65_536,
+            max_registered_runtimes: 16,
+            max_retained_operations: 16,
+            max_root_entries: 64,
+            max_temp_entries: 16,
+            max_evidence_refs: 32,
+            max_runtime_resource_facts: 32,
+            max_id_bytes: 128,
+            max_component_bytes: 255,
+            max_relative_path_bytes: 4096,
+            max_path_depth: 64,
+            max_open_files: 64,
+            max_metadata_bytes: 1 << 24,
+            admission_ns: 30_000_000_000,
+        })
+        .unwrap();
+        json!({
+            "version": 1,
+            "hostLimits": host,
+            "ordinaryStartupBounds": {
+                "effectNs": 60_000_000_000_u64,
+                "convergenceNs": 10_000_000_000_u64
+            }
+        })
+    }
+
+    fn account_bridge_fixture(bin_bytes: &[u8]) -> Value {
+        json!({
+            "root": "account-bridge",
+            "plugin_version": "7.2.71-wrok.1",
+            "protocol": "wrokbot-account-bridge/1",
+            "executable": "wrok-account-bridge",
+            "vendor_hosts": [
+                {"host": "api.openai.com", "port": 443},
+                {"host": "api.anthropic.com", "port": 443}
+            ],
+            "files": [file("wrok-account-bridge", bin_bytes)]
+        })
+    }
+
+    fn v4_fixture(bin_bytes: &[u8]) -> Value {
+        let mut value = fixture();
+        value["schema_version"] = json!(4);
+        value["normal_capture"] = Value::Null;
+        value["recovery_control"] = recovery_control_fixture();
+        value["account_bridge"] = account_bridge_fixture(bin_bytes);
+        value
+    }
+
+    #[test]
+    fn account_bridge_segment_requires_schema_v4_and_rejects_unknown_fields() {
+        let bin = b"#!/bin/sh\nexit 0\n";
+        let v4 = v4_fixture(bin);
+        assert!(parse(&v4).is_ok());
+
+        // v1..=v3 must omit `account_bridge` (and reject explicit `null` or segment object).
+        for version in 1..=3 {
+            let mut m = fixture();
+            m["schema_version"] = json!(version);
+            if version >= 2 {
+                m["normal_capture"] = Value::Null;
+            }
+            if version >= 3 {
+                m["recovery_control"] = recovery_control_fixture();
+            }
+            assert!(parse(&m).is_ok(), "v{version} baseline");
+            for bad in [Value::Null, account_bridge_fixture(bin)] {
+                let mut with_bridge = m.clone();
+                with_bridge["account_bridge"] = bad;
+                assert_eq!(
+                    parse(&with_bridge).err(),
+                    Some(DesktopReleaseError::Manifest),
+                    "v{version} must refuse account_bridge"
+                );
+            }
+        }
+
+        // v4 must include `normal_capture`, `recovery_control`, and a non-null `account_bridge`.
+        for omitted in ["normal_capture", "recovery_control", "account_bridge"] {
+            let mut missing = v4.clone();
+            missing.as_object_mut().unwrap().remove(omitted);
+            assert_eq!(
+                parse(&missing).err(),
+                Some(DesktopReleaseError::Manifest),
+                "v4 missing {omitted}"
+            );
+        }
+        let mut null_bridge = v4.clone();
+        null_bridge["account_bridge"] = Value::Null;
+        assert_eq!(
+            parse(&null_bridge).err(),
+            Some(DesktopReleaseError::Manifest)
+        );
+
+        for pointer in [
+            "/account_bridge",
+            "/account_bridge/vendor_hosts/0",
+            "/account_bridge/files/0",
+        ] {
+            let mut unknown = v4.clone();
+            unknown
+                .pointer_mut(pointer)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .insert("extra".into(), json!(1));
+            assert_eq!(
+                parse(&unknown).err(),
+                Some(DesktopReleaseError::Manifest),
+                "{pointer}"
+            );
+        }
+
+        for (pointer, bad) in [
+            ("/account_bridge/root", json!("other-bridge")),
+            (
+                "/account_bridge/protocol",
+                json!("wrokbot-account-bridge/2"),
+            ),
+            ("/account_bridge/plugin_version", json!("7.2.71")),
+            ("/account_bridge/plugin_version", json!("7.2.71-wrok.0")),
+            ("/account_bridge/executable", json!("missing-binary")),
+            ("/account_bridge/vendor_hosts", json!([])),
+            ("/account_bridge/vendor_hosts/0/host", json!("*.openai.com")),
+            ("/account_bridge/vendor_hosts/0/host", json!("127.0.0.1")),
+            ("/account_bridge/vendor_hosts/0/port", json!(8443)),
+            (
+                "/account_bridge/vendor_hosts/1/host",
+                json!("api.openai.com"),
+            ),
+        ] {
+            let mut mutated = v4.clone();
+            *mutated.pointer_mut(pointer).unwrap() = bad;
+            assert_eq!(
+                parse(&mutated).err(),
+                Some(DesktopReleaseError::Manifest),
+                "{pointer}"
+            );
+        }
+    }
+
+    #[test]
+    fn account_bridge_streaming_digest_links_and_extra_files_are_checked_at_open() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bin = b"#!/bin/sh\nexit 0\n";
+        let manifest = v4_fixture(bin);
+        let setup = |root: &Path| -> TrustedDesktopReleaseDigest {
+            let expected = write_fixture(root, &manifest);
+            let dir = root.join("account-bridge");
+            fs::create_dir(&dir).unwrap();
+            let exe = dir.join("wrok-account-bridge");
+            fs::write(&exe, bin).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+            expected
+        };
+
+        // Valid `account-bridge/` passes its streaming digest verification and reaches PG check.
+        let ok_root = TempRoot::new();
+        let ok_digest = setup(&ok_root.0);
+        assert_eq!(
+            VerifiedDesktopRelease::open(&ok_root.0, ok_digest).err(),
+            Some(DesktopReleaseError::Postgres)
+        );
+
+        // 1-byte flip, non-executable mode, extra file, empty directory, symlink, and hardlink
+        // each fail immediately with `DesktopReleaseError::Resource`.
+        for case in 0..6 {
+            let root = TempRoot::new();
+            let expected = setup(&root.0);
+            let exe = root.0.join("account-bridge/wrok-account-bridge");
+            match case {
+                0 => {
+                    let mut flipped = bin.to_vec();
+                    flipped[0] ^= 0x01;
+                    fs::write(&exe, flipped).unwrap();
+                }
+                1 => {
+                    fs::set_permissions(&exe, fs::Permissions::from_mode(0o644)).unwrap();
+                }
+                2 => {
+                    fs::write(root.0.join("account-bridge/extra.bin"), b"x").unwrap();
+                }
+                3 => {
+                    fs::create_dir(root.0.join("account-bridge/empty")).unwrap();
+                }
+                4 => {
+                    let outside = root.0.join("outside-exe");
+                    fs::rename(&exe, &outside).unwrap();
+                    symlink(&outside, &exe).unwrap();
+                }
+                _ => {
+                    let outside = root.0.join("outside-hard");
+                    fs::hard_link(&exe, &outside).unwrap();
+                }
+            }
+            assert_eq!(
+                VerifiedDesktopRelease::open(&root.0, expected).err(),
+                Some(DesktopReleaseError::Resource),
+                "case {case}"
+            );
+        }
     }
 }

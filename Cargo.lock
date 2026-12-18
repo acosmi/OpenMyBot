@@ -4787,6 +4787,7 @@ dependencies = [
  "futures-core",
  "getrandom 0.4.3",
  "http",
+ "openbot-account-bridge",
  "openbot-agent",
  "openbot-application",
  "openbot-computer",

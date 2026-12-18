@@ -22,6 +22,7 @@
 //! - `first-source-check` —— 只读核第一真源版本/R 行/PA/引擎/GUI 指针与冻结历史。
 //! - `acceptance-check` —— 核 v5/macOS 与 v6 M0/M1/full_v6 收集记录；不认证产品或发行。
 //! - `release`      —— macOS release root, signing, app assembly, notarization and verification.
+//! - `account-bridge` —— built-in account bridge plugin staging and signed digest pairing (spec revision R486).
 //! - `ci`           —— 按 v3 §16.3 的固定顺序跑本机可执行的那一段闸门。
 //!
 //! 用法（`.cargo/config.toml` 已配 alias）：
@@ -100,6 +101,9 @@ mod acceptance;
 
 #[path = "../xtask/release.rs"]
 mod release;
+
+#[path = "../xtask/account_bridge.rs"]
+mod account_bridge;
 
 #[cfg(target_os = "macos")]
 #[path = "../xtask/release_sign.rs"]
@@ -296,6 +300,9 @@ fn main() -> ExitCode {
         Some("first-source-check") => first_source::run(&args[1..]),
         Some("acceptance-check") => acceptance::run(&args[1..]),
         Some("release") => workspace_root().and_then(|root| release::run(&root, &args[1..])),
+        Some("account-bridge") => {
+            workspace_root().and_then(|root| account_bridge::run(&root, &args[1..]))
+        }
         Some("ci") => cmd_ci(),
         Some("help") | Some("--help") | Some("-h") | None => {
             print_usage();
@@ -374,6 +381,9 @@ xtask —— OpenBot 仓库闸门驱动器
                           [--keychain-profile <name>] [--expect-team <TEAMID>] [--dry-run-notarize]
                                       macOS: sign components, assemble, sign the app last, notarize
                                       (never for ad-hoc `-`), check; <name> is the certificate common name
+  cargo xtask account-bridge stage --input <dir> --app <Wrok Bot.app> --record <stage-record.json>
+  cargo xtask account-bridge record-signed --app <Wrok Bot.app> --stage-record <stage-record.json> --out <paired-record.json>
+                                      Stage pinned account-bridge plugin files and pair post-sign digests
   cargo xtask ci                      按 v3 §16.3 顺序跑本机可执行的闸门段
   cargo xtask help                    打印本帮助
 "

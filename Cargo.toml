@@ -78,6 +78,7 @@ tokio-util = { version = "=0.7.19", default-features = false }
 # 内部 crate 也走 workspace 声明。deny.toml 的 [bans.workspace-dependencies] 开了
 # `include-path-dependencies = true`，成员各写各的 path 会被判 workspace-duplicate ——
 # 那条判据要的是"同一依赖只有一个真源"，内部 crate 同样适用（改路径时只改一处）。
+openbot-account-bridge = { path = "crates/openbot-account-bridge" }
 openbot-contracts = { path = "crates/openbot-contracts" }
 openbot-domain = { path = "crates/openbot-domain" }
 openbot-application = { path = "crates/openbot-application" }
