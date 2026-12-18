@@ -20,6 +20,25 @@ use crate::primitives::{
 
 use super::templates::{FEATURED_TEMPLATE_COUNT, OFFICIAL_BOT_TEMPLATES, template_center_url};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CreateStep {
+    PickTemplate,
+    ConfigureForm,
+}
+
+/// Detect invisible zero-width or bidirectional control characters in pasted text.
+pub(crate) fn contains_hidden_control_unicode(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(
+            ch,
+            '\u{200B}'..='\u{200F}'
+                | '\u{FEFF}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+    })
+}
+
 /// Create or edit one coworker. Password bytes stay in the DOM until an explicit request and are
 /// cleared on submit/cancel; reactive state contains only validation metadata.
 #[component]
@@ -38,14 +57,6 @@ pub fn AgentEditor(
     let editing = profile.is_some();
     let id_prefix = if editing { "agent-edit" } else { "agent" };
     let heading_id = format!("{id_prefix}-editor-title");
-    let name_id = format!("{id_prefix}-name");
-    let title_id = format!("{id_prefix}-title");
-    let role_id = format!("{id_prefix}-role");
-    let visibility_id = format!("{id_prefix}-visibility");
-    let visibility_private_id = format!("{id_prefix}-visibility-private");
-    let visibility_public_id = format!("{id_prefix}-visibility-public");
-    let endpoint_id = format!("{id_prefix}-endpoint");
-    let auth_id = format!("{id_prefix}-auth");
 
     let agent_id = StoredValue::new(profile.as_ref().map(|profile| profile.id.clone()));
     let name = RwSignal::new(
@@ -82,8 +93,15 @@ pub fn AgentEditor(
         .to_owned(),
     ));
     let visibility_open = RwSignal::new(false);
+    let progressive = in_dialog && !editing;
+    let create_step = RwSignal::new(if progressive {
+        CreateStep::PickTemplate
+    } else {
+        CreateStep::ConfigureForm
+    });
     let selected_template = RwSignal::new(None::<&'static str>);
     let show_all_templates = RwSignal::new(false);
+    let remote_details = NodeRef::<leptos::html::Details>::new();
     let attempted = RwSignal::new(false);
     let pending = RwSignal::new(false);
     let write_lock = crate::configuration_writes::resource_lock(
@@ -135,6 +153,13 @@ pub fn AgentEditor(
         attempted.set(true);
         save_error.set(false);
         let Ok(request) = build() else {
+            #[cfg(target_arch = "wasm32")]
+            if (!openbot_contracts::text::trim_ecmascript(&endpoint.get_untracked()).is_empty()
+                || auth.status().get_untracked() != SecretInputStatus::Empty)
+                && let Some(details) = remote_details.get_untracked()
+            {
+                let _ = details.set_attribute("open", "");
+            }
             return;
         };
         pending.set(true);
@@ -255,7 +280,7 @@ pub fn AgentEditor(
     let remote_fields = move || {
         view! {
             <Field
-                control_id=endpoint_id.clone()
+                control_id=format!("{id_prefix}-endpoint")
                 label=move || t_string!(i18n, agents.endpoint_label).to_owned()
                 description=move || t_string!(i18n, agents.endpoint_help).to_owned()
                 disabled=locked
@@ -267,7 +292,7 @@ pub fn AgentEditor(
                 />
             </Field>
             <Field
-                control_id=auth_id.clone()
+                control_id=format!("{id_prefix}-auth")
                 label=move || t_string!(i18n, agents.auth_label).to_owned()
                 description=move || {
                     let mode_help = if editing {
@@ -313,6 +338,13 @@ pub fn AgentEditor(
     };
     let external_link_allowed = external_navigation_available();
     let template_url_copy = template_center_url(i18n.get_locale_untracked());
+    let has_hidden_unicode = Signal::derive(move || {
+        contains_hidden_control_unicode(&name.get())
+            || contains_hidden_control_unicode(&title.get())
+            || contains_hidden_control_unicode(&role.get())
+    });
+    let show_template_step =
+        Signal::derive(move || progressive && create_step.get() == CreateStep::PickTemplate);
     #[cfg(not(target_arch = "wasm32"))]
     let _ = (agent_id, on_saved);
 
@@ -333,35 +365,59 @@ pub fn AgentEditor(
                     {move || t!(i18n, agents.form_intro)}
                 </p>
             })}
-            {(!editing).then(|| view! {
+            <Show when=move || show_template_step.get()>
                 <div class="ob-agent-editor-fields">
                     <div class="ob-bot-template-bar">
                         <span class="text-xs font-medium text-fg-secondary">
                             {move || t!(i18n, agents.templates_label)}
                         </span>
-                        {if external_link_allowed {
-                            view! {
-                                <a
-                                    class="ob-bot-template-ext"
-                                    href=move || template_center_url(i18n.get_locale())
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    referrerpolicy="no-referrer"
-                                >
-                                    <span>{move || t!(i18n, agents.template_center)}</span>
-                                    <IconView icon=Icon::ExternalLink size=IconSize::Inline />
-                                </a>
-                            }
-                            .into_any()
-                        } else {
-                            view! {
-                                <span class="ob-bot-template-ext">
-                                    <span>"wrokbot.com/templates"</span>
-                                    <CopyButton text=template_url_copy />
+                        <div class="ob-compact-row-actions">
+                            <Button
+                                id="bot-templates-toggle"
+                                variant=ButtonVariant::Chip
+                                size=ButtonSize::Small
+                                disabled=locked
+                                on_activate=move |_| {
+                                    show_all_templates.update(|expanded| *expanded = !*expanded);
+                                }
+                            >
+                                <span>
+                                    {move || if show_all_templates.get() {
+                                        t_string!(i18n, agents.templates_collapse).to_owned()
+                                    } else {
+                                        t_string!(i18n, agents.templates_expand).to_owned()
+                                    }}
                                 </span>
-                            }
-                            .into_any()
-                        }}
+                                {move || if show_all_templates.get() {
+                                    view! { <IconView icon=Icon::ChevronUp size=IconSize::Inline /> }.into_any()
+                                } else {
+                                    view! { <IconView icon=Icon::ChevronDown size=IconSize::Inline /> }.into_any()
+                                }}
+                            </Button>
+                            {if external_link_allowed {
+                                view! {
+                                    <a
+                                        class="ob-bot-template-ext"
+                                        href=move || template_center_url(i18n.get_locale())
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        referrerpolicy="no-referrer"
+                                    >
+                                        <span>{move || t!(i18n, agents.template_center)}</span>
+                                        <IconView icon=Icon::ExternalLink size=IconSize::Inline />
+                                    </a>
+                                }
+                                .into_any()
+                            } else {
+                                view! {
+                                    <span class="ob-bot-template-ext">
+                                        <span>"wrokbot.com/templates"</span>
+                                        <CopyButton text=template_url_copy />
+                                    </span>
+                                }
+                                .into_any()
+                            }}
+                        </div>
                     </div>
                     <div class="ob-bot-template-grid">
                         {move || {
@@ -402,6 +458,7 @@ pub fn AgentEditor(
                                                 role.set(template.role(active_locale).to_owned());
                                                 attempted.set(false);
                                                 save_error.set(false);
+                                                create_step.set(CreateStep::ConfigureForm);
                                             }
                                         >
                                             <span aria-hidden="true">
@@ -426,43 +483,84 @@ pub fn AgentEditor(
                                 .collect_view()
                         }}
                     </div>
-                    <div class="ob-bot-template-bar">
-                        <div class="ob-compact-row-actions">
-                            <Button
-                                variant=ButtonVariant::Ghost
-                                size=ButtonSize::Small
-                                disabled=locked
-                                on_activate=move |_| {
-                                    show_all_templates.update(|expanded| *expanded = !*expanded);
-                                }
-                            >
-                                {move || if show_all_templates.get() {
-                                    t_string!(i18n, agents.templates_collapse).to_owned()
-                                } else {
-                                    t_string!(i18n, agents.templates_expand).to_owned()
-                                }}
-                            </Button>
-                            <Button
-                                variant=ButtonVariant::Ghost
-                                size=ButtonSize::Small
-                                disabled=locked
-                                on_activate=move |_| {
-                                    selected_template.set(None);
-                                    name.set(String::new());
-                                    title.set(String::new());
-                                    role.set(String::new());
-                                    attempted.set(false);
-                                    save_error.set(false);
-                                }
-                            >
+                    <button
+                        id="bot-template-custom"
+                        type="button"
+                        class="ob-bot-template-card"
+                        data-kind="custom"
+                        disabled=move || locked.get()
+                        on:click=move |_| {
+                            selected_template.set(None);
+                            name.set(String::new());
+                            title.set(String::new());
+                            role.set(String::new());
+                            attempted.set(false);
+                            save_error.set(false);
+                            create_step.set(CreateStep::ConfigureForm);
+                        }
+                    >
+                        <span class="ob-avatar" data-size="md" data-palette="0" aria-hidden="true">
+                            <IconView icon=Icon::Plus size=IconSize::Inline />
+                        </span>
+                        <span class="ob-compact-row-main">
+                            <strong class="text-sm font-semibold text-fg truncate">
                                 {move || t!(i18n, agents.template_blank)}
-                            </Button>
-                        </div>
+                            </strong>
+                            <span class="text-xs text-fg-muted truncate">
+                                {move || t!(i18n, agents.template_blank_description)}
+                            </span>
+                        </span>
+                        <span class="text-fg-muted" aria-hidden="true">
+                            <IconView icon=Icon::ChevronRight size=IconSize::Inline />
+                        </span>
+                    </button>
+                    <div class="ob-bot-template-bar">
+                        <span class="text-xs text-fg-muted">
+                            {move || t!(i18n, agents.template_honest_note)}
+                        </span>
+                        <Button
+                            variant=ButtonVariant::Ghost
+                            disabled=locked
+                            on_activate=cancel
+                        >{move || t!(i18n, common.cancel)}</Button>
+                    </div>
+                </div>
+            </Show>
+            <Show when=move || !show_template_step.get()>
+                {progressive.then(|| view! {
+                    <div class="ob-bot-template-bar">
+                        <Button
+                            id="bot-step-back"
+                            variant=ButtonVariant::Chip
+                            size=ButtonSize::Small
+                            disabled=locked
+                            on_activate=move |_| {
+                                auth.clear();
+                                attempted.set(false);
+                                save_error.set(false);
+                                create_step.set(CreateStep::PickTemplate);
+                            }
+                        >
+                            <IconView icon=Icon::ArrowLeft size=IconSize::Inline />
+                            <span>{move || t!(i18n, agents.step_back_templates)}</span>
+                        </Button>
                         <span class="flex items-center gap-2 text-xs text-fg-muted">
                             {move || {
+                                let locale = i18n.get_locale();
                                 let current = name.get();
+                                let active_label = selected_template
+                                    .get()
+                                    .and_then(|slug| {
+                                        OFFICIAL_BOT_TEMPLATES
+                                            .iter()
+                                            .find(|item| item.slug == slug)
+                                            .map(|item| item.name(locale).to_owned())
+                                    })
+                                    .unwrap_or_else(|| {
+                                        t_string!(i18n, agents.custom_role_label).to_owned()
+                                    });
                                 let preview_name = if current.trim().is_empty() {
-                                    t_string!(i18n, agents.create_title).to_owned()
+                                    active_label.clone()
                                 } else {
                                     current.clone()
                                 };
@@ -476,133 +574,134 @@ pub fn AgentEditor(
                                             size=AvatarSize::Small
                                         />
                                     </span>
+                                    <span>{active_label}</span>
                                 }
                             }}
-                            <span>{move || t!(i18n, agents.template_honest_note)}</span>
                         </span>
                     </div>
-                </div>
-            })}
-            <div class="ob-agent-editor-fields">
-                <Field
-                    control_id=name_id
-                    label=move || t_string!(i18n, agents.name_label).to_owned()
-                    error=move || t_string!(i18n, agents.name_error).to_owned()
-                    invalid=invalid_name
-                    disabled=locked
-                >
-                    <Input
-                        value=name
-                        placeholder=move || t_string!(i18n, agents.name_placeholder).to_owned()
-                    />
-                </Field>
-                <Field
-                    control_id=title_id
-                    label=move || t_string!(i18n, agents.title_label).to_owned()
-                    error=move || t_string!(i18n, agents.title_error).to_owned()
-                    invalid=invalid_title
-                    disabled=locked
-                >
-                    <Input
-                        value=title
-                        placeholder=move || t_string!(i18n, agents.title_placeholder).to_owned()
-                    />
-                </Field>
-                <Field
-                    control_id=role_id
-                    label=move || t_string!(i18n, agents.role_label).to_owned()
-                    description=move || {
-                        if !editing {
-                            t_string!(i18n, agents.role_template_help).to_owned()
-                        } else {
-                            String::new()
-                        }
-                    }
-                    error=move || t_string!(i18n, agents.role_error).to_owned()
-                    invalid=invalid_role
-                    disabled=locked
-                >
-                    <Textarea
-                        value=role
-                        placeholder=move || t_string!(i18n, agents.role_placeholder).to_owned()
-                    />
-                </Field>
-                <Field
-                    control_id=visibility_id.clone()
-                    label=move || t_string!(i18n, agents.visibility_label).to_owned()
-                    disabled=locked
-                >
-                    <Select
-                        id=visibility_id
-                        open=visibility_open
-                        value=visibility
+                })}
+                <div class="ob-agent-editor-fields">
+                    <Field
+                        control_id=format!("{id_prefix}-name")
+                        label=move || t_string!(i18n, agents.name_label).to_owned()
+                        error=move || t_string!(i18n, agents.name_error).to_owned()
+                        invalid=invalid_name
+                        disabled=locked
                     >
-                        <SelectTrigger
-                            aria_label=move || t_string!(i18n, agents.visibility_label).to_owned()
-                            placeholder=move || t_string!(i18n, agents.visibility_private).to_owned()
+                        <Input
+                            value=name
+                            placeholder=move || t_string!(i18n, agents.name_placeholder).to_owned()
                         />
-                        <SelectContent>
-                            <SelectItem
-                                id=visibility_private_id
-                                value="private"
-                                label=move || t_string!(i18n, agents.visibility_private).to_owned()
-                            >{move || t!(i18n, agents.visibility_private_help)}</SelectItem>
-                            <SelectItem
-                                id=visibility_public_id
-                                value="public"
-                                label=move || t_string!(i18n, agents.visibility_public).to_owned()
-                            >{move || t!(i18n, agents.visibility_public_help)}</SelectItem>
-                        </SelectContent>
-                    </Select>
-                </Field>
-                {if editing {
-                    remote_fields().into_any()
-                } else {
-                    view! {
-                        <details
-                            class="ob-bot-remote-disclosure"
-                            open=move || {
-                                !openbot_contracts::text::trim_ecmascript(&endpoint.get()).is_empty()
-                                    || (attempted.get()
-                                        && auth.status().get() != SecretInputStatus::Empty)
+                    </Field>
+                    <Field
+                        control_id=format!("{id_prefix}-title")
+                        label=move || t_string!(i18n, agents.title_label).to_owned()
+                        error=move || t_string!(i18n, agents.title_error).to_owned()
+                        invalid=invalid_title
+                        disabled=locked
+                    >
+                        <Input
+                            value=title
+                            placeholder=move || t_string!(i18n, agents.title_placeholder).to_owned()
+                        />
+                    </Field>
+                    <Field
+                        control_id=format!("{id_prefix}-role")
+                        label=move || t_string!(i18n, agents.role_label).to_owned()
+                        description=move || {
+                            if !editing {
+                                t_string!(i18n, agents.role_template_help).to_owned()
+                            } else {
+                                String::new()
                             }
+                        }
+                        error=move || t_string!(i18n, agents.role_error).to_owned()
+                        invalid=invalid_role
+                        disabled=locked
+                    >
+                        <Textarea
+                            value=role
+                            placeholder=move || t_string!(i18n, agents.role_placeholder).to_owned()
+                        />
+                    </Field>
+                    <Show when=move || has_hidden_unicode.get()>
+                        <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
+                            {move || t!(i18n, agents.hidden_unicode_warning)}
+                        </Notice>
+                    </Show>
+                    <Field
+                        control_id=format!("{id_prefix}-visibility")
+                        label=move || t_string!(i18n, agents.visibility_label).to_owned()
+                        disabled=locked
+                    >
+                        <Select
+                            id=format!("{id_prefix}-visibility")
+                            open=visibility_open
+                            value=visibility
                         >
-                            <summary>
-                                <span>{move || t!(i18n, agents.remote_section_toggle)}</span>
-                                <IconView icon=Icon::ChevronRight size=IconSize::Inline />
-                            </summary>
-                            <div class="ob-agent-editor-fields">{remote_fields()}</div>
-                        </details>
-                    }
-                    .into_any()
-                }}
-            </div>
-            <Show when=move || form_invalid.get()>
-                <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>{move || t!(i18n, agents.form_error)}</Notice>
-            </Show>
-            <Show when=move || save_error.get()>
-                <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>{move || t!(i18n, agents.save_error)}</Notice>
-            </Show>
-            <div class="ob-agent-editor-actions">
-                <Button
-                    variant=ButtonVariant::Primary
-                    disabled=locked
-                    on_activate=move |_| save.run(())
-                >
-                    {move || if pending.get() {
-                        t_string!(i18n, agents.saving).to_owned()
-                    } else if editing {
-                        t_string!(i18n, common.save).to_owned()
+                            <SelectTrigger
+                                aria_label=move || t_string!(i18n, agents.visibility_label).to_owned()
+                                placeholder=move || t_string!(i18n, agents.visibility_private).to_owned()
+                            />
+                            <SelectContent>
+                                <SelectItem
+                                    id=format!("{id_prefix}-visibility-private")
+                                    value="private"
+                                    label=move || t_string!(i18n, agents.visibility_private).to_owned()
+                                >{move || t!(i18n, agents.visibility_private_help)}</SelectItem>
+                                <SelectItem
+                                    id=format!("{id_prefix}-visibility-public")
+                                    value="public"
+                                    label=move || t_string!(i18n, agents.visibility_public).to_owned()
+                                >{move || t!(i18n, agents.visibility_public_help)}</SelectItem>
+                            </SelectContent>
+                        </Select>
+                    </Field>
+                    {if editing {
+                        remote_fields().into_any()
                     } else {
-                        t_string!(i18n, agents.create_action).to_owned()
+                        view! {
+                            <details
+                                class="ob-bot-remote-disclosure"
+                                node_ref=remote_details
+                            >
+                                <summary>
+                                    <span>{move || t!(i18n, agents.remote_section_toggle)}</span>
+                                    <IconView icon=Icon::ChevronRight size=IconSize::Inline />
+                                </summary>
+                                <div class="ob-agent-editor-fields">{remote_fields()}</div>
+                            </details>
+                        }
+                        .into_any()
                     }}
-                </Button>
-                <Button
-                    variant=ButtonVariant::Ghost
-                    disabled=locked
-                    on_activate=cancel
-                >{move || t!(i18n, common.cancel)}</Button>
-            </div>
+                </div>
+                <Show when=move || form_invalid.get()>
+                    <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>{move || t!(i18n, agents.form_error)}</Notice>
+                </Show>
+                <Show when=move || save_error.get()>
+                    <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>{move || t!(i18n, agents.save_error)}</Notice>
+                </Show>
+                <div class="ob-agent-editor-actions">
+                    <Button
+                        variant=ButtonVariant::Primary
+                        disabled=locked
+                        on_activate=move |_| save.run(())
+                    >
+                        {move || if pending.get() {
+                            t_string!(i18n, agents.saving).to_owned()
+                        } else if editing {
+                            t_string!(i18n, common.save).to_owned()
+                        } else {
+                            t_string!(i18n, agents.create_action).to_owned()
+                        }}
+                    </Button>
+                    <Button
+                        variant=ButtonVariant::Ghost
+                        disabled=locked
+                        on_activate=cancel
+                    >{move || t!(i18n, common.cancel)}</Button>
+                </div>
+            </Show>
         </section>
     }
 }
@@ -831,5 +930,24 @@ mod tests {
             Some("https://agent.example/ag-ui")
         );
         assert_eq!(remote.auth.unwrap().expose_value(), "Bearer secret");
+    }
+
+    #[test]
+    fn hidden_control_unicode_detector_catches_zero_width_and_bidi_controls_only() {
+        assert!(!contains_hidden_control_unicode(
+            "请帮我整理会议行动清单\nSummarize key actions (v1.0)!"
+        ));
+        for ch in [
+            '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{FEFF}', '\u{202A}',
+            '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}',
+            '\u{2069}',
+        ] {
+            let sample = format!("normal{ch}text");
+            assert!(
+                contains_hidden_control_unicode(&sample),
+                "expected hidden control U+{:04X} to be flagged",
+                ch as u32
+            );
+        }
     }
 }

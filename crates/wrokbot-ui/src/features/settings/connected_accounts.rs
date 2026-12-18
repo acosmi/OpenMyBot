@@ -20,6 +20,7 @@ use crate::primitives::{
     ItemActions, ItemDescription, ItemMedia, ItemTitle, Menu, MenuAlign, MenuContent, MenuItem,
     MenuTrigger, Notice, NoticeTone, Timestamp,
 };
+use crate::shell::app_sidebar::use_shell_account;
 
 const GOOGLE_DRIVE_SERVER_ID: &str = "google-drive";
 const CONNECT_BUTTON_ID: &str = "connected-account-connect";
@@ -58,6 +59,7 @@ struct ConnectionActionState {
 #[component]
 pub fn ConnectedAccountsPage() -> impl IntoView {
     let i18n = use_i18n();
+    let account = use_shell_account();
     let query = use_query_map();
     let page = RwSignal::new(None::<McpConnections>);
     let loading = RwSignal::new(true);
@@ -169,6 +171,21 @@ pub fn ConnectedAccountsPage() -> impl IntoView {
                         </PageRows>
                     </Show>
                 </PageSection>
+                <div id="connectors-gateway-note" class="ob-readonly-capability-bar" role="status">
+                    <span>{move || t!(i18n, settings.connectors_gateway_note)}</span>
+                    <Show when=move || account.admin_visible.get()>
+                        <a
+                            id="connectors-open-admin-plugins"
+                            class="ob-button"
+                            data-variant="chip"
+                            data-size="sm"
+                            href="/admin/plugins"
+                        >
+                            <span>{move || t!(i18n, settings.connectors_manage_plugins)}</span>
+                            <IconView icon=Icon::ChevronRight size=IconSize::Inline />
+                        </a>
+                    </Show>
+                </div>
             </Show>
         </PageShell>
     }

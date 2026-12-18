@@ -15,7 +15,9 @@ use crate::icons::Icon;
 use crate::preferences::provide_ui_preferences;
 use crate::primitives::{IconSize, IconView, Sidebar, SidebarProvider, SidebarTrigger};
 use crate::shell::AppSidebar;
-use crate::shell::app_sidebar::{AccountMenu, ShellAccount, use_shell_account};
+use crate::shell::app_sidebar::{
+    AccountMenu, ShellAccount, is_capabilities_route, use_shell_account,
+};
 
 /// The mounted page's title for the top bar, as segments read left to right
 /// (for example the assistant, then the conversation).
@@ -175,10 +177,7 @@ fn IconRail() -> impl IntoView {
                 aria-label=move || t_string!(i18n, shell.nav_capabilities).to_owned()
                 title=move || t_string!(i18n, shell.nav_capabilities).to_owned()
                 aria-current=move || {
-                    let path = loc_caps.pathname.get();
-                    (tab_current(&path, "/skills", true)
-                        || tab_current(&path, "/settings/memory", true))
-                    .then_some("page")
+                    is_capabilities_route(&loc_caps.pathname.get()).then_some("page")
                 }
             >
                 <IconView icon=Icon::Blocks size=IconSize::Navigation />
@@ -191,9 +190,8 @@ fn IconRail() -> impl IntoView {
                     title=move || t_string!(i18n, shell.nav_settings).to_owned()
                     aria-current=move || {
                         let path = loc_settings.pathname.get();
-                        (tab_current(&path, "/settings", true)
-                            && !tab_current(&path, "/settings/memory", true))
-                        .then_some("page")
+                        (tab_current(&path, "/settings", true) && !is_capabilities_route(&path))
+                            .then_some("page")
                     }
                 >
                     <IconView icon=Icon::Settings size=IconSize::Navigation />
