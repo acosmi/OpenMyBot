@@ -384,14 +384,20 @@ impl PostgresAgentContextSource {
             lease,
         )
         .await?;
-        self.load_common(lease, &client, selection, sampling).await
+        self.load_common(
+            lease,
+            &client,
+            selection.map(crate::model_runtime::ContextModelRoute::Custom),
+            sampling,
+        )
+        .await
     }
 
     async fn load_common(
         &self,
         lease: &RunExecutionLease,
         client: &tokio_postgres::Client,
-        selection: Option<openbot_application::RunModelBinding>,
+        selection: Option<crate::model_runtime::ContextModelRoute>,
         sampling: AgentSamplingContext<'_>,
     ) -> Result<ProviderRequest, AgentContextError> {
         let has_custom_selection = selection.is_some();
@@ -579,7 +585,12 @@ impl PostgresAgentContextSource {
                     &granted_mcp,
                 );
                 let route = match &selection {
-                    Some(binding) => ProviderRoute::CustomModel(binding.clone()),
+                    Some(crate::model_runtime::ContextModelRoute::Custom(binding)) => {
+                        ProviderRoute::CustomModel(binding.clone())
+                    }
+                    Some(crate::model_runtime::ContextModelRoute::SdkGateway(binding)) => {
+                        ProviderRoute::SdkGatewayModel(binding.clone())
+                    }
                     None => {
                         let route = provider_route(&configuration)?;
                         if let ProviderRoute::Extension(key) = &route
