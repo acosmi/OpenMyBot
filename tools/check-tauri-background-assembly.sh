@@ -15,8 +15,11 @@ source=$(awk '/^mod tests \{/{exit} {print}' crates/openbot-desktop/src/tauri_ba
   || fail "setup must resolve exactly one Tauri app_data_dir authority"
 [[ $(rg -c 'PostgresSidecarSupervisor::start\(' <<<"$source") == 1 ]] \
   || fail "verified PostgreSQL sidecar start owner count drift"
-[[ $(rg -c 'assemble_postgres_application\(' <<<"$source") == 1 ]] \
+[[ $(rg -c 'assemble_postgres_desktop_application\(' <<<"$source") == 1 ]] \
   || fail "shared ApplicationService assembly consumer count drift"
+if rg -n 'assemble_postgres_application\(|assemble_postgres_server_application\(' <<<"$source" >/dev/null; then
+  fail "Desktop background owner bypassed assemble_postgres_desktop_application"
+fi
 [[ $(rg -c 'create_verified_window\(' <<<"$source") == 1 ]] \
   || fail "verified first-window creation count drift"
 [[ $(rg -c 'window\.create' <<<"$source") == 1 ]] \

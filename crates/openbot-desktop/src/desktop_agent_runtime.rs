@@ -29,6 +29,7 @@ use openbot_infra::provider::context::PostgresAgentContextSource;
 use openbot_infra::provider::credential::PostgresOpenAiCredentialSource;
 use openbot_infra::provider::custom::PostgresCustomModelProvider;
 use openbot_infra::provider::openai::{OpenAiProtocol, OpenAiProvider, OpenAiProviderConfig};
+use openbot_infra::provider::sdk_gateway::PostgresSdkGatewayProvider;
 use openbot_infra::remote_agui::SafeRemoteAguiTransport;
 use openbot_infra::run_runtime::RunRelay;
 use openbot_infra::sandboxed_components::PostgresSandboxedComponentAdministration;
@@ -209,6 +210,10 @@ pub(crate) struct DesktopAgentHostInput {
     pub(crate) components: Arc<PostgresComponentAdministration>,
     pub(crate) sandboxed_components: Arc<PostgresSandboxedComponentAdministration>,
     pub(crate) provider: DesktopOpenAiProviderInput,
+    pub(crate) sdk_gateway_accounts: Option<(
+        Arc<openbot_infra::gateway_authority::PostgresGatewayAccounts>,
+        String,
+    )>,
     pub(crate) remote_transport: Arc<SafeRemoteAguiTransport>,
     pub(crate) budgets: DesktopAgentBudgets,
     pub(crate) recovery_gate: openbot_infra::recovery_control::RecoveryReadGate,
@@ -266,6 +271,7 @@ pub(crate) fn start_desktop_agent_host(
         components,
         sandboxed_components,
         provider,
+        sdk_gateway_accounts,
         remote_transport,
         budgets,
         recovery_gate,
@@ -346,22 +352,41 @@ pub(crate) fn start_desktop_agent_host(
                 SafeHttpBudget::new(PROVIDER_RESPONSE_MAX_BYTES, PROVIDER_CONNECT_TIMEOUT)
                     .map_err(|_| DesktopAgentRuntimeError::Configuration)?,
                 budgets.stall_timeout,
-                recovery_gate,
+                recovery_gate.clone(),
             )
             .map_err(|_| DesktopAgentRuntimeError::Assembly)?
             .with_model_dataset_binding(Arc::clone(&model_dataset_binding))
             .map_err(|_| DesktopAgentRuntimeError::Assembly)?,
         );
+        let mut router = ProviderRouter::new(package_provider, None)
+            .with_remote_agui(remote_provider)
+            .with_custom(custom_provider);
+        if let Some((accounts, origin)) = sdk_gateway_accounts {
+            let (Some(stall_timeout), Some(run_deadline)) =
+                (budgets.stall_timeout, budgets.run_deadline)
+            else {
+                return Err(DesktopAgentRuntimeError::Configuration);
+            };
+            let sdk_provider: Arc<dyn ProviderAdapter> = Arc::new(
+                PostgresSdkGatewayProvider::new(
+                    pool.clone(),
+                    deployment.clone(),
+                    tenant.clone(),
+                    accounts,
+                    &origin,
+                    run_deadline,
+                    stall_timeout,
+                    recovery_gate,
+                )
+                .map_err(|_| DesktopAgentRuntimeError::Assembly)?
+                .with_model_dataset_binding(Arc::clone(&model_dataset_binding))
+                .map_err(|_| DesktopAgentRuntimeError::Assembly)?,
+            );
+            router = router.with_sdk_gateway(sdk_provider);
+        }
         let provider = Arc::new(
-            RetryingProvider::new(
-                Arc::new(
-                    ProviderRouter::new(package_provider, None)
-                        .with_remote_agui(remote_provider)
-                        .with_custom(custom_provider),
-                ),
-                RetryingProviderConfig::default(),
-            )
-            .map_err(|_| DesktopAgentRuntimeError::Assembly)?,
+            RetryingProvider::new(Arc::new(router), RetryingProviderConfig::default())
+                .map_err(|_| DesktopAgentRuntimeError::Assembly)?,
         );
         let context = Arc::new(
             PostgresAgentContextSource::new(

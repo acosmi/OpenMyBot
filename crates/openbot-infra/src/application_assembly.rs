@@ -92,6 +92,23 @@ impl core::fmt::Debug for ChannelRoutingProviderInput {
     }
 }
 
+/// Desktop Local SDK Gateway composition input (`spec revision R489`).
+pub struct DesktopSdkGatewayAssemblyInput {
+    /// Canonical HTTPS gateway origin (production passes [`crate::gateway_authority::DEFAULT_SDK_GATEWAY_ORIGIN`]).
+    pub origin: String,
+    /// Reviewed safe dialer used for fenced gateway operations.
+    pub dialer: SafeDialer,
+}
+
+impl core::fmt::Debug for DesktopSdkGatewayAssemblyInput {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("DesktopSdkGatewayAssemblyInput")
+            .field("origin", &"<reviewed-https>")
+            .finish_non_exhaustive()
+    }
+}
+
 /// Explicit inputs shared by Server and the Tauri background setup.
 pub struct PostgresApplicationAssemblyInput {
     /// Held runtime gate (or the typed outside-domain admission) for worker consumers.
@@ -228,6 +245,11 @@ pub struct PostgresApplicationAssembly {
     pub delegated_entry: Option<openbot_application::DelegatedRunEntry>,
     /// Sender-key ingress admission: Some only where Server automation is assembled.
     pub automation_delivery: Option<openbot_application::automation::AutomationDeliveryEntry>,
+    /// Desktop Local SDK Gateway account authority and canonical origin (`spec revision R489`); `None` on Server and when release budgets are incomplete.
+    pub sdk_gateway_accounts: Option<(
+        Arc<crate::gateway_authority::PostgresGatewayAccounts>,
+        String,
+    )>,
     terminal_runtime: Option<Arc<PostgresRunRuntime>>,
     capture_facts_closed: bool,
     #[cfg(all(feature = "server-runtime", target_os = "macos"))]
@@ -262,6 +284,7 @@ impl core::fmt::Debug for PostgresApplicationAssembly {
             .field("provider_extensions", &self.provider_extensions.len())
             .field("delegated_entry", &self.delegated_entry.is_some())
             .field("automation_delivery", &self.automation_delivery.is_some())
+            .field("sdk_gateway_accounts", &self.sdk_gateway_accounts.is_some())
             .finish()
     }
 }
@@ -320,7 +343,15 @@ pub struct PostgresApplicationAssemblyError;
 pub async fn assemble_postgres_application(
     input: PostgresApplicationAssemblyInput,
 ) -> Result<PostgresApplicationAssembly, PostgresApplicationAssemblyError> {
-    assemble_with_automation(input, None).await
+    assemble_with_automation(input, None, None).await
+}
+
+/// Assemble Desktop Local with optional SDK Gateway authority and catalog (`spec revision R489`).
+pub async fn assemble_postgres_desktop_application(
+    input: PostgresApplicationAssemblyInput,
+    sdk_gateway: Option<DesktopSdkGatewayAssemblyInput>,
+) -> Result<PostgresApplicationAssembly, PostgresApplicationAssemblyError> {
+    assemble_with_automation(input, None, sdk_gateway).await
 }
 
 /// Assemble the Server with its own scoped PostgreSQL automation authority.
@@ -335,12 +366,13 @@ pub async fn assemble_postgres_server_application(
         input.deployment.clone(),
         input.tenant.clone(),
     );
-    assemble_with_automation(input, Some(authority)).await
+    assemble_with_automation(input, Some(authority), None).await
 }
 
 async fn assemble_with_automation(
     input: PostgresApplicationAssemblyInput,
     automation_authority: Option<crate::automation::PostgresAutomationAuthority>,
+    sdk_gateway: Option<DesktopSdkGatewayAssemblyInput>,
 ) -> Result<PostgresApplicationAssembly, PostgresApplicationAssemblyError> {
     let PostgresApplicationAssemblyInput {
         recovery_gate,
@@ -382,6 +414,9 @@ async fn assemble_with_automation(
     let delegation_authority = automation_authority
         .map(|authority| Arc::new(authority) as Arc<dyn openbot_application::DelegationAuthority>)
         .or(delegation_authority);
+    if (automation_enabled || !single_user) && sdk_gateway.is_some() {
+        return Err(fail("sdk_gateway_desktop_only"));
+    }
     let provider_extensions =
         openbot_application::ProviderExtensions::try_new(extra_provider_adapters)
             .map_err(|_| fail("provider_extensions"))?;
@@ -433,6 +468,30 @@ async fn assemble_with_automation(
         )
         .map_err(|_| fail("remote_interrupts"))?,
     );
+    let sdk_gateway_origin = match &sdk_gateway {
+        Some(config) => crate::gateway_authority::normalize_gateway_origin(&config.origin)
+            .map_err(|_| fail("sdk_gateway_origin"))?,
+        None => crate::gateway_authority::normalize_gateway_origin(
+            crate::gateway_authority::DEFAULT_SDK_GATEWAY_ORIGIN,
+        )
+        .map_err(|_| fail("sdk_gateway_origin"))?,
+    };
+    let sdk_gateway_accounts = match sdk_gateway {
+        Some(config) => Some(Arc::new(
+            crate::gateway_authority::PostgresGatewayAccounts::new(
+                pool.clone(),
+                credential_vault.clone(),
+                deployment.clone(),
+                tenant.clone(),
+                SecretBytes::new(audit_key.to_vec()),
+                config.dialer,
+                &sdk_gateway_origin,
+                recovery_gate.clone(),
+            )
+            .map_err(|_| fail("sdk_gateway_accounts"))?,
+        )),
+        None => None,
+    };
     let model_dataset_binding = Arc::new(
         PostgresModelDatasetBinding::unbound(pool.clone(), deployment.clone(), tenant.clone())
             .map_err(|_| fail("model_dataset_binding"))?,
@@ -449,6 +508,12 @@ async fn assemble_with_automation(
     .map_err(|_| fail("thread_directory"))?
     .with_model_dataset_binding(model_dataset_binding.clone())
     .map_err(|_| fail("thread_directory_model_dataset"))?;
+    let thread_directory = match &sdk_gateway_accounts {
+        Some(accounts) => thread_directory
+            .with_sdk_gateway_accounts(Arc::clone(accounts), &sdk_gateway_origin)
+            .map_err(|_| fail("thread_directory_sdk_gateway"))?,
+        None => thread_directory,
+    };
     let pending_inputs = Arc::new(openbot_application::PendingInputDispatcher::new(
         Arc::new(thread_directory.clone()),
         artifacts
@@ -645,6 +710,20 @@ async fn assemble_with_automation(
         PostgresCustomModelCatalogInventory::new(pool.clone(), deployment.clone(), tenant.clone())
             .map_err(|_| fail("custom_model_catalog"))?,
     );
+    let sdk_gateway_model_catalog = match &sdk_gateway_accounts {
+        Some(accounts) => Some(Arc::new(
+            crate::sdk_gateway_model_catalog::PostgresSdkGatewayModelCatalog::new(
+                pool.clone(),
+                deployment.clone(),
+                tenant.clone(),
+                Arc::clone(accounts),
+                &sdk_gateway_origin,
+                recovery_gate.clone(),
+            )
+            .map_err(|_| fail("sdk_gateway_model_catalog"))?,
+        )),
+        None => None,
+    };
     let channels = ChannelRepo::new(pool.clone());
     let runtime_capability_facts = runtime_capabilities
         .as_ref()
@@ -660,6 +739,7 @@ async fn assemble_with_automation(
                     .environment_api_key
                     .as_ref()
                     .map(|key| Arc::new(SecretBytes::new(key.expose().to_vec()))),
+                sdk_gateway_origin: sdk_gateway_origin.clone(),
                 channels: channels.clone(),
                 people: people.clone(),
                 threads: thread_directory.clone(),
@@ -749,6 +829,10 @@ async fn assemble_with_automation(
         Some(artifacts) => application.with_artifacts(artifacts),
         None => application,
     };
+    let application = match sdk_gateway_model_catalog {
+        Some(catalog) => application.with_sdk_gateway_model_catalog(catalog),
+        None => application,
+    };
     let application = match runtime_capability_collector {
         Some(collector) => application.with_runtime_capabilities(collector),
         None => application,
@@ -776,6 +860,7 @@ async fn assemble_with_automation(
         provider_extensions,
         delegated_entry,
         automation_delivery,
+        sdk_gateway_accounts: sdk_gateway_accounts.map(|accounts| (accounts, sdk_gateway_origin)),
         remote_interrupts,
         mcp_catalog,
         components,

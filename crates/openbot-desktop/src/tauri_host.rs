@@ -9935,3 +9935,7 @@ mod thread_history_deletion_local_tests;
 #[cfg(all(test, feature = "desktop-local-runtime", target_os = "macos"))]
 #[path = "tauri_host/artifact_deletion_local_tests.rs"]
 mod artifact_deletion_local_tests;
+
+#[cfg(all(test, feature = "desktop-local-runtime", target_os = "macos"))]
+#[path = "tauri_host/sdk_gateway_v2_tests.rs"]
+mod sdk_gateway_v2_tests;

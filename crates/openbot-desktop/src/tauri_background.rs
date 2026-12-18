@@ -19,8 +19,8 @@ use openbot_computer::screen::{
 };
 use openbot_contracts::auth::AuthContext;
 use openbot_infra::application_assembly::{
-    ChannelRoutingProviderInput, PostgresApplicationAssembly, PostgresApplicationAssemblyInput,
-    assemble_postgres_application,
+    ChannelRoutingProviderInput, DesktopSdkGatewayAssemblyInput, PostgresApplicationAssembly,
+    PostgresApplicationAssemblyInput, assemble_postgres_desktop_application,
 };
 use openbot_infra::auth::single_user::desktop_local::{
     CurrentOsUserAppDataRoot, DesktopLocalAuthority, DesktopLocalAuthorityStore,
@@ -1037,6 +1037,8 @@ pub struct DesktopLocalRuntimeConfig {
         target_os = "macos"
     ))]
     capture_request: Option<crate::desktop_release::ReviewedNormalCaptureRequest>,
+    #[cfg(test)]
+    sdk_gateway_test_override: Option<(String, openbot_infra::net::safe_http::SafeDialer)>,
 }
 
 impl DesktopLocalRuntimeConfig {
@@ -1072,7 +1074,20 @@ impl DesktopLocalRuntimeConfig {
                 target_os = "macos"
             ))]
             capture_request: None,
+            #[cfg(test)]
+            sdk_gateway_test_override: None,
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_test_sdk_gateway(
+        mut self,
+        origin: String,
+        dialer: openbot_infra::net::safe_http::SafeDialer,
+    ) -> Self {
+        self.sdk_gateway_test_override = Some((origin, dialer));
+        self
     }
 
     #[cfg(all(
@@ -2176,6 +2191,11 @@ pub(crate) struct PreparedDesktopLocalRuntime {
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(crate) artifact_administration:
         Arc<openbot_infra::artifact_administration::PostgresArtifactAdministration>,
+    #[cfg(test)]
+    sdk_gateway_accounts: Option<(
+        Arc<openbot_infra::gateway_authority::PostgresGatewayAccounts>,
+        String,
+    )>,
 }
 
 #[cfg(test)]
@@ -2198,6 +2218,15 @@ impl PreparedDesktopLocalRuntime {
 
     pub(crate) fn protocol(&self) -> &Arc<DesktopTauriProtocol> {
         &self.protocol
+    }
+
+    pub(crate) fn sdk_gateway_accounts(
+        &self,
+    ) -> Option<&(
+        Arc<openbot_infra::gateway_authority::PostgresGatewayAccounts>,
+        String,
+    )> {
+        self.sdk_gateway_accounts.as_ref()
     }
 
     pub(crate) fn shutdown(self) -> DesktopLocalShutdownWaiter {
@@ -2991,6 +3020,8 @@ pub(crate) async fn prepare_desktop_local_runtime(
             target_os = "macos"
         ))]
         mut capture_request,
+        #[cfg(test)]
+        sdk_gateway_test_override,
     } = config;
     let DesktopLocalReleaseInput {
         ui,
@@ -4063,23 +4094,30 @@ pub(crate) async fn prepare_desktop_local_runtime(
     let artifact_read_authority = artifact_administration.read_authority();
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let artifacts: Option<Arc<dyn openbot_application::artifacts::ArtifactAdministration>> = None;
+    let sdk_gateway_configured = budgets.stall_timeout.is_some() && budgets.run_deadline.is_some();
     #[cfg(target_os = "macos")]
-    let capability_factory =
-        match crate::tauri_host::runtime_capabilities::DesktopRuntimeCapabilityFactory::new(
-            pool.clone(),
-            data_plane.authority().clone(),
-        ) {
-            Ok(factory) => factory,
-            Err(_) => {
-                return Err(cleanup_data_plane(
-                    data_plane,
-                    DesktopLocalRuntimeError::Application,
-                    #[cfg(all(feature = "desktop-launcher", target_os = "macos"))]
-                    recovery_runtime.take(),
-                )
-                .await);
-            }
-        };
+    let sdk_gateway_release = if sdk_gateway_configured {
+        openbot_domain::runtime_capabilities::Evidence::Present
+    } else {
+        openbot_domain::runtime_capabilities::Evidence::Missing
+    };
+    #[cfg(target_os = "macos")]
+    let capability_factory = match crate::tauri_host::runtime_capabilities::DesktopRuntimeCapabilityFactory::new_with_sdk_gateway_release(
+        pool.clone(),
+        data_plane.authority().clone(),
+        sdk_gateway_release,
+    ) {
+        Ok(factory) => factory,
+        Err(_) => {
+            return Err(cleanup_data_plane(
+                data_plane,
+                DesktopLocalRuntimeError::Application,
+                #[cfg(all(feature = "desktop-launcher", target_os = "macos"))]
+                recovery_runtime.take(),
+            )
+            .await);
+        }
+    };
     let ui_preferences = Arc::new(DesktopUiPreferenceAdministration::new(
         preference_authority,
         app_data_root.as_path().join(DESKTOP_UI_PREFERENCES_FILE),
@@ -4163,38 +4201,63 @@ pub(crate) async fn prepare_desktop_local_runtime(
             }
             None => (ui_preferences, None, None),
         };
-    let assembly = match assemble_postgres_application(PostgresApplicationAssemblyInput {
-        recovery_gate: recovery_gate.clone(),
-        pool: pool.clone(),
-        listener_database: listener_database.clone(),
-        deployment: auth.deployment().clone(),
-        tenant: auth.tenant().clone(),
-        single_user: true,
-        admin_floor: None,
-        model: package.package.model.default_model.clone(),
-        credential_key_id: package.package.model.credential_secret_ref.clone(),
-        credential_vault,
-        audit_key,
-        remote_assertions,
-        mcp_oauth_state_key,
-        policy_store,
-        ui_preferences,
-        screen_sessions,
-        artifacts,
-        #[cfg(target_os = "macos")]
-        runtime_capabilities: Some(capability_factory.clone()),
-        #[cfg(not(target_os = "macos"))]
-        runtime_capabilities: None,
-        remote_agent_probe: remote_agent_probe.clone(),
-        managed_slot_available: false,
-        channel_routing_provider,
-        stall_timeout: budgets.stall_timeout,
-        oauth_public_url: None,
-        app_url: None,
-        extra_provider_adapters: Vec::new(),
-        run_event_subscriber: None,
-        delegation_authority: None,
-    })
+    let sdk_gateway_assembly = if sdk_gateway_configured {
+        #[cfg(test)]
+        let (origin, dialer) = match sdk_gateway_test_override {
+            Some((origin, dialer)) => (origin, dialer),
+            None => (
+                openbot_infra::gateway_authority::DEFAULT_SDK_GATEWAY_ORIGIN.to_owned(),
+                openbot_infra::net::safe_http::SafeDialer::new(
+                    openbot_infra::net::safe_http::EgressPolicy::default(),
+                ),
+            ),
+        };
+        #[cfg(not(test))]
+        let (origin, dialer) = (
+            openbot_infra::gateway_authority::DEFAULT_SDK_GATEWAY_ORIGIN.to_owned(),
+            openbot_infra::net::safe_http::SafeDialer::new(
+                openbot_infra::net::safe_http::EgressPolicy::default(),
+            ),
+        );
+        Some(DesktopSdkGatewayAssemblyInput { origin, dialer })
+    } else {
+        None
+    };
+    let assembly = match assemble_postgres_desktop_application(
+        PostgresApplicationAssemblyInput {
+            recovery_gate: recovery_gate.clone(),
+            pool: pool.clone(),
+            listener_database: listener_database.clone(),
+            deployment: auth.deployment().clone(),
+            tenant: auth.tenant().clone(),
+            single_user: true,
+            admin_floor: None,
+            model: package.package.model.default_model.clone(),
+            credential_key_id: package.package.model.credential_secret_ref.clone(),
+            credential_vault,
+            audit_key,
+            remote_assertions,
+            mcp_oauth_state_key,
+            policy_store,
+            ui_preferences,
+            screen_sessions,
+            artifacts,
+            #[cfg(target_os = "macos")]
+            runtime_capabilities: Some(capability_factory.clone()),
+            #[cfg(not(target_os = "macos"))]
+            runtime_capabilities: None,
+            remote_agent_probe: remote_agent_probe.clone(),
+            managed_slot_available: false,
+            channel_routing_provider,
+            stall_timeout: budgets.stall_timeout,
+            oauth_public_url: None,
+            app_url: None,
+            extra_provider_adapters: Vec::new(),
+            run_event_subscriber: None,
+            delegation_authority: None,
+        },
+        sdk_gateway_assembly,
+    )
     .await
     {
         Ok(assembly) => assembly,
@@ -4308,6 +4371,7 @@ pub(crate) async fn prepare_desktop_local_runtime(
         components: Arc::clone(&assembly.components),
         sandboxed_components: Arc::clone(&assembly.sandboxed_components),
         provider,
+        sdk_gateway_accounts: assembly.sdk_gateway_accounts.clone(),
         remote_transport: remote_agent_probe,
         budgets,
         recovery_gate: recovery_gate.clone(),
@@ -4587,6 +4651,8 @@ pub(crate) async fn prepare_desktop_local_runtime(
     };
     #[cfg(test)]
     let application = Arc::clone(&assembly.application);
+    #[cfg(test)]
+    let sdk_gateway_accounts_for_tests = assembly.sdk_gateway_accounts.clone();
     #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     let artifact_administration_for_tests = Arc::clone(&artifact_administration);
     #[cfg(all(
@@ -4683,6 +4749,8 @@ pub(crate) async fn prepare_desktop_local_runtime(
         application,
         #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
         artifact_administration: artifact_administration_for_tests,
+        #[cfg(test)]
+        sdk_gateway_accounts: sdk_gateway_accounts_for_tests,
         #[cfg(test)]
         pool: test_pool,
     })

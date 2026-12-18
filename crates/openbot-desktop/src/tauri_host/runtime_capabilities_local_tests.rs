@@ -713,13 +713,14 @@ impl LocalFixture {
             .load()
             .await
             .map_err(|_| "actual Local policy setup failed".to_owned())?;
+        let recovery_gate =
+            openbot_infra::recovery_control::RecoveryReadGate::outside_recovery_domain(
+                &desktop.database.clone_pool(),
+                original.deployment(),
+                original.tenant(),
+            );
         let assembly = assemble_postgres_application(PostgresApplicationAssemblyInput {
-            recovery_gate:
-                openbot_infra::recovery_control::RecoveryReadGate::outside_recovery_domain(
-                    &desktop.database.clone_pool(),
-                    original.deployment(),
-                    original.tenant(),
-                ),
+            recovery_gate: recovery_gate.clone(),
             pool: desktop.database.clone_pool(),
             listener_database: ThreadListenerDatabase::desktop_local(
                 desktop.port,
@@ -789,7 +790,9 @@ impl LocalFixture {
                 Arc::new(InProcessTransport::new(application.clone())),
             )
             .map_err(|_| "actual Local Protocol open failed".to_owned())?
-            .with_current_identity_source(source.clone()),
+            .with_current_identity_source(source.clone())
+            .with_recovery_read_gate(recovery_gate, desktop.database.pool(), &original)
+            .map_err(|_| "actual Local recovery read gate refused".to_owned())?,
         );
         actual_factory
             .install(&protocol)
