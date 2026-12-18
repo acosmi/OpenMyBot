@@ -7,12 +7,30 @@ use tokio_postgres::{Client, GenericClient, Transaction};
 
 /// Portable schema facts plus the actual raw table-ACL null state.
 pub type CustomModelV2SchemaFacts = Value;
-const REGISTERED_SCHEMA: &str =
+const REGISTERED_0047_SCHEMA: &str =
     include_str!("../../../../fixtures/db/custom-model-v2-snapshots-0047.json");
-/// The registered oracle tree, parsed once per process and borrowed by every
-/// observation (spec revision R484 ¶7984).
-static REGISTERED: std::sync::LazyLock<Option<Value>> =
-    std::sync::LazyLock::new(|| serde_json::from_str(REGISTERED_SCHEMA).ok());
+const REGISTERED_0056_SCHEMA: &str =
+    include_str!("../../../../fixtures/db/custom-model-v2-snapshots-0056.json");
+/// The registered oracle trees, each parsed once per process and borrowed by
+/// every observation (spec revision R484 ¶7984; extended for R489).
+static REGISTERED_0047: std::sync::LazyLock<Option<Value>> =
+    std::sync::LazyLock::new(|| serde_json::from_str(REGISTERED_0047_SCHEMA).ok());
+static REGISTERED_0056: std::sync::LazyLock<Option<Value>> =
+    std::sync::LazyLock::new(|| serde_json::from_str(REGISTERED_0056_SCHEMA).ok());
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotLayout {
+    Legacy0047,
+    Current0056,
+}
+
+fn layout_for_version(version: i32) -> Result<SnapshotLayout, InfraError> {
+    match version {
+        native::NATIVE_0047_VERSION..=native::NATIVE_0055_VERSION => Ok(SnapshotLayout::Legacy0047),
+        native::NATIVE_0056_VERSION => Ok(SnapshotLayout::Current0056),
+        _ => Err(corrupt("custom_model_v2_schema_invalid")),
+    }
+}
 
 const CAPTURE_SQL: &str = r####"WITH
 wanted_relations(schema_name, relation_name) AS (
@@ -570,7 +588,11 @@ fn check_storage(raw: &Value) -> Result<(), InfraError> {
     Ok(())
 }
 
-fn check_snapshot_contract(raw: &Value, owner: u32) -> Result<(), InfraError> {
+fn check_snapshot_contract(
+    raw: &Value,
+    owner: u32,
+    layout: SnapshotLayout,
+) -> Result<(), InfraError> {
     require(owner != 0 && oid(&raw["ownerAnchorRaw"]["relationOidRaw"])? != 0)?;
     require(oid(&raw["ownerAnchorRaw"]["currentUserOidRaw"])? == owner)?;
     let relations = arr(&raw["relations"])?;
@@ -598,63 +620,178 @@ fn check_snapshot_contract(raw: &Value, owner: u32) -> Result<(), InfraError> {
             && arr(&table["inheritanceParents"])?.is_empty()
             && arr(&table["inheritanceChildren"])?.is_empty(),
     )?;
-    require(table["attributeCount"] == 21 && table["checkCount"] == 14)?;
-    let names = [
-        "run_id",
-        "deployment_id",
-        "tenant_id",
-        "owner_user_id",
-        "auth_generation",
-        "connection_id",
-        "connection_revision",
-        "secret_id",
-        "protocol",
-        "endpoint",
-        "model",
-        "created_at",
-        "snapshot_schema",
-        "source",
-        "model_id",
-        "catalog_revision",
-        "dataset_id",
-        "dataset_binding_schema",
-        "dataset_initial_origin",
-        "dataset_binding_created_at",
-        "credential_policy",
-    ];
-    let types = [
-        "text",
-        "text",
-        "text",
-        "text",
-        "int8",
-        "uuid",
-        "int8",
-        "uuid",
-        "text",
-        "text",
-        "text",
-        "timestamptz",
-        "int2",
-        "text",
-        "text",
-        "int8",
-        "text",
-        "int2",
-        "text",
-        "timestamptz",
-        "text",
-    ];
+    struct SnapshotShape {
+        attrs: u64,
+        checks: u64,
+        names: &'static [&'static str],
+        types: &'static [&'static str],
+        nullable_ordinals: &'static [usize],
+        constraints: &'static [&'static str],
+    }
+    let shape = match layout {
+        SnapshotLayout::Legacy0047 => SnapshotShape {
+            attrs: 21,
+            checks: 14,
+            names: &[
+                "run_id",
+                "deployment_id",
+                "tenant_id",
+                "owner_user_id",
+                "auth_generation",
+                "connection_id",
+                "connection_revision",
+                "secret_id",
+                "protocol",
+                "endpoint",
+                "model",
+                "created_at",
+                "snapshot_schema",
+                "source",
+                "model_id",
+                "catalog_revision",
+                "dataset_id",
+                "dataset_binding_schema",
+                "dataset_initial_origin",
+                "dataset_binding_created_at",
+                "credential_policy",
+            ],
+            types: &[
+                "text",
+                "text",
+                "text",
+                "text",
+                "int8",
+                "uuid",
+                "int8",
+                "uuid",
+                "text",
+                "text",
+                "text",
+                "timestamptz",
+                "int2",
+                "text",
+                "text",
+                "int8",
+                "text",
+                "int2",
+                "text",
+                "timestamptz",
+                "text",
+            ],
+            nullable_ordinals: &[],
+            constraints: &[
+                "run_model_selection_v2_snapshots_pkey",
+                "run_model_selection_v2_snapshots_run_fkey",
+                "run_model_selection_v2_snapshots_scope_check",
+                "run_model_selection_v2_snapshots_auth_generation_nonnegative",
+                "run_model_selection_v2_snapshots_connection_revision_positive",
+                "run_model_selection_v2_snapshots_protocol_check",
+                "run_model_selection_v2_snapshots_endpoint_check",
+                "run_model_selection_v2_snapshots_model_check",
+                "run_model_selection_v2_snapshots_snapshot_schema_check",
+                "run_model_selection_v2_snapshots_source_check",
+                "run_model_selection_v2_snapshots_model_id_shape",
+                "run_model_selection_v2_snapshots_catalog_revision_positive",
+                "run_model_selection_v2_snapshots_dataset_id_check",
+                "run_model_selection_v2_snapshots_dataset_binding_schema_check",
+                "run_model_selection_v2_snapshots_dataset_initial_origin_check",
+                "run_model_selection_v2_snapshots_credential_policy_check",
+            ],
+        },
+        SnapshotLayout::Current0056 => SnapshotShape {
+            attrs: 22,
+            checks: 15,
+            names: &[
+                "run_id",
+                "deployment_id",
+                "tenant_id",
+                "owner_user_id",
+                "auth_generation",
+                "connection_id",
+                "connection_revision",
+                "secret_id",
+                "protocol",
+                "endpoint",
+                "model",
+                "created_at",
+                "snapshot_schema",
+                "source",
+                "model_id",
+                "catalog_revision",
+                "dataset_id",
+                "dataset_binding_schema",
+                "dataset_initial_origin",
+                "dataset_binding_created_at",
+                "credential_policy",
+                "account_subject",
+            ],
+            types: &[
+                "text",
+                "text",
+                "text",
+                "text",
+                "int8",
+                "uuid",
+                "int8",
+                "uuid",
+                "text",
+                "text",
+                "text",
+                "timestamptz",
+                "int2",
+                "text",
+                "text",
+                "int8",
+                "text",
+                "int2",
+                "text",
+                "timestamptz",
+                "text",
+                "text",
+            ],
+            nullable_ordinals: &[8, 22],
+            constraints: &[
+                "run_model_selection_v2_snapshots_pkey",
+                "run_model_selection_v2_snapshots_run_fkey",
+                "run_model_selection_v2_snapshots_scope_check",
+                "run_model_selection_v2_snapshots_auth_generation_nonnegative",
+                "run_model_selection_v2_snapshots_connection_revision_positive",
+                "run_model_selection_v2_snapshots_protocol_check",
+                "run_model_selection_v2_snapshots_endpoint_check",
+                "run_model_selection_v2_snapshots_model_check",
+                "run_model_selection_v2_snapshots_snapshot_schema_check",
+                "run_model_selection_v2_snapshots_source_check",
+                "run_model_selection_v2_snapshots_model_id_shape",
+                "run_model_selection_v2_snapshots_catalog_revision_positive",
+                "run_model_selection_v2_snapshots_dataset_id_check",
+                "run_model_selection_v2_snapshots_dataset_binding_schema_check",
+                "run_model_selection_v2_snapshots_dataset_initial_origin_check",
+                "run_model_selection_v2_snapshots_credential_policy_check",
+                "run_model_selection_v2_snapshots_account_subject_check",
+            ],
+        },
+    };
+    let SnapshotShape {
+        attrs: expected_attrs,
+        checks: expected_checks,
+        names,
+        types,
+        nullable_ordinals,
+        constraints: expected_constraints,
+    } = shape;
+    require(table["attributeCount"] == expected_attrs && table["checkCount"] == expected_checks)?;
     let columns = arr(&table["columns"])?;
     require(columns.len() == names.len())?;
     for (index, column) in columns.iter().enumerate() {
+        let ordinal = index + 1;
+        let expect_not_null = !nullable_ordinals.contains(&ordinal);
         require(
             text(&column["name"])? == names[index]
-                && column["ordinal"].as_u64() == Some((index + 1) as u64),
+                && column["ordinal"].as_u64() == Some(ordinal as u64),
         )?;
         require(same_identity(&column["type"], "pg_catalog", types[index]))?;
         require(
-            column["notNull"] == true
+            column["notNull"] == expect_not_null
                 && column["default"].is_null()
                 && column["identity"] == ""
                 && column["generated"] == ""
@@ -696,7 +833,7 @@ fn check_snapshot_contract(raw: &Value, owner: u32) -> Result<(), InfraError> {
         None => return Err(corrupt("acl")),
     }
     let constraints = arr(&raw["constraints"])?;
-    require(constraints.len() == 16)?;
+    require(constraints.len() == expected_constraints.len())?;
     let mut actual_names = Vec::new();
     for constraint in constraints {
         require(same_identity(
@@ -712,24 +849,7 @@ fn check_snapshot_contract(raw: &Value, owner: u32) -> Result<(), InfraError> {
         actual_names.push(text(&constraint["name"])?);
     }
     actual_names.sort_unstable();
-    let mut expected_names = [
-        "run_model_selection_v2_snapshots_pkey",
-        "run_model_selection_v2_snapshots_run_fkey",
-        "run_model_selection_v2_snapshots_scope_check",
-        "run_model_selection_v2_snapshots_auth_generation_nonnegative",
-        "run_model_selection_v2_snapshots_connection_revision_positive",
-        "run_model_selection_v2_snapshots_protocol_check",
-        "run_model_selection_v2_snapshots_endpoint_check",
-        "run_model_selection_v2_snapshots_model_check",
-        "run_model_selection_v2_snapshots_snapshot_schema_check",
-        "run_model_selection_v2_snapshots_source_check",
-        "run_model_selection_v2_snapshots_model_id_shape",
-        "run_model_selection_v2_snapshots_catalog_revision_positive",
-        "run_model_selection_v2_snapshots_dataset_id_check",
-        "run_model_selection_v2_snapshots_dataset_binding_schema_check",
-        "run_model_selection_v2_snapshots_dataset_initial_origin_check",
-        "run_model_selection_v2_snapshots_credential_policy_check",
-    ];
+    let mut expected_names = expected_constraints.to_vec();
     expected_names.sort_unstable();
     require(actual_names == expected_names)?;
     let pk = unique(constraints, |c| {
@@ -926,11 +1046,14 @@ fn check_foreign_key_hooks(raw: &Value, fk: &Value) -> Result<(), InfraError> {
     Ok(())
 }
 
-fn normalize_owner_relative(mut raw: Value) -> Result<CustomModelV2SchemaFacts, InfraError> {
+fn normalize_owner_relative(
+    mut raw: Value,
+    layout: SnapshotLayout,
+) -> Result<CustomModelV2SchemaFacts, InfraError> {
     require(raw["format"] == "custom-model-v2-snapshots-raw-v1")?;
     check_storage(&raw)?;
     let owner = oid(&raw["ownerAnchorRaw"]["ownerOidRaw"])?;
-    check_snapshot_contract(&raw, owner)?;
+    check_snapshot_contract(&raw, owner, layout)?;
     let table_acl_state = {
         let table = &raw["relations"][0];
         let is_null = table["aclIsNull"].as_bool().ok_or_else(|| corrupt("acl"))?;
@@ -1009,9 +1132,7 @@ fn normalize_owner_relative(mut raw: Value) -> Result<CustomModelV2SchemaFacts, 
     })))
 }
 
-async fn observation_on<C: GenericClient + Sync>(
-    client: &C,
-) -> Result<CustomModelV2SchemaFacts, InfraError> {
+async fn raw_observation_on<C: GenericClient + Sync>(client: &C) -> Result<Value, InfraError> {
     let row = client
         .query_one(CAPTURE_SQL, &[])
         .await
@@ -1019,12 +1140,25 @@ async fn observation_on<C: GenericClient + Sync>(
     let payload: String = row.try_get("custom_model_v2_raw").map_err(|source| {
         RowDecodeError::column("(custom_model_v2_schema)", "custom_model_v2_raw", source)
     })?;
-    let raw = serde_json::from_str(&payload).map_err(|_| corrupt("facts"))?;
-    normalize_owner_relative(raw)
+    serde_json::from_str(&payload).map_err(|_| corrupt("facts"))
 }
 
-fn compare_registered(observation: &CustomModelV2SchemaFacts) -> Result<(), InfraError> {
-    let expected = REGISTERED.as_ref().ok_or_else(|| corrupt("oracle"))?;
+async fn observation_on<C: GenericClient + Sync>(
+    client: &C,
+    layout: SnapshotLayout,
+) -> Result<CustomModelV2SchemaFacts, InfraError> {
+    normalize_owner_relative(raw_observation_on(client).await?, layout)
+}
+
+fn compare_registered(
+    observation: &CustomModelV2SchemaFacts,
+    layout: SnapshotLayout,
+) -> Result<(), InfraError> {
+    let expected = match layout {
+        SnapshotLayout::Legacy0047 => REGISTERED_0047.as_ref(),
+        SnapshotLayout::Current0056 => REGISTERED_0056.as_ref(),
+    }
+    .ok_or_else(|| corrupt("oracle"))?;
     let expected_keys = obj(expected)?
         .keys()
         .map(String::as_str)
@@ -1053,23 +1187,50 @@ fn compare_registered(observation: &CustomModelV2SchemaFacts) -> Result<(), Infr
 /// Observe full owner-relative shape and the actual table ACL state without consulting the oracle.
 /// This read-only diagnostic supplies no current user, model, dataset or credential grant.
 pub async fn capture(client: &Client) -> Result<CustomModelV2SchemaFacts, InfraError> {
-    observation_on(client).await
+    let raw = raw_observation_on(client).await?;
+    let layout = match raw["relations"]
+        .as_array()
+        .and_then(|rels| rels.first())
+        .and_then(|rel| rel["attributeCount"].as_u64())
+    {
+        Some(21) => SnapshotLayout::Legacy0047,
+        Some(22) => SnapshotLayout::Current0056,
+        _ => return Err(corrupt("facts")),
+    };
+    normalize_owner_relative(raw, layout)
 }
 
-/// Verify the complete known native prefix and the independently registered snapshot oracle.
+/// Verify the complete known native prefix and the exact registered snapshot oracle for that version.
 pub async fn verify(client: &Client) -> Result<(), InfraError> {
-    native::validate_known_prefix(client, native::NATIVE_0047_VERSION).await?;
-    compare_registered(&observation_on(client).await?)
+    let ledger = native::validate_known_prefix(client, native::NATIVE_0047_VERSION).await?;
+    let layout = layout_for_version(ledger.latest_version())?;
+    compare_registered(&observation_on(client, layout).await?, layout)
 }
 
-/// Only the original model/native transaction calls this observer after its full-prefix check.
-/// It does not acquire another client or transaction, migrate, repair or finish the transaction.
-pub(crate) async fn verify_in_transaction(tx: &Transaction<'_>) -> Result<(), InfraError> {
-    compare_registered(&observation_on(tx).await?)
+/// Explicit historical 0047..0055 snapshot layout verification on the caller's transaction.
+pub(crate) async fn verify_legacy0047_in_transaction(
+    tx: &Transaction<'_>,
+) -> Result<(), InfraError> {
+    compare_registered(
+        &observation_on(tx, SnapshotLayout::Legacy0047).await?,
+        SnapshotLayout::Legacy0047,
+    )
 }
-/// Registered oracle text length; its tree is charged once per operation.
+
+/// Version-dispatched snapshot layout verification on the caller's transaction.
+pub(crate) async fn verify_for_version_in_transaction(
+    tx: &Transaction<'_>,
+    latest: i32,
+) -> Result<(), InfraError> {
+    let layout = layout_for_version(latest)?;
+    compare_registered(&observation_on(tx, layout).await?, layout)
+}
+
+/// Combined registered oracle text length (0047 + 0056); both resident trees
+/// are paid once per restore operation.
 #[cfg(all(feature = "server-runtime", target_os = "macos"))]
-pub(crate) const ORACLE_BYTES: u64 = REGISTERED_SCHEMA.len() as u64;
+pub(crate) const ORACLE_BYTES: u64 =
+    (REGISTERED_0047_SCHEMA.len() + REGISTERED_0056_SCHEMA.len()) as u64;
 
 /// Payload text length one [`verify_in_transaction`] observes, measured on
 /// the same transaction before it runs.

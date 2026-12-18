@@ -1086,6 +1086,8 @@ pub(crate) async fn verify_v2_replay_snapshot(
         || stored.connection_revision != intent.expected_connection_revision()
         || stored.snapshot_schema != 2
         || stored.source != "custom"
+        || stored.secret_id.is_none()
+        || stored.account_subject.is_some()
         || stored.model_id != intent.model_id()
         || stored.model_id != format!("custom:{}", stored.connection_id)
         || stored.catalog_revision != intent.expected_catalog_revision()
@@ -1222,6 +1224,10 @@ async fn load_current_v2(
         }
     };
     let generation = u64::try_from(s.auth_generation).map_err(|_| bad())?;
+    let secret_id = s
+        .secret_id
+        .filter(|_| s.account_subject.is_none())
+        .ok_or_else(bad)?;
     if !anchor_matches
         || selection.source() != ModelSelectionIntentSource::Custom
         || s.snapshot_schema != 2
@@ -1303,7 +1309,7 @@ async fn load_current_v2(
           AND c.current_secret_id=$6 AND c.protocol=$7 AND c.endpoint=$8 AND c.model=$9
           AND c.enabled AND c.deleted_at IS NULL", " FOR SHARE OF c").as_ref(),
         &[&s.connection_id,&deployment.as_str(),&tenant.as_str(),&lease.actor_id().as_str(),&s.connection_revision,
-          &s.secret_id,&s.protocol,&s.endpoint,&s.model]).await.map_err(|_|E::Unavailable)?.ok_or(E::Stale)?;
+          &secret_id,&s.protocol,&s.endpoint,&s.model]).await.map_err(|_|E::Unavailable)?.ok_or(E::Stale)?;
     tx.query_opt(purpose.statement("SELECT c.connection_id FROM public.custom_model_catalogs c
         WHERE c.connection_id=$1 AND c.deployment_id=$2 AND c.tenant_id=$3 AND c.owner_user_id=$4
           AND c.model_id=$5 AND c.catalog_revision=$6 AND c.protocol=$7 AND c.endpoint=$8 AND c.model=$9
@@ -1321,7 +1327,7 @@ async fn load_current_v2(
                 )
                 .as_ref(),
             &[
-                &s.secret_id,
+                &secret_id,
                 &s.connection_id,
                 &deployment.as_str(),
                 &tenant.as_str(),
@@ -1362,7 +1368,7 @@ async fn load_current_v2(
             run: Some(lease.run_id().as_str()),
             connection_id: &s.connection_id,
             connection_revision: s.connection_revision,
-            secret_id: &s.secret_id,
+            secret_id: &secret_id,
             protocol: &s.protocol,
             endpoint: &s.endpoint,
             model: &s.model,
@@ -1400,7 +1406,7 @@ async fn load_current_v2(
         tenant.clone(),
         openbot_contracts::auth::AuthGeneration::new(generation),
         snapshot,
-        s.secret_id.to_string(),
+        secret_id.to_string(),
         normalized,
     )?;
     Ok(LoadedSelection {
