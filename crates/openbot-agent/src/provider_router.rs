@@ -14,6 +14,7 @@ pub struct ProviderRouter {
     managed: Option<Arc<dyn ProviderAdapter>>,
     remote_agui: Option<Arc<dyn ProviderAdapter>>,
     custom: Option<Arc<dyn ProviderAdapter>>,
+    sdk_gateway: Option<Arc<dyn ProviderAdapter>>,
 }
 
 impl ProviderRouter {
@@ -29,6 +30,7 @@ impl ProviderRouter {
             managed,
             remote_agui: None,
             custom: None,
+            sdk_gateway: None,
         }
     }
 
@@ -52,6 +54,13 @@ impl ProviderRouter {
         self.custom = Some(custom);
         self
     }
+
+    /// Attach the SDK Gateway v2 adapter; absence fails closed without fallback.
+    #[must_use]
+    pub fn with_sdk_gateway(mut self, sdk_gateway: Arc<dyn ProviderAdapter>) -> Self {
+        self.sdk_gateway = Some(sdk_gateway);
+        self
+    }
 }
 
 impl core::fmt::Debug for ProviderRouter {
@@ -62,6 +71,7 @@ impl core::fmt::Debug for ProviderRouter {
             .field("managed", &self.managed.is_some())
             .field("remote_agui", &self.remote_agui.is_some())
             .field("custom", &self.custom.is_some())
+            .field("sdk_gateway", &self.sdk_gateway.is_some())
             .finish()
     }
 }
@@ -83,9 +93,12 @@ impl ProviderAdapter for ProviderRouter {
                     field: "custom_model_unavailable",
                 }),
             },
-            ProviderRoute::SdkGatewayModel(_) => Err(ProviderPortError::InvalidRequest {
-                field: "sdk_gateway_unavailable",
-            }),
+            ProviderRoute::SdkGatewayModel(_) => match &self.sdk_gateway {
+                Some(provider) => provider.start(request).await,
+                None => Err(ProviderPortError::InvalidRequest {
+                    field: "sdk_gateway_unavailable",
+                }),
+            },
             ProviderRoute::PackageOpenAi => self.package_openai.start(request).await,
             ProviderRoute::Managed => match &self.managed {
                 Some(provider) => provider.start(request).await,
@@ -256,13 +269,29 @@ mod tests {
         .unwrap();
         assert_eq!(
             router
-                .start(request(ProviderRoute::SdkGatewayModel(binding)))
+                .start(request(ProviderRoute::SdkGatewayModel(binding.clone())))
                 .await
                 .err(),
             Some(ProviderPortError::InvalidRequest {
                 field: "sdk_gateway_unavailable",
             })
         );
+        assert_eq!(package.calls.load(Ordering::SeqCst), 0);
+
+        let sdk = Arc::new(CountingProvider {
+            id: "sdk-gateway",
+            calls: AtomicUsize::new(0),
+        });
+        let router_with_sdk = router.with_sdk_gateway(sdk.clone());
+        let mut sdk_session = router_with_sdk
+            .start(request(ProviderRoute::SdkGatewayModel(binding)))
+            .await
+            .unwrap();
+        assert!(matches!(
+            sdk_session.next_event().await.unwrap(),
+            Some(ProviderEvent::ResponseStarted { response_id }) if response_id == "sdk-gateway"
+        ));
+        assert_eq!(sdk.calls.load(Ordering::SeqCst), 1);
         assert_eq!(package.calls.load(Ordering::SeqCst), 0);
     }
 }

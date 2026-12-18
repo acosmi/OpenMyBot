@@ -1445,12 +1445,14 @@ async fn execute_run(inner: &Inner, activation: &mut Activation) {
         };
         state = next;
         let mut effects = effects.into_iter();
-        let Some(AgentEffect::InvokeTools(calls)) = effects.next() else {
-            return;
+        let calls = match (effects.next(), effects.next()) {
+            (Some(AgentEffect::InvokeTools(calls)), None) => calls,
+            (Some(AgentEffect::CommitTerminal(terminal)), None) => {
+                commit_terminal(&mut state, &mut journal, terminal).await;
+                return;
+            }
+            _ => return,
         };
-        if effects.next().is_some() {
-            return;
-        }
         {
             let mut control = ToolRunControl {
                 cancel: &mut activation.cancel,
@@ -6132,6 +6134,71 @@ mod tests {
             .unwrap(),
         );
         assert!(!bind_custom_model(&mut bound, &request, &run));
+    }
+
+    #[tokio::test]
+    async fn continuous_tool_calls_commit_tool_step_limit_terminal_after_ninth_sampling() {
+        let runtime = Arc::new(FakeRuntime::new());
+        let context = Arc::new(SamplingTrackingContext::default());
+        let sessions = (0..10)
+            .map(|step| {
+                vec![
+                    ProviderEvent::ToolCallCompleted {
+                        index: 0,
+                        call_id: format!("call-loop-{step}"),
+                        name: "remember".to_owned(),
+                        arguments: serde_json::json!({"content": format!("step-{step}")}),
+                    },
+                    ProviderEvent::Usage(ProviderUsage {
+                        input_tokens: 8,
+                        output_tokens: 3,
+                        total_tokens: 11,
+                        cached_input_tokens: None,
+                        cache_creation_input_tokens: None,
+                    }),
+                    ProviderEvent::Completed,
+                ]
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let provider = Arc::new(SequencedProvider {
+            sessions: StdMutex::new(sessions),
+            starts: AtomicUsize::new(0),
+        });
+        let agent = BuiltInAgentRuntime::start(
+            runtime.clone(),
+            context,
+            provider.clone(),
+            Arc::new(SingleToolInvoker),
+            Arc::new(NoAgentAudit),
+            test_config(),
+        )
+        .unwrap();
+        let consumer = agent.consumer();
+        let run = lease("run-tool-step-limit-cap");
+        assert_eq!(
+            consumer.dispatch(run.clone()).await,
+            RunDispatchDecision::Accepted
+        );
+        consumer.activate(&run).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), runtime.terminal.notified())
+            .await
+            .expect("9th tool-call sampling must commit durable ToolStepLimit terminal");
+        agent.stop().await;
+
+        assert_eq!(
+            provider.starts.load(AtomicOrdering::SeqCst),
+            usize::from(TOOL_STEP_CAP) + 1,
+            "must stop after initial + TOOL_STEP_CAP samplings without a 10th start"
+        );
+        let calls = runtime.calls();
+        assert_eq!(
+            calls.last(),
+            Some(&RuntimeCall::Finish(
+                9,
+                RunTerminal::Failed(RunFailureCode::ToolStepLimit),
+            ))
+        );
     }
 }
 

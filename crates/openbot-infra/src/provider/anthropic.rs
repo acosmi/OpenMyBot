@@ -220,7 +220,7 @@ impl ProviderAdapter for AnthropicProvider {
     }
 }
 
-fn build_request_body(
+pub(super) fn build_request_body(
     model: &str,
     request: &ProviderRequest,
 ) -> Result<Vec<u8>, ProviderPortError> {
@@ -432,7 +432,7 @@ impl AnthropicSession {
 }
 
 #[derive(Default)]
-struct AnthropicDecoder {
+pub(super) struct AnthropicDecoder {
     response_id: Option<String>,
     blocks: BTreeMap<u32, AnthropicBlock>,
     input_tokens: Option<u64>,
@@ -456,7 +456,7 @@ enum AnthropicBlock {
 }
 
 impl AnthropicDecoder {
-    fn ingest(&mut self, data: &str) -> Result<Vec<ProviderEvent>, ProviderFailure> {
+    pub(super) fn ingest(&mut self, data: &str) -> Result<Vec<ProviderEvent>, ProviderFailure> {
         if self.terminal {
             return Err(ProviderFailure::InvalidResponse);
         }
@@ -738,7 +738,7 @@ impl AnthropicDecoder {
         Ok(())
     }
 
-    fn finish(&self) -> Result<Vec<ProviderEvent>, ProviderFailure> {
+    pub(super) fn finish(&self) -> Result<Vec<ProviderEvent>, ProviderFailure> {
         if self.terminal {
             Ok(Vec::new())
         } else {

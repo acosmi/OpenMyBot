@@ -6,6 +6,7 @@ pub mod credential;
 pub mod custom;
 pub mod google;
 pub mod openai;
+pub mod sdk_gateway;
 
 mod common;
 pub(crate) mod sse;
