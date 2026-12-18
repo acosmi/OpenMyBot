@@ -203,21 +203,126 @@ impl From<StrictStoreError> for AccountBridgeAuthorityError {
     }
 }
 
+struct ZeroizingJsonKey(Zeroizing<String>);
+
+impl PartialEq for ZeroizingJsonKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
+}
+
+impl Eq for ZeroizingJsonKey {}
+
+impl std::hash::Hash for ZeroizingJsonKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.as_str().hash(state);
+    }
+}
+
+impl<'de> Deserialize<'de> for ZeroizingJsonKey {
+    fn deserialize<D: serde::de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl<'de> serde::de::Visitor<'de> for KeyVisitor {
+            type Value = ZeroizingJsonKey;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object key")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(ZeroizingJsonKey(Zeroizing::new(value.to_owned())))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(ZeroizingJsonKey(Zeroizing::new(value)))
+            }
+        }
+        deserializer.deserialize_string(KeyVisitor)
+    }
+}
+
+struct StrictUniqueJson;
+
+impl<'de> Deserialize<'de> for StrictUniqueJson {
+    fn deserialize<D: serde::de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ValueVisitor;
+        impl<'de> serde::de::Visitor<'de> for ValueVisitor {
+            type Value = StrictUniqueJson;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(StrictUniqueJson)
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(StrictUniqueJson)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(StrictUniqueJson)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(StrictUniqueJson)
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(StrictUniqueJson)
+            }
+
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(StrictUniqueJson)
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                let _zeroized = Zeroizing::new(value);
+                Ok(StrictUniqueJson)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<StrictUniqueJson>()?.is_some() {}
+                Ok(StrictUniqueJson)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                validate_unique_map(map).map(|()| StrictUniqueJson)
+            }
+        }
+        deserializer.deserialize_any(ValueVisitor)
+    }
+}
+
+fn validate_unique_map<'de, A: serde::de::MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+    let mut keys: HashSet<ZeroizingJsonKey> = HashSet::new();
+    while let Some(key) = map.next_key::<ZeroizingJsonKey>()? {
+        if !keys.insert(key) {
+            return Err(serde::de::Error::custom("duplicate JSON object key"));
+        }
+        map.next_value::<StrictUniqueJson>()?;
+    }
+    Ok(())
+}
+
 struct JsonObjectValidator;
 
 impl<'de> serde::de::Visitor<'de> for JsonObjectValidator {
     type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a JSON object")
+        formatter.write_str("a JSON object without duplicate keys")
     }
 
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        while map
-            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-            .is_some()
-        {}
-        Ok(())
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<(), A::Error> {
+        validate_unique_map(map)
     }
 }
 
@@ -229,13 +334,15 @@ pub struct SensitiveAccountBridgeTokens {
 }
 
 impl SensitiveAccountBridgeTokens {
-    /// Validate that `raw` is a UTF-8 JSON object within the 64 KiB bound without allocating
-    /// vendor token strings into non-zeroizing memory.
+    /// Validate that `raw` is a UTF-8 JSON object without duplicate keys or invalid escapes
+    /// within the 64 KiB bound, keeping any validated key allocations in zeroizing memory.
     pub fn from_json_bytes(raw: &[u8]) -> Result<Self, AccountBridgeAuthorityError> {
         if raw.is_empty() || raw.len() > MAX_ACCOUNT_BRIDGE_TOKEN_SET_BYTES {
             return Err(AccountBridgeAuthorityError::InvalidInput);
         }
-        let mut deserializer = serde_json::Deserializer::from_slice(raw);
+        let text =
+            std::str::from_utf8(raw).map_err(|_| AccountBridgeAuthorityError::InvalidInput)?;
+        let mut deserializer = serde_json::Deserializer::from_str(text);
         serde::de::Deserializer::deserialize_map(&mut deserializer, JsonObjectValidator)
             .map_err(|_| AccountBridgeAuthorityError::InvalidInput)?;
         deserializer
@@ -376,11 +483,29 @@ impl fmt::Debug for DisconnectLocalOutcome {
     }
 }
 
+/// Opened Vault credentials pairing the validated opaque token set with the persisted
+/// plugin-supplied refresh timestamp (`Unix seconds`).
+pub struct OpenedAccountBridgeTokens {
+    pub tokens: SensitiveAccountBridgeTokens,
+    pub expires_at: u64,
+}
+
+impl fmt::Debug for OpenedAccountBridgeTokens {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpenedAccountBridgeTokens")
+            .field("tokens", &self.tokens)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 /// Input payload for committing a verified `login_result` against an in-flight attempt.
 pub struct CompleteBridgeLogin<'a> {
     pub connection_name: &'a str,
     pub account_id: &'a str,
     pub tokens: &'a SensitiveAccountBridgeTokens,
+    pub expires_at: u64,
 }
 
 /// Filter and keyset cursor for listing persisted account bridge model catalog rows.
@@ -429,6 +554,7 @@ struct StoredBridgeBindingRef<'a> {
     account_id: &'a str,
     credential_generation: i64,
     auth_generation: i64,
+    expires_at: u64,
 }
 
 #[derive(Deserialize)]
@@ -440,6 +566,7 @@ struct StoredBridgeBinding {
     account_id: String,
     credential_generation: i64,
     auth_generation: i64,
+    expires_at: u64,
 }
 
 /// Active per-connection refresh session holding the PostgreSQL session advisory lock and durable
@@ -561,10 +688,12 @@ impl AccountBridgeRefreshSession {
         Ok(())
     }
 
-    /// Stage, readback-verify, commit, and post-commit-verify refreshed opaque tokens.
+    /// Stage, readback-verify, commit, and post-commit-verify refreshed opaque tokens and their
+    /// plugin-supplied refresh timestamp (`expires_at` Unix seconds).
     pub async fn commit_refresh(
         self,
         new_tokens: &SensitiveAccountBridgeTokens,
+        expires_at: u64,
     ) -> Result<AccountBridgeConnectionSummary, AccountBridgeAuthorityError> {
         if !self.admitted {
             return Err(AccountBridgeAuthorityError::ReconciliationRequired);
@@ -581,6 +710,7 @@ impl AccountBridgeRefreshSession {
             self.to_generation,
             self.auth_generation,
             new_tokens,
+            expires_at,
         )?;
         let session = Arc::clone(&self.session);
         let cancel = self.cancel.clone();
@@ -703,7 +833,9 @@ impl AccountBridgeRefreshSession {
             self.to_generation,
             self.auth_generation,
         )?;
-        if opened_staged.as_json_bytes() != new_tokens.as_json_bytes() {
+        if opened_staged.tokens.as_json_bytes() != new_tokens.as_json_bytes()
+            || opened_staged.expires_at != expires_at
+        {
             return Err(AccountBridgeAuthorityError::Corrupt);
         }
         drop(opened_staged);
@@ -843,7 +975,9 @@ impl AccountBridgeRefreshSession {
             self.to_generation,
             self.auth_generation,
         )?;
-        if verified.as_json_bytes() != new_tokens.as_json_bytes() {
+        if verified.tokens.as_json_bytes() != new_tokens.as_json_bytes()
+            || verified.expires_at != expires_at
+        {
             return Err(AccountBridgeAuthorityError::CommitUnknown);
         }
         Ok(summary)
@@ -1234,6 +1368,7 @@ impl PostgresAccountBridgeStore {
             connection_name,
             account_id,
             tokens,
+            expires_at,
         } = completion;
         let current_auth_generation = self.check_auth(auth)?;
         if attempt.deployment != self.deployment
@@ -1405,6 +1540,7 @@ impl PostgresAccountBridgeStore {
                         next_generation,
                         current_auth_generation,
                         tokens,
+                        expires_at,
                     )?;
                     tx.execute(
                         "INSERT INTO public.account_bridge_secrets(\
@@ -1470,6 +1606,7 @@ impl PostgresAccountBridgeStore {
                         1,
                         current_auth_generation,
                         tokens,
+                        expires_at,
                     )?;
                     tx.execute(
                         "INSERT INTO public.account_bridge_connections(\
@@ -1639,7 +1776,9 @@ impl PostgresAccountBridgeStore {
             credential_generation,
             current_auth_generation,
         )?;
-        if opened.as_json_bytes() != tokens.as_json_bytes() {
+        if opened.tokens.as_json_bytes() != tokens.as_json_bytes()
+            || opened.expires_at != expires_at
+        {
             return Err(AccountBridgeAuthorityError::CommitUnknown);
         }
         Ok(summary)
@@ -1658,7 +1797,7 @@ impl PostgresAccountBridgeStore {
         cancel: &CancellationToken,
         deadline: Instant,
     ) -> Result<
-        (AccountBridgeConnectionSummary, SensitiveAccountBridgeTokens),
+        (AccountBridgeConnectionSummary, OpenedAccountBridgeTokens),
         AccountBridgeAuthorityError,
     > {
         let current_auth_generation = self.check_auth(auth)?;
@@ -1775,10 +1914,8 @@ impl PostgresAccountBridgeStore {
         expected_revision: i64,
         cancel: &CancellationToken,
         deadline: Instant,
-    ) -> Result<
-        (AccountBridgeRefreshSession, SensitiveAccountBridgeTokens),
-        AccountBridgeAuthorityError,
-    > {
+    ) -> Result<(AccountBridgeRefreshSession, OpenedAccountBridgeTokens), AccountBridgeAuthorityError>
+    {
         let current_auth_generation = self.check_auth(auth)?;
         if expected_revision <= 0 {
             return Err(AccountBridgeAuthorityError::InvalidInput);
@@ -2072,6 +2209,7 @@ impl PostgresAccountBridgeStore {
                             current_auth_generation,
                         )
                         .ok()
+                        .map(|opened| opened.tokens)
                     }
                     None => None,
                 }
@@ -2725,6 +2863,7 @@ fn seal_bridge_tokens(
     credential_generation: i64,
     auth_generation: i64,
     tokens: &SensitiveAccountBridgeTokens,
+    expires_at: u64,
 ) -> Result<String, AccountBridgeAuthorityError> {
     if credential_generation <= 0 || auth_generation < 0 {
         return Err(AccountBridgeAuthorityError::InvalidInput);
@@ -2736,6 +2875,7 @@ fn seal_bridge_tokens(
         account_id,
         credential_generation,
         auth_generation,
+        expires_at,
     };
     let mut header_count = BoundedCountWriter::new(1_023);
     serde_json::to_writer(&mut header_count, &header)
@@ -2781,7 +2921,7 @@ fn open_bridge_tokens(
     account_id: &str,
     credential_generation: i64,
     expected_auth_generation: i64,
-) -> Result<SensitiveAccountBridgeTokens, AccountBridgeAuthorityError> {
+) -> Result<OpenedAccountBridgeTokens, AccountBridgeAuthorityError> {
     let opened = vault
         .open(
             &secret_id,
@@ -2816,8 +2956,12 @@ fn open_bridge_tokens(
     {
         return Err(AccountBridgeAuthorityError::Corrupt);
     }
-    SensitiveAccountBridgeTokens::from_json_bytes(token_bytes)
-        .map_err(|_| AccountBridgeAuthorityError::Corrupt)
+    let tokens = SensitiveAccountBridgeTokens::from_json_bytes(token_bytes)
+        .map_err(|_| AccountBridgeAuthorityError::Corrupt)?;
+    Ok(OpenedAccountBridgeTokens {
+        tokens,
+        expires_at: binding.expires_at,
+    })
 }
 
 async fn bounded_bridge_op<T>(
@@ -2896,7 +3040,8 @@ mod tests {
         assert!(!format!("{valid:?}").contains(sentinel));
         assert!(format!("{valid:?}").contains("[redacted]"));
 
-        // Non-object JSON values must be rejected.
+        // Non-object JSON values, invalid UTF-8, lone UTF-16 surrogates, and duplicate keys
+        // (top-level, escaped, or nested) must all be rejected at entry.
         for bad in [
             br#"[]"#.as_slice(),
             br#""string""#.as_slice(),
@@ -2905,12 +3050,26 @@ mod tests {
             br#"true"#.as_slice(),
             br#"{"a":1}{"b":2}"#.as_slice(),
             br#""#.as_slice(),
+            b"{\"k\":\"\xff\"}".as_slice(),
+            br#"{"k":"\uD800"}"#.as_slice(),
+            br#"{"\uD800":"v"}"#.as_slice(),
+            br#"{"k":1,"k":2}"#.as_slice(),
+            br#"{"a":1,"\u0061":2}"#.as_slice(),
+            br#"{"outer":{"k":1,"k":2}}"#.as_slice(),
+            br#"{"arr":[{"k":1,"k":2}]}"#.as_slice(),
         ] {
             assert_eq!(
                 SensitiveAccountBridgeTokens::from_json_bytes(bad).unwrap_err(),
                 AccountBridgeAuthorityError::InvalidInput
             );
         }
+
+        // Valid escaped Unicode, surrogate pairs, numbers, booleans, arrays, and null are accepted.
+        let complex = SensitiveAccountBridgeTokens::from_json_bytes(
+            br#"{"emoji":"\uD83D\uDE00","n":null,"b":true,"nums":[1,-2,3.5]}"#,
+        )
+        .expect("valid complex JSON object accepted");
+        assert!(complex.as_json_str().contains(r"\uD83D\uDE00"));
 
         // Exact 65_536-byte JSON object accepted; 65_537-byte rejected.
         let prefix = br#"{"k":""#;
@@ -2941,8 +3100,14 @@ mod tests {
         let auth = auth_ctx("alice", 7);
         let conn = Uuid::from_u128(0x0057);
         let secret_id = Uuid::new_v4();
+        let access_sentinel = "BRIDGE-UNIT-ACCESS-SENTINEL-0057";
+        let refresh_sentinel = "BRIDGE-UNIT-REFRESH-SENTINEL-0057";
+        let expires_at = 1_893_456_789_u64;
         let tokens = SensitiveAccountBridgeTokens::from_json_bytes(
-            br#"{"access":"a1","refresh":"r1","vendor_meta":{"plan":"pro"}}"#,
+            format!(
+                r#"{{"access":"{access_sentinel}","refresh":"{refresh_sentinel}","vendor_meta":{{"plan":"pro"}}}}"#
+            )
+            .as_bytes(),
         )
         .unwrap();
         let sealed = seal_bridge_tokens(
@@ -2955,10 +3120,11 @@ mod tests {
             3,
             7,
             &tokens,
+            expires_at,
         )
         .unwrap();
-        assert!(!sealed.contains("a1"));
-        assert!(!sealed.contains("r1"));
+        assert!(!sealed.contains(access_sentinel));
+        assert!(!sealed.contains(refresh_sentinel));
 
         let opened = open_bridge_tokens(
             &v,
@@ -2972,7 +3138,8 @@ mod tests {
             7,
         )
         .unwrap();
-        assert_eq!(opened.as_json_bytes(), tokens.as_json_bytes());
+        assert_eq!(opened.tokens.as_json_bytes(), tokens.as_json_bytes());
+        assert_eq!(opened.expires_at, expires_at);
 
         // Auth generation mismatch (e.g., after restore advancing users.auth_generation) fails.
         assert_eq!(

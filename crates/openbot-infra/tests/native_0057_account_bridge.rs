@@ -515,6 +515,7 @@ async fn account_bridge_attempt_cancel_expiry_relogin_and_zero_plaintext_in_db_a
                         connection_name: "Anthropic Bridge",
                         account_id: "acct-anth-1",
                         tokens: &tokens_v1,
+                        expires_at: 1_900_000_000,
                     },
                     &cancel,
                     deadline(),
@@ -535,8 +536,8 @@ async fn account_bridge_attempt_cancel_expiry_relogin_and_zero_plaintext_in_db_a
             client
                 .execute(
                     "UPDATE public.account_bridge_login_attempts \
-                     SET created_at=clock_timestamp() - interval '11 minutes', \
-                         expires_at=clock_timestamp() - interval '1 minute' \
+                     SET created_at = created_at - interval '11 minutes', \
+                         expires_at = expires_at - interval '11 minutes' \
                      WHERE id=$1",
                     &[&exp_id],
                 )
@@ -552,6 +553,7 @@ async fn account_bridge_attempt_cancel_expiry_relogin_and_zero_plaintext_in_db_a
                         connection_name: "Anthropic Bridge",
                         account_id: "acct-anth-1",
                         tokens: &tokens_v1,
+                        expires_at: 1_900_000_000,
                     },
                     &cancel,
                     deadline(),
@@ -587,6 +589,7 @@ async fn account_bridge_attempt_cancel_expiry_relogin_and_zero_plaintext_in_db_a
                     connection_name: "Anthropic Bridge",
                     account_id: "acct-anth-1",
                     tokens: &max_tokens,
+                    expires_at: 1_900_000_100,
                 },
                 &cancel,
                 deadline(),
@@ -644,6 +647,7 @@ async fn account_bridge_attempt_cancel_expiry_relogin_and_zero_plaintext_in_db_a
                     connection_name: "Anthropic Bridge",
                     account_id: "acct-anth-1",
                     tokens: &tokens_v1,
+                    expires_at: 1_900_000_200,
                 },
                 &cancel,
                 deadline(),
@@ -672,6 +676,7 @@ async fn account_bridge_attempt_cancel_expiry_relogin_and_zero_plaintext_in_db_a
                     connection_name: "Anthropic Bridge B",
                     account_id: "acct-anth-2",
                     tokens: &tokens_v1,
+                    expires_at: 1_900_000_300,
                 },
                 &cancel,
                 deadline(),
@@ -728,6 +733,7 @@ async fn account_bridge_refresh_durable_begin_lost_result_and_disconnect_retires
                     connection_name: "xAI Bridge",
                     account_id: "acct-xai-1",
                     tokens: &tok1,
+                    expires_at: 1_900_001_000,
                 },
                 &cancel,
                 deadline(),
@@ -735,12 +741,13 @@ async fn account_bridge_refresh_durable_begin_lost_result_and_disconnect_retires
             .await
             .unwrap();
 
-        // 1. Full durable refresh: begin -> admit -> commit advances generation 1 -> 2.
+        // 1. Full durable refresh: begin -> admit -> commit advances generation 1 -> 2 and updates expires_at.
         let (mut refresh1, opened1) = store
             .begin_refresh(&auth, conn.id, 1, &cancel, deadline())
             .await
             .unwrap();
-        assert_eq!(opened1.as_json_bytes(), tok1.as_json_bytes());
+        assert_eq!(opened1.tokens.as_json_bytes(), tok1.as_json_bytes());
+        assert_eq!(opened1.expires_at, 1_900_001_000);
         // Verify durable rotation_pending in PG BEFORE refresh frame is sent.
         {
             let client = pool.get().await.unwrap();
@@ -756,14 +763,15 @@ async fn account_bridge_refresh_durable_begin_lost_result_and_disconnect_retires
         }
         refresh1.admit_refresh_send().await.unwrap();
         let tok2 = SensitiveAccountBridgeTokens::from_json_bytes(br#"{"t":"gen2"}"#).unwrap();
-        let after_ref1 = refresh1.commit_refresh(&tok2).await.unwrap();
+        let after_ref1 = refresh1.commit_refresh(&tok2, 1_900_002_000).await.unwrap();
         assert_eq!(after_ref1.state, AccountBridgeConnectionState::Ready);
         assert_eq!(after_ref1.credential_generation, 2);
         let (_, loaded2) = store
             .load_ready_credentials(&auth, conn.id, Some(1), &cancel, deadline())
             .await
             .unwrap();
-        assert_eq!(loaded2.as_json_bytes(), tok2.as_json_bytes());
+        assert_eq!(loaded2.tokens.as_json_bytes(), tok2.as_json_bytes());
+        assert_eq!(loaded2.expires_at, 1_900_002_000);
 
         // 2. Lost refresh_result: durable begin + admit, then drop session without commit.
         let (mut lost_refresh, _) = store
@@ -811,6 +819,7 @@ async fn account_bridge_refresh_durable_begin_lost_result_and_disconnect_retires
                     connection_name: "xAI Bridge",
                     account_id: "acct-xai-1",
                     tokens: &tok4,
+                    expires_at: 1_900_004_000,
                 },
                 &cancel,
                 deadline(),
@@ -929,6 +938,7 @@ async fn account_bridge_people_admin_cascade_and_persisted_model_catalog_revisio
                     connection_name: "Qwen Bridge",
                     account_id: "acct-qwen-1",
                     tokens: &tok,
+                    expires_at: 1_900_005_000,
                 },
                 &cancel,
                 deadline(),

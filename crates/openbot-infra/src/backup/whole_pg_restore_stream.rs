@@ -8704,6 +8704,7 @@ INSERT INTO public.tool_attempts(tool_call_id,attempt_seq,attempt_id,capability_
                     connection_name: "OpenAI Bridge",
                     account_id: "acct-openai-restore",
                     tokens: &tokens_v1,
+                    expires_at: 1_900_100_000,
                 },
                 &cancel,
                 op_deadline(),
@@ -8718,7 +8719,11 @@ INSERT INTO public.tool_attempts(tool_call_id,attempt_seq,attempt_id,capability_
             .load_ready_credentials(&auth7, conn.id, Some(1), &cancel, op_deadline())
             .await
             .unwrap();
-        assert_eq!(loaded_before.as_json_bytes(), tokens_v1.as_json_bytes());
+        assert_eq!(
+            loaded_before.tokens.as_json_bytes(),
+            tokens_v1.as_json_bytes()
+        );
+        assert_eq!(loaded_before.expires_at, 1_900_100_000);
 
         // Also open an in-flight pre-restore login attempt to prove orphan attempts cannot commit
         // after whole-PG restore bumps users.auth_generation.
@@ -8833,6 +8838,7 @@ INSERT INTO public.tool_attempts(tool_call_id,attempt_seq,attempt_id,capability_
                         connection_name: "OpenAI Bridge",
                         account_id: "acct-openai-restore",
                         tokens: &tokens_v2,
+                        expires_at: 1_900_200_000,
                     },
                     &cancel,
                     op_deadline(),
@@ -8861,6 +8867,7 @@ INSERT INTO public.tool_attempts(tool_call_id,attempt_seq,attempt_id,capability_
                     connection_name: "OpenAI Bridge",
                     account_id: "acct-openai-restore",
                     tokens: &tokens_v2,
+                    expires_at: 1_900_200_000,
                 },
                 &cancel,
                 op_deadline(),
@@ -8879,7 +8886,11 @@ INSERT INTO public.tool_attempts(tool_call_id,attempt_seq,attempt_id,capability_
             .unwrap();
         assert_eq!(summary_after.auth_generation, 8);
         assert_eq!(summary_after.credential_generation, 2);
-        assert_eq!(loaded_after.as_json_bytes(), tokens_v2.as_json_bytes());
+        assert_eq!(
+            loaded_after.tokens.as_json_bytes(),
+            tokens_v2.as_json_bytes()
+        );
+        assert_eq!(loaded_after.expires_at, 1_900_200_000);
 
         drop(post_store);
         post_pool.close();
