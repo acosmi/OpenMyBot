@@ -83,6 +83,9 @@ impl ProviderAdapter for ProviderRouter {
                     field: "custom_model_unavailable",
                 }),
             },
+            ProviderRoute::SdkGatewayModel(_) => Err(ProviderPortError::InvalidRequest {
+                field: "sdk_gateway_unavailable",
+            }),
             ProviderRoute::PackageOpenAi => self.package_openai.start(request).await,
             ProviderRoute::Managed => match &self.managed {
                 Some(provider) => provider.start(request).await,
@@ -187,6 +190,79 @@ mod tests {
             router.start(request(ProviderRoute::Managed)).await,
             Err(ProviderPortError::Unavailable)
         ));
+        assert_eq!(package.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn sdk_gateway_route_fails_closed_with_sdk_gateway_unavailable() {
+        use openbot_application::{
+            RunExecutionLease, RunModelCredentialPolicy, RunModelDatasetInitialOrigin,
+            RunModelDatasetSnapshot, RunModelV2Snapshot, SdkGatewayRunBinding,
+        };
+        use openbot_contracts::auth::AuthGeneration;
+        use openbot_contracts::ids::{ActorId, BotId, DeploymentId, RunId, TenantId, ThreadId};
+        use openbot_contracts::sdk_gateway_model_catalog::SdkGatewayModelProtocol;
+        use openbot_contracts::versioned_model_selection::{
+            ModelSelectionIntentSource, RunModelSelectionV2,
+        };
+        use openbot_domain::thread::FencingToken;
+
+        let package = Arc::new(CountingProvider {
+            id: "package",
+            calls: AtomicUsize::new(0),
+        });
+        let router = ProviderRouter::new(package.clone(), None);
+        let lease = RunExecutionLease::new(
+            RunId::new("run-1"),
+            ThreadId::new("550e8400-e29b-41d4-a716-446655440000"),
+            BotId::new("bot-1"),
+            ActorId::new("actor-1"),
+            FencingToken::new(1).unwrap(),
+            0,
+        )
+        .unwrap();
+        let selection = RunModelSelectionV2::new(
+            ModelSelectionIntentSource::SdkGateway,
+            "01234567-89ab-4def-8123-456789abcdef".to_owned(),
+            2,
+            "sdk_gateway:01234567-89ab-4def-8123-456789abcdef:claude-sonnet".to_owned(),
+            3,
+        )
+        .unwrap();
+        let dataset = RunModelDatasetSnapshot::new(
+            "dataset-1".to_owned(),
+            1,
+            RunModelDatasetInitialOrigin::DesktopCanary,
+            time::OffsetDateTime::UNIX_EPOCH,
+        )
+        .unwrap();
+        let snapshot = RunModelV2Snapshot::new(
+            selection,
+            dataset,
+            RunModelCredentialPolicy::SdkGatewayStrictTokenV1,
+        )
+        .unwrap();
+        let binding = SdkGatewayRunBinding::from_verified_v2_snapshot(
+            &lease,
+            DeploymentId::new("dep"),
+            TenantId::new("ten"),
+            AuthGeneration::new(1),
+            snapshot,
+            "acct-1".to_owned(),
+            SdkGatewayModelProtocol::AnthropicMessages,
+            "https://gateway.example.test".to_owned(),
+            "claude-sonnet".to_owned(),
+        )
+        .unwrap();
+        assert_eq!(
+            router
+                .start(request(ProviderRoute::SdkGatewayModel(binding)))
+                .await
+                .err(),
+            Some(ProviderPortError::InvalidRequest {
+                field: "sdk_gateway_unavailable",
+            })
+        );
         assert_eq!(package.calls.load(Ordering::SeqCst), 0);
     }
 }

@@ -707,7 +707,8 @@ async fn production_callback_http_reaches_governed_real_rmcp_with_durable_sequen
                     .to_owned(),
                 ProviderRoute::PackageOpenAi
                 | ProviderRoute::Managed
-                | ProviderRoute::CustomModel(_) => {
+                | ProviderRoute::CustomModel(_)
+                | ProviderRoute::SdkGatewayModel(_) => {
                     return Err("remote Agent selected a local provider route".to_owned());
                 }
                 ProviderRoute::Extension(_) => {

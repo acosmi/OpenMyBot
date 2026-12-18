@@ -59,12 +59,14 @@ impl<'de> Deserialize<'de> for RunModelSelection {
     }
 }
 
-/// Server-produced connection source; only the implemented custom source exists.
+/// Authoritative connection source discriminator across personal model inventories.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelConnectionSource {
     /// A user's own compatible provider connection.
     Custom,
+    /// Desktop Local SDK gateway connection.
+    SdkGateway,
 }
 
 /// Only implemented provider protocols; no gateway/account/local placeholders.
@@ -194,12 +196,12 @@ pub struct ModelConnectionPageRequest {
 }
 
 /// Safe personal connection projection. Presence of a credential does not claim connectivity.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ModelConnection {
     /// Opaque server-minted UUID.
     pub id: String,
-    /// Authoritative source, never inferred from a name or endpoint.
+    /// Authoritative source, never inferred from a name or endpoint; custom DTOs only accept `custom`.
     pub source: ModelConnectionSource,
     /// User-visible name.
     pub name: String,
@@ -221,6 +223,45 @@ pub struct ModelConnection {
     /// Server last mutation time.
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
+}
+
+impl<'de> Deserialize<'de> for ModelConnection {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Wire {
+            id: String,
+            source: ModelConnectionSource,
+            name: String,
+            protocol: CustomModelProtocol,
+            endpoint: String,
+            model: String,
+            enabled: bool,
+            revision: i64,
+            has_credential: bool,
+            #[serde(with = "time::serde::rfc3339")]
+            created_at: OffsetDateTime,
+            #[serde(with = "time::serde::rfc3339")]
+            updated_at: OffsetDateTime,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        if wire.source != ModelConnectionSource::Custom {
+            return Err(serde::de::Error::custom("invalid_model_connection_source"));
+        }
+        Ok(Self {
+            id: wire.id,
+            source: wire.source,
+            name: wire.name,
+            protocol: wire.protocol,
+            endpoint: wire.endpoint,
+            model: wire.model,
+            enabled: wire.enabled,
+            revision: wire.revision,
+            has_credential: wire.has_credential,
+            created_at: wire.created_at,
+            updated_at: wire.updated_at,
+        })
+    }
 }
 
 /// Bounded current owner's inventory.
@@ -339,5 +380,33 @@ mod tests {
             bad[field] = extra;
             assert!(serde_json::from_value::<CreateModelConnection>(bad).is_err());
         }
+    }
+
+    #[test]
+    fn model_connection_dto_accepts_only_custom_source_and_rejects_sdk_gateway() {
+        let valid = json!({
+            "id": "01234567-89ab-4def-8123-456789abcdef",
+            "source": "custom",
+            "name": "Custom",
+            "protocol": "openai_chat_completions",
+            "endpoint": "https://example.test/v1/chat/completions",
+            "model": "gpt-4o",
+            "enabled": true,
+            "revision": 1,
+            "hasCredential": true,
+            "createdAt": "2026-11-12T00:00:00Z",
+            "updatedAt": "2026-11-12T00:00:00Z"
+        });
+        let parsed: ModelConnection = serde_json::from_value(valid.clone()).unwrap();
+        assert_eq!(parsed.source, ModelConnectionSource::Custom);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), valid);
+
+        let mut sdk_source = valid.clone();
+        sdk_source["source"] = json!("sdk_gateway");
+        assert!(serde_json::from_value::<ModelConnection>(sdk_source).is_err());
+
+        let mut extra = valid;
+        extra["unexpected"] = json!(true);
+        assert!(serde_json::from_value::<ModelConnection>(extra).is_err());
     }
 }

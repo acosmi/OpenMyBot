@@ -274,6 +274,8 @@ pub enum ProviderRoute {
     RemoteAgUi(RemoteAguiRoute),
     /// Personal connection frozen to this run, revalidated before every actual start.
     CustomModel(RunModelBinding),
+    /// Desktop Local SDK gateway model selection frozen to this run, revalidated before every start.
+    SdkGatewayModel(SdkGatewayRunBinding),
 }
 
 impl ProviderRoute {
@@ -284,6 +286,7 @@ impl ProviderRoute {
             Self::PackageOpenAi => "package_openai",
             Self::Managed => "managed",
             Self::CustomModel(_) => "custom_model",
+            Self::SdkGatewayModel(_) => "sdk_gateway_model",
             Self::RemoteAgUi(_) => "remote_ag_ui",
             Self::Extension(_) => "extension",
         }
@@ -320,6 +323,8 @@ impl core::fmt::Debug for RunModelDatasetInitialOrigin {
 pub enum RunModelCredentialPolicy {
     /// 使用接受时冻结的原 custom secret revision。
     CustomFixedSecretRevisionV1,
+    /// 使用同一 `account_subject` 的 SDK 网关 strict token 状态机。
+    SdkGatewayStrictTokenV1,
 }
 
 impl RunModelCredentialPolicy {
@@ -327,6 +332,7 @@ impl RunModelCredentialPolicy {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::CustomFixedSecretRevisionV1 => "custom_fixed_secret_revision_v1",
+            Self::SdkGatewayStrictTokenV1 => "sdk_gateway_strict_token_v1",
         }
     }
 }
@@ -415,9 +421,17 @@ impl RunModelV2Snapshot {
         use openbot_contracts::versioned_model_selection::{
             ModelSelectionIntentSource, VersionedRunModelSelection,
         };
-        if !VersionedRunModelSelection::V2(selection.clone()).is_valid()
-            || selection.source() != ModelSelectionIntentSource::Custom
-        {
+        let valid_pair = matches!(
+            (selection.source(), credential_policy),
+            (
+                ModelSelectionIntentSource::Custom,
+                RunModelCredentialPolicy::CustomFixedSecretRevisionV1,
+            ) | (
+                ModelSelectionIntentSource::SdkGateway,
+                RunModelCredentialPolicy::SdkGatewayStrictTokenV1,
+            )
+        );
+        if !VersionedRunModelSelection::V2(selection.clone()).is_valid() || !valid_pair {
             return Err(AgentContextError::Corrupt {
                 field: "run_model_v2_snapshot",
             });
@@ -504,19 +518,49 @@ mod custom_model_v2_value_tests {
             )
             .unwrap()
         };
-        for source in [
-            ModelSelectionIntentSource::SdkGateway,
-            ModelSelectionIntentSource::AccountBridge,
+        for (source, policy) in [
+            (
+                ModelSelectionIntentSource::Custom,
+                RunModelCredentialPolicy::SdkGatewayStrictTokenV1,
+            ),
+            (
+                ModelSelectionIntentSource::SdkGateway,
+                RunModelCredentialPolicy::CustomFixedSecretRevisionV1,
+            ),
+            (
+                ModelSelectionIntentSource::AccountBridge,
+                RunModelCredentialPolicy::CustomFixedSecretRevisionV1,
+            ),
+            (
+                ModelSelectionIntentSource::AccountBridge,
+                RunModelCredentialPolicy::SdkGatewayStrictTokenV1,
+            ),
         ] {
-            assert!(
-                RunModelV2Snapshot::new(
-                    selection(source),
-                    dataset.clone(),
-                    RunModelCredentialPolicy::CustomFixedSecretRevisionV1
-                )
-                .is_err()
+            assert_eq!(
+                RunModelV2Snapshot::new(selection(source), dataset.clone(), policy),
+                Err(AgentContextError::Corrupt {
+                    field: "run_model_v2_snapshot",
+                })
             );
         }
+        let sdk_selection = RunModelSelectionV2::new(
+            ModelSelectionIntentSource::SdkGateway,
+            "ABCDEF12-ABCD-4BCD-8ABC-ABCDEF123456".to_owned(),
+            3,
+            "sdk_gateway:abcdef12-abcd-4bcd-8abc-abcdef123456:claude-sonnet".to_owned(),
+            4,
+        )
+        .unwrap();
+        let sdk_snapshot = RunModelV2Snapshot::new(
+            sdk_selection,
+            dataset.clone(),
+            RunModelCredentialPolicy::SdkGatewayStrictTokenV1,
+        )
+        .unwrap();
+        assert_eq!(
+            sdk_snapshot.credential_policy().as_str(),
+            "sdk_gateway_strict_token_v1"
+        );
         let value = RunModelV2Snapshot::new(
             selection(ModelSelectionIntentSource::Custom),
             dataset.clone(),
@@ -635,6 +679,14 @@ impl RunModelBinding {
         secret_id: String,
         configuration: crate::model_connections::NormalizedModelConnection,
     ) -> Result<Self, AgentContextError> {
+        if snapshot.selection().source()
+            != openbot_contracts::versioned_model_selection::ModelSelectionIntentSource::Custom
+            || snapshot.credential_policy() != RunModelCredentialPolicy::CustomFixedSecretRevisionV1
+        {
+            return Err(AgentContextError::Corrupt {
+                field: "run_model_binding",
+            });
+        }
         let common_selection = openbot_contracts::model_connections::RunModelSelection {
             connection_id: snapshot.selection().connection_id().to_owned(),
             expected_revision: snapshot.selection().expected_connection_revision(),
@@ -727,6 +779,355 @@ impl RunModelBinding {
 impl core::fmt::Debug for RunModelBinding {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("RunModelBinding([redacted])")
+    }
+}
+
+/// Concrete Rust-only SDK gateway routing evidence frozen to one Run (spec revision R489).
+/// Infra must re-verify live PostgreSQL snapshot, connection, and catalog authority on every start.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SdkGatewayRunBinding {
+    deployment: openbot_contracts::ids::DeploymentId,
+    tenant: openbot_contracts::ids::TenantId,
+    run_id: openbot_contracts::ids::RunId,
+    thread_id: openbot_contracts::ids::ThreadId,
+    bot_id: openbot_contracts::ids::BotId,
+    actor: openbot_contracts::ids::ActorId,
+    fencing: openbot_domain::thread::FencingToken,
+    auth_generation: openbot_contracts::auth::AuthGeneration,
+    connection_id: String,
+    connection_revision: i64,
+    account_subject: String,
+    protocol: openbot_contracts::sdk_gateway_model_catalog::SdkGatewayModelProtocol,
+    endpoint: String,
+    model: String,
+    v2_snapshot: Box<RunModelV2Snapshot>,
+}
+
+impl SdkGatewayRunBinding {
+    /// Construct from a verified PostgreSQL SDK gateway v2 run snapshot; not an authorization grant.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_verified_v2_snapshot(
+        lease: &RunExecutionLease,
+        deployment: openbot_contracts::ids::DeploymentId,
+        tenant: openbot_contracts::ids::TenantId,
+        auth_generation: openbot_contracts::auth::AuthGeneration,
+        snapshot: RunModelV2Snapshot,
+        account_subject: String,
+        protocol: openbot_contracts::sdk_gateway_model_catalog::SdkGatewayModelProtocol,
+        endpoint: String,
+        model: String,
+    ) -> Result<Self, AgentContextError> {
+        let invalid = || AgentContextError::Corrupt {
+            field: "sdk_gateway_run_binding",
+        };
+        if snapshot.selection().source()
+            != openbot_contracts::versioned_model_selection::ModelSelectionIntentSource::SdkGateway
+            || snapshot.credential_policy() != RunModelCredentialPolicy::SdkGatewayStrictTokenV1
+        {
+            return Err(invalid());
+        }
+        let common_selection = openbot_contracts::model_connections::RunModelSelection {
+            connection_id: snapshot.selection().connection_id().to_owned(),
+            expected_revision: snapshot.selection().expected_connection_revision(),
+        };
+        if !common_selection.is_valid()
+            || i64::try_from(auth_generation.get()).is_err()
+            || [
+                deployment.as_str(),
+                tenant.as_str(),
+                lease.run_id().as_str(),
+                lease.thread_id().as_str(),
+                lease.bot_id().as_str(),
+                lease.actor_id().as_str(),
+            ]
+            .into_iter()
+            .any(|value| value.is_empty() || value.as_bytes().contains(&0))
+        {
+            return Err(invalid());
+        }
+        if account_subject.is_empty()
+            || account_subject.len() > 256
+            || account_subject.chars().any(char::is_control)
+        {
+            return Err(invalid());
+        }
+        if endpoint.is_empty()
+            || endpoint.len()
+                > openbot_contracts::model_connections::MAX_MODEL_CONNECTION_ENDPOINT_BYTES
+            || endpoint.trim() != endpoint
+            || endpoint.chars().any(char::is_control)
+        {
+            return Err(invalid());
+        }
+        let parsed = url::Url::parse(&endpoint).map_err(|_| invalid())?;
+        if parsed.scheme() != "https"
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || parsed.path() != "/"
+            || parsed.origin().ascii_serialization() != endpoint
+        {
+            return Err(invalid());
+        }
+        if model.is_empty()
+            || model.len()
+                > openbot_contracts::sdk_gateway_model_catalog::MAX_SDK_GATEWAY_MODEL_BYTES
+            || model.trim() != model
+            || model.chars().any(char::is_control)
+        {
+            return Err(invalid());
+        }
+        let connection_id = common_selection.connection_id.to_ascii_lowercase();
+        let expected_model_id = format!("sdk_gateway:{connection_id}:{model}");
+        if snapshot.selection().model_id() != expected_model_id {
+            return Err(invalid());
+        }
+        Ok(Self {
+            deployment,
+            tenant,
+            run_id: lease.run_id().clone(),
+            thread_id: lease.thread_id().clone(),
+            bot_id: lease.bot_id().clone(),
+            actor: lease.actor_id().clone(),
+            fencing: lease.fencing(),
+            auth_generation,
+            connection_id,
+            connection_revision: common_selection.expected_revision,
+            account_subject,
+            protocol,
+            endpoint,
+            model,
+            v2_snapshot: Box::new(snapshot),
+        })
+    }
+
+    /// Borrow the immutable SDK gateway v2 selection snapshot.
+    pub fn v2_snapshot(&self) -> &RunModelV2Snapshot {
+        &self.v2_snapshot
+    }
+
+    /// Compare immutable run identity only; journal sequence advances across sampling rounds.
+    pub fn matches_lease(&self, lease: &RunExecutionLease) -> bool {
+        self.run_id == *lease.run_id()
+            && self.thread_id == *lease.thread_id()
+            && self.bot_id == *lease.bot_id()
+            && self.actor == *lease.actor_id()
+            && self.fencing == lease.fencing()
+    }
+
+    /// Reconstruct the identity used for a fresh read; sequence zero is never a write capability.
+    pub fn identity_lease(&self) -> Result<RunExecutionLease, AgentContextError> {
+        RunExecutionLease::new(
+            self.run_id.clone(),
+            self.thread_id.clone(),
+            self.bot_id.clone(),
+            self.actor.clone(),
+            self.fencing,
+            0,
+        )
+        .map_err(|_| AgentContextError::Corrupt {
+            field: "sdk_gateway_run_binding",
+        })
+    }
+
+    /// Fixed deployment identity.
+    pub fn deployment(&self) -> &openbot_contracts::ids::DeploymentId {
+        &self.deployment
+    }
+    /// Fixed tenant identity.
+    pub fn tenant(&self) -> &openbot_contracts::ids::TenantId {
+        &self.tenant
+    }
+    /// Current-authority comparison generation frozen when Begin committed.
+    pub const fn auth_generation(&self) -> openbot_contracts::auth::AuthGeneration {
+        self.auth_generation
+    }
+    /// Owning principal, never selected by the renderer.
+    pub fn actor(&self) -> &openbot_contracts::ids::ActorId {
+        &self.actor
+    }
+    /// Canonical lowercase connection UUID.
+    pub fn connection_id(&self) -> &str {
+        &self.connection_id
+    }
+    /// Frozen connection revision.
+    pub const fn connection_revision(&self) -> i64 {
+        self.connection_revision
+    }
+    /// Frozen OAuth account subject (`account_id`), never a secret token.
+    pub fn account_subject(&self) -> &str {
+        &self.account_subject
+    }
+    /// Frozen closed SDK gateway wire protocol.
+    pub const fn protocol(
+        &self,
+    ) -> openbot_contracts::sdk_gateway_model_catalog::SdkGatewayModelProtocol {
+        self.protocol
+    }
+    /// Canonical HTTPS gateway origin for this run.
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+    /// Frozen gateway model identifier.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+}
+
+impl core::fmt::Debug for SdkGatewayRunBinding {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SdkGatewayRunBinding([redacted])")
+    }
+}
+
+#[cfg(test)]
+mod sdk_gateway_run_binding_tests {
+    use openbot_contracts::auth::AuthGeneration;
+    use openbot_contracts::ids::{ActorId, BotId, DeploymentId, RunId, TenantId, ThreadId};
+    use openbot_contracts::sdk_gateway_model_catalog::SdkGatewayModelProtocol;
+    use openbot_contracts::versioned_model_selection::{
+        ModelSelectionIntentSource, RunModelSelectionV2,
+    };
+    use openbot_domain::thread::FencingToken;
+
+    use super::*;
+
+    const CONN_UPPER: &str = "01234567-89AB-4DEF-8123-456789ABCDEF";
+    const CONN_LOWER: &str = "01234567-89ab-4def-8123-456789abcdef";
+
+    fn lease() -> RunExecutionLease {
+        RunExecutionLease::new(
+            RunId::new("run-sdk-1"),
+            ThreadId::new("thread-1"),
+            BotId::new("bot-1"),
+            ActorId::new("owner-1"),
+            FencingToken::new(1).unwrap(),
+            0,
+        )
+        .unwrap()
+    }
+
+    fn sdk_snapshot(model: &str) -> RunModelV2Snapshot {
+        let dataset = RunModelDatasetSnapshot::new(
+            "dataset-1".to_owned(),
+            1,
+            RunModelDatasetInitialOrigin::DesktopCanary,
+            time::OffsetDateTime::UNIX_EPOCH,
+        )
+        .unwrap();
+        let selection = RunModelSelectionV2::new(
+            ModelSelectionIntentSource::SdkGateway,
+            CONN_UPPER.to_owned(),
+            2,
+            format!("sdk_gateway:{CONN_LOWER}:{model}"),
+            5,
+        )
+        .unwrap();
+        RunModelV2Snapshot::new(
+            selection,
+            dataset,
+            RunModelCredentialPolicy::SdkGatewayStrictTokenV1,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn sdk_gateway_run_binding_enforces_origin_subject_model_and_redacts_debug() {
+        let binding = SdkGatewayRunBinding::from_verified_v2_snapshot(
+            &lease(),
+            DeploymentId::new("dep-1"),
+            TenantId::new("ten-1"),
+            AuthGeneration::new(3),
+            sdk_snapshot("claude-sonnet"),
+            "acct-subject-42".to_owned(),
+            SdkGatewayModelProtocol::AnthropicMessages,
+            "https://gateway.example.test".to_owned(),
+            "claude-sonnet".to_owned(),
+        )
+        .unwrap();
+        assert_eq!(binding.connection_id(), CONN_LOWER);
+        assert_eq!(binding.connection_revision(), 2);
+        assert_eq!(binding.account_subject(), "acct-subject-42");
+        assert_eq!(
+            binding.protocol(),
+            SdkGatewayModelProtocol::AnthropicMessages
+        );
+        assert_eq!(binding.endpoint(), "https://gateway.example.test");
+        assert_eq!(binding.model(), "claude-sonnet");
+        assert!(binding.matches_lease(&lease()));
+        assert_eq!(
+            ProviderRoute::SdkGatewayModel(binding.clone()).telemetry_kind(),
+            "sdk_gateway_model"
+        );
+        let debug_text = format!("{binding:?}");
+        assert!(!debug_text.contains("acct-subject-42"));
+        assert!(!debug_text.contains("gateway.example.test"));
+
+        // Reject bad origins (trailing slash, http, path, default :443), bad subject, mismatched model.
+        for bad_origin in [
+            "http://gateway.example.test",
+            "https://gateway.example.test/",
+            "https://gateway.example.test/api/v4",
+            "https://gateway.example.test:443",
+            "https://user@gateway.example.test",
+            "https://gateway.example.test?x=1",
+        ] {
+            assert_eq!(
+                SdkGatewayRunBinding::from_verified_v2_snapshot(
+                    &lease(),
+                    DeploymentId::new("dep-1"),
+                    TenantId::new("ten-1"),
+                    AuthGeneration::new(3),
+                    sdk_snapshot("claude-sonnet"),
+                    "acct-subject-42".to_owned(),
+                    SdkGatewayModelProtocol::AnthropicMessages,
+                    bad_origin.to_owned(),
+                    "claude-sonnet".to_owned(),
+                ),
+                Err(AgentContextError::Corrupt {
+                    field: "sdk_gateway_run_binding",
+                }),
+                "origin should be rejected: {bad_origin}"
+            );
+        }
+
+        for bad_subject in ["", &"a".repeat(257), "acct\x07x", "acct\u{0085}x"] {
+            assert_eq!(
+                SdkGatewayRunBinding::from_verified_v2_snapshot(
+                    &lease(),
+                    DeploymentId::new("dep-1"),
+                    TenantId::new("ten-1"),
+                    AuthGeneration::new(3),
+                    sdk_snapshot("claude-sonnet"),
+                    bad_subject.to_owned(),
+                    SdkGatewayModelProtocol::AnthropicMessages,
+                    "https://gateway.example.test".to_owned(),
+                    "claude-sonnet".to_owned(),
+                ),
+                Err(AgentContextError::Corrupt {
+                    field: "sdk_gateway_run_binding",
+                })
+            );
+        }
+
+        assert_eq!(
+            SdkGatewayRunBinding::from_verified_v2_snapshot(
+                &lease(),
+                DeploymentId::new("dep-1"),
+                TenantId::new("ten-1"),
+                AuthGeneration::new(3),
+                sdk_snapshot("claude-sonnet"),
+                "acct-subject-42".to_owned(),
+                SdkGatewayModelProtocol::AnthropicMessages,
+                "https://gateway.example.test".to_owned(),
+                "other-model".to_owned(),
+            ),
+            Err(AgentContextError::Corrupt {
+                field: "sdk_gateway_run_binding",
+            })
+        );
     }
 }
 

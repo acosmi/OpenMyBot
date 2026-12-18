@@ -595,6 +595,7 @@ impl PostgresAgentContextSource {
                     ProviderRoute::Managed => self.managed_rate_card.clone(),
                     ProviderRoute::RemoteAgUi(_)
                     | ProviderRoute::CustomModel(_)
+                    | ProviderRoute::SdkGatewayModel(_)
                     | ProviderRoute::Extension(_) => None,
                 };
                 let base_standing_prompt = standing_prompt(&configuration)?;

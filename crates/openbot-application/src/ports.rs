@@ -26,6 +26,9 @@ use openbot_domain::routing::RoutingReasonCode;
 use time::OffsetDateTime;
 
 use crate::cursor::ChannelCursor;
+pub use crate::sdk_gateway_model_catalog::{
+    NoSdkGatewayModelCatalog, SdkGatewayModelCatalog, SdkGatewayModelCatalogError,
+};
 use crate::service::AppEventStream;
 
 /// 端口失败。**恰两类**，因为 application 对它们只有两种正确反应。

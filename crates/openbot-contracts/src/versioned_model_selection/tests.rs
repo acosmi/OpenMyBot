@@ -768,7 +768,13 @@ fn new_intent_does_not_enable_existing_begin_or_source() {
         serde_json::to_string(&ModelConnectionSource::Custom).unwrap(),
         "\"custom\""
     );
-    for wire in ["\"sdk_gateway\"", "\"account_bridge\""] {
-        assert!(serde_json::from_str::<ModelConnectionSource>(wire).is_err());
-    }
+    assert_eq!(
+        serde_json::from_str::<ModelConnectionSource>("\"sdk_gateway\"").unwrap(),
+        ModelConnectionSource::SdkGateway
+    );
+    assert_eq!(
+        serde_json::to_string(&ModelConnectionSource::SdkGateway).unwrap(),
+        "\"sdk_gateway\""
+    );
+    assert!(serde_json::from_str::<ModelConnectionSource>("\"account_bridge\"").is_err());
 }

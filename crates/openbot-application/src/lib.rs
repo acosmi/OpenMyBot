@@ -104,6 +104,7 @@ pub mod run_terminal;
 pub mod runtime_capabilities;
 pub mod sandboxed_components;
 pub mod screen_sessions;
+pub mod sdk_gateway_model_catalog;
 pub mod service;
 pub mod tenant;
 pub mod tool;
@@ -215,7 +216,7 @@ pub use provider::{
     RemoteAguiTransportError, RemoteInterruptCoordinator, RemoteInterruptError,
     RemoteInterruptPending, RemoteInterruptPendingInput, RemoteInterruptResolutionReceipt,
     RunModelBinding, RunModelCredentialPolicy, RunModelDatasetInitialOrigin,
-    RunModelDatasetSnapshot, RunModelV2Snapshot, StopOutcome,
+    RunModelDatasetSnapshot, RunModelV2Snapshot, SdkGatewayRunBinding, StopOutcome,
 };
 pub use provider_extensions::{
     ProviderExtensionKey, ProviderExtensionKeyError, ProviderExtensions, ProviderExtensionsError,
@@ -248,6 +249,10 @@ pub use sandboxed_components::{
 pub use screen_sessions::{
     NoScreenSessionAdministration, ScreenSessionAdministration, ScreenSessionAdministrationError,
     issue_screen_session,
+};
+pub use sdk_gateway_model_catalog::{
+    NoSdkGatewayModelCatalog, SdkGatewayModelCatalog, SdkGatewayModelCatalogError,
+    list_sdk_gateway_model_catalog, refresh_sdk_gateway_model_catalog,
 };
 pub use service::{
     APPLICATION_SPAN_FIELDS, AppEventStream, ApplicationService, EXECUTE_SPAN_NAME,

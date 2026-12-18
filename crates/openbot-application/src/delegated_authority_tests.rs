@@ -29,6 +29,10 @@ use openbot_contracts::sandboxed::SaveSandboxedComponentRequest;
 use openbot_contracts::screen::{
     ScreenSessionRequest, ScreenSessionTarget, ScreenViewerBindingRequest,
 };
+use openbot_contracts::sdk_gateway_model_catalog::{
+    RefreshSdkGatewayModelCatalog, SdkGatewayModelCatalogPage, SdkGatewayModelCatalogPageRequest,
+    SdkGatewayModelCatalogRefresh,
+};
 use openbot_contracts::tool::{ToolApprovalDecision, ToolInvocation};
 use openbot_contracts::ui::UpdateUiPreferences;
 use openbot_contracts::versioned_model_selection::{
@@ -148,7 +152,7 @@ fn subscriptions() -> [SubscriptionRequest; 4] {
 }
 
 // Fixed independent expected inventory; no wildcard in the typed projection below.
-const EXPECTED_COMMANDS: [&str; 120] = [
+const EXPECTED_COMMANDS: [&str; 122] = [
     "GetRuntimeCapabilities",
     "SaveRunMessageTextArtifact",
     "GetArtifactMetadata",
@@ -162,6 +166,8 @@ const EXPECTED_COMMANDS: [&str; 120] = [
     "Health",
     "ListModelConnections",
     "ListCustomModelCatalog",
+    "RefreshSdkGatewayModelCatalog",
+    "ListSdkGatewayModelCatalog",
     "GetModelConnection",
     "CreateModelConnection",
     "UpdateModelConnection",
@@ -286,6 +292,8 @@ fn variant_name(command: &AppCommand) -> &'static str {
         AppCommand::Health => "Health",
         AppCommand::ListModelConnections(..) => "ListModelConnections",
         AppCommand::ListCustomModelCatalog(..) => "ListCustomModelCatalog",
+        AppCommand::RefreshSdkGatewayModelCatalog(..) => "RefreshSdkGatewayModelCatalog",
+        AppCommand::ListSdkGatewayModelCatalog(..) => "ListSdkGatewayModelCatalog",
         AppCommand::GetModelConnection { .. } => "GetModelConnection",
         AppCommand::CreateModelConnection(..) => "CreateModelConnection",
         AppCommand::UpdateModelConnection { .. } => "UpdateModelConnection",
@@ -447,6 +455,13 @@ fn commands() -> Vec<AppCommand> {
             cursor: Some("invalid".into()),
         }),
         AppCommand::ListCustomModelCatalog(CustomModelCatalogPageRequest {
+            cursor: Some("invalid".into()),
+        }),
+        AppCommand::RefreshSdkGatewayModelCatalog(RefreshSdkGatewayModelCatalog {
+            connection_id: String::new(),
+            expected_connection_revision: -1,
+        }),
+        AppCommand::ListSdkGatewayModelCatalog(SdkGatewayModelCatalogPageRequest {
             cursor: Some("invalid".into()),
         }),
         AppCommand::GetModelConnection {
@@ -941,6 +956,31 @@ impl ThreadHistoryDeletion for Poison {
 }
 
 #[async_trait]
+impl crate::sdk_gateway_model_catalog::SdkGatewayModelCatalog for Poison {
+    async fn refresh(
+        &self,
+        _auth: &AuthContext,
+        _input: &RefreshSdkGatewayModelCatalog,
+    ) -> Result<
+        SdkGatewayModelCatalogRefresh,
+        crate::sdk_gateway_model_catalog::SdkGatewayModelCatalogError,
+    > {
+        self.touched()
+    }
+
+    async fn list(
+        &self,
+        _auth: &AuthContext,
+        _request: &SdkGatewayModelCatalogPageRequest,
+    ) -> Result<
+        SdkGatewayModelCatalogPage,
+        crate::sdk_gateway_model_catalog::SdkGatewayModelCatalogError,
+    > {
+        self.touched()
+    }
+}
+
+#[async_trait]
 impl ToolControlPlane for Poison {
     async fn metadata(&self, _name: &ToolName) -> Result<ToolMetadata, ToolPortError> {
         self.touched()
@@ -1217,7 +1257,8 @@ fn guarded() -> (Guarded, Poison) {
         .with_tools(poison.clone(), poison.clone())
         .with_threads(poison.clone())
         .with_component_administration(Arc::new(poison.clone()))
-        .with_thread_history_deletion(Arc::new(poison.clone()));
+        .with_thread_history_deletion(Arc::new(poison.clone()))
+        .with_sdk_gateway_model_catalog(Arc::new(poison.clone()));
     (app, poison)
 }
 fn assert_untouched(app: &Guarded, poison: &Poison) {
@@ -1232,7 +1273,7 @@ fn assert_untouched(app: &Guarded, poison: &Poison) {
 async fn every_command_variant_refuses_unbound_delegation_before_dispatch() {
     let (app, poison) = guarded();
     let inventory = commands();
-    assert_eq!(inventory.len(), 120);
+    assert_eq!(inventory.len(), 122);
     assert_eq!(
         inventory.iter().map(variant_name).collect::<Vec<_>>(),
         EXPECTED_COMMANDS

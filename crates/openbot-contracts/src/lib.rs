@@ -105,6 +105,7 @@ pub mod revision;
 pub mod runtime_capabilities;
 pub mod sandboxed;
 pub mod screen;
+pub mod sdk_gateway_model_catalog;
 mod secret_text;
 pub mod telemetry;
 pub mod text;
@@ -136,4 +137,14 @@ pub use request_binding::{
     CustomModelCatalogHostObservation, CustomModelCatalogHostObservationParts,
     CustomModelCatalogHostTailFactory, CustomModelCatalogHostTailWitness,
     CustomModelCatalogHostTarget, CustomModelCatalogSessionFacts,
+};
+pub use sdk_gateway_model_catalog::{
+    MAX_SDK_GATEWAY_CURSOR_HEX_BYTES, MAX_SDK_GATEWAY_MODEL_BYTES,
+    MAX_SDK_GATEWAY_MODEL_CATALOG_RESPONSE_BYTES, MAX_SDK_GATEWAY_MODEL_ID_BYTES,
+    MAX_SDK_GATEWAY_MODEL_NAME_BYTES, RefreshSdkGatewayModelCatalog,
+    RefreshSdkGatewayModelCatalogBody, SDK_GATEWAY_MODEL_CATALOG_PAGE_SIZE,
+    SdkGatewayModelCatalogEntry, SdkGatewayModelCatalogPage, SdkGatewayModelCatalogPageRequest,
+    SdkGatewayModelCatalogRefresh, SdkGatewayModelProtocol, decode_sdk_gateway_catalog_cursor,
+    encode_sdk_gateway_catalog_cursor, valid_sdk_gateway_catalog_cursor,
+    valid_sdk_gateway_model_id_shape,
 };
