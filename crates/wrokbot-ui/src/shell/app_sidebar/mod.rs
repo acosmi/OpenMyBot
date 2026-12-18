@@ -31,12 +31,16 @@ enum SidebarMode {
     Admin,
 }
 
+pub(crate) fn is_capabilities_route(pathname: &str) -> bool {
+    tab_current(pathname, "/skills", true)
+        || tab_current(pathname, "/settings/memory", true)
+        || tab_current(pathname, "/settings/connected-accounts", true)
+}
+
 fn sidebar_mode(pathname: &str) -> SidebarMode {
     if tab_current(pathname, "/admin", true) {
         SidebarMode::Admin
-    } else if tab_current(pathname, "/skills", true)
-        || tab_current(pathname, "/settings/memory", true)
-    {
+    } else if is_capabilities_route(pathname) {
         SidebarMode::Capabilities
     } else if tab_current(pathname, "/settings", true) {
         SidebarMode::Settings
@@ -127,8 +131,10 @@ pub fn AppSidebar() -> impl IntoView {
 fn CapabilitiesNav() -> impl IntoView {
     let i18n = use_i18n();
     let location = use_location();
-    let loc_skills = location.clone();
-    let loc_memory = location;
+    let nav_current = move |href: &'static str| {
+        let location = location.clone();
+        Signal::derive(move || tab_current(&location.pathname.get(), href, true))
+    };
     view! {
         <SidebarGroup>
             <SidebarGroupLabel>{move || t!(i18n, shell.nav_capabilities)}</SidebarGroupLabel>
@@ -137,13 +143,19 @@ fn CapabilitiesNav() -> impl IntoView {
                     href="/skills"
                     icon=Icon::WandSparkles
                     label=move || t_string!(i18n, shell.nav_skills).to_owned()
-                    current=Signal::derive(move || tab_current(&loc_skills.pathname.get(), "/skills", true))
+                    current=nav_current("/skills")
+                />
+                <SidebarRow
+                    href="/settings/connected-accounts"
+                    icon=Icon::Plug
+                    label=move || t_string!(i18n, settings.nav_connected_accounts).to_owned()
+                    current=nav_current("/settings/connected-accounts")
                 />
                 <SidebarRow
                     href="/settings/memory"
                     icon=Icon::Brain
                     label=move || t_string!(i18n, shell.nav_memory).to_owned()
-                    current=Signal::derive(move || tab_current(&loc_memory.pathname.get(), "/settings/memory", true))
+                    current=nav_current("/settings/memory")
                 />
             </SidebarNavList>
         </SidebarGroup>
@@ -315,10 +327,7 @@ fn MobilePrimaryNav() -> impl IntoView {
                 href="/skills"
                 icon=Icon::Blocks
                 label=move || t_string!(i18n, shell.nav_capabilities).to_owned()
-                current=Signal::derive(move || {
-                    let path = loc_caps.pathname.get();
-                    tab_current(&path, "/skills", true) || tab_current(&path, "/settings/memory", true)
-                })
+                current=Signal::derive(move || is_capabilities_route(&loc_caps.pathname.get()))
             />
             <SidebarRow
                 href="/settings"
@@ -326,7 +335,7 @@ fn MobilePrimaryNav() -> impl IntoView {
                 label=move || t_string!(i18n, shell.nav_settings).to_owned()
                 current=Signal::derive(move || {
                     let path = loc_settings.pathname.get();
-                    tab_current(&path, "/settings", true) && !tab_current(&path, "/settings/memory", true)
+                    tab_current(&path, "/settings", true) && !is_capabilities_route(&path)
                 })
             />
             <Show when=move || account.admin_visible.get()>
@@ -358,8 +367,12 @@ mod tests {
         assert_eq!(sidebar_mode("/settings"), SidebarMode::Settings);
         assert_eq!(sidebar_mode("/settings/models"), SidebarMode::Settings);
         assert_eq!(
+            sidebar_mode("/settings/connected-accounts"),
+            SidebarMode::Capabilities
+        );
+        assert_eq!(
             sidebar_mode("/settings/connected-accounts/github"),
-            SidebarMode::Settings
+            SidebarMode::Capabilities
         );
         assert_eq!(sidebar_mode("/admin"), SidebarMode::Admin);
         assert_eq!(sidebar_mode("/admin/plugins/a/tools/b"), SidebarMode::Admin);
