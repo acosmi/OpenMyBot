@@ -109,8 +109,53 @@ name = "openbot-account-bridge"
 plugin, = [p for p in packages if p["name"] == name]
 require(plugin["features"] == {"default": [], "fake-plugin": ["tokio/io-std"]},
         "fake plugin feature graph changed")
-require(not any(d["name"] == name and d["kind"] != "dev" for p in packages for d in p["dependencies"]),
-        "account bridge acquired a normal/build consumer; review its release graph")
+non_dev = [
+    (
+        p["name"],
+        d.get("kind"),
+        d["optional"],
+        d.get("target"),
+        d["uses_default_features"],
+        d["features"],
+    )
+    for p in packages
+    for d in p["dependencies"]
+    if d["name"] == name and d.get("kind") != "dev"
+]
+require(
+    non_dev == [("openbot-desktop", None, True, 'cfg(target_os = "macos")', True, [])],
+    f"account bridge normal/build consumer set drifted: {non_dev}",
+)
+require(
+    not any(
+        "fake-plugin" in item
+        for p in packages
+        if p["name"] != name
+        for feat_name, vals in p["features"].items()
+        for item in [feat_name, *vals]
+    ),
+    "workspace feature activated fake-plugin",
+)
+release_tree = subprocess.check_output(
+    [
+        "cargo",
+        "tree",
+        "-p",
+        "openbot-desktop",
+        "--features",
+        "desktop-launcher",
+        "--target",
+        "aarch64-apple-darwin",
+        "-e",
+        "normal,build",
+        "-f",
+        "{p} {f}",
+        "--locked",
+        "--offline",
+    ],
+    text=True,
+)
+require("fake-plugin" not in release_tree, "release graph enabled fake-plugin")
 require([(t["name"], t.get("required-features")) for t in plugin["targets"] if "bin" in t["kind"]]
         == [("fake-account-bridge-plugin", ["fake-plugin"])], "fake plugin executable gate drift")
 # Match incoming module edges, not just filenames. No other target, path attribute

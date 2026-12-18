@@ -65,6 +65,8 @@ desktop-vault = [
 # adapters without enabling Server SSO/xmlsec/OpenSSL, and still requires reviewed release inputs.
 desktop-local-runtime = [
     "dep:wrok-bot-macos-local-auth",
+    "dep:openbot-account-bridge",
+    "dep:rustix",
     "desktop-vault",
     "tauri-host",
     "dep:openbot-agent",
@@ -137,10 +139,14 @@ tauri = { workspace = true, optional = true }
 rustix = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+openbot-account-bridge = { workspace = true, optional = true }
 wrok-bot-macos-process = { workspace = true, optional = true }
 wrok-bot-macos-local-auth = { workspace = true, optional = true }
 security-framework = { workspace = true, optional = true }
 security-framework-sys = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+openbot-account-bridge = { workspace = true, features = ["fake-plugin"] }
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 tauri-build = { workspace = true, optional = true }

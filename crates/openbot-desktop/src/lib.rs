@@ -118,6 +118,8 @@
 // 与 `openbot-application` 同口径，用 deny 而不是 warn。
 #![deny(missing_docs)]
 
+#[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
+pub mod account_bridge_supervisor;
 pub mod broker;
 pub mod budget;
 pub mod cancel;
