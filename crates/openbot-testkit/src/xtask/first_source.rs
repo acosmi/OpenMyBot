@@ -700,9 +700,7 @@ struct RevisionRow {
 
 fn parse_revision_rows(text: &str) -> Vec<RevisionRow> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let Some((start, end)) = heading_range(&lines, "### 28.1 ", "### 28.2 ")
-        .or_else(|| heading_range(&lines, "### 28.1 ", "### 28.6 "))
-    else {
+    let Some((start, end)) = revision_table_range(&lines) else {
         return Vec::new();
     };
     let mut rows = Vec::new();
@@ -1314,7 +1312,7 @@ fn check_references(
         let base_historical = in_ranges(line_no, &historical);
         let verified_historical_quote =
             base_active && history.is_some_and(|h| is_verified_historical_active_line(line, h));
-        let in_active = base_active && !verified_historical_quote;
+        let in_active = base_active && !base_historical && !verified_historical_quote;
         let in_historical = base_historical || verified_historical_quote;
         if in_active {
             let local_references = external_link_re.replace_all(line, "");
@@ -1519,30 +1517,43 @@ fn resolve_confined_no_symlink(root: &Path, base: &Path, relative: &str) -> Opti
         return None;
     }
     let base_rel = base.strip_prefix(root).ok()?;
-    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = root.to_path_buf();
     for component in base_rel.components() {
         match component {
-            Component::Normal(seg) => parts.push(seg.to_os_string()),
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let meta = std::fs::symlink_metadata(&cur).ok()?;
+                if !meta.file_type().is_dir() {
+                    return None;
+                }
+            }
             Component::CurDir => {}
             _ => return None,
         }
     }
     for component in rel_path.components() {
         match component {
-            Component::Normal(seg) => parts.push(seg.to_os_string()),
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let meta = std::fs::symlink_metadata(&cur).ok()?;
+                if meta.file_type().is_symlink() {
+                    return None;
+                }
+            }
             Component::CurDir => {}
             Component::ParentDir => {
-                parts.pop()?;
+                if cur == root {
+                    return None;
+                }
+                let meta = std::fs::symlink_metadata(&cur).ok()?;
+                if !meta.file_type().is_dir() {
+                    return None;
+                }
+                if !cur.pop() || !cur.starts_with(root) {
+                    return None;
+                }
             }
             Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    let mut cur = root.to_path_buf();
-    for seg in parts {
-        cur.push(seg);
-        let meta = std::fs::symlink_metadata(&cur).ok()?;
-        if meta.file_type().is_symlink() {
-            return None;
         }
     }
     Some(cur)
@@ -1576,7 +1587,7 @@ fn workspace_glob_exists_under(root: &Path, target: &str) -> bool {
     let Some((parent_rel, prefix)) = without_star.rsplit_once('/') else {
         return false;
     };
-    if parent_rel.is_empty()
+    if parent_rel != "crates"
         || prefix.is_empty()
         || !prefix
             .bytes()
@@ -1590,7 +1601,6 @@ fn workspace_glob_exists_under(root: &Path, target: &str) -> bool {
     let Ok(entries) = std::fs::read_dir(&parent_dir) else {
         return false;
     };
-    let require_cargo_toml = parent_rel == "crates";
     for entry in entries.flatten() {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
@@ -1605,16 +1615,13 @@ fn workspace_glob_exists_under(root: &Path, target: &str) -> bool {
         if !meta.file_type().is_dir() {
             continue;
         }
-        if require_cargo_toml {
-            let cargo_toml = path.join("Cargo.toml");
-            if !std::fs::symlink_metadata(&cargo_toml)
-                .map(|m| m.file_type().is_file())
-                .unwrap_or(false)
-            {
-                continue;
-            }
+        let cargo_toml = path.join("Cargo.toml");
+        if std::fs::symlink_metadata(&cargo_toml)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false)
+        {
+            return true;
         }
-        return true;
     }
     false
 }
@@ -1655,9 +1662,12 @@ fn is_sha256_hex(value: &str) -> bool {
 }
 
 fn section_0_7(spec_text: &str) -> &str {
-    section_after(spec_text, "### 0.7 ", "### 0.8 ")
+    let Some(body) = section_after(spec_text, "### 0.7 ", "\n## 1.")
         .or_else(|| section_after(spec_text, "### 0.7 ", "## 1."))
-        .unwrap_or("")
+    else {
+        return "";
+    };
+    body.split_once("\n### 0.8 ").map_or(body, |(head, _)| head)
 }
 
 fn looks_like_windows_abs(path: &str) -> bool {
@@ -1674,24 +1684,25 @@ fn active_ranges(text: &str) -> Vec<(usize, usize)> {
     if let Some(end) = heading_line(&lines, "## 0.") {
         ranges.push((1, end.saturating_sub(1).max(1)));
     }
-    if let Some(range) = heading_range(&lines, "### 0.7 ", "### 0.8 ")
-        .or_else(|| heading_range(&lines, "### 0.7 ", "## 1."))
-    {
+    if let Some((start_0_7, end_0_7_to_1)) = heading_range_strict(&lines, "### 0.7 ", "## 1.") {
+        let end_0_7 = heading_line_after(&lines, start_0_7, "### 0.8 ")
+            .filter(|&line_0_8| line_0_8 <= end_0_7_to_1)
+            .map_or(end_0_7_to_1, |line_0_8| line_0_8 - 1);
+        ranges.push((start_0_7, end_0_7));
+    }
+    if let Some(range) = heading_range_strict(&lines, "### 24.2 ", "### 24.3 ") {
         ranges.push(range);
     }
-    if let Some(range) = heading_range(&lines, "### 24.2 ", "### 24.3 ") {
+    if let Some(range) = heading_range_strict(&lines, "### 24.3 ", "### 24.4 ") {
         ranges.push(range);
     }
-    if let Some(range) = heading_range(&lines, "### 24.3 ", "### 24.4 ") {
+    if let Some(range) = heading_range_strict(&lines, "### 24.4 ", "## 25.") {
         ranges.push(range);
     }
-    if let Some(range) = heading_range(&lines, "### 24.4 ", "## 25.") {
-        ranges.push(range);
-    }
-    if let Some(range) = heading_range(&lines, "### 28.6 ", "### 28.7 ") {
-        ranges.push(range);
-    } else if let Some(start) = heading_line(&lines, "### 28.6 ") {
-        ranges.push((start, lines.len()));
+    if let Some(start_28_6) = heading_line(&lines, "### 28.6 ") {
+        let end_28_6 = heading_line_after(&lines, start_28_6, "### 28.7 ")
+            .map_or(lines.len(), |line_28_7| line_28_7 - 1);
+        ranges.push((start_28_6, end_28_6));
     }
     ranges
 }
@@ -1699,34 +1710,56 @@ fn active_ranges(text: &str) -> Vec<(usize, usize)> {
 fn historical_ranges(text: &str) -> Vec<(usize, usize)> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let mut ranges = Vec::new();
-    if let Some(range) = heading_range(&lines, "### 0.8 ", "## 1.") {
+    if let Some((start_0_7, end_0_7_to_1)) = heading_range_strict(&lines, "### 0.7 ", "## 1.")
+        && let Some(line_0_8) = heading_line_after(&lines, start_0_7, "### 0.8 ")
+        && line_0_8 <= end_0_7_to_1
+    {
+        ranges.push((line_0_8, end_0_7_to_1));
+    }
+    if let Some(range) = heading_range_strict(&lines, "### 24.1 ", "### 24.2 ") {
         ranges.push(range);
     }
-    if let Some(range) = heading_range(&lines, "### 24.1 ", "### 24.2 ") {
+    if let Some(range) = revision_table_range(&lines) {
         ranges.push(range);
     }
-    if let Some(range) = heading_range(&lines, "### 28.1 ", "### 28.2 ") {
-        ranges.push(range);
-    } else if let Some(range) = heading_range(&lines, "### 28.1 ", "### 28.6 ") {
-        ranges.push(range);
-    }
-    if let Some(start) = heading_line(&lines, "### 28.7 ") {
-        ranges.push((start, lines.len()));
+    if let Some(start_28_6) = heading_line(&lines, "### 28.6 ")
+        && let Some(line_28_7) = heading_line_after(&lines, start_28_6, "### 28.7 ")
+    {
+        ranges.push((line_28_7, lines.len()));
     }
     ranges
 }
 
-fn heading_line(lines: &[&str], prefix: &str) -> Option<usize> {
-    lines
-        .iter()
-        .position(|line| line.starts_with(prefix))
-        .map(|i| i + 1)
+fn revision_table_range(lines: &[&str]) -> Option<(usize, usize)> {
+    let start = heading_line(lines, "### 28.1 ")?;
+    let end_28_2 = heading_line_after(lines, start, "### 28.2 ");
+    let end_28_6 = heading_line_after(lines, start, "### 28.6 ");
+    let end = match (end_28_2, end_28_6) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    Some((start, end - 1))
 }
 
-fn heading_range(lines: &[&str], start: &str, end: &str) -> Option<(usize, usize)> {
+fn heading_line(lines: &[&str], prefix: &str) -> Option<usize> {
+    heading_line_after(lines, 0, prefix)
+}
+
+fn heading_line_after(lines: &[&str], after_line: usize, prefix: &str) -> Option<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .skip(after_line)
+        .find(|(_, line)| line.starts_with(prefix))
+        .map(|(i, _)| i + 1)
+}
+
+fn heading_range_strict(lines: &[&str], start: &str, end: &str) -> Option<(usize, usize)> {
     let start_line = heading_line(lines, start)?;
-    let end_line = heading_line(lines, end).unwrap_or(lines.len() + 1);
-    Some((start_line, end_line.saturating_sub(1).max(start_line)))
+    let end_line = heading_line_after(lines, start_line, end)?;
+    Some((start_line, end_line - 1))
 }
 
 fn in_ranges(line: usize, ranges: &[(usize, usize)]) -> bool {
@@ -2920,6 +2953,8 @@ mod tests {
             "crates/missing-dir/",
             "crates/nonexistent-*",
             "crates/not-a-*",
+            "crates/./not-a-*",
+            "docs/h*",
             "parity/overlay/v4.yaml",
         ] {
             let bad_spec = synthetic_spec(241, SpecMut::default()).replacen(
@@ -2940,12 +2975,27 @@ mod tests {
     #[test]
     fn v7_f12_rejects_symlink_and_traversal_in_active_references() {
         let harness = Harness::positive();
+        harness.repo.write(
+            "crates/omb-core/Cargo.toml",
+            "[package]\nname = \"omb-core\"\n",
+        );
+        harness.repo.write("docs/history/v5.1.md", "archived\n");
         std::os::unix::fs::symlink(
             harness.repo.root.join("docs/gui.md"),
             harness.repo.root.join("docs/gui-link.md"),
         )
-        .expect("symlink");
-        for bad_ref in ["docs/gui-link.md", "../../etc/hosts"] {
+        .expect("symlink file");
+        std::os::unix::fs::symlink(
+            harness.repo.root.join("docs/history"),
+            harness.repo.root.join("docs/symlink-dir"),
+        )
+        .expect("symlink dir");
+        for bad_ref in [
+            "docs/gui-link.md",
+            "../../etc/hosts",
+            "crates/missing-dir/../omb-core/Cargo.toml",
+            "docs/symlink-dir/../gui.md",
+        ] {
             let bad_spec = synthetic_spec(241, SpecMut::default()).replacen(
                 "## 1. 第一真源\n",
                 &format!("See [ref]({bad_ref}).\n## 1. 第一真源\n"),
@@ -2959,6 +3009,84 @@ mod tests {
                 report.diagnostics
             );
         }
+    }
+
+    #[test]
+    fn v7_strict_heading_ranges_no_dead_fallbacks_or_spoofed_exemptions() {
+        // 1. Document without `### 0.8 ` and without `### 28.2 `:
+        //    - obsolete `§99.1` inside historical `§24.1` and `§28.1` must NOT be flagged active;
+        //    - a fake `| R999 |` row inside `§28.6` must NOT be parsed as a revision row.
+        let base_spec = synthetic_spec(240, SpecMut::default())
+            .replacen("### 28.2 keep\n\n", "", 1)
+            .replacen(
+                "上游 `server/src/config.ts` 不在本仓。\n",
+                "上游 `server/src/config.ts` 不在本仓；历史见 §99.1。\n",
+                1,
+            );
+        let spec_241 = base_spec
+            .replacen("修订到 R240", "修订到 R241", 1)
+            .replacen("v5 / R240", "v5 / R241", 1)
+            .replacen("(R240)", "(R241)", 2)
+            .replacen("\"last_revision\":240", "\"last_revision\":241", 1)
+            .replacen(
+                "### 28.6 ",
+                "| R241 | §test | old | old §99.1 | new | ev |\n\n### 28.6 ",
+                1,
+            )
+            .replacen(
+                "see https://example.invalid/spec-ref",
+                "| R999 | §28.6 | decoy | decoy | decoy | decoy |\nsee https://example.invalid/spec-ref",
+                1,
+            );
+        assert_eq!(parse_revision_rows(&spec_241).len(), 241);
+        let repo = TempTree::new("strict-ranges-repo");
+        let pkg = TempTree::new("strict-ranges-pkg");
+        write_repo_tree(&repo, 241, &spec_241);
+        write_package(&pkg, 240, &base_spec);
+        let ok = evaluate(&repo.root, &pkg.root.join("MANIFEST.json"));
+        assert!(
+            ok.ok,
+            "doc without 0.8/28.2 must isolate historical sections and 28.1 table: {:?}",
+            ok.diagnostics
+        );
+
+        // 2. Spoofed `### 0.8 ` before `### 0.7 ` must NOT exempt a broken ref in active `§0.7`.
+        let h_spoof_08 = Harness::positive();
+        let spoof_08 = synthetic_spec(241, SpecMut::default())
+            .replacen("### 0.7 ", "### 0.8 spoofed early heading\n\n### 0.7 ", 1)
+            .replacen(
+                "## 1. 第一真源\n",
+                "Broken active ref: `crates/missing-spoof.rs`.\n## 1. 第一真源\n",
+                1,
+            );
+        write_repo_tree(&h_spoof_08.repo, 241, &spoof_08);
+        let r_spoof_08 = h_spoof_08.evaluate();
+        assert!(
+            !r_spoof_08.ok && codes(&r_spoof_08).contains(&"active_path_unresolved".into()),
+            "spoofed early `### 0.8 ` must not exempt active §0.7: {:?}",
+            r_spoof_08.diagnostics
+        );
+
+        // 3. Spoofed `### 28.7 ` before `### 28.6 ` must NOT exempt a broken ref in active `§28.6`.
+        let h_spoof_287 = Harness::positive();
+        let spoof_287 = synthetic_spec(241, SpecMut::default())
+            .replacen(
+                "### 28.6 ",
+                "### 28.7 spoofed early heading\n\n### 28.6 ",
+                1,
+            )
+            .replacen(
+                "see https://example.invalid/spec-ref",
+                "Broken active ref: `crates/missing-spoof-286.rs`.\nsee https://example.invalid/spec-ref",
+                1,
+            );
+        write_repo_tree(&h_spoof_287.repo, 241, &spoof_287);
+        let r_spoof_287 = h_spoof_287.evaluate();
+        assert!(
+            !r_spoof_287.ok && codes(&r_spoof_287).contains(&"active_path_unresolved".into()),
+            "spoofed early `### 28.7 ` must not exempt active §28.6: {:?}",
+            r_spoof_287.diagnostics
+        );
     }
 
     #[test]
