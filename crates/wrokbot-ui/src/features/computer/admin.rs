@@ -22,8 +22,8 @@ pub(crate) fn AdminComputersPage() -> impl IntoView {
             </PageSection>
             <PageSection heading_id="computers-controls" title=move || t_string!(i18n, computer.control_boundary).to_owned()>
                 <p class="ob-page-intro">{move || t!(i18n, computer.control_boundary_body)}</p>
+                <a class="ob-plugin-link" href="/admin/boundaries">{move || t!(i18n, computer.configure_policy)}</a>
                 {show_server_only.then(|| view! {
-                    <a class="ob-plugin-link" href="/admin/boundaries">{move || t!(i18n, computer.configure_policy)}</a>
                     <a class="ob-plugin-link" href="/admin/audit">{move || t!(i18n, computer.review_audit)}</a>
                 })}
             </PageSection>

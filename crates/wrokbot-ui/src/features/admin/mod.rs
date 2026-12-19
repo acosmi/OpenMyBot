@@ -25,11 +25,10 @@ pub use playground::SandboxPlaygroundPage;
 pub use plugins::AdminPluginsPage;
 pub use shell::AdminShell;
 
-/// Server-only multi-tenant and policy admin destinations hidden in Desktop local mode.
+/// Server-only multi-tenant admin destinations hidden in Desktop local mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ServerOnlyAdminSurface {
     People,
-    Boundaries,
     IdentityProviders,
     Audit,
 }
@@ -38,7 +37,6 @@ impl ServerOnlyAdminSurface {
     const fn heading_id(self) -> &'static str {
         match self {
             Self::People => "admin-people-desktop-unavailable",
-            Self::Boundaries => "admin-boundaries-desktop-unavailable",
             Self::IdentityProviders => "admin-identity-providers-desktop-unavailable",
             Self::Audit => "admin-audit-desktop-unavailable",
         }
@@ -47,16 +45,15 @@ impl ServerOnlyAdminSurface {
     fn title(self, i18n: leptos_i18n::I18nContext<crate::i18n::Locale>) -> String {
         match self {
             Self::People => t_string!(i18n, admin.nav_people).to_owned(),
-            Self::Boundaries => t_string!(i18n, boundaries.title).to_owned(),
             Self::IdentityProviders => t_string!(i18n, admin.nav_identity_providers).to_owned(),
             Self::Audit => t_string!(i18n, admin.nav_audit).to_owned(),
         }
     }
 }
 
-/// Returns whether Server-only multi-tenant and policy admin destinations
-/// (`/admin/people`, `/admin/boundaries`, `/admin/identity-providers`, `/admin/audit`)
-/// are enabled for the active host.
+/// Returns whether Server-only multi-tenant admin destinations
+/// (`/admin/people`, `/admin/identity-providers`, `/admin/audit`)
+/// are enabled for the active host. `/admin/boundaries` is available on both hosts.
 pub(crate) const fn server_only_admin_surfaces_visible(is_tauri_host: bool) -> bool {
     !is_tauri_host
 }
@@ -94,7 +91,6 @@ mod tests {
     fn desktop_unavailable_surfaces_have_unique_bounded_dom_heading_ids() {
         let ids = [
             ServerOnlyAdminSurface::People.heading_id(),
-            ServerOnlyAdminSurface::Boundaries.heading_id(),
             ServerOnlyAdminSurface::IdentityProviders.heading_id(),
             ServerOnlyAdminSurface::Audit.heading_id(),
         ];

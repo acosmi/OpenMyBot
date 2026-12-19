@@ -1962,6 +1962,8 @@ summary:focus-visible,
   height: 100%;
   color: var(--fg-muted);
 }
+.ob-computer-placeholder[data-screen-interactive="true"] { cursor: pointer; user-select: none; }
+.ob-computer-placeholder[data-screen-interactive="true"]:focus-visible { outline: 2px solid var(--input-border-focus); outline-offset: 2px; }
 
 @keyframes ob-agent-presence-spin {
   to { rotate: 1turn; }
@@ -3990,7 +3992,7 @@ html[data-window-chrome="macos-overlay"] .ob-sidebar-provider[data-state="rail"]
 }
 .ob-pane-icon-btn:is(:hover, :focus-visible, [aria-expanded="true"], [aria-pressed="true"]) { background: var(--bg-row-hover); color: var(--fg); }
 .ob-computer-bar {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
   padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--bg-pane);
 }
 .ob-computer-target-pill {
