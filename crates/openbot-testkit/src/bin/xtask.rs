@@ -137,11 +137,12 @@ const OWNERS: [&str; 10] = [
 /// Workspace members outside the ten parity owners. Name every reviewed role;
 /// a shared package prefix does not grant ownership of migrated behavior.
 #[cfg(test)]
-const NON_PARITY_WORKSPACE_MEMBERS: [&str; 11] = [
-    // Narrow OS boundaries: R127, R228 and R282.
+const NON_PARITY_WORKSPACE_MEMBERS: [&str; 12] = [
+    // Narrow OS boundaries: R127, R228, R282 and R491.
     "openbot-windows-sandbox",
     "wrok-bot-macos-local-auth",
     "wrok-bot-macos-process",
+    "wrok-bot-macos-accessibility",
     // Standalone account protocol bridge.
     "openbot-account-bridge",
     // Independent OMB packages.

@@ -9282,6 +9282,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wrok-bot-macos-accessibility"
+version = "0.0.0"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
+]
+
+[[package]]
 name = "wrok-bot-macos-local-auth"
 version = "0.0.0"
 dependencies = [
