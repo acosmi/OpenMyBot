@@ -7,6 +7,7 @@
 use core::fmt::Write as _;
 
 use leptos::prelude::*;
+use openbot_contracts::account_bridge::AccountBridgeModelCatalogEntry;
 use openbot_contracts::custom_model_catalog::CustomModelCatalogEntry;
 use openbot_contracts::ids::BotId;
 use openbot_contracts::sdk_gateway_model_catalog::SdkGatewayModelCatalogEntry;
@@ -16,7 +17,10 @@ use openbot_contracts::versioned_model_selection::{
 
 use crate::api::ApiError;
 #[cfg(target_arch = "wasm32")]
-use crate::api::{list_all_custom_model_catalog, list_all_sdk_gateway_model_catalog};
+use crate::api::{
+    list_all_account_bridge_model_catalog, list_all_custom_model_catalog,
+    list_all_sdk_gateway_model_catalog,
+};
 use crate::features::channels::composer::models::ModelSelectionStatus;
 use crate::features::channels::composer::status::SlotNotice;
 use crate::i18n::{Locale, t, t_string, td_string, use_i18n};
@@ -98,6 +102,24 @@ pub(crate) fn selection_v2_sdk_gateway(
     .ok()
 }
 
+/// Build the versioned selection one account bridge catalog entry stands for; disabled or retired
+/// entries return `None`.
+pub(crate) fn selection_v2_account_bridge(
+    entry: &AccountBridgeModelCatalogEntry,
+) -> Option<RunModelSelectionV2> {
+    if !entry.enabled || entry.retired {
+        return None;
+    }
+    RunModelSelectionV2::new(
+        ModelSelectionIntentSource::AccountBridge,
+        entry.connection_id.clone(),
+        entry.connection_revision,
+        entry.model_id.clone(),
+        entry.catalog_revision,
+    )
+    .ok()
+}
+
 /// Convert one custom catalog entry into a unified picker row.
 pub(crate) fn choice_from_custom(entry: &CustomModelCatalogEntry) -> CatalogChoice {
     CatalogChoice {
@@ -123,6 +145,20 @@ pub(crate) fn choice_from_sdk_gateway(entry: &SdkGatewayModelCatalogEntry) -> Ca
         image_input: entry.image_input,
         unpriced: true,
         selection: selection_v2_sdk_gateway(entry),
+    }
+}
+
+/// Convert one account bridge catalog entry into a unified picker row.
+pub(crate) fn choice_from_account_bridge(entry: &AccountBridgeModelCatalogEntry) -> CatalogChoice {
+    CatalogChoice {
+        source: ModelSelectionIntentSource::AccountBridge,
+        connection_id: entry.connection_id.clone(),
+        model_id: entry.model_id.clone(),
+        name: entry.name.clone(),
+        model: entry.model.clone(),
+        image_input: entry.image_input,
+        unpriced: true,
+        selection: selection_v2_account_bridge(entry),
     }
 }
 
@@ -252,6 +288,12 @@ impl ModelComposerV2 {
                     caps.model_selection_v2_ready_untracked(),
                 )
             });
+            let include_account_bridge = caps.is_some_and(|caps| {
+                allow_catalog_in_picker(
+                    caps.entry_untracked(RuntimeCapabilityId::ModelAccountBridge),
+                    caps.model_selection_v2_ready_untracked(),
+                )
+            });
             leptos::task::spawn_local(async move {
                 let custom = list_all_custom_model_catalog().await;
                 let sdk = if include_sdk_gateway {
@@ -259,23 +301,40 @@ impl ModelComposerV2 {
                 } else {
                     None
                 };
+                let bridge = if include_account_bridge {
+                    Some(list_all_account_bridge_model_catalog().await)
+                } else {
+                    None
+                };
                 // A newer read, or the end of this conversation, makes this reply irrelevant.
                 if self.request_epoch.try_get_untracked() != Some(epoch) {
                     return;
                 }
-                match (custom, sdk) {
-                    (Ok(custom_entries), None) => {
-                        let choices = custom_entries.iter().map(choice_from_custom).collect();
-                        self.install(choices);
+                let Ok(custom_entries) = custom else {
+                    self.status.set(CatalogStatus::Failed);
+                    return;
+                };
+                let sdk_entries = match sdk {
+                    None => Vec::new(),
+                    Some(Ok(entries)) => entries,
+                    Some(Err(_)) => {
+                        self.status.set(CatalogStatus::Failed);
+                        return;
                     }
-                    (Ok(custom_entries), Some(Ok(sdk_entries))) => {
-                        let mut choices: Vec<CatalogChoice> =
-                            custom_entries.iter().map(choice_from_custom).collect();
-                        choices.extend(sdk_entries.iter().map(choice_from_sdk_gateway));
-                        self.install(choices);
+                };
+                let bridge_entries = match bridge {
+                    None => Vec::new(),
+                    Some(Ok(entries)) => entries,
+                    Some(Err(_)) => {
+                        self.status.set(CatalogStatus::Failed);
+                        return;
                     }
-                    _ => self.status.set(CatalogStatus::Failed),
-                }
+                };
+                let mut choices: Vec<CatalogChoice> =
+                    custom_entries.iter().map(choice_from_custom).collect();
+                choices.extend(sdk_entries.iter().map(choice_from_sdk_gateway));
+                choices.extend(bridge_entries.iter().map(choice_from_account_bridge));
+                self.install(choices);
             });
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -509,12 +568,18 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
                 u64,
                 bool,
                 Option<openbot_contracts::runtime_capabilities::RuntimeCapabilityEntry>,
+                Option<openbot_contracts::runtime_capabilities::RuntimeCapabilityEntry>,
             )>| {
                 let current = (
-                caps.v2_catalog_epoch.get(),
-                caps.model_selection_v2_ready(),
-                caps.entry(openbot_contracts::runtime_capabilities::RuntimeCapabilityId::ModelSdkGateway),
-            );
+                    caps.v2_catalog_epoch.get(),
+                    caps.model_selection_v2_ready(),
+                    caps.entry(
+                        openbot_contracts::runtime_capabilities::RuntimeCapabilityId::ModelSdkGateway,
+                    ),
+                    caps.entry(
+                        openbot_contracts::runtime_capabilities::RuntimeCapabilityId::ModelAccountBridge,
+                    ),
+                );
                 if previous.is_some_and(|prev| prev != current) {
                     state.reload();
                 }
@@ -1000,5 +1065,119 @@ mod tests {
             );
             assert_eq!(composer.freeze_channel(), Ok(None));
         });
+    }
+
+    fn bridge_entry(
+        model: &str,
+        name: &str,
+        image_input: Option<bool>,
+        retired: bool,
+        enabled: bool,
+    ) -> AccountBridgeModelCatalogEntry {
+        let conn = "01991389-7380-7000-8000-000000000077";
+        AccountBridgeModelCatalogEntry {
+            source: openbot_contracts::model_connections::ModelConnectionSource::AccountBridge,
+            connection_id: conn.to_owned(),
+            connection_revision: 4,
+            connector: openbot_contracts::account_bridge::AccountBridgeConnector::Openai,
+            model_id: format!("account_bridge:{conn}:{model}"),
+            catalog_revision: 2,
+            name: name.to_owned(),
+            model: model.to_owned(),
+            image_input,
+            retired,
+            enabled,
+        }
+    }
+
+    #[test]
+    fn account_bridge_catalog_choices_freeze_v2_selection_and_omit_unknown_image_claims() {
+        Owner::new().with(|| {
+            let active_a = bridge_entry("gpt-5", "GPT-5", None, false, true);
+            let active_b = bridge_entry("o3-pro", "o3 Pro", Some(true), false, true);
+            let retired = bridge_entry("old-model", "Old Model", None, true, false);
+            let disabled = bridge_entry("paused-model", "Paused Model", Some(false), false, false);
+
+            let ca = choice_from_account_bridge(&active_a);
+            let cb = choice_from_account_bridge(&active_b);
+            let cr = choice_from_account_bridge(&retired);
+            let cd = choice_from_account_bridge(&disabled);
+
+            let sa = ca.selection.clone().expect("active_a enabled");
+            let sb = cb.selection.clone().expect("active_b enabled");
+            assert_eq!(sa.source(), ModelSelectionIntentSource::AccountBridge);
+            assert_eq!(sa.expected_connection_revision(), 4);
+            assert_eq!(sa.expected_catalog_revision(), 2);
+            assert!(cr.selection.is_none());
+            assert!(cd.selection.is_none());
+
+            // Multi-model same-connection keys & DOM IDs never collide across enabled or disabled.
+            assert_ne!(selection_key(&sa), selection_key(&sb));
+            assert_ne!(disabled_choice_value(&cr), disabled_choice_value(&cd));
+            assert_ne!(
+                option_dom_id("run-model-v2", &ca),
+                option_dom_id("run-model-v2", &cb)
+            );
+            assert_ne!(
+                option_dom_id("run-model-v2", &cr),
+                option_dom_id("run-model-v2", &cd)
+            );
+
+            // Unpriced badge shown; None image_input makes zero positive/negative claim.
+            let summary_en = choice_summary(Locale::en, &ca);
+            assert!(summary_en.contains("Account bridge"), "{summary_en}");
+            assert!(summary_en.contains("Unpriced"), "{summary_en}");
+            assert!(!summary_en.contains("Image input"), "{summary_en}");
+            assert!(!summary_en.contains("Text only"), "{summary_en}");
+            let summary_zh = choice_summary(Locale::zh_CN, &ca);
+            assert!(summary_zh.contains("账户桥"), "{summary_zh}");
+            assert!(summary_zh.contains("未标价"), "{summary_zh}");
+            assert!(!summary_zh.contains("支持图像输入"), "{summary_zh}");
+            assert!(!summary_zh.contains("仅文本"), "{summary_zh}");
+
+            let composer = ModelComposerV2::new(Signal::derive(|| true));
+            composer.install(vec![ca, cb, cr.clone(), cd]);
+            composer.choose(&selection_key(&sa));
+            assert_eq!(composer.freeze(), Some(sa.clone()));
+            composer.choose(&disabled_choice_value(&cr));
+            assert_eq!(composer.freeze(), Some(sa));
+        });
+    }
+
+    #[test]
+    fn blocked_or_unproven_account_bridge_never_fetches_catalog_in_picker() {
+        use crate::runtime_capabilities::allow_catalog_in_picker;
+        use openbot_contracts::runtime_capabilities::{
+            RuntimeCapabilityEntry, RuntimeCapabilityId, RuntimeCapabilityReasonCode,
+        };
+
+        for reason in [
+            RuntimeCapabilityReasonCode::AccountBridgeSourceBlocked,
+            RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven,
+            RuntimeCapabilityReasonCode::PlatformUnimplemented,
+            RuntimeCapabilityReasonCode::IndependentApiMissing,
+            RuntimeCapabilityReasonCode::ReleaseDependencyMissing,
+            RuntimeCapabilityReasonCode::ModelKeyMissing,
+        ] {
+            let entry = RuntimeCapabilityEntry::try_new(
+                RuntimeCapabilityId::ModelAccountBridge,
+                reason.state(),
+                reason,
+            )
+            .expect("valid entry");
+            assert!(
+                !allow_catalog_in_picker(Some(entry), true),
+                "{reason:?} must never fetch catalog in picker"
+            );
+        }
+
+        let ready = RuntimeCapabilityEntry::try_new(
+            RuntimeCapabilityId::ModelAccountBridge,
+            RuntimeCapabilityReasonCode::CurrentChecksAvailable.state(),
+            RuntimeCapabilityReasonCode::CurrentChecksAvailable,
+        )
+        .expect("ready entry");
+        assert!(allow_catalog_in_picker(Some(ready), true));
+        assert!(!allow_catalog_in_picker(Some(ready), false));
     }
 }

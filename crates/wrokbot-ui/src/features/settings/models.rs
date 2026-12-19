@@ -1,4 +1,5 @@
 //! Model-service settings. Personal custom inventory uses the authoritative management API.
+mod account_bridge;
 mod form;
 mod revision;
 mod sdk_gateway;
@@ -63,8 +64,13 @@ pub fn ModelServicesPage() -> impl IntoView {
             >
                 <sdk_gateway::SdkGatewaySection />
             </PageSection>
+            <PageSection
+                heading_id="model-account-bridge"
+                title=move || t_string!(i18n, models.bridge).to_owned()
+            >
+                <account_bridge::AccountBridgeSection />
+            </PageSection>
             <div class="ob-readonly-capability-bar" role="status">
-                <span>{move || t!(i18n, models.bridge_pending)}</span>
                 <span>{move || t!(i18n, models.local_pending)}</span>
             </div>
         </PageShell>
