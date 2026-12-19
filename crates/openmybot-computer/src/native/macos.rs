@@ -626,6 +626,8 @@ pub(crate) struct AuthTable {
     next_window_id_seq: u64,
     /// Stable opaque `NativeWindowId` minted per live `OsWindowKey` (never reused once released).
     live_window_ids: HashMap<OsWindowKey, NativeWindowId>,
+    /// All window handles interned by `list_application_windows` / `grant` not yet released.
+    tracked_windows: std::collections::HashSet<OsWindowKey>,
     /// Per-actor latest candidate listing (`candidateId -> IssuedCandidate`).
     candidates_by_actor: HashMap<ActorId, HashMap<String, IssuedCandidate>>,
     /// Per-thread single active target grant.
@@ -636,6 +638,7 @@ pub(crate) struct AuthTable {
 
 impl AuthTable {
     pub(crate) fn intern_window_id(&mut self, key: OsWindowKey) -> NativeWindowId {
+        self.tracked_windows.insert(key);
         if let Some(existing) = self.live_window_ids.get(&key) {
             return existing.clone();
         }
@@ -715,12 +718,13 @@ impl AuthTable {
             }
         }
         let stale: Vec<OsWindowKey> = self
-            .live_window_ids
-            .keys()
+            .tracked_windows
+            .iter()
             .copied()
             .filter(|key| !referenced.contains(key))
             .collect();
         for key in stale {
+            self.tracked_windows.remove(&key);
             self.live_window_ids.remove(&key);
             let _ = os.release_window(key);
         }
@@ -767,6 +771,12 @@ pub(crate) struct PendingActionState {
     pub(crate) post_lifecycle: StdMutex<Option<PostLifecycleEvent>>,
 }
 
+#[cfg(test)]
+type AsyncPauseHook = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 /// Shared core referenced by both [`MacOsNativeAdapter`] and the kernel's [`NativePlatformPort`].
 pub(crate) struct AdapterCore {
     pub(crate) installation_id: String,
@@ -783,6 +793,10 @@ pub(crate) struct AdapterCore {
     pub(crate) pending_action: Arc<StdMutex<Option<Arc<PendingActionState>>>>,
     pub(crate) lifecycle: LifecycleCoordinator,
     pub(crate) platform: Arc<dyn NativePlatformPort>,
+    #[cfg(test)]
+    pub(crate) pause_in_bridge_query_session: StdMutex<Option<AsyncPauseHook>>,
+    #[cfg(test)]
+    pub(crate) pause_after_kernel_perform: StdMutex<Option<AsyncPauseHook>>,
 }
 
 /// `NativePlatformPort` bridge registered with [`NativeSessionRegistry`].
@@ -837,6 +851,8 @@ impl NativePlatformPort for MacOsPlatformBridge {
         _session: &OsSessionId,
     ) -> Result<NativeSessionState, NativePlatformError> {
         let core = self.core()?;
+        #[cfg(test)]
+        core.maybe_pause_in_bridge_query_session().await;
         let state = core
             .os
             .query_session_state()
@@ -869,6 +885,32 @@ impl NativePlatformPort for MacOsPlatformBridge {
 }
 
 impl AdapterCore {
+    #[cfg(test)]
+    pub(crate) async fn maybe_pause_in_bridge_query_session(&self) {
+        let hook = self
+            .pause_in_bridge_query_session
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some((entered_tx, release_rx)) = hook {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn maybe_pause_after_kernel_perform(&self) {
+        let hook = self
+            .pause_after_kernel_perform
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some((entered_tx, release_rx)) = hook {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+        }
+    }
+
     pub(crate) fn has_owner_lock(&self) -> bool {
         self.owner_lock.is_some()
     }
@@ -1044,8 +1086,8 @@ impl AdapterCore {
         if self.is_unresolved() {
             return Err(NativeControlCommandError::Unavailable);
         }
-        // Wait for any in-flight revocation from a previous lifecycle to finish first.
-        self.lifecycle.wait_for_revocations().await;
+        // Wait for any in-flight detached revocation or drop-guard cleanup from a prior lifecycle.
+        self.lifecycle.wait_until_idle().await;
         if self.is_unresolved() {
             return Err(NativeControlCommandError::Unavailable);
         }
@@ -1099,21 +1141,20 @@ impl AdapterCore {
                 .lock()
                 .map_err(|_| NativeToolErrorCode::NativeUnavailable)?;
             auth.prune_expired(Instant::now(), &self.os);
-            let grant = auth
-                .get_matching_grant(thread, actor, auth_generation, target)
-                .ok_or(NativeToolErrorCode::NativeTargetNotGranted)?;
-            (
-                grant.grant_generation,
-                grant.target_handle.clone(),
-                grant.app_name.clone(),
-                grant.registered_target.clone(),
-                grant.process.clone(),
-                grant.window_key,
-                grant.latest_observation_gen.next(),
-            )
+            auth.get_matching_grant(thread, actor, auth_generation, target)
+                .map(|grant| {
+                    (
+                        grant.grant_generation,
+                        grant.target_handle.clone(),
+                        grant.app_name.clone(),
+                        grant.registered_target.clone(),
+                        grant.process.clone(),
+                        grant.window_key,
+                        grant.latest_observation_gen.next(),
+                    )
+                })
         };
-
-        let (
+        let Some((
             grant_generation,
             target_handle,
             app_name,
@@ -1121,7 +1162,12 @@ impl AdapterCore {
             process,
             window_key,
             next_gen,
-        ) = snapshot_req;
+        )) = snapshot_req
+        else {
+            drop(base_handle);
+            self.maybe_drop_base_handle();
+            return Err(NativeToolErrorCode::NativeTargetNotGranted);
+        };
 
         let observed = match observe_window_snapshot(
             self.os.as_ref(),
@@ -1138,6 +1184,11 @@ impl AdapterCore {
             Err(code) => {
                 if code == NativeToolErrorCode::NativeTargetGone {
                     self.invalidate_grant_for_thread(thread, grant_generation);
+                } else if code == NativeToolErrorCode::NativeSessionLocked {
+                    drop(base_handle);
+                    self.apply_post_lifecycle_event(PostLifecycleEvent::EnvironmentChange(
+                        NativeEnvironmentChange::LockScreen,
+                    ));
                 }
                 return Err(code);
             }
@@ -1308,6 +1359,10 @@ impl MacOsNativeAdapter {
             pending_action: Arc::new(StdMutex::new(None)),
             lifecycle,
             platform,
+            #[cfg(test)]
+            pause_in_bridge_query_session: StdMutex::new(None),
+            #[cfg(test)]
+            pause_after_kernel_perform: StdMutex::new(None),
         });
         if let Ok(mut slot) = bridge.core.lock() {
             *slot = Some(Arc::downgrade(&core));
@@ -1333,6 +1388,16 @@ impl NativeComputer for MacOsNativeAdapter {
         }
         self.core.check_session_and_sleep_for_command();
 
+        if self
+            .core
+            .os
+            .query_session_state()
+            .map_err(|_| NativeControlCommandError::Unavailable)?
+            != OsSessionState::Active
+        {
+            return Err(NativeControlCommandError::Unavailable);
+        }
+
         if !self
             .core
             .os
@@ -1342,31 +1407,46 @@ impl NativeComputer for MacOsNativeAdapter {
             return Err(NativeControlCommandError::Unavailable);
         }
 
-        let (response, issued) =
-            enumerate_candidates(self.core.os.as_ref()).map_err(|err| match err {
-                AccessibilityError::YieldedForAction
-                | AccessibilityError::NotTrusted
-                | AccessibilityError::Unavailable
-                | AccessibilityError::Busy
-                | AccessibilityError::UnsupportedPlatform
-                | AccessibilityError::CannotComplete
-                | AccessibilityError::InvalidElement
-                | AccessibilityError::InvalidInput
-                | AccessibilityError::WriteFailed { .. } => NativeControlCommandError::Unavailable,
-            })?;
-
-        let mut table = self
-            .core
-            .auth
-            .lock()
-            .map_err(|_| NativeControlCommandError::Unavailable)?;
-        let map: HashMap<String, IssuedCandidate> = issued
-            .into_iter()
-            .map(|c| (c.candidate_id.clone(), c))
-            .collect();
-        table.candidates_by_actor.insert(auth.actor().clone(), map);
-        table.release_unreferenced_windows(&self.core.os);
-        Ok(response)
+        let mut seen_windows = Vec::new();
+        let enumerated = enumerate_candidates(self.core.os.as_ref(), &mut seen_windows);
+        match enumerated {
+            Ok((response, issued)) => {
+                let mut table = self
+                    .core
+                    .auth
+                    .lock()
+                    .map_err(|_| NativeControlCommandError::Unavailable)?;
+                table.tracked_windows.extend(seen_windows);
+                let map: HashMap<String, IssuedCandidate> = issued
+                    .into_iter()
+                    .map(|c| (c.candidate_id.clone(), c))
+                    .collect();
+                table.candidates_by_actor.insert(auth.actor().clone(), map);
+                table.release_unreferenced_windows(&self.core.os);
+                Ok(response)
+            }
+            Err(err) => {
+                if !seen_windows.is_empty()
+                    && let Ok(mut table) = self.core.auth.lock()
+                {
+                    table.tracked_windows.extend(seen_windows);
+                    table.release_unreferenced_windows(&self.core.os);
+                }
+                Err(match err {
+                    AccessibilityError::YieldedForAction
+                    | AccessibilityError::NotTrusted
+                    | AccessibilityError::Unavailable
+                    | AccessibilityError::Busy
+                    | AccessibilityError::UnsupportedPlatform
+                    | AccessibilityError::CannotComplete
+                    | AccessibilityError::InvalidElement
+                    | AccessibilityError::InvalidInput
+                    | AccessibilityError::WriteFailed { .. } => {
+                        NativeControlCommandError::Unavailable
+                    }
+                })
+            }
+        }
     }
 
     async fn grant(
@@ -1532,6 +1612,7 @@ impl NativeComputer for MacOsNativeAdapter {
                     latest_elements: observed.elements,
                 },
             );
+            table.release_unreferenced_windows(&self.core.os);
             replaced
         };
         for old in replaced_grants {
@@ -1577,8 +1658,9 @@ impl NativeComputer for MacOsNativeAdapter {
             return Ok(self.core.build_state_response(auth, thread_id));
         }
         self.core.check_session_and_sleep_for_command();
+        let response = self.core.build_state_response(auth, thread_id);
         self.core.maybe_drop_base_handle();
-        Ok(self.core.build_state_response(auth, thread_id))
+        Ok(response)
     }
 
     async fn request_os_permission(
@@ -1835,6 +1917,7 @@ mod tests {
         action_priority_active: Arc<AtomicBool>,
         press_calls: usize,
         insert_calls: Vec<String>,
+        released_windows: Vec<OsWindowKey>,
     }
 
     struct FakeOs {
@@ -1888,6 +1971,7 @@ mod tests {
                 action_priority_active: Arc::new(AtomicBool::new(false)),
                 press_calls: 0,
                 insert_calls: Vec::new(),
+                released_windows: Vec::new(),
             };
             state.add_standard_window(
                 OsWindowKey(1),
@@ -2326,7 +2410,8 @@ mod tests {
             Ok(())
         }
 
-        fn release_window(&self, _window: OsWindowKey) -> Result<(), AccessibilityError> {
+        fn release_window(&self, window: OsWindowKey) -> Result<(), AccessibilityError> {
+            self.state.lock().unwrap().released_windows.push(window);
             Ok(())
         }
 
@@ -3292,24 +3377,20 @@ mod tests {
         let first = handle1.await.expect("join first");
         assert_eq!(first.commit_state, CommitState::Committed);
 
-        // Now test dropping a `perform` future AFTER step `(b)` (suspended in `query_session_state`
-        // BEFORE write) -> drop guard delegates `release_acting` to detached task and next action succeeds!
+        // Now test dropping a `perform` future strictly AFTER step `(b)` (`acquire_acting` +
+        // `ActingDropGuard::new`) and BEFORE `inject_action`: suspend deterministically inside
+        // `MacOsPlatformBridge::query_session_state`, prove `in_flight_actions == 1` and a
+        // concurrent `perform` receives `NativeOwnerBusy`, then abort and prove the drop guard
+        // delegates `release_acting` to the detached task so the next action succeeds!
         os.with_state(|s| s.tree_builder = None);
         let g_next = match first.post_observation {
             Some(NativePostObservation::Observed(o)) => o,
             _ => unreachable!(),
         };
         let (entered2_tx, entered2_rx) = oneshot::channel::<()>();
-        let entered2_tx = Arc::new(StdMutex::new(Some(entered2_tx)));
-        os.with_state(|s| {
-            s.query_session_hook = Some(Arc::new(move || {
-                if let Some(tx) = entered2_tx.lock().unwrap().take() {
-                    let _ = tx.send(());
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-                Ok(OsSessionState::Active)
-            }));
-        });
+        let (_release2_tx, release2_rx) = oneshot::channel::<()>();
+        *adapter.core.pause_in_bridge_query_session.lock().unwrap() =
+            Some((entered2_tx, release2_rx));
 
         let a_drop = Arc::clone(&adapter);
         let req_drop = perform_req(
@@ -3322,13 +3403,35 @@ mod tests {
             NativeToolAction::AxPress { element: 1 },
         );
         let drop_handle = tokio::spawn(async move { a_drop.perform(req_drop).await });
-        entered2_rx.await.expect("entered query_session_state");
+        entered2_rx
+            .await
+            .expect("suspended inside bridge query_session_state AFTER step (b)");
+        assert_eq!(adapter.core.in_flight_actions.load(Ordering::SeqCst), 1);
+
+        // Prove acting owner is genuinely held before drop: a concurrent perform gets `NativeOwnerBusy`.
+        let busy_while_paused = adapter
+            .perform(perform_req(
+                &auth,
+                &thread,
+                &target,
+                g_next.observation,
+                "cap-busy-during-drop-pause",
+                "run-busy-during-drop-pause",
+                NativeToolAction::AxPress { element: 1 },
+            ))
+            .await;
+        assert_eq!(busy_while_paused.commit_state, CommitState::NotCommitted);
+        assert_eq!(
+            busy_while_paused.code,
+            Some(NativeToolErrorCode::NativeOwnerBusy)
+        );
+
+        // Drop the suspended `perform` future -> `ActingDropGuard` dispatches detached `release_acting`.
         drop_handle.abort();
         let _ = drop_handle.await;
 
-        // Wait for detached worker to run drop-guard `release_acting`.
         adapter.core.lifecycle.wait_until_idle().await;
-        os.with_state(|s| s.query_session_hook = None);
+        assert_eq!(adapter.core.in_flight_actions.load(Ordering::SeqCst), 0);
         assert!(!adapter.core.is_unresolved());
 
         let g_fresh = adapter
@@ -3413,9 +3516,10 @@ mod tests {
         os.with_state(|s| {
             let count = Arc::new(AtomicU32::new(0));
             s.query_session_hook = Some(Arc::new(move || {
-                // Call 0 is `check_session_and_sleep_for_tool` before G2; call 1 is inside
-                // `perform_reserved` after `update_observation` and right before `gate.dispatch`!
-                if count.fetch_add(1, Ordering::SeqCst) == 1 {
+                // Call 0: `check_session_and_sleep_for_tool` before G2;
+                // Call 1: `observe_window_snapshot` during G2;
+                // Call 2: `MacOsPlatformBridge::query_session_state` right before `gate.dispatch`!
+                if count.fetch_add(1, Ordering::SeqCst) == 2 {
                     std::thread::sleep(Duration::from_millis(1100));
                 }
                 Ok(OsSessionState::Active)
@@ -3472,7 +3576,7 @@ mod tests {
         os.with_state(|s| {
             let count = Arc::new(AtomicU32::new(0));
             s.query_session_hook = Some(Arc::new(move || {
-                if count.fetch_add(1, Ordering::SeqCst) == 1 {
+                if count.fetch_add(1, Ordering::SeqCst) == 2 {
                     let _ = at_query_tx.send(());
                     if let Some(rx) = resume_rx.lock().unwrap().take() {
                         let _ = rx.recv_timeout(Duration::from_secs(2));
@@ -3623,16 +3727,21 @@ mod tests {
             .await
             .expect("G1");
 
-        // Block inside write past `T0 + 3.0s`? Faster: hold write for 300ms while aborting the
-        // `perform` future immediately after write begins (`sent == true`, `settled == false`!).
-        let (write_entered_tx, write_entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        // Write fails AFTER kernel sets `sent = true` so the kernel latches `unknown_effect = true`,
+        // then we pause deterministically right after `action_handle.perform_action(...).await` and
+        // BEFORE `actions.rs` calls `core.mark_unresolved()`. Dropping the future here proves
+        // process-level `unresolved_effect` latches purely via `base_handle.effect_unresolved()`!
         os.with_state(|s| {
-            s.write_override = Some(Arc::new(move |_| {
-                let _ = write_entered_tx.send(());
-                std::thread::sleep(Duration::from_millis(400));
-                Ok(())
+            s.write_override = Some(Arc::new(|_| {
+                Err(AccessibilityError::WriteFailed {
+                    raw_ax_error: -25211,
+                })
             }));
         });
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let (_release_tx, release_rx) = oneshot::channel::<()>();
+        *adapter.core.pause_after_kernel_perform.lock().unwrap() = Some((entered_tx, release_rx));
+
         let a2 = Arc::clone(&adapter);
         let req = perform_req(
             &auth,
@@ -3644,51 +3753,45 @@ mod tests {
             NativeToolAction::AxPress { element: 1 },
         );
         let join = tokio::spawn(async move { a2.perform(req).await });
-        write_entered_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("write started");
-        // Wait for write to finish OR abort right after write returns (before post-observation / drop):
-        // To deterministically exercise `NativeActionGate::drop` setting `s.unknown_effect = true`,
-        // we also simulate a hung write exceeding `T0 + 3.0s` OR directly abort during write.
+        entered_rx
+            .await
+            .expect("paused right after kernel perform_action returned WriteFailed");
+
+        // Strictly before dropping: adapter's own sticky flag is STILL false, while the kernel
+        // base handle already reports `effect_unresolved() == true`.
+        assert!(
+            !adapter.core.unresolved_effect.load(Ordering::SeqCst),
+            "adapter flag must not yet be set before step (f) runs"
+        );
+        assert!(
+            adapter
+                .core
+                .current_base_handle()
+                .expect("base handle alive")
+                .effect_unresolved(),
+            "kernel must already report effect_unresolved() == true after post-sent WriteFailed"
+        );
+
+        // Abort/drop the future so step (f)'s `core.mark_unresolved()` never runs!
         join.abort();
         let _ = join.await;
-        // Wait briefly for the detached drop-guard release + `effect_unresolved()` latch.
         adapter.core.lifecycle.wait_until_idle().await;
-        // Note: on `block_in_place`, Tokio abort drops the future as soon as `block_in_place` returns;
-        // if `block_in_place` completed before cancellation, force a separate test for `effect_unresolved()`.
-        if !adapter.core.is_unresolved() {
-            // Directly verify the `effect_unresolved()` latch path when kernel marks `unknown_effect = true`
-            // via an unconfirmed write exceeding the 3.0s budget or returning `WriteFailed`.
-            os.with_state(|s| {
-                s.write_override = Some(Arc::new(|_| {
-                    Err(AccessibilityError::WriteFailed {
-                        raw_ax_error: -25211,
-                    })
-                }));
-            });
-            let g2 = adapter
-                .observe(NativeObserveRequest {
-                    actor: auth.actor().clone(),
-                    auth_generation: auth.auth_generation(),
-                    thread: thread.clone(),
-                    target: target.clone(),
-                })
-                .await
-                .expect("G2");
-            let res = adapter
-                .perform(perform_req(
-                    &auth,
-                    &thread,
-                    &target,
-                    g2.observation,
-                    "cap-write-fail-2",
-                    "run-write-fail-2",
-                    NativeToolAction::AxPress { element: 1 },
-                ))
-                .await;
-            assert_eq!(res.commit_state, CommitState::Unknown);
-        }
+
+        // Reading `facts()` / `is_unresolved()` MUST latch sticky unresolved via `effect_unresolved()`.
+        let facts = adapter.facts().await;
+        assert_eq!(facts.source, SourceFact::Unknown);
+        assert_eq!(facts.accessibility, PermissionFact::Unknown);
+        assert!(adapter.core.unresolved_effect.load(Ordering::SeqCst));
+
+        // Even after base handle is taken & dropped, sticky unresolved cannot be cleared.
+        let _dropped = adapter.core.take_base_handle();
+        assert!(adapter.core.current_base_handle().is_none());
         assert!(adapter.core.is_unresolved());
+        assert_eq!(
+            adapter.facts().await.source,
+            SourceFact::Unknown,
+            "sticky unresolved survives dropping base_handle"
+        );
         let _ = fs::remove_dir_all(&lock_dir);
     }
 
@@ -3975,5 +4078,439 @@ mod tests {
         for (kernel_err, expected_code) in cases {
             assert_eq!(map_kernel_error_pre_effect(kernel_err), expected_code);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_action_enforces_enabled_and_insert_text_closed_role_allowlist() {
+        let os = FakeOs::new_default();
+        let lock_dir = temp_lock_dir("resolve-preconditions");
+        let (adapter, auth, thread) = build_fake_adapter(Arc::clone(&os), &lock_dir);
+        let target = grant_default_target(&adapter, &auth, &thread).await;
+
+        os.with_state(|s| {
+            s.tree_builder = Some(Arc::new(|_win, pid| {
+                Ok(vec![
+                    FakeElementSpec {
+                        key: OsElementKey(500),
+                        identity_group: 500,
+                        pid,
+                        parent: None,
+                        role: "AXWindow".into(),
+                        subrole: Some("AXStandardWindow".into()),
+                        title: Some("Notes.txt".into()),
+                        description: None,
+                        value: None,
+                        enabled: true,
+                        focused: false,
+                        x: 0.0,
+                        y: 0.0,
+                        width: 800.0,
+                        height: 600.0,
+                        supports_press: false,
+                        supports_insert: false,
+                    },
+                    // Disabled button that still claims `AXPress` action name -> MUST reject at resolve_action!
+                    FakeElementSpec {
+                        key: OsElementKey(501),
+                        identity_group: 501,
+                        pid,
+                        parent: Some(0),
+                        role: "AXButton".into(),
+                        subrole: None,
+                        title: Some("Disabled Save".into()),
+                        description: None,
+                        value: None,
+                        enabled: false,
+                        focused: false,
+                        x: 10.0,
+                        y: 10.0,
+                        width: 80.0,
+                        height: 30.0,
+                        supports_press: true,
+                        supports_insert: false,
+                    },
+                    // StaticText that claims settable `AXSelectedText` -> NOT in {text_field, text_area, combo_box}!
+                    FakeElementSpec {
+                        key: OsElementKey(502),
+                        identity_group: 502,
+                        pid,
+                        parent: Some(0),
+                        role: "AXStaticText".into(),
+                        subrole: None,
+                        title: Some("Readonly Label".into()),
+                        description: None,
+                        value: Some("hi".into()),
+                        enabled: true,
+                        focused: false,
+                        x: 10.0,
+                        y: 50.0,
+                        width: 120.0,
+                        height: 20.0,
+                        supports_press: false,
+                        supports_insert: true,
+                    },
+                    // Disabled TextField with settable `AXSelectedText` -> MUST reject!
+                    FakeElementSpec {
+                        key: OsElementKey(503),
+                        identity_group: 503,
+                        pid,
+                        parent: Some(0),
+                        role: "AXTextField".into(),
+                        subrole: None,
+                        title: Some("Disabled Field".into()),
+                        description: None,
+                        value: Some(String::new()),
+                        enabled: false,
+                        focused: false,
+                        x: 10.0,
+                        y: 80.0,
+                        width: 120.0,
+                        height: 24.0,
+                        supports_press: false,
+                        supports_insert: true,
+                    },
+                    // Enabled ComboBox with settable `AXSelectedText` -> MUST accept!
+                    FakeElementSpec {
+                        key: OsElementKey(504),
+                        identity_group: 504,
+                        pid,
+                        parent: Some(0),
+                        role: "AXComboBox".into(),
+                        subrole: None,
+                        title: Some("Picker".into()),
+                        description: None,
+                        value: Some(String::new()),
+                        enabled: true,
+                        focused: false,
+                        x: 10.0,
+                        y: 110.0,
+                        width: 120.0,
+                        height: 24.0,
+                        supports_press: false,
+                        supports_insert: true,
+                    },
+                ])
+            }));
+        });
+
+        let g1 = adapter
+            .observe(NativeObserveRequest {
+                actor: auth.actor().clone(),
+                auth_generation: auth.auth_generation(),
+                thread: thread.clone(),
+                target: target.clone(),
+            })
+            .await
+            .expect("G1");
+
+        // Disabled button -> NativeElementUnsupported.
+        assert_eq!(
+            adapter
+                .resolve_action(NativeResolveActionRequest {
+                    actor: auth.actor().clone(),
+                    auth_generation: auth.auth_generation(),
+                    thread: thread.clone(),
+                    target: target.clone(),
+                    observation: g1.observation,
+                    action: NativeToolAction::AxPress { element: 1 },
+                })
+                .await
+                .unwrap_err(),
+            NativeToolErrorCode::NativeElementUnsupported
+        );
+        // Non-text role (StaticText) claiming AXSelectedText settable -> NativeElementUnsupported.
+        assert_eq!(
+            adapter
+                .resolve_action(NativeResolveActionRequest {
+                    actor: auth.actor().clone(),
+                    auth_generation: auth.auth_generation(),
+                    thread: thread.clone(),
+                    target: target.clone(),
+                    observation: g1.observation,
+                    action: NativeToolAction::InsertText {
+                        element: 2,
+                        text: "hello".into(),
+                    },
+                })
+                .await
+                .unwrap_err(),
+            NativeToolErrorCode::NativeElementUnsupported
+        );
+        // Disabled TextField -> NativeElementUnsupported.
+        assert_eq!(
+            adapter
+                .resolve_action(NativeResolveActionRequest {
+                    actor: auth.actor().clone(),
+                    auth_generation: auth.auth_generation(),
+                    thread: thread.clone(),
+                    target: target.clone(),
+                    observation: g1.observation,
+                    action: NativeToolAction::InsertText {
+                        element: 3,
+                        text: "hello".into(),
+                    },
+                })
+                .await
+                .unwrap_err(),
+            NativeToolErrorCode::NativeElementUnsupported
+        );
+        // Enabled ComboBox -> Ok.
+        let resolved = adapter
+            .resolve_action(NativeResolveActionRequest {
+                actor: auth.actor().clone(),
+                auth_generation: auth.auth_generation(),
+                thread: thread.clone(),
+                target: target.clone(),
+                observation: g1.observation,
+                action: NativeToolAction::InsertText {
+                    element: 4,
+                    text: "hello".into(),
+                },
+            })
+            .await
+            .expect("enabled ComboBox allowed for insert_text");
+        assert_eq!(resolved.element_role, NativeNodeRole::ComboBox);
+        let _ = fs::remove_dir_all(&lock_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn filtered_truncated_and_overwritten_candidate_windows_release_without_leaking() {
+        let os = FakeOs::new_default();
+        let lock_dir = temp_lock_dir("window-handle-release");
+        let (adapter, auth, thread) = build_fake_adapter(Arc::clone(&os), &lock_dir);
+
+        // Add minimized window (key 2), unsupported subrole window (key 3), and second valid window (key 4).
+        os.with_state(|s| {
+            s.windows.insert(
+                OsWindowKey(2),
+                FakeWindowSpec {
+                    pid: 200,
+                    owner_name: "TextEdit".into(),
+                    title: "Minimized".into(),
+                    subrole: Some("AXStandardWindow".into()),
+                    minimized: true,
+                    display_id: 1,
+                    x: 0.0,
+                    y: 0.0,
+                    width: 400.0,
+                    height: 300.0,
+                    code_id: s.windows[&OsWindowKey(1)].code_id.clone(),
+                },
+            );
+            s.window_order.push(OsWindowKey(2));
+            s.windows.insert(
+                OsWindowKey(3),
+                FakeWindowSpec {
+                    pid: 200,
+                    owner_name: "TextEdit".into(),
+                    title: "Floating".into(),
+                    subrole: Some("AXFloatingWindow".into()),
+                    minimized: false,
+                    display_id: 1,
+                    x: 0.0,
+                    y: 0.0,
+                    width: 400.0,
+                    height: 300.0,
+                    code_id: s.windows[&OsWindowKey(1)].code_id.clone(),
+                },
+            );
+            s.window_order.push(OsWindowKey(3));
+            s.add_standard_window(
+                OsWindowKey(4),
+                201,
+                "Preview",
+                "Doc.pdf",
+                "com.apple.Preview",
+                "/System/Applications/Preview.app/Contents/MacOS/Preview",
+                1,
+            );
+        });
+
+        let cands = adapter.candidates(&auth).await.expect("candidates 1");
+        assert_eq!(cands.candidates.len(), 2);
+        // Filtered windows 2 & 3 MUST be released immediately, while active candidates 1 & 4 stay alive!
+        let released_1 = os.with_state(|s| std::mem::take(&mut s.released_windows));
+        assert!(released_1.contains(&OsWindowKey(2)));
+        assert!(released_1.contains(&OsWindowKey(3)));
+        assert!(!released_1.contains(&OsWindowKey(1)));
+        assert!(!released_1.contains(&OsWindowKey(4)));
+
+        // Grant window 1, then remove window 4 from OS and re-list candidates -> window 4 releases,
+        // while granted window 1 stays alive!
+        let cand_1 = cands
+            .candidates
+            .iter()
+            .find(|c| c.app_name == "TextEdit")
+            .unwrap()
+            .candidate_id
+            .clone();
+        adapter
+            .grant(&auth, &thread, &cand_1)
+            .await
+            .expect("grant 1");
+
+        os.with_state(|s| {
+            s.windows.remove(&OsWindowKey(4));
+            s.window_order.retain(|k| *k != OsWindowKey(4));
+        });
+        let _ = adapter.candidates(&auth).await.expect("candidates 2");
+        let released_2 = os.with_state(|s| std::mem::take(&mut s.released_windows));
+        assert!(released_2.contains(&OsWindowKey(4)));
+        assert!(
+            !released_2.contains(&OsWindowKey(1)),
+            "granted window must never be prematurely released"
+        );
+        let _ = fs::remove_dir_all(&lock_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn locked_session_rejects_candidates_and_grant_while_post_sleep_active_allows_new_grant()
+    {
+        let os = FakeOs::new_default();
+        let lock_dir = temp_lock_dir("locked-grant");
+        let (adapter, auth, thread) = build_fake_adapter(Arc::clone(&os), &lock_dir);
+
+        let cands = adapter.candidates(&auth).await.expect("active candidates");
+        let cand_id = cands.candidates[0].candidate_id.clone();
+
+        // While screen is locked, BOTH `candidates` and `grant` must fail with `Unavailable`
+        // without creating a grant.
+        os.with_state(|s| s.session_state = OsSessionState::Locked);
+        assert_eq!(
+            adapter.candidates(&auth).await.unwrap_err(),
+            NativeControlCommandError::Unavailable
+        );
+        assert_eq!(
+            adapter.grant(&auth, &thread, &cand_id).await.unwrap_err(),
+            NativeControlCommandError::Unavailable
+        );
+        assert!(
+            adapter
+                .state(&auth, &thread)
+                .await
+                .expect("state")
+                .target
+                .is_none()
+        );
+
+        // Unlock -> grant succeeds, then simulate sleep wake while session is Active:
+        // prior grant clears and fresh `candidates` + `grant` succeed.
+        os.with_state(|s| s.session_state = OsSessionState::Active);
+        let cands2 = adapter
+            .candidates(&auth)
+            .await
+            .expect("active candidates 2");
+        adapter
+            .grant(&auth, &thread, &cands2.candidates[0].candidate_id)
+            .await
+            .expect("grant active");
+
+        os.with_state(|s| {
+            s.sleep_clocks.monotonic_raw_ns += 5_000_000_000;
+        });
+        let cands3 = adapter
+            .candidates(&auth)
+            .await
+            .expect("post-sleep active candidates succeed after ending old lifecycle");
+        assert!(
+            adapter
+                .state(&auth, &thread)
+                .await
+                .expect("state")
+                .target
+                .is_none(),
+            "prior grant must be invalidated by sleep detection"
+        );
+        let granted = adapter
+            .grant(&auth, &thread, &cands3.candidates[0].candidate_id)
+            .await
+            .expect("new grant after sleep wake succeeds");
+        assert!(granted.target.is_some());
+        let _ = fs::remove_dir_all(&lock_dir);
+    }
+
+    #[test]
+    fn adapter_construction_outside_tokio_runtime_does_not_panic() {
+        let os = FakeOs::new_default();
+        let lock_dir = temp_lock_dir("sync-construct");
+        let lock = MacOsNativeOwnerLock::try_acquire_at(&lock_dir).expect("lock");
+        let adapter = MacOsNativeAdapter::from_parts(
+            MacOsNativeConfig {
+                installation_id: "inst-sync".into(),
+                owner_id: "owner-sync".into(),
+            },
+            os,
+            Some(lock),
+        )
+        .expect("sync construction outside Tokio must succeed without panicking");
+        assert!(adapter.has_owner_lock());
+        drop(adapter);
+        let _ = fs::remove_dir_all(&lock_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lazy_expiry_in_state_observe_and_resolve_action_drops_base_handle() {
+        let os = FakeOs::new_default();
+        let lock_dir = temp_lock_dir("lazy-expiry-drop");
+        let (adapter, auth, thread) = build_fake_adapter(Arc::clone(&os), &lock_dir);
+
+        // 1. Expiry observed via `state()` immediately drops `base_handle`.
+        let _t1 = grant_default_target(&adapter, &auth, &thread).await;
+        assert!(adapter.core.current_base_handle().is_some());
+        {
+            let mut tbl = adapter.core.auth.lock().unwrap();
+            tbl.grants_by_thread.get_mut(&thread).unwrap().granted_at =
+                Instant::now() - NATIVE_GRANT_TTL - Duration::from_secs(1);
+        }
+        let st = adapter.state(&auth, &thread).await.expect("state");
+        assert!(st.target.is_none());
+        assert!(adapter.core.current_base_handle().is_none());
+
+        // 2. Expiry observed via `observe()` immediately drops `base_handle`.
+        let t2 = grant_default_target(&adapter, &auth, &thread).await;
+        assert!(adapter.core.current_base_handle().is_some());
+        {
+            let mut tbl = adapter.core.auth.lock().unwrap();
+            tbl.grants_by_thread.get_mut(&thread).unwrap().granted_at =
+                Instant::now() - NATIVE_GRANT_TTL - Duration::from_secs(1);
+        }
+        assert_eq!(
+            adapter
+                .observe(NativeObserveRequest {
+                    actor: auth.actor().clone(),
+                    auth_generation: auth.auth_generation(),
+                    thread: thread.clone(),
+                    target: t2,
+                })
+                .await
+                .unwrap_err(),
+            NativeToolErrorCode::NativeTargetNotGranted
+        );
+        assert!(adapter.core.current_base_handle().is_none());
+
+        // 3. Expiry observed via `resolve_action()` immediately drops `base_handle`.
+        let t3 = grant_default_target(&adapter, &auth, &thread).await;
+        assert!(adapter.core.current_base_handle().is_some());
+        {
+            let mut tbl = adapter.core.auth.lock().unwrap();
+            tbl.grants_by_thread.get_mut(&thread).unwrap().granted_at =
+                Instant::now() - NATIVE_GRANT_TTL - Duration::from_secs(1);
+        }
+        assert_eq!(
+            adapter
+                .resolve_action(NativeResolveActionRequest {
+                    actor: auth.actor().clone(),
+                    auth_generation: auth.auth_generation(),
+                    thread: thread.clone(),
+                    target: t3,
+                    observation: 2,
+                    action: NativeToolAction::AxPress { element: 1 },
+                })
+                .await
+                .unwrap_err(),
+            NativeToolErrorCode::NativeTargetNotGranted
+        );
+        assert!(adapter.core.current_base_handle().is_none());
+        let _ = fs::remove_dir_all(&lock_dir);
     }
 }

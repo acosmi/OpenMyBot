@@ -46,39 +46,58 @@ pub(crate) fn resolve_action_impl(
     }
     core.check_session_and_sleep_for_tool()?;
 
-    let (app_name, window_title, element_ref, elem_key, elem_role, elem_label) = {
+    let resolved = {
         let mut auth = core
             .auth
             .lock()
             .map_err(|_| NativeToolErrorCode::NativeUnavailable)?;
         auth.prune_expired(Instant::now(), &core.os);
-        let grant = auth
-            .get_matching_grant(
-                &request.thread,
-                &request.actor,
-                request.auth_generation,
-                &request.target,
-            )
-            .ok_or(NativeToolErrorCode::NativeTargetNotGranted)?;
-        if grant.latest_observation_gen.get() != request.observation {
-            return Err(NativeToolErrorCode::NativeObservationStale);
-        }
-        let idx = usize::from(request.action.element());
-        let elem = grant
-            .latest_elements
-            .get(idx)
-            .ok_or(NativeToolErrorCode::NativeObservationStale)?;
-        (
-            grant.app_name.clone(),
-            grant.window_title.clone(),
-            request.action.element(),
-            elem.key,
-            elem.role,
-            elem.label.clone(),
+        auth.get_matching_grant(
+            &request.thread,
+            &request.actor,
+            request.auth_generation,
+            &request.target,
         )
+        .map(|grant| {
+            if grant.latest_observation_gen.get() != request.observation {
+                return Err(NativeToolErrorCode::NativeObservationStale);
+            }
+            let idx = usize::from(request.action.element());
+            let elem = grant
+                .latest_elements
+                .get(idx)
+                .ok_or(NativeToolErrorCode::NativeObservationStale)?;
+            Ok((
+                grant.app_name.clone(),
+                grant.window_title.clone(),
+                request.action.element(),
+                elem.key,
+                elem.role,
+                elem.label.clone(),
+                elem.enabled,
+            ))
+        })
     };
+    let Some(resolved) = resolved else {
+        core.maybe_drop_base_handle();
+        return Err(NativeToolErrorCode::NativeTargetNotGranted);
+    };
+    let (app_name, window_title, element_ref, elem_key, elem_role, elem_label, elem_enabled) =
+        resolved?;
 
-    if elem_role == NativeNodeRole::SecureTextField {
+    // Closed action preconditions (`§10.7 R491` item 6):
+    // - `secure_text_field` is never actionable
+    // - both actions require `enabled == true`
+    // - `insert_text` additionally requires role in `{text_field, text_area, combo_box}`
+    if elem_role == NativeNodeRole::SecureTextField || !elem_enabled {
+        return Err(NativeToolErrorCode::NativeElementUnsupported);
+    }
+    if matches!(request.action, NativeToolAction::InsertText { .. })
+        && !matches!(
+            elem_role,
+            NativeNodeRole::TextField | NativeNodeRole::TextArea | NativeNodeRole::ComboBox
+        )
+    {
         return Err(NativeToolErrorCode::NativeElementUnsupported);
     }
 
@@ -355,7 +374,10 @@ async fn run_steps_c_to_f(
             if code == NativeToolErrorCode::NativeTargetGone {
                 core.invalidate_grant_for_thread(&request.thread, grant_generation);
             }
-            return (not_committed(code), None, false);
+            let post = (code == NativeToolErrorCode::NativeSessionLocked).then_some(
+                PostLifecycleEvent::EnvironmentChange(NativeEnvironmentChange::LockScreen),
+            );
+            return (not_committed(code), post, false);
         }
     };
 
@@ -532,6 +554,9 @@ async fn run_steps_c_to_f(
             OffsetDateTime::now_utc(),
         )
         .await;
+
+    #[cfg(test)]
+    core.maybe_pause_after_kernel_perform().await;
 
     // Step (f): collect callback outcome and determine authoritative `CommitState`.
     let callback_entered = pending_state.callback_entered.load(Ordering::SeqCst);
@@ -867,7 +892,15 @@ pub(crate) fn with_current_action_impl(
         pending.set_recheck_error(NativeToolErrorCode::NativeTargetGone);
         return Err(NativePlatformError("native_target_gone".into()));
     }
-    if !elem_recheck.enabled || map_ax_role(&elem_recheck.role, None) != pending.expected_role {
+    let recheck_role = map_ax_role(&elem_recheck.role, None);
+    let role_allowed_for_action = match pending.action {
+        NativeToolAction::AxPress { .. } => recheck_role != NativeNodeRole::SecureTextField,
+        NativeToolAction::InsertText { .. } => matches!(
+            recheck_role,
+            NativeNodeRole::TextField | NativeNodeRole::TextArea | NativeNodeRole::ComboBox
+        ),
+    };
+    if !elem_recheck.enabled || recheck_role != pending.expected_role || !role_allowed_for_action {
         pending.set_recheck_error(NativeToolErrorCode::NativeTargetChanged);
         return Err(NativePlatformError("native_target_changed".into()));
     }

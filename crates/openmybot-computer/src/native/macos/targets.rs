@@ -137,6 +137,7 @@ pub(crate) fn mint_candidate_id() -> Result<String, AccessibilityError> {
 /// non-minimized check, 64-candidate cap, and action-priority yielding between PIDs.
 pub(crate) fn enumerate_candidates(
     os: &dyn MacOsNativeOs,
+    seen_windows: &mut Vec<OsWindowKey>,
 ) -> Result<(NativeTargetCandidatesResponse, Vec<IssuedCandidate>), AccessibilityError> {
     let self_identity = os.self_code_identity()?;
     let owners = os.list_on_screen_layer0_windows()?;
@@ -172,6 +173,9 @@ pub(crate) fn enumerate_candidates(
             Err(AccessibilityError::NotTrusted) => return Err(AccessibilityError::NotTrusted),
             Err(_) => continue,
         };
+        // Record every interned window handle immediately (before filtering, >64 truncation, or
+        // early `?` errors) so the adapter can release all unreferenced handles cleanly.
+        seen_windows.extend(windows.iter().map(|window| window.key));
         let app_name = truncate_utf8(&owner.owner_name, MAX_NATIVE_DISPLAY_TEXT_BYTES);
         for window in windows {
             if window.minimized {

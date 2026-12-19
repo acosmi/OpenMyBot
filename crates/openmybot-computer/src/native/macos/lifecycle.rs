@@ -38,11 +38,9 @@ type RevocationObserverSlot = Arc<StdMutex<Option<RevocationObserver>>>;
 /// Shared lifecycle state mediating between the adapter and its detached revocation task.
 pub(crate) struct LifecycleCoordinator {
     tx: mpsc::UnboundedSender<LifecycleCommand>,
-    /// Number of queued/executing revocation commands (excluding standalone `ReleaseActing`).
-    revocations_in_flight: Arc<AtomicUsize>,
     /// Total queued/executing commands on the detached worker.
     pending_commands: Arc<AtomicUsize>,
-    /// Signaled whenever `revocations_in_flight` or `pending_commands` drops to zero.
+    /// Signaled whenever `pending_commands` drops to zero.
     idle_notify: Arc<Notify>,
     /// Process-level sticky unresolved-effect latch. Never resets once set.
     unresolved_effect: Arc<AtomicBool>,
@@ -54,19 +52,18 @@ pub(crate) struct LifecycleCoordinator {
 }
 
 impl LifecycleCoordinator {
-    /// Spawn the single detached lifecycle worker on the current Tokio runtime.
+    /// Spawn the single detached lifecycle worker on the current Tokio runtime, or on a dedicated
+    /// background runtime thread when constructed outside a Tokio context (e.g. Tauri setup thread).
     pub(crate) fn spawn(
         unresolved_effect: Arc<AtomicBool>,
         base_handle: Arc<StdMutex<Option<NativeSessionHandle>>>,
     ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        let revocations_in_flight = Arc::new(AtomicUsize::new(0));
         let pending_commands = Arc::new(AtomicUsize::new(0));
         let idle_notify = Arc::new(Notify::new());
         #[cfg(test)]
         let revocation_observer: RevocationObserverSlot = Arc::new(StdMutex::new(None));
 
-        let worker_revocations = Arc::clone(&revocations_in_flight);
         let worker_pending = Arc::clone(&pending_commands);
         let worker_idle = Arc::clone(&idle_notify);
         let worker_unresolved = Arc::clone(&unresolved_effect);
@@ -74,10 +71,9 @@ impl LifecycleCoordinator {
         #[cfg(test)]
         let worker_observer = Arc::clone(&revocation_observer);
 
-        tokio::spawn(async move {
+        let fut = async move {
             run_detached_worker(
                 rx,
-                worker_revocations,
                 worker_pending,
                 worker_idle,
                 worker_unresolved,
@@ -86,11 +82,25 @@ impl LifecycleCoordinator {
                 worker_observer,
             )
             .await;
-        });
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(fut);
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("wrok-native-lifecycle".into())
+                .spawn(move || {
+                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .build()
+                    {
+                        rt.block_on(fut);
+                    }
+                });
+        }
 
         Self {
             tx,
-            revocations_in_flight,
             pending_commands,
             idle_notify,
             unresolved_effect,
@@ -110,10 +120,8 @@ impl LifecycleCoordinator {
     /// Submit a kernel revocation (`stop`, `notify_human_takeover`, or
     /// `notify_environment_change`) to the detached task.
     pub(crate) fn submit_revocation(&self, cmd: LifecycleCommand) {
-        self.revocations_in_flight.fetch_add(1, Ordering::SeqCst);
         self.pending_commands.fetch_add(1, Ordering::SeqCst);
         if self.tx.send(cmd).is_err() {
-            self.revocations_in_flight.fetch_sub(1, Ordering::SeqCst);
             self.pending_commands.fetch_sub(1, Ordering::SeqCst);
             self.idle_notify.notify_waiters();
         }
@@ -136,21 +144,7 @@ impl LifecycleCoordinator {
         }
     }
 
-    /// Wait until all in-flight revocations from a prior session lifecycle have completed.
-    pub(crate) async fn wait_for_revocations(&self) {
-        loop {
-            let notified = self.idle_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.revocations_in_flight.load(Ordering::SeqCst) == 0 {
-                return;
-            }
-            notified.await;
-        }
-    }
-
     /// Wait until all detached worker commands (including drop-guard releases) have completed.
-    #[cfg(test)]
     pub(crate) async fn wait_until_idle(&self) {
         loop {
             let notified = self.idle_notify.notified();
@@ -189,7 +183,6 @@ impl LifecycleCoordinator {
 
 async fn run_detached_worker(
     mut rx: mpsc::UnboundedReceiver<LifecycleCommand>,
-    revocations_in_flight: Arc<AtomicUsize>,
     pending_commands: Arc<AtomicUsize>,
     idle_notify: Arc<Notify>,
     unresolved_effect: Arc<AtomicBool>,
@@ -203,14 +196,12 @@ async fn run_detached_worker(
                 notify_observer(&revocation_observer, "stop");
                 let res = base_handle.stop().await;
                 latch_revocation_unresolved(&unresolved_effect, &base_handle, res);
-                revocations_in_flight.fetch_sub(1, Ordering::SeqCst);
             }
             LifecycleCommand::HumanTakeover { base_handle } => {
                 #[cfg(test)]
                 notify_observer(&revocation_observer, "notify_human_takeover");
                 let res = base_handle.notify_human_takeover().await;
                 latch_revocation_unresolved(&unresolved_effect, &base_handle, res);
-                revocations_in_flight.fetch_sub(1, Ordering::SeqCst);
             }
             LifecycleCommand::EnvironmentChange {
                 base_handle,
@@ -220,7 +211,6 @@ async fn run_detached_worker(
                 notify_observer(&revocation_observer, "notify_environment_change");
                 let res = base_handle.notify_environment_change(change).await;
                 latch_revocation_unresolved(&unresolved_effect, &base_handle, res);
-                revocations_in_flight.fetch_sub(1, Ordering::SeqCst);
             }
             LifecycleCommand::ReleaseActing {
                 action_handle,

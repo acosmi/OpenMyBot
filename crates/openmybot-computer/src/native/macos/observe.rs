@@ -113,6 +113,12 @@ pub(crate) fn observe_window_snapshot(
     let started_wall = OffsetDateTime::now_utc();
     let started_mono = Instant::now();
 
+    if os.query_session_state().map_err(map_read_ax_error)?
+        != wrok_bot_macos_accessibility::OsSessionState::Active
+    {
+        return Err(NativeToolErrorCode::NativeSessionLocked);
+    }
+
     if !os.is_trusted().map_err(map_read_ax_error)? {
         return Err(NativeToolErrorCode::NativeOsPermissionRequired);
     }
