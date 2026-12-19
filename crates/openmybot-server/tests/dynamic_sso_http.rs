@@ -455,3 +455,406 @@ async fn admin_routes_require_fresh_origin_and_never_project_saml_material() {
     })
     .await;
 }
+
+#[tokio::test]
+#[ignore = "需要真实 PostgreSQL + xmlsec1：设 OPENBOT_TEST_DATABASE_URL 后加 --include-ignored"]
+async fn edit_context_cas_update_and_sensitive_origin_precede_body_parsing() {
+    let admin = admin_config("edit_context_cas_update_and_sensitive_origin_precede_body_parsing");
+    with_temp_database(&admin, "dynamic_sso_http_edit", |config| async move {
+        let pool = pool::connect(&config)
+            .await
+            .map_err(|error| error.to_string())?;
+        let outcome = async {
+            setup(&pool).await?;
+            let resolver = PostgresSessionAuthResolver::new(
+                pool.clone(),
+                SESSION_KEY,
+                default_session_lifetime(),
+                DeploymentId::new("dep-1"),
+                TenantId::new("tenant-1"),
+            )
+            .map_err(|error| error.to_string())?;
+            let dynamic = DynamicSsoService::new(
+                pool.clone(),
+                &TenantId::new("tenant-1"),
+                SESSION_KEY,
+                SESSION_KEY,
+                AUDIT_KEY,
+                WrappingKey::from_bytes(vec![0x42; 32]).unwrap(),
+                KeyVersion::new(1),
+                default_session_lifetime(),
+                AdminFloor::from_configured(["admin@example.com"]).unwrap(),
+                [
+                    "google".to_owned(),
+                    "microsoft".to_owned(),
+                    "okta".to_owned(),
+                ],
+                SafeDialer::new(EgressPolicy::default()),
+                "https://app.example".to_owned(),
+                openmybot_infra::recovery_control::RecoveryReadGate::outside_recovery_domain(
+                    &pool,
+                    &DeploymentId::new("dep-1"),
+                    &TenantId::new("tenant-1"),
+                ),
+            )
+            .map_err(|error| error.to_string())?;
+            let app = Arc::new(OpenMyBotApplication::new(ChannelRepo::new(pool.clone())));
+            let router = transport_fixture::loopback_router(
+                ServerBuilder::new(app, Arc::new(resolver))
+                    .with_transport_policy(transport_fixture::loopback_policy())
+                    .with_sensitive_write_security(SensitiveWriteSecurity::new(
+                        default_session_lifetime(),
+                        TrustedOrigins::from_configured(["https://app.example"]).unwrap(),
+                    ))
+                    .with_login_security(
+                        TrustedOrigins::from_configured(["https://app.example"]).unwrap(),
+                        true,
+                    )
+                    .with_dynamic_sso(Arc::new(dynamic))
+                    .build(),
+            );
+
+            // SensitiveOriginAuthenticated rejects BEFORE malformed JSON body parsing.
+            let broken_json = "{not-valid-json".to_owned();
+            for path in [
+                "/api/auth/sso/register",
+                "/api/auth/sso/update-provider",
+                "/api/auth/sso/delete-provider",
+            ] {
+                for (token, origin, expected_status) in [
+                    (None, true, StatusCode::UNAUTHORIZED),
+                    (Some(PLAIN_TOKEN), true, StatusCode::FORBIDDEN),
+                    (Some(STALE_TOKEN), true, StatusCode::UNAUTHORIZED),
+                    (Some(RAW_TOKEN), false, StatusCode::FORBIDDEN),
+                ] {
+                    let response = router
+                        .clone()
+                        .oneshot(request_for(token, "POST", path, broken_json.clone(), origin))
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    if response.status() != expected_status {
+                        return Err(format!(
+                            "{path} guard did not precede JSON body parsing: got {} != {expected_status}",
+                            response.status()
+                        ));
+                    }
+                    if token == Some(STALE_TOKEN) {
+                        let body = to_bytes(response.into_body(), 64 * 1024)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        if body.as_ref()
+                            != br#"{"code":"identity_sensitive_write_session_not_fresh"}"#
+                        {
+                            return Err(format!(
+                                "{path} stale body mismatch: {}",
+                                String::from_utf8_lossy(&body)
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // Register with expectedVersion is rejected with 400.
+            let bad_register = router
+                .clone()
+                .oneshot(request(
+                    "POST",
+                    "/api/auth/sso/register",
+                    serde_json::json!({
+                        "providerId": "acme-saml",
+                        "issuer": "https://idp.example/entity",
+                        "domain": "example.com",
+                        "expectedVersion": "019a7778-abcd-7abc-8abc-0123456789ab",
+                        "samlConfig": {
+                            "entryPoint": "https://idp.example/sso",
+                            "idpMetadata": {"metadata": metadata()}
+                        }
+                    })
+                    .to_string(),
+                    true,
+                ))
+                .await
+                .map_err(|error| error.to_string())?;
+            if bad_register.status() != StatusCode::BAD_REQUEST {
+                return Err(format!(
+                    "register with expectedVersion status={}",
+                    bad_register.status()
+                ));
+            }
+
+            // Register a SAML provider with group mapping.
+            let registered = router
+                .clone()
+                .oneshot(request(
+                    "POST",
+                    "/api/auth/sso/register",
+                    serde_json::json!({
+                        "providerId": "acme-saml",
+                        "issuer": "https://idp.example/entity",
+                        "domain": "example.com",
+                        "samlConfig": {
+                            "entryPoint": "https://idp.example/sso",
+                            "idpMetadata": {"metadata": metadata()},
+                            "emailAttribute": "email",
+                            "groupAttribute": "groups",
+                            "groupNormalization": "trim_lowercase"
+                        }
+                    })
+                    .to_string(),
+                    true,
+                ))
+                .await
+                .map_err(|error| error.to_string())?;
+            if registered.status() != StatusCode::OK {
+                return Err(format!("register status={}", registered.status()));
+            }
+
+            // GET edit context guards: unauth -> 401, non-admin -> 403, unknown -> 404.
+            for (token, path, expected) in [
+                (None, "/api/admin/identity-providers/acme-saml", StatusCode::UNAUTHORIZED),
+                (Some(PLAIN_TOKEN), "/api/admin/identity-providers/acme-saml", StatusCode::FORBIDDEN),
+                (Some(STALE_TOKEN), "/api/admin/identity-providers/missing-idp", StatusCode::NOT_FOUND),
+            ] {
+                let response = router
+                    .clone()
+                    .oneshot(request_for(token, "GET", path, String::new(), false))
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if response.status() != expected {
+                    return Err(format!(
+                        "GET {path} status={} != {expected}",
+                        response.status()
+                    ));
+                }
+            }
+
+            // GET edit context works with a non-fresh admin session (no 15-min fresh check) + no-store + zero secrets.
+            let edit_res = router
+                .clone()
+                .oneshot(request_for(
+                    Some(STALE_TOKEN),
+                    "GET",
+                    "/api/admin/identity-providers/acme-saml",
+                    String::new(),
+                    false,
+                ))
+                .await
+                .map_err(|error| error.to_string())?;
+            let edit_status = edit_res.status();
+            let edit_cache = edit_res
+                .headers()
+                .get(http::header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let edit_bytes = to_bytes(edit_res.into_body(), 256 * 1024)
+                .await
+                .map_err(|error| error.to_string())?;
+            let edit_text =
+                String::from_utf8(edit_bytes.to_vec()).map_err(|error| error.to_string())?;
+            if edit_status != StatusCode::OK || edit_cache.as_deref() != Some("no-store") {
+                return Err(format!("GET edit context failed: {edit_status} {edit_text}"));
+            }
+            for forbidden in [
+                "X509Certificate",
+                "EntityDescriptor",
+                "clientSecret",
+                "metadata",
+            ] {
+                if edit_text.contains(forbidden) {
+                    return Err(format!("GET edit context leaked {forbidden}: {edit_text}"));
+                }
+            }
+            let edit_json: serde_json::Value =
+                serde_json::from_str(&edit_text).map_err(|error| error.to_string())?;
+            let version_v1 = edit_json["version"]
+                .as_str()
+                .ok_or("missing version in edit context")?
+                .to_owned();
+            if edit_json["protocol"] != "saml"
+                || edit_json["saml"]["entryPoint"] != "https://idp.example/sso"
+                || edit_json["saml"]["emailAttribute"] != "email"
+                || edit_json["saml"]["groupAttribute"] != "groups"
+                || edit_json["saml"]["groupNormalization"] != "trim_lowercase"
+            {
+                return Err(format!("unexpected edit context payload: {edit_json}"));
+            }
+
+            // Blank expectedVersion -> 400.
+            let blank_ver = router
+                .clone()
+                .oneshot(request(
+                    "POST",
+                    "/api/auth/sso/update-provider",
+                    serde_json::json!({
+                        "providerId": "acme-saml",
+                        "issuer": "https://idp.example/entity",
+                        "domain": "example.com",
+                        "expectedVersion": " ",
+                        "samlConfig": {
+                            "entryPoint": "https://idp.example/sso",
+                            "idpMetadata": {"metadata": metadata()}
+                        }
+                    })
+                    .to_string(),
+                    true,
+                ))
+                .await
+                .map_err(|error| error.to_string())?;
+            if blank_ver.status() != StatusCode::BAD_REQUEST {
+                return Err(format!("blank expectedVersion status={}", blank_ver.status()));
+            }
+
+            // Stale expectedVersion -> 409 authentication_configuration_conflict.
+            let stale_ver = router
+                .clone()
+                .oneshot(request(
+                    "POST",
+                    "/api/auth/sso/update-provider",
+                    serde_json::json!({
+                        "providerId": "acme-saml",
+                        "issuer": "https://idp.example/entity",
+                        "domain": "example.com",
+                        "expectedVersion": "019a7778-abcd-7abc-8abc-000000000000",
+                        "samlConfig": {
+                            "entryPoint": "https://idp.example/sso",
+                            "idpMetadata": {"metadata": metadata()}
+                        }
+                    })
+                    .to_string(),
+                    true,
+                ))
+                .await
+                .map_err(|error| error.to_string())?;
+            let stale_status = stale_ver.status();
+            let stale_body = to_bytes(stale_ver.into_body(), 64 * 1024)
+                .await
+                .map_err(|error| error.to_string())?;
+            if stale_status != StatusCode::CONFLICT
+                || stale_body.as_ref() != br#"{"code":"authentication_configuration_conflict"}"#
+            {
+                return Err(format!(
+                    "stale update status={stale_status} body={}",
+                    String::from_utf8_lossy(&stale_body)
+                ));
+            }
+
+            // Matching expectedVersion -> 200 OK and rotates version.
+            let updated = router
+                .clone()
+                .oneshot(request(
+                    "POST",
+                    "/api/auth/sso/update-provider",
+                    serde_json::json!({
+                        "providerId": "acme-saml",
+                        "issuer": "https://idp.example/entity",
+                        "domain": "example.com",
+                        "expectedVersion": version_v1,
+                        "samlConfig": {
+                            "entryPoint": "https://idp.example/sso",
+                            "idpMetadata": {"metadata": metadata()},
+                            "emailAttribute": "mail"
+                        }
+                    })
+                    .to_string(),
+                    true,
+                ))
+                .await
+                .map_err(|error| error.to_string())?;
+            if updated.status() != StatusCode::OK {
+                return Err(format!("matching CAS update status={}", updated.status()));
+            }
+
+            // Re-read edit context confirms rotated version and cleared group mapping.
+            let edit_v2_res = router
+                .clone()
+                .oneshot(request(
+                    "GET",
+                    "/api/admin/identity-providers/acme-saml",
+                    String::new(),
+                    false,
+                ))
+                .await
+                .map_err(|error| error.to_string())?;
+            let edit_v2_bytes = to_bytes(edit_v2_res.into_body(), 256 * 1024)
+                .await
+                .map_err(|error| error.to_string())?;
+            let edit_v2: serde_json::Value =
+                serde_json::from_slice(&edit_v2_bytes).map_err(|error| error.to_string())?;
+            if edit_v2["version"].as_str() == Some(version_v1.as_str())
+                || edit_v2["saml"]["emailAttribute"] != "mail"
+                || !edit_v2["saml"]["groupAttribute"].is_null()
+                || !edit_v2["saml"]["groupNormalization"].is_null()
+            {
+                return Err(format!("edit context after update drifted: {edit_v2}"));
+            }
+
+            // Replaying v1 now conflicts with 409.
+            let replay_v1 = router
+                .clone()
+                .oneshot(request(
+                    "POST",
+                    "/api/auth/sso/update-provider",
+                    serde_json::json!({
+                        "providerId": "acme-saml",
+                        "issuer": "https://idp.example/entity",
+                        "domain": "example.com",
+                        "expectedVersion": version_v1,
+                        "samlConfig": {
+                            "entryPoint": "https://idp.example/sso",
+                            "idpMetadata": {"metadata": metadata()}
+                        }
+                    })
+                    .to_string(),
+                    true,
+                ))
+                .await
+                .map_err(|error| error.to_string())?;
+            if replay_v1.status() != StatusCode::CONFLICT {
+                return Err(format!("replayed version status={}", replay_v1.status()));
+            }
+
+            // SAML SP metadata endpoint returns XML with no-store and exact content-type.
+            let sp_meta = router
+                .clone()
+                .oneshot(request(
+                    "GET",
+                    "/api/auth/sso/saml2/sp/metadata/acme-saml",
+                    String::new(),
+                    false,
+                ))
+                .await
+                .map_err(|error| error.to_string())?;
+            let sp_status = sp_meta.status();
+            let sp_ct = sp_meta
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let sp_cc = sp_meta
+                .headers()
+                .get(http::header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let sp_body = to_bytes(sp_meta.into_body(), 256 * 1024)
+                .await
+                .map_err(|error| error.to_string())?;
+            let sp_text =
+                String::from_utf8(sp_body.to_vec()).map_err(|error| error.to_string())?;
+            if sp_status != StatusCode::OK
+                || sp_ct.as_deref() != Some("application/samlmetadata+xml; charset=utf-8")
+                || sp_cc.as_deref() != Some("no-store")
+                || !sp_text.contains("EntityDescriptor")
+                || !sp_text.contains("https://app.example/api/auth/sso/saml2/sp/acs/acme-saml")
+                || sp_text.contains("X509Certificate")
+            {
+                return Err(format!("SP metadata unexpected: {sp_status} {sp_ct:?} {sp_text}"));
+            }
+
+            Ok(())
+        }
+        .await;
+        pool.close();
+        outcome
+    })
+    .await;
+}

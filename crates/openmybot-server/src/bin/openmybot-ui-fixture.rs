@@ -63,6 +63,10 @@ use openmybot_contracts::components::{
     validate_component_human_decision_answer,
 };
 use openmybot_contracts::error::IdentityConflictReason;
+use openmybot_contracts::identity_provider::{
+    IdentityProviderEditContext, IdentityProviderRemoved, IdentityProvidersResponse,
+    OidcEditContext, RegisteredIdentityProvider, SamlEditContext, SsoProtocol,
+};
 use openmybot_contracts::ids::{
     ActorId, AuditEventId, BotId, CatalogGeneration, ChannelId, ComputerGeneration, DeploymentId,
     RunId, TenantId, ThreadId, ToolCallId,
@@ -100,7 +104,7 @@ use openmybot_domain::tool::approval::{ApprovalTarget, PolicyVersionTag};
 use openmybot_domain::tool::metadata::{ApprovalClass, Effect, ToolName};
 use openmybot_domain::vault::{KeyVersion, WrappingKey};
 use openmybot_infra::auth::config::default_session_lifetime;
-use openmybot_infra::auth::sso::DynamicSsoService;
+use openmybot_infra::auth::sso::{DynamicSsoService, RegisterIdentityProviderInput};
 use openmybot_infra::db::{baseline, native, pool};
 use openmybot_infra::net::safe_http::{EgressPolicy, SafeDialer};
 use openmybot_infra::policy::PolicyStore;
@@ -3265,15 +3269,335 @@ struct PostgresApprovalProbe {
 #[derive(Clone, Default)]
 struct IdentityProviderHttpProbe {
     list: Arc<AtomicU64>,
+    edit_context: Arc<AtomicU64>,
     register: Arc<AtomicU64>,
+    update: Arc<AtomicU64>,
     remove: Arc<AtomicU64>,
+    saml_metadata: Arc<AtomicU64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IdentityProviderHttpOperation {
     List,
+    EditContext,
     Register,
+    Update,
     Remove,
+    SamlMetadata,
+}
+
+#[derive(Clone)]
+struct FixtureIdentityProviderRecord {
+    context: IdentityProviderEditContext,
+}
+
+#[derive(Clone, Default)]
+struct FixtureIdentityProviders {
+    rows: Arc<Mutex<BTreeMap<String, FixtureIdentityProviderRecord>>>,
+}
+
+impl FixtureIdentityProviders {
+    fn list(&self) -> Vec<RegisteredIdentityProvider> {
+        self.rows
+            .lock()
+            .expect("fixture identity providers lock")
+            .values()
+            .map(|row| RegisteredIdentityProvider {
+                provider_id: row.context.provider_id.clone(),
+                issuer: row.context.issuer.clone(),
+                domain: row.context.domain.clone(),
+                protocol: row.context.protocol,
+                registered_by: row.context.registered_by.clone(),
+            })
+            .collect()
+    }
+
+    fn get_edit_context(&self, provider_id: &str) -> Option<IdentityProviderEditContext> {
+        self.rows
+            .lock()
+            .expect("fixture identity providers lock")
+            .get(provider_id)
+            .map(|row| row.context.clone())
+    }
+
+    fn register(
+        &self,
+        input: RegisterIdentityProviderInput,
+    ) -> Result<RegisteredIdentityProvider, (axum::http::StatusCode, &'static str)> {
+        if input.expected_version.is_some() {
+            return Err((axum::http::StatusCode::BAD_REQUEST, "authentication_failed"));
+        }
+        self.write(input, false)
+    }
+
+    fn update(
+        &self,
+        input: RegisterIdentityProviderInput,
+    ) -> Result<RegisteredIdentityProvider, (axum::http::StatusCode, &'static str)> {
+        if input
+            .expected_version
+            .as_deref()
+            .is_some_and(|version| version.trim().is_empty())
+        {
+            return Err((axum::http::StatusCode::BAD_REQUEST, "authentication_failed"));
+        }
+        self.write(input, true)
+    }
+
+    fn write(
+        &self,
+        input: RegisterIdentityProviderInput,
+        update: bool,
+    ) -> Result<RegisteredIdentityProvider, (axum::http::StatusCode, &'static str)> {
+        let provider_id = openmybot_infra::auth::oidc::ProviderId::parse(&input.provider_id)
+            .map_err(|_| (axum::http::StatusCode::BAD_REQUEST, "authentication_failed"))?;
+        let domain = canonical_fixture_domains(&input.domain)
+            .ok_or((axum::http::StatusCode::BAD_REQUEST, "authentication_failed"))?;
+        let (protocol, oidc, saml) = match (input.oidc_config, input.saml_config) {
+            (Some(oidc), None) => {
+                if oidc.client_id.is_empty()
+                    || (oidc.group_claim_path.is_none() && oidc.group_normalization.is_some())
+                {
+                    return Err((axum::http::StatusCode::BAD_REQUEST, "authentication_failed"));
+                }
+                let group_normalization = oidc.group_claim_path.as_ref().map(|_| {
+                    oidc.group_normalization
+                        .unwrap_or_else(|| "exact".to_owned())
+                });
+                (
+                    SsoProtocol::Oidc,
+                    Some(OidcEditContext {
+                        client_id: oidc.client_id,
+                        group_claim_path: oidc.group_claim_path,
+                        group_normalization,
+                    }),
+                    None,
+                )
+            }
+            (None, Some(saml)) => {
+                if saml.entry_point.is_empty() || saml.idp_metadata.metadata.is_empty() {
+                    return Err((axum::http::StatusCode::BAD_REQUEST, "authentication_failed"));
+                }
+                let email_attribute = saml.email_attribute.unwrap_or_else(|| "email".to_owned());
+                let group_normalization = saml.group_attribute.as_ref().map(|_| {
+                    saml.group_normalization
+                        .unwrap_or_else(|| "exact".to_owned())
+                });
+                (
+                    SsoProtocol::Saml,
+                    None,
+                    Some(SamlEditContext {
+                        entry_point: saml.entry_point,
+                        email_attribute,
+                        group_attribute: saml.group_attribute,
+                        group_normalization,
+                    }),
+                )
+            }
+            _ => {
+                return Err((axum::http::StatusCode::BAD_REQUEST, "authentication_failed"));
+            }
+        };
+        let mut rows = self.rows.lock().expect("fixture identity providers lock");
+        let existing = rows.get(provider_id.as_str());
+        if update != existing.is_some() {
+            return Err(if update {
+                (axum::http::StatusCode::NOT_FOUND, "authentication_failed")
+            } else {
+                (
+                    axum::http::StatusCode::CONFLICT,
+                    "authentication_configuration_conflict",
+                )
+            });
+        }
+        let prior_version = existing.map(|row| row.context.version.clone());
+        let registered_by = existing
+            .map(|row| row.context.registered_by.clone())
+            .unwrap_or_else(|| Some(FIXTURE_ACTOR.to_owned()));
+        if update
+            && let Some(expected) = input.expected_version.as_deref()
+            && prior_version.as_deref() != Some(expected)
+        {
+            return Err((
+                axum::http::StatusCode::CONFLICT,
+                "authentication_configuration_conflict",
+            ));
+        }
+        let proposed: BTreeSet<&str> = domain.split(',').collect();
+        for (other_id, other) in rows.iter() {
+            if other_id != provider_id.as_str()
+                && other
+                    .context
+                    .domain
+                    .split(',')
+                    .any(|item| proposed.contains(item))
+            {
+                return Err((
+                    axum::http::StatusCode::CONFLICT,
+                    "authentication_configuration_conflict",
+                ));
+            }
+        }
+        let mut version = uuid::Uuid::now_v7().to_string();
+        if prior_version.as_deref() == Some(version.as_str()) {
+            version = uuid::Uuid::new_v4().to_string();
+        }
+        let context = IdentityProviderEditContext {
+            provider_id: provider_id.as_str().to_owned(),
+            protocol,
+            issuer: input.issuer.clone(),
+            domain: domain.clone(),
+            registered_by: registered_by.clone(),
+            version,
+            oidc,
+            saml,
+        };
+        rows.insert(
+            provider_id.as_str().to_owned(),
+            FixtureIdentityProviderRecord { context },
+        );
+        Ok(RegisteredIdentityProvider {
+            provider_id: provider_id.as_str().to_owned(),
+            issuer: input.issuer,
+            domain,
+            protocol,
+            registered_by,
+        })
+    }
+
+    fn remove(&self, provider_id: &str) -> bool {
+        self.rows
+            .lock()
+            .expect("fixture identity providers lock")
+            .remove(provider_id)
+            .is_some()
+    }
+
+    fn saml_sp_metadata(
+        &self,
+        provider_id: &str,
+    ) -> Result<String, (axum::http::StatusCode, &'static str)> {
+        let rows = self.rows.lock().expect("fixture identity providers lock");
+        let Some(row) = rows.get(provider_id) else {
+            return Err((axum::http::StatusCode::NOT_FOUND, "authentication_failed"));
+        };
+        if row.context.protocol != SsoProtocol::Saml {
+            return Err((axum::http::StatusCode::BAD_REQUEST, "authentication_failed"));
+        }
+        let id = &row.context.provider_id;
+        Ok(format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="{FIXTURE_SSO_PUBLIC_URL}/api/auth/sso/saml2/sp/metadata/{id}"><md:SPSSODescriptor AuthnRequestsSigned="false" WantAssertionsSigned="true" protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"><md:AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="{FIXTURE_SSO_PUBLIC_URL}/api/auth/sso/saml2/sp/acs/{id}" index="0" isDefault="true"/></md:SPSSODescriptor></md:EntityDescriptor>"#
+        ))
+    }
+}
+
+fn canonical_fixture_domains(raw: &str) -> Option<String> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.is_empty() || parts.len() > 16 || parts.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    let mut set = BTreeSet::new();
+    for part in parts {
+        if !part.is_ascii() {
+            return None;
+        }
+        let lower = part.to_ascii_lowercase();
+        if !set.insert(lower) {
+            return None;
+        }
+    }
+    Some(set.into_iter().collect::<Vec<_>>().join(","))
+}
+
+fn fixture_no_store(mut response: axum::response::Response) -> axum::response::Response {
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+fn fixture_sso_error(
+    status: axum::http::StatusCode,
+    code: &'static str,
+) -> axum::response::Response {
+    fixture_no_store((status, axum::Json(serde_json::json!({ "code": code }))).into_response())
+}
+
+async fn fixture_identity_providers_middleware(
+    axum::extract::State(store): axum::extract::State<FixtureIdentityProviders>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    if method == axum::http::Method::GET && path == "/api/admin/identity-providers" {
+        return fixture_no_store(
+            axum::Json(IdentityProvidersResponse {
+                providers: store.list(),
+            })
+            .into_response(),
+        );
+    }
+    if let Some(provider_id) = single_segment_after(&path, "/api/admin/identity-providers/") {
+        if method == axum::http::Method::GET {
+            return match store.get_edit_context(provider_id) {
+                Some(context) => fixture_no_store(axum::Json(context).into_response()),
+                None => {
+                    fixture_sso_error(axum::http::StatusCode::NOT_FOUND, "authentication_failed")
+                }
+            };
+        }
+        if method == axum::http::Method::DELETE {
+            return if store.remove(provider_id) {
+                fixture_no_store(
+                    axum::Json(IdentityProviderRemoved { removed: true }).into_response(),
+                )
+            } else {
+                fixture_sso_error(axum::http::StatusCode::NOT_FOUND, "authentication_failed")
+            };
+        }
+    }
+    if method == axum::http::Method::GET
+        && let Some(provider_id) = single_segment_after(&path, "/api/auth/sso/saml2/sp/metadata/")
+    {
+        return match store.saml_sp_metadata(provider_id) {
+            Ok(xml) => {
+                let mut response = axum::response::Response::new(axum::body::Body::from(xml));
+                response.headers_mut().insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static(
+                        "application/samlmetadata+xml; charset=utf-8",
+                    ),
+                );
+                fixture_no_store(response)
+            }
+            Err((status, code)) => fixture_sso_error(status, code),
+        };
+    }
+    if method == axum::http::Method::POST
+        && matches!(
+            path.as_str(),
+            "/api/auth/sso/register" | "/api/auth/sso/update-provider"
+        )
+    {
+        let Ok(bytes) = axum::body::to_bytes(request.into_body(), 1024 * 1024).await else {
+            return fixture_sso_error(axum::http::StatusCode::BAD_REQUEST, "malformed_payload");
+        };
+        let Ok(input) = serde_json::from_slice::<RegisterIdentityProviderInput>(&bytes) else {
+            return fixture_sso_error(axum::http::StatusCode::BAD_REQUEST, "malformed_payload");
+        };
+        let outcome = if path == "/api/auth/sso/register" {
+            store.register(input)
+        } else {
+            store.update(input)
+        };
+        return match outcome {
+            Ok(provider) => fixture_no_store(axum::Json(provider).into_response()),
+            Err((status, code)) => fixture_sso_error(status, code),
+        };
+    }
+    next.run(request).await
 }
 
 #[derive(Default)]
@@ -3752,7 +4076,9 @@ async fn postgres_identity_provider_proof(
                (SELECT count(*)::bigint FROM public.audit_events
                  WHERE event_type='identity_provider.registered'),
                (SELECT count(*)::bigint FROM public.audit_events
-                 WHERE event_type='identity_provider.removed')",
+                 WHERE event_type='identity_provider.removed'),
+               (SELECT count(*)::bigint FROM public.audit_events
+                 WHERE event_type='configuration.changed' AND target_kind='identity_provider')",
             &[],
         )
         .await
@@ -3768,6 +4094,7 @@ async fn postgres_identity_provider_proof(
         "plaintextMetadata": value(3)?,
         "registeredAudits": value(4)?,
         "removedAudits": value(5)?,
+        "updatedAudits": value(6)?,
     })))
 }
 
@@ -3776,8 +4103,11 @@ async fn identity_provider_http_probe(
 ) -> axum::Json<serde_json::Value> {
     axum::Json(serde_json::json!({
         "list": probe.list.load(Ordering::SeqCst),
+        "editContext": probe.edit_context.load(Ordering::SeqCst),
         "register": probe.register.load(Ordering::SeqCst),
+        "update": probe.update.load(Ordering::SeqCst),
         "remove": probe.remove.load(Ordering::SeqCst),
+        "samlMetadata": probe.saml_metadata.load(Ordering::SeqCst),
     }))
 }
 
@@ -3790,15 +4120,29 @@ async fn count_identity_provider_http(
         Some(IdentityProviderHttpOperation::List) => {
             probe.list.fetch_add(1, Ordering::SeqCst);
         }
+        Some(IdentityProviderHttpOperation::EditContext) => {
+            probe.edit_context.fetch_add(1, Ordering::SeqCst);
+        }
         Some(IdentityProviderHttpOperation::Register) => {
             probe.register.fetch_add(1, Ordering::SeqCst);
+        }
+        Some(IdentityProviderHttpOperation::Update) => {
+            probe.update.fetch_add(1, Ordering::SeqCst);
         }
         Some(IdentityProviderHttpOperation::Remove) => {
             probe.remove.fetch_add(1, Ordering::SeqCst);
         }
+        Some(IdentityProviderHttpOperation::SamlMetadata) => {
+            probe.saml_metadata.fetch_add(1, Ordering::SeqCst);
+        }
         None => {}
     }
     next.run(request).await
+}
+
+fn single_segment_after<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let segment = path.strip_prefix(prefix)?;
+    (!segment.is_empty() && !segment.contains('/')).then_some(segment)
 }
 
 fn identity_provider_http_operation(
@@ -3809,13 +4153,26 @@ fn identity_provider_http_operation(
         (&axum::http::Method::GET, "/api/admin/identity-providers") => {
             Some(IdentityProviderHttpOperation::List)
         }
+        (&axum::http::Method::GET, path)
+            if single_segment_after(path, "/api/admin/identity-providers/").is_some() =>
+        {
+            Some(IdentityProviderHttpOperation::EditContext)
+        }
         (&axum::http::Method::POST, "/api/auth/sso/register") => {
             Some(IdentityProviderHttpOperation::Register)
         }
+        (&axum::http::Method::POST, "/api/auth/sso/update-provider") => {
+            Some(IdentityProviderHttpOperation::Update)
+        }
         (&axum::http::Method::DELETE, path)
-            if path.starts_with("/api/admin/identity-providers/") =>
+            if single_segment_after(path, "/api/admin/identity-providers/").is_some() =>
         {
             Some(IdentityProviderHttpOperation::Remove)
+        }
+        (&axum::http::Method::GET, path)
+            if single_segment_after(path, "/api/auth/sso/saml2/sp/metadata/").is_some() =>
+        {
+            Some(IdentityProviderHttpOperation::SamlMetadata)
         }
         _ => None,
     }
@@ -4208,6 +4565,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             TrustedOrigins::from_configured([origin.as_str()])?,
         ))
         .with_static_app(StaticApp::open(dist)?);
+    let has_dynamic_sso = dynamic_sso.is_some();
     if let Some(dynamic_sso) = dynamic_sso {
         builder = builder.with_dynamic_sso(dynamic_sso);
     }
@@ -4306,6 +4664,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
         }),
     );
+    if !has_dynamic_sso && !auth_journey {
+        router = router.layer(axum::middleware::from_fn_with_state(
+            FixtureIdentityProviders::default(),
+            fixture_identity_providers_middleware,
+        ));
+    }
     let identity_provider_http = IdentityProviderHttpProbe::default();
     let identity_provider_http_route = identity_provider_http.clone();
     router = router.route(
@@ -4740,7 +5104,7 @@ mod approval_pg_tests {
     }
 
     #[test]
-    fn identity_provider_http_probe_counts_only_the_three_product_surfaces() {
+    fn identity_provider_http_probe_counts_only_the_authorized_product_surfaces() {
         for (method, path, expected) in [
             (
                 axum::http::Method::GET,
@@ -4748,21 +5112,40 @@ mod approval_pg_tests {
                 Some(IdentityProviderHttpOperation::List),
             ),
             (
+                axum::http::Method::GET,
+                "/api/admin/identity-providers/acme-saml",
+                Some(IdentityProviderHttpOperation::EditContext),
+            ),
+            (
                 axum::http::Method::POST,
                 "/api/auth/sso/register",
                 Some(IdentityProviderHttpOperation::Register),
+            ),
+            (
+                axum::http::Method::POST,
+                "/api/auth/sso/update-provider",
+                Some(IdentityProviderHttpOperation::Update),
             ),
             (
                 axum::http::Method::DELETE,
                 "/api/admin/identity-providers/acme-saml",
                 Some(IdentityProviderHttpOperation::Remove),
             ),
+            (
+                axum::http::Method::GET,
+                "/api/auth/sso/saml2/sp/metadata/acme-saml",
+                Some(IdentityProviderHttpOperation::SamlMetadata),
+            ),
         ] {
             assert_eq!(identity_provider_http_operation(&method, path), expected);
         }
         for (method, path) in [
             (axum::http::Method::GET, "/api/admin/status"),
-            (axum::http::Method::POST, "/api/auth/sso/update-provider"),
+            (axum::http::Method::POST, "/api/auth/sso/delete-provider"),
+            (
+                axum::http::Method::GET,
+                "/api/admin/identity-providers/acme-saml/extra",
+            ),
             (
                 axum::http::Method::GET,
                 "/api/__fixture/identity-provider-http-proof",
@@ -4770,6 +5153,75 @@ mod approval_pg_tests {
         ] {
             assert_eq!(identity_provider_http_operation(&method, path), None);
         }
+    }
+
+    #[test]
+    fn fixture_identity_providers_support_edit_context_cas_rotation_and_sp_metadata() {
+        let store = FixtureIdentityProviders::default();
+        let register: RegisterIdentityProviderInput = serde_json::from_value(serde_json::json!({
+            "providerId": "acme-saml",
+            "issuer": "urn:acme:idp",
+            "domain": "Example.COM",
+            "samlConfig": {
+                "entryPoint": "https://idp.example/sso",
+                "idpMetadata": { "metadata": "<EntityDescriptor/>" },
+                "emailAttribute": "email",
+                "groupAttribute": "groups",
+                "groupNormalization": "trim_lowercase"
+            }
+        }))
+        .unwrap();
+        let created = store.register(register).unwrap();
+        assert_eq!(created.domain, "example.com");
+
+        let ctx_v1 = store.get_edit_context("acme-saml").unwrap();
+        assert_eq!(ctx_v1.protocol, SsoProtocol::Saml);
+        assert_eq!(
+            ctx_v1.saml.as_ref().unwrap().group_normalization.as_deref(),
+            Some("trim_lowercase")
+        );
+
+        let stale: RegisterIdentityProviderInput = serde_json::from_value(serde_json::json!({
+            "providerId": "acme-saml",
+            "issuer": "urn:acme:idp",
+            "domain": "example.com",
+            "expectedVersion": "00000000-0000-0000-0000-000000000000",
+            "samlConfig": {
+                "entryPoint": "https://idp.example/sso",
+                "idpMetadata": { "metadata": "<EntityDescriptor/>" }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            store.update(stale).unwrap_err(),
+            (
+                axum::http::StatusCode::CONFLICT,
+                "authentication_configuration_conflict"
+            )
+        );
+
+        let valid_update: RegisterIdentityProviderInput =
+            serde_json::from_value(serde_json::json!({
+                "providerId": "acme-saml",
+                "issuer": "urn:acme:idp",
+                "domain": "example.com",
+                "expectedVersion": ctx_v1.version,
+                "samlConfig": {
+                    "entryPoint": "https://idp.example/sso",
+                    "idpMetadata": { "metadata": "<EntityDescriptor/>" },
+                    "emailAttribute": "mail"
+                }
+            }))
+            .unwrap();
+        store.update(valid_update).unwrap();
+        let ctx_v2 = store.get_edit_context("acme-saml").unwrap();
+        assert_ne!(ctx_v2.version, ctx_v1.version);
+        assert_eq!(ctx_v2.saml.as_ref().unwrap().email_attribute, "mail");
+        assert!(ctx_v2.saml.as_ref().unwrap().group_attribute.is_none());
+
+        let xml = store.saml_sp_metadata("acme-saml").unwrap();
+        assert!(xml.contains("EntityDescriptor"));
+        assert!(xml.contains("/api/auth/sso/saml2/sp/acs/acme-saml"));
     }
 
     #[test]

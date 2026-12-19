@@ -386,6 +386,15 @@ impl ConfigurationWrites {
     }
 
     fn complete(self, key: &WriteKey, outcome: Result<(), ApiError>) -> bool {
+        self.complete_with_conflict_policy(key, outcome, false)
+    }
+
+    fn complete_with_conflict_policy(
+        self,
+        key: &WriteKey,
+        outcome: Result<(), ApiError>,
+        conflict_is_definite: bool,
+    ) -> bool {
         if let Err(error) = outcome {
             crate::local_confirmation::prompt_if_required(self.local_confirmation, error);
         }
@@ -398,10 +407,11 @@ impl ConfigurationWrites {
                 ) {
                     return false;
                 }
-                if outcome.is_ok()
-                    || (phase == Some(WriteStatus::Pending)
-                        && outcome.is_err_and(definite_rejection))
-                {
+                let definite = outcome.is_err_and(|error| {
+                    definite_rejection(error)
+                        || (conflict_is_definite && error == ApiError::Conflict)
+                });
+                if outcome.is_ok() || (phase == Some(WriteStatus::Pending) && definite) {
                     writes.remove(key);
                 } else {
                     writes.insert(
@@ -449,6 +459,18 @@ impl SubmittedWrite {
             Err(ApiError::Unauthorized)
         }
     }
+
+    #[inline(never)]
+    fn finish_definite_conflict(&self, outcome: Result<(), ApiError>) -> Result<(), ApiError> {
+        if self
+            .writes
+            .complete_with_conflict_policy(&self.key, outcome, true)
+        {
+            Ok(())
+        } else {
+            Err(ApiError::Unauthorized)
+        }
+    }
 }
 
 /// A captured phase handle; it carries no request body or permission claim.
@@ -477,6 +499,28 @@ pub(crate) fn track<'a, T: 'a>(
     work: impl std::future::Future<Output = Result<T, ApiError>> + 'a,
 ) -> impl std::future::Future<Output = Result<T, ApiError>> + 'a {
     track_boxed(kind, id, Box::pin(work))
+}
+
+/// Guard one atomic CAS write whose verified `409` body proves a pre-commit rejection.
+pub(crate) fn track_definite_conflict<'a, T: 'a>(
+    kind: ConfigurationKind,
+    id: String,
+    work: impl std::future::Future<Output = Result<T, ApiError>> + 'a,
+) -> impl std::future::Future<Output = Result<T, ApiError>> + 'a {
+    track_definite_conflict_boxed(kind, id, Box::pin(work))
+}
+
+async fn track_definite_conflict_boxed<T>(
+    kind: ConfigurationKind,
+    id: String,
+    work: std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, ApiError>> + '_>>,
+) -> Result<T, ApiError> {
+    let guard = SubmittedWrite::start(kind, id)?;
+    let result = work.await;
+    if let Some(guard) = &guard {
+        guard.finish_definite_conflict(result.as_ref().map(|_| ()).map_err(|error| *error))?;
+    }
+    result
 }
 
 async fn track_boxed<T>(
@@ -689,6 +733,15 @@ mod tests {
                 assert!(writes.complete(&key, result));
                 assert!(!writes.locked(key.0, &key.1));
             }
+
+            let writes = ConfigurationWrites::new();
+            let key = (ConfigurationKind::IdentityProviders, "acme-saml".to_owned());
+            assert!(writes.begin(&key));
+            assert!(writes.complete_with_conflict_policy(&key, Err(ApiError::Conflict), true));
+            assert!(!writes.locked(key.0, &key.1));
+            assert!(writes.begin(&key));
+            assert!(writes.complete_with_conflict_policy(&key, Err(ApiError::Server), true));
+            assert_eq!(writes.status(key.0, &key.1), Some(WriteStatus::Unknown));
         });
     }
 

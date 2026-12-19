@@ -127,7 +127,6 @@ impl LocalConfirmationControl {
     }
 
     /// Zeroize mounted `SecretInput` buffers without changing visibility.
-    #[cfg(target_arch = "wasm32")]
     pub(crate) fn clear_secrets(self) {
         self.clear_secrets_epoch
             .try_update(|epoch| *epoch = epoch.saturating_add(1));
@@ -138,13 +137,32 @@ impl LocalConfirmationControl {
     }
 }
 
-/// Open the local confirmation dialog when a write failed with `LocalConfirmationRequired`.
-pub(crate) fn prompt_if_required(control: Option<LocalConfirmationControl>, error: ApiError) {
+/// Open the local confirmation dialog only on the desktop Tauri host when a write failed with
+/// `LocalConfirmationRequired`. On Web/Server hosts, clear mounted `SecretInput` buffers without
+/// opening the desktop OS confirmation modal so the page owns its session-freshness notice.
+pub(crate) fn prompt_if_required_for_host(
+    control: Option<LocalConfirmationControl>,
+    error: ApiError,
+    is_tauri: bool,
+) {
     if error == ApiError::LocalConfirmationRequired
         && let Some(control) = control
     {
-        control.prompt();
+        if is_tauri {
+            control.prompt();
+        } else {
+            control.clear_secrets();
+        }
     }
+}
+
+/// Open the local confirmation dialog when a write failed with `LocalConfirmationRequired`.
+pub(crate) fn prompt_if_required(control: Option<LocalConfirmationControl>, error: ApiError) {
+    #[cfg(target_arch = "wasm32")]
+    let is_tauri = crate::api::desktop_transport::is_tauri_host();
+    #[cfg(not(target_arch = "wasm32"))]
+    let is_tauri = false;
+    prompt_if_required_for_host(control, error, is_tauri);
 }
 
 /// Clear one `SecretInputController` whenever local confirmation is triggered so stale secrets
@@ -515,5 +533,26 @@ mod tests {
             false,
             Some(unavailable)
         ));
+    }
+
+    #[test]
+    fn prompt_if_required_opens_dialog_only_on_desktop_but_always_clears_secrets() {
+        Owner::new().with(|| {
+            let desktop = LocalConfirmationControl::new();
+            prompt_if_required_for_host(Some(desktop), ApiError::LocalConfirmationRequired, true);
+            assert!(desktop.is_open().get_untracked());
+            assert_eq!(desktop.clear_secrets_epoch.get_untracked(), 1);
+
+            let web = LocalConfirmationControl::new();
+            prompt_if_required_for_host(Some(web), ApiError::LocalConfirmationRequired, false);
+            assert!(!web.is_open().get_untracked());
+            assert_eq!(web.clear_secrets_epoch.get_untracked(), 1);
+
+            let other = LocalConfirmationControl::new();
+            prompt_if_required_for_host(Some(other), ApiError::Unauthorized, true);
+            prompt_if_required_for_host(Some(other), ApiError::Conflict, false);
+            assert!(!other.is_open().get_untracked());
+            assert_eq!(other.clear_secrets_epoch.get_untracked(), 0);
+        });
     }
 }

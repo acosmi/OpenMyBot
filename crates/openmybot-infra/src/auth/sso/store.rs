@@ -12,8 +12,9 @@ use tokio_postgres::{Row, Transaction};
 use uuid::Uuid;
 
 use super::config::{
-    DecodedSecretConfig, RegisteredIdentityProvider, RegistrationPlan, SsoConfigError, SsoProtocol,
-    decode_legacy, decode_v2, domains_column, domains_from_column, encode_decoded, encode_plan,
+    DecodedSecretConfig, IdentityProviderEditContext, OidcEditContext, RegisteredIdentityProvider,
+    RegistrationPlan, SamlEditContext, SsoConfigError, SsoProtocol, decode_legacy, decode_v2,
+    domains_column, domains_from_column, encode_decoded, encode_plan, validate_readonly_config,
     validate_saml_entity_id, validated_issuer,
 };
 use super::vault::{SsoConfigVault, SsoSecretColumn, SsoVaultError};
@@ -375,15 +376,116 @@ impl DynamicSsoStore {
         plan: &RegistrationPlan,
         actor: &ActorId,
     ) -> Result<RegisteredIdentityProvider, DynamicSsoStoreError> {
-        self.write(plan, actor, false).await
+        self.write(plan, actor, false, None).await
     }
 
     pub(crate) async fn update(
         &self,
         plan: &RegistrationPlan,
         actor: &ActorId,
+        expected_version: Option<&str>,
     ) -> Result<RegisteredIdentityProvider, DynamicSsoStoreError> {
-        self.write(plan, actor, true).await
+        self.write(plan, actor, true, expected_version).await
+    }
+
+    /// Pure read-only non-secret edit projection. Never calls `load_locked` or issues any `UPDATE`.
+    pub(crate) async fn get_edit_context(
+        &self,
+        provider: &ProviderId,
+    ) -> Result<IdentityProviderEditContext, DynamicSsoStoreError> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|_| DynamicSsoStoreError::DependencyUnavailable)?;
+        let row = client
+            .query_opt(
+                "SELECT id,provider_id,issuer,domain,user_id,organization_id,oidc_config,saml_config \
+                 FROM public.sso_providers WHERE provider_id=$1",
+                &[&provider.as_str()],
+            )
+            .await
+            .map_err(|_| DynamicSsoStoreError::DependencyUnavailable)?
+            .ok_or(DynamicSsoStoreError::ProviderUnknown)?;
+        let internal_raw: String = get(&row, "id")?;
+        let internal_id =
+            Uuid::parse_str(&internal_raw).map_err(|_| DynamicSsoStoreError::Corrupt)?;
+        if internal_id.is_nil() || internal_id.to_string() != internal_raw {
+            return Err(DynamicSsoStoreError::Corrupt);
+        }
+        let provider_raw: String = get(&row, "provider_id")?;
+        let provider_id = self.stored_provider_id(&provider_raw)?;
+        if provider_id != *provider {
+            return Err(DynamicSsoStoreError::Corrupt);
+        }
+        assert_deployment_owned_row(&row)?;
+        let issuer: String = get(&row, "issuer")?;
+        let domain_raw: String = get(&row, "domain")?;
+        let domains = domains_from_column(&domain_raw)?;
+        let domain = domains_column(&domains);
+        let registered_by: Option<String> = get(&row, "user_id")?;
+        let oidc: Option<String> = get(&row, "oidc_config")?;
+        let saml: Option<String> = get(&row, "saml_config")?;
+        let (column, stored) = match (oidc, saml) {
+            (Some(value), None) => (SsoSecretColumn::Oidc, value),
+            (None, Some(value)) => (SsoSecretColumn::Saml, value),
+            _ => return Err(DynamicSsoStoreError::Corrupt),
+        };
+        match column {
+            SsoSecretColumn::Oidc => {
+                validated_issuer(&issuer)?;
+            }
+            SsoSecretColumn::Saml => validate_saml_entity_id(&issuer)?,
+        }
+        let opened = self.vault.open(provider_id.as_str(), column, stored)?;
+        let config = match decode_v2(&opened.plaintext) {
+            Ok(config) => config,
+            Err(_) => decode_legacy(column, &opened.plaintext, &issuer)?,
+        };
+        validate_readonly_config(column, &config)?;
+        let (protocol, oidc_context, saml_context) = match config {
+            DecodedSecretConfig::Oidc(config) => {
+                let group_claim_path = config.group_claim_path.map(|segments| segments.join("."));
+                let group_normalization = group_claim_path
+                    .as_ref()
+                    .map(|_| config.group_normalization.as_str().to_owned());
+                (
+                    SsoProtocol::Oidc,
+                    Some(OidcEditContext {
+                        client_id: config.client_id,
+                        group_claim_path,
+                        group_normalization,
+                    }),
+                    None,
+                )
+            }
+            DecodedSecretConfig::Saml(config) => {
+                let group_normalization = config
+                    .group_attribute
+                    .as_ref()
+                    .map(|_| config.group_normalization.as_str().to_owned());
+                (
+                    SsoProtocol::Saml,
+                    None,
+                    Some(SamlEditContext {
+                        entry_point: config.entry_point,
+                        email_attribute: config.email_attribute,
+                        group_attribute: config.group_attribute,
+                        group_normalization,
+                    }),
+                )
+            }
+        };
+        Ok(IdentityProviderEditContext {
+            provider_id: provider_id.as_str().to_owned(),
+            protocol,
+            issuer,
+            domain,
+            registered_by,
+            version: internal_raw,
+            oidc: oidc_context,
+            saml: saml_context,
+        })
     }
 
     async fn write(
@@ -391,6 +493,7 @@ impl DynamicSsoStore {
         plan: &RegistrationPlan,
         actor: &ActorId,
         update: bool,
+        expected_version: Option<&str>,
     ) -> Result<RegisteredIdentityProvider, DynamicSsoStoreError> {
         if self
             .reserved_provider_ids
@@ -437,6 +540,22 @@ impl DynamicSsoStore {
         if let Some(row) = existing.as_ref() {
             assert_deployment_owned_row(row)?;
         }
+        let prior_id = if update {
+            let prior_id: String = get(
+                existing
+                    .as_ref()
+                    .ok_or(DynamicSsoStoreError::ProviderUnknown)?,
+                "id",
+            )?;
+            if let Some(expected) = expected_version
+                && prior_id != expected
+            {
+                return Err(DynamicSsoStoreError::ProviderConflict);
+            }
+            Some(prior_id)
+        } else {
+            None
+        };
         let existing_registered_by = existing
             .as_ref()
             .map(|row| row.try_get::<_, Option<String>>("user_id"))
@@ -449,13 +568,7 @@ impl DynamicSsoStore {
             SsoSecretColumn::Oidc => (Some(encrypted), None),
             SsoSecretColumn::Saml => (None, Some(encrypted)),
         };
-        if update {
-            let prior_id: String = get(
-                existing
-                    .as_ref()
-                    .ok_or(DynamicSsoStoreError::ProviderUnknown)?,
-                "id",
-            )?;
+        if let Some(prior_id) = prior_id {
             let replacement_id = Uuid::now_v7().to_string();
             if replacement_id == prior_id {
                 return Err(DynamicSsoStoreError::DependencyUnavailable);
