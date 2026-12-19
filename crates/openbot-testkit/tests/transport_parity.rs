@@ -509,6 +509,11 @@ fn http_route_of(command: &AppCommand) -> Option<String> {
         | AppCommand::DisconnectAccountBridgeConnection(_)
         | AppCommand::RefreshAccountBridgeModelCatalog(_)
         | AppCommand::ListAccountBridgeModelCatalog(_)
+        | AppCommand::GetNativeControlState { .. }
+        | AppCommand::ListNativeTargetCandidates
+        | AppCommand::GrantNativeTarget { .. }
+        | AppCommand::RevokeNativeTarget { .. }
+        | AppCommand::RequestNativeOsPermission { .. }
         | AppCommand::GetModelConnection { .. }
         | AppCommand::CreateModelConnection(_)
         | AppCommand::UpdateModelConnection { .. }

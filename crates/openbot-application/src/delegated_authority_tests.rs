@@ -152,7 +152,7 @@ fn subscriptions() -> [SubscriptionRequest; 4] {
 }
 
 // Fixed independent expected inventory; no wildcard in the typed projection below.
-const EXPECTED_COMMANDS: [&str; 134] = [
+const EXPECTED_COMMANDS: [&str; 139] = [
     "GetRuntimeCapabilities",
     "SaveRunMessageTextArtifact",
     "GetArtifactMetadata",
@@ -180,6 +180,11 @@ const EXPECTED_COMMANDS: [&str; 134] = [
     "DisconnectAccountBridgeConnection",
     "RefreshAccountBridgeModelCatalog",
     "ListAccountBridgeModelCatalog",
+    "GetNativeControlState",
+    "ListNativeTargetCandidates",
+    "GrantNativeTarget",
+    "RevokeNativeTarget",
+    "RequestNativeOsPermission",
     "GetModelConnection",
     "CreateModelConnection",
     "UpdateModelConnection",
@@ -318,6 +323,11 @@ fn variant_name(command: &AppCommand) -> &'static str {
         AppCommand::DisconnectAccountBridgeConnection(..) => "DisconnectAccountBridgeConnection",
         AppCommand::RefreshAccountBridgeModelCatalog(..) => "RefreshAccountBridgeModelCatalog",
         AppCommand::ListAccountBridgeModelCatalog(..) => "ListAccountBridgeModelCatalog",
+        AppCommand::GetNativeControlState { .. } => "GetNativeControlState",
+        AppCommand::ListNativeTargetCandidates => "ListNativeTargetCandidates",
+        AppCommand::GrantNativeTarget { .. } => "GrantNativeTarget",
+        AppCommand::RevokeNativeTarget { .. } => "RevokeNativeTarget",
+        AppCommand::RequestNativeOsPermission { .. } => "RequestNativeOsPermission",
         AppCommand::GetModelConnection { .. } => "GetModelConnection",
         AppCommand::CreateModelConnection(..) => "CreateModelConnection",
         AppCommand::UpdateModelConnection { .. } => "UpdateModelConnection",
@@ -539,6 +549,20 @@ fn commands() -> Vec<AppCommand> {
                 cursor: Some("invalid".into()),
             },
         ),
+        AppCommand::GetNativeControlState {
+            thread_id: ThreadId::new("550e8400-e29b-81d4-a716-446655440000"),
+        },
+        AppCommand::ListNativeTargetCandidates,
+        AppCommand::GrantNativeTarget {
+            thread_id: ThreadId::new("550e8400-e29b-81d4-a716-446655440000"),
+            candidate_id: "nc-0123456789abcdef0123456789abcdef".to_owned(),
+        },
+        AppCommand::RevokeNativeTarget {
+            thread_id: ThreadId::new("550e8400-e29b-81d4-a716-446655440000"),
+        },
+        AppCommand::RequestNativeOsPermission {
+            permission: openbot_contracts::native_control::NativeOsPermission::Accessibility,
+        },
         AppCommand::GetModelConnection {
             connection_id: String::new(),
         },
@@ -1451,7 +1475,7 @@ fn assert_untouched(app: &Guarded, poison: &Poison) {
 async fn every_command_variant_refuses_unbound_delegation_before_dispatch() {
     let (app, poison) = guarded();
     let inventory = commands();
-    assert_eq!(inventory.len(), 134);
+    assert_eq!(inventory.len(), 139);
     assert_eq!(
         inventory.iter().map(variant_name).collect::<Vec<_>>(),
         EXPECTED_COMMANDS

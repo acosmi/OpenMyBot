@@ -280,6 +280,11 @@ pub const fn command_kind(command: &AppCommand) -> &'static str {
         AppCommand::DisconnectAccountBridgeConnection(_) => "disconnect_account_bridge_connection",
         AppCommand::RefreshAccountBridgeModelCatalog(_) => "refresh_account_bridge_model_catalog",
         AppCommand::ListAccountBridgeModelCatalog(_) => "list_account_bridge_model_catalog",
+        AppCommand::GetNativeControlState { .. } => "get_native_control_state",
+        AppCommand::ListNativeTargetCandidates => "list_native_target_candidates",
+        AppCommand::GrantNativeTarget { .. } => "grant_native_target",
+        AppCommand::RevokeNativeTarget { .. } => "revoke_native_target",
+        AppCommand::RequestNativeOsPermission { .. } => "request_native_os_permission",
         AppCommand::GetModelConnection { .. } => "get_model_connection",
         AppCommand::CreateModelConnection(_) => "create_model_connection",
         AppCommand::UpdateModelConnection { .. } => "update_model_connection",
@@ -777,6 +782,41 @@ mod tests {
                     openbot_contracts::account_bridge::AccountBridgeModelCatalogPageRequest::default(),
                 ),
                 "list_account_bridge_model_catalog",
+            ),
+            (
+                AppCommand::GetNativeControlState {
+                    thread_id: openbot_contracts::ids::ThreadId::new(
+                        "550e8400-e29b-81d4-a716-446655440000",
+                    ),
+                },
+                "get_native_control_state",
+            ),
+            (
+                AppCommand::ListNativeTargetCandidates,
+                "list_native_target_candidates",
+            ),
+            (
+                AppCommand::GrantNativeTarget {
+                    thread_id: openbot_contracts::ids::ThreadId::new(
+                        "550e8400-e29b-81d4-a716-446655440000",
+                    ),
+                    candidate_id: "nc-0123456789abcdef0123456789abcdef".to_owned(),
+                },
+                "grant_native_target",
+            ),
+            (
+                AppCommand::RevokeNativeTarget {
+                    thread_id: openbot_contracts::ids::ThreadId::new(
+                        "550e8400-e29b-81d4-a716-446655440000",
+                    ),
+                },
+                "revoke_native_target",
+            ),
+            (
+                AppCommand::RequestNativeOsPermission {
+                    permission: openbot_contracts::native_control::NativeOsPermission::Accessibility,
+                },
+                "request_native_os_permission",
             ),
             (
                 AppCommand::ResolveRemoteInterrupt {

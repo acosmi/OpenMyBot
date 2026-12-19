@@ -62,6 +62,10 @@ use crate::memory::{
     CorrectMemory, MemoryControl, MemoryMutation, MemoryPage, MemoryRecall, MemoryRecord,
     RecallMemories, RememberMemory, UpdateMemoryControl,
 };
+use crate::native_control::{
+    NativeControlStateResponse, NativeOsPermission, NativeOsPermissionsResponse,
+    NativeTargetCandidatesResponse,
+};
 use crate::people::{AdminStatus, CurrentUser, PeoplePage, Person};
 use crate::policy::ActionPolicyDocument;
 use crate::remote_interrupt::{
@@ -290,6 +294,35 @@ pub enum AppCommand {
     RefreshAccountBridgeModelCatalog(RefreshAccountBridgeModelCatalog),
     /// List the current actor's persisted account bridge model catalog page.
     ListAccountBridgeModelCatalog(AccountBridgeModelCatalogPageRequest),
+    /// Read current macOS native accessibility control state for one visible thread (`spec revision R491`).
+    #[serde(rename_all = "camelCase")]
+    GetNativeControlState {
+        /// Visible conversation thread.
+        thread_id: ThreadId,
+    },
+    /// Enumerate eligible macOS native target window candidates for the local user (`spec revision R491`).
+    #[serde(deserialize_with = "deserialize_runtime_capabilities_input")]
+    ListNativeTargetCandidates,
+    /// Authorize one candidate window for native accessibility control on a visible thread (`spec revision R491`).
+    #[serde(rename_all = "camelCase")]
+    GrantNativeTarget {
+        /// Visible conversation thread.
+        thread_id: ThreadId,
+        /// Opaque candidate identifier from the actor's latest candidate listing.
+        candidate_id: String,
+    },
+    /// Idempotently revoke native target authorization on a visible thread (`spec revision R491`).
+    #[serde(rename_all = "camelCase")]
+    RevokeNativeTarget {
+        /// Visible conversation thread.
+        thread_id: ThreadId,
+    },
+    /// Prompt the OS for the named native control permission (`spec revision R491`).
+    #[serde(rename_all = "camelCase")]
+    RequestNativeOsPermission {
+        /// Closed OS permission kind (`accessibility`).
+        permission: NativeOsPermission,
+    },
     /// Read one current actor-owned connection.
     GetModelConnection {
         /// Opaque actor-owned connection identifier.
@@ -1059,6 +1092,13 @@ pub enum AppReply {
     AccountBridgeModelCatalogRefresh(AccountBridgeModelCatalogRefresh),
     /// [`AppCommand::ListAccountBridgeModelCatalog`] response.
     AccountBridgeModelCatalog(AccountBridgeModelCatalogPage),
+    /// [`AppCommand::ListNativeTargetCandidates`] response (`spec revision R491`).
+    NativeTargetCandidates(NativeTargetCandidatesResponse),
+    /// [`AppCommand::GetNativeControlState`], [`AppCommand::GrantNativeTarget`], or
+    /// [`AppCommand::RevokeNativeTarget`] response (`spec revision R491`).
+    NativeControlState(NativeControlStateResponse),
+    /// [`AppCommand::RequestNativeOsPermission`] response (`spec revision R491`).
+    NativeOsPermissions(NativeOsPermissionsResponse),
 }
 
 /// 探活结果。
@@ -2840,5 +2880,61 @@ mod tests {
     #[test]
     fn max_channel_page_is_the_upstream_parity_value() {
         assert_eq!(MAX_CHANNEL_PAGE, 200);
+    }
+
+    #[test]
+    fn native_control_commands_roundtrip_and_reject_unknown_or_missing_fields() {
+        let thread = ThreadId::new("550e8400-e29b-81d4-a716-446655440000");
+        let commands = [
+            (
+                AppCommand::GetNativeControlState {
+                    thread_id: thread.clone(),
+                },
+                r#"{"kind":"get_native_control_state","threadId":"550e8400-e29b-81d4-a716-446655440000"}"#,
+            ),
+            (
+                AppCommand::ListNativeTargetCandidates,
+                r#"{"kind":"list_native_target_candidates"}"#,
+            ),
+            (
+                AppCommand::GrantNativeTarget {
+                    thread_id: thread.clone(),
+                    candidate_id: "nc-0123456789abcdef0123456789abcdef".to_owned(),
+                },
+                r#"{"kind":"grant_native_target","threadId":"550e8400-e29b-81d4-a716-446655440000","candidateId":"nc-0123456789abcdef0123456789abcdef"}"#,
+            ),
+            (
+                AppCommand::RevokeNativeTarget { thread_id: thread },
+                r#"{"kind":"revoke_native_target","threadId":"550e8400-e29b-81d4-a716-446655440000"}"#,
+            ),
+            (
+                AppCommand::RequestNativeOsPermission {
+                    permission: NativeOsPermission::Accessibility,
+                },
+                r#"{"kind":"request_native_os_permission","permission":"accessibility"}"#,
+            ),
+        ];
+        for (command, expected_json) in commands {
+            let encoded = serde_json::to_string(&command).unwrap();
+            assert_eq!(encoded, expected_json);
+            assert_eq!(
+                serde_json::from_str::<AppCommand>(&encoded).unwrap(),
+                command
+            );
+        }
+
+        for bad in [
+            r#"{"kind":"list_native_target_candidates","extra":true}"#,
+            r#"{"kind":"get_native_control_state"}"#,
+            r#"{"kind":"grant_native_target","threadId":"550e8400-e29b-81d4-a716-446655440000"}"#,
+            r#"{"kind":"grant_native_target","threadId":"550e8400-e29b-81d4-a716-446655440000","candidateId":"nc-0123456789abcdef0123456789abcdef","extra":1}"#,
+            r#"{"kind":"request_native_os_permission","permission":"screen_recording"}"#,
+            r#"{"kind":"request_native_os_permission"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<AppCommand>(bad).is_err(),
+                "expected malformed rejection for {bad}"
+            );
+        }
     }
 }

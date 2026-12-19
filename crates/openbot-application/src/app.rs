@@ -151,6 +151,7 @@ pub struct OpenBotApplication<
     sdk_gateway_login:
         Option<std::sync::Arc<dyn crate::sdk_gateway_login::SdkGatewayLoginAdministration>>,
     account_bridge: Option<std::sync::Arc<dyn crate::account_bridge::AccountBridgeAdministration>>,
+    native_computer: Option<std::sync::Arc<dyn crate::native::NativeComputer>>,
     runtime_capabilities:
         Option<std::sync::Arc<dyn crate::runtime_capabilities::RuntimeCapabilitiesCollector>>,
     heartbeat_period: Duration,
@@ -211,6 +212,7 @@ impl<R>
             sdk_gateway_model_catalog: None,
             sdk_gateway_login: None,
             account_bridge: None,
+            native_computer: None,
             runtime_capabilities: None,
             heartbeat_period: DEFAULT_HEARTBEAT_PERIOD,
         }
@@ -255,6 +257,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
             sdk_gateway_login: self.sdk_gateway_login,
             account_bridge: self.account_bridge,
+            native_computer: self.native_computer,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
         }
@@ -297,6 +300,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
             sdk_gateway_login: self.sdk_gateway_login,
             account_bridge: self.account_bridge,
+            native_computer: self.native_computer,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
         }
@@ -339,6 +343,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
             sdk_gateway_login: self.sdk_gateway_login,
             account_bridge: self.account_bridge,
+            native_computer: self.native_computer,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
         }
@@ -385,6 +390,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
             sdk_gateway_login: self.sdk_gateway_login,
             account_bridge: self.account_bridge,
+            native_computer: self.native_computer,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
         }
@@ -427,6 +433,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
             sdk_gateway_login: self.sdk_gateway_login,
             account_bridge: self.account_bridge,
+            native_computer: self.native_computer,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
         }
@@ -469,6 +476,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
             sdk_gateway_login: self.sdk_gateway_login,
             account_bridge: self.account_bridge,
+            native_computer: self.native_computer,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
         }
@@ -514,6 +522,7 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
             sdk_gateway_model_catalog: self.sdk_gateway_model_catalog,
             sdk_gateway_login: self.sdk_gateway_login,
             account_bridge: self.account_bridge,
+            native_computer: self.native_computer,
             runtime_capabilities: self.runtime_capabilities,
             heartbeat_period: self.heartbeat_period,
         }
@@ -742,6 +751,16 @@ impl<R, P, A, K, C, J, T, M, B> OpenBotApplication<R, P, A, K, C, J, T, M, B> {
         self
     }
 
+    /// Attach Desktop Local macOS native accessibility control; absence fails closed (503).
+    #[must_use]
+    pub fn with_native_computer(
+        mut self,
+        port: std::sync::Arc<dyn crate::native::NativeComputer>,
+    ) -> Self {
+        self.native_computer = Some(port);
+        self
+    }
+
     /// Attach the real current host's non-Serde capability collector.
     #[must_use]
     pub fn with_runtime_capabilities(
@@ -910,6 +929,54 @@ where
                         self.account_bridge.as_deref(),
                         auth,
                         input,
+                    )
+                    .await?,
+                ))
+            }
+            AppCommand::GetNativeControlState { thread_id } => Ok(AppReply::NativeControlState(
+                crate::use_cases::native::get_native_control_state(
+                    self.native_computer.as_deref(),
+                    &self.threads,
+                    auth,
+                    thread_id,
+                )
+                .await?,
+            )),
+            AppCommand::ListNativeTargetCandidates => Ok(AppReply::NativeTargetCandidates(
+                crate::use_cases::native::list_native_target_candidates(
+                    self.native_computer.as_deref(),
+                    auth,
+                )
+                .await?,
+            )),
+            AppCommand::GrantNativeTarget {
+                thread_id,
+                candidate_id,
+            } => Ok(AppReply::NativeControlState(
+                crate::use_cases::native::grant_native_target(
+                    self.native_computer.as_deref(),
+                    &self.threads,
+                    auth,
+                    thread_id,
+                    candidate_id,
+                )
+                .await?,
+            )),
+            AppCommand::RevokeNativeTarget { thread_id } => Ok(AppReply::NativeControlState(
+                crate::use_cases::native::revoke_native_target(
+                    self.native_computer.as_deref(),
+                    &self.threads,
+                    auth,
+                    thread_id,
+                )
+                .await?,
+            )),
+            AppCommand::RequestNativeOsPermission { permission } => {
+                Ok(AppReply::NativeOsPermissions(
+                    crate::use_cases::native::request_native_os_permission(
+                        self.native_computer.as_deref(),
+                        auth,
+                        permission,
                     )
                     .await?,
                 ))
@@ -2704,5 +2771,265 @@ mod tests {
             );
             assert_eq!(span.value_of("operation"), Some(expected_op));
         }
+    }
+
+    #[test]
+    fn unassembled_native_control_commands_return_503_dependency_unavailable() {
+        use openbot_contracts::ids::ThreadId;
+        use openbot_contracts::native_control::NativeOsPermission;
+
+        let service = OpenBotApplication::new(FakeChannelReader::empty());
+        let thread_id = ThreadId::new("550e8400-e29b-81d4-a716-446655440000");
+        let cases = [
+            (
+                AppCommand::GetNativeControlState {
+                    thread_id: thread_id.clone(),
+                },
+                "get_native_control_state",
+            ),
+            (
+                AppCommand::ListNativeTargetCandidates,
+                "list_native_target_candidates",
+            ),
+            (
+                AppCommand::GrantNativeTarget {
+                    thread_id: thread_id.clone(),
+                    candidate_id: "nc-0123456789abcdef0123456789abcdef".to_owned(),
+                },
+                "grant_native_target",
+            ),
+            (
+                AppCommand::RevokeNativeTarget { thread_id },
+                "revoke_native_target",
+            ),
+            (
+                AppCommand::RequestNativeOsPermission {
+                    permission: NativeOsPermission::Accessibility,
+                },
+                "request_native_os_permission",
+            ),
+        ];
+        for (command, expected_op) in cases {
+            let (reply, span) = capture(service.execute(auth_for("actor-1"), command));
+            assert_eq!(
+                reply,
+                Err(AppError::DependencyUnavailable {
+                    dependency: "native_control",
+                })
+            );
+            assert_eq!(span.value_of("operation"), Some(expected_op));
+        }
+    }
+
+    #[test]
+    fn assembled_native_control_enforces_input_validation_thread_visibility_and_dispatches() {
+        use crate::native::{
+            NativeComputer, NativeControlCommandError, NativeControlFact, NativeListTargetsRequest,
+            NativeObservation, NativeObserveRequest, NativePerformOutcome, NativePerformRequest,
+            NativeResolveActionRequest, NativeResolvedAction, NativeTargetSummary,
+            NativeToolErrorCode,
+        };
+        use crate::ports::{ThreadDirectory, ThreadDirectoryError};
+        use openbot_contracts::ids::{ActorId, DeploymentId, RunId, TenantId, ThreadId};
+        use openbot_contracts::native_control::{
+            NATIVE_CONTROL_SCHEMA_VERSION, NativeAccessibilityPermissionState, NativeControlMode,
+            NativeControlStateResponse, NativeOsPermission, NativeOsPermissions,
+            NativeOsPermissionsResponse, NativeTargetCandidatesResponse,
+        };
+        use openbot_domain::runtime_capabilities::{PermissionFact, SourceFact};
+        use openbot_domain::tool::commit::CommitState;
+        use std::sync::Arc;
+
+        struct FakeThreads {
+            visible: ThreadId,
+        }
+        #[async_trait]
+        impl ThreadDirectory for FakeThreads {
+            async fn mint_thread_id(
+                &self,
+                _deployment: &DeploymentId,
+            ) -> Result<ThreadId, ThreadDirectoryError> {
+                Ok(self.visible.clone())
+            }
+            async fn thread_known(
+                &self,
+                _deployment: &DeploymentId,
+                _tenant: &TenantId,
+                _actor: &ActorId,
+                thread: &ThreadId,
+            ) -> Result<bool, ThreadDirectoryError> {
+                Ok(thread == &self.visible)
+            }
+        }
+
+        struct FakeNative;
+        #[async_trait]
+        impl NativeComputer for FakeNative {
+            async fn candidates(
+                &self,
+                _auth: &AuthContext,
+            ) -> Result<NativeTargetCandidatesResponse, NativeControlCommandError> {
+                Ok(NativeTargetCandidatesResponse {
+                    schema_version: NATIVE_CONTROL_SCHEMA_VERSION,
+                    candidates: Vec::new(),
+                    truncated: false,
+                })
+            }
+            async fn grant(
+                &self,
+                _auth: &AuthContext,
+                _thread_id: &ThreadId,
+                _candidate_id: &str,
+            ) -> Result<NativeControlStateResponse, NativeControlCommandError> {
+                Ok(NativeControlStateResponse {
+                    schema_version: NATIVE_CONTROL_SCHEMA_VERSION,
+                    permissions: NativeOsPermissions {
+                        accessibility: NativeAccessibilityPermissionState::Granted,
+                    },
+                    target: None,
+                    control: NativeControlMode::Idle,
+                })
+            }
+            async fn revoke(
+                &self,
+                _auth: &AuthContext,
+                _thread_id: &ThreadId,
+            ) -> Result<NativeControlStateResponse, NativeControlCommandError> {
+                Ok(NativeControlStateResponse {
+                    schema_version: NATIVE_CONTROL_SCHEMA_VERSION,
+                    permissions: NativeOsPermissions {
+                        accessibility: NativeAccessibilityPermissionState::Granted,
+                    },
+                    target: None,
+                    control: NativeControlMode::Idle,
+                })
+            }
+            async fn state(
+                &self,
+                _auth: &AuthContext,
+                _thread_id: &ThreadId,
+            ) -> Result<NativeControlStateResponse, NativeControlCommandError> {
+                Ok(NativeControlStateResponse {
+                    schema_version: NATIVE_CONTROL_SCHEMA_VERSION,
+                    permissions: NativeOsPermissions {
+                        accessibility: NativeAccessibilityPermissionState::Required,
+                    },
+                    target: None,
+                    control: NativeControlMode::Unavailable,
+                })
+            }
+            async fn request_os_permission(
+                &self,
+                _auth: &AuthContext,
+                _permission: NativeOsPermission,
+            ) -> Result<NativeOsPermissionsResponse, NativeControlCommandError> {
+                Ok(NativeOsPermissionsResponse {
+                    schema_version: NATIVE_CONTROL_SCHEMA_VERSION,
+                    permissions: NativeOsPermissions {
+                        accessibility: NativeAccessibilityPermissionState::Required,
+                    },
+                })
+            }
+            async fn facts(&self) -> NativeControlFact {
+                NativeControlFact {
+                    source: SourceFact::Present,
+                    accessibility: PermissionFact::Denied,
+                }
+            }
+            async fn list_targets(
+                &self,
+                _request: NativeListTargetsRequest,
+            ) -> Result<Vec<NativeTargetSummary>, NativeToolErrorCode> {
+                Ok(Vec::new())
+            }
+            async fn observe(
+                &self,
+                _request: NativeObserveRequest,
+            ) -> Result<NativeObservation, NativeToolErrorCode> {
+                Err(NativeToolErrorCode::NativeTargetNotGranted)
+            }
+            async fn resolve_action(
+                &self,
+                _request: NativeResolveActionRequest,
+            ) -> Result<NativeResolvedAction, NativeToolErrorCode> {
+                Err(NativeToolErrorCode::NativeTargetNotGranted)
+            }
+            async fn perform(&self, _request: NativePerformRequest) -> NativePerformOutcome {
+                NativePerformOutcome {
+                    commit_state: CommitState::NotCommitted,
+                    code: Some(NativeToolErrorCode::NativeTargetNotGranted),
+                    operation_id: None,
+                    post_observation: None,
+                }
+            }
+            async fn request_stop(&self, _run_id: &RunId) {}
+        }
+
+        let visible = ThreadId::new("550e8400-e29b-81d4-a716-446655440000");
+        let invisible = ThreadId::new("550e8400-e29b-81d4-a716-446655440001");
+        let service = OpenBotApplication::new(FakeChannelReader::empty())
+            .with_threads(FakeThreads {
+                visible: visible.clone(),
+            })
+            .with_native_computer(Arc::new(FakeNative));
+
+        // Malformed candidateId rejected as 400 before port call.
+        let (bad_cand, _) = capture(service.execute(
+            auth_for("actor-1"),
+            AppCommand::GrantNativeTarget {
+                thread_id: visible.clone(),
+                candidate_id: "not-valid".to_owned(),
+            },
+        ));
+        assert_eq!(
+            bad_cand,
+            Err(AppError::MalformedPayload {
+                field: "candidateId",
+            })
+        );
+
+        // Invisible thread rejected as 404 before port call.
+        let (hidden_state, _) = capture(service.execute(
+            auth_for("actor-1"),
+            AppCommand::GetNativeControlState {
+                thread_id: invisible,
+            },
+        ));
+        assert_eq!(hidden_state, Err(AppError::NotVisible));
+
+        // Visible thread and non-thread commands succeed cleanly.
+        let (candidates, _) =
+            capture(service.execute(auth_for("actor-1"), AppCommand::ListNativeTargetCandidates));
+        assert!(matches!(
+            candidates,
+            Ok(AppReply::NativeTargetCandidates(_))
+        ));
+        let (state, _) = capture(service.execute(
+            auth_for("actor-1"),
+            AppCommand::GetNativeControlState {
+                thread_id: visible.clone(),
+            },
+        ));
+        assert!(matches!(state, Ok(AppReply::NativeControlState(_))));
+        let (granted, _) = capture(service.execute(
+            auth_for("actor-1"),
+            AppCommand::GrantNativeTarget {
+                thread_id: visible.clone(),
+                candidate_id: "nc-0123456789abcdef0123456789abcdef".to_owned(),
+            },
+        ));
+        assert!(matches!(granted, Ok(AppReply::NativeControlState(_))));
+        let (revoked, _) = capture(service.execute(
+            auth_for("actor-1"),
+            AppCommand::RevokeNativeTarget { thread_id: visible },
+        ));
+        assert!(matches!(revoked, Ok(AppReply::NativeControlState(_))));
+        let (perms, _) = capture(service.execute(
+            auth_for("actor-1"),
+            AppCommand::RequestNativeOsPermission {
+                permission: NativeOsPermission::Accessibility,
+            },
+        ));
+        assert!(matches!(perms, Ok(AppReply::NativeOsPermissions(_))));
     }
 }

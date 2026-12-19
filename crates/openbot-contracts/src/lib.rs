@@ -96,6 +96,7 @@ pub mod intelligence;
 pub mod mcp;
 pub mod memory;
 pub mod model_connections;
+pub mod native_control;
 pub mod people;
 pub mod policy;
 pub mod reconciliation;
