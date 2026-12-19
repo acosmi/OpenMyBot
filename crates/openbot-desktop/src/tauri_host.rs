@@ -2146,6 +2146,9 @@ impl DesktopTauriProtocol {
         if path == "/api/plugins" {
             return self.plugins(request, authority).await;
         }
+        if path == "/api/admin/status" {
+            return self.admin_status(request, authority).await;
+        }
         if path == "/api/admin/credentials" || path.starts_with("/api/admin/credentials/") {
             return self.credential_administration(request, authority).await;
         }
@@ -2172,18 +2175,16 @@ impl DesktopTauriProtocol {
         if path == "/api/plugins/servers/custom" {
             return self.custom_mcp_server(request, authority).await;
         }
-        if let Some(server_id) = path
-            .strip_prefix("/api/plugins/servers/")
-            .and_then(|rest| rest.strip_suffix("/refresh"))
-        {
-            return self
-                .configured_mcp_server(request, authority, server_id, true)
-                .await;
-        }
-        if let Some(server_id) = path.strip_prefix("/api/plugins/servers/") {
-            return self
-                .configured_mcp_server(request, authority, server_id, false)
-                .await;
+        if let Some(rest) = path.strip_prefix("/api/plugins/servers/") {
+            let (raw_server_id, refresh) = match rest.strip_suffix("/refresh") {
+                Some(raw) => (raw, true),
+                None => (rest, false),
+            };
+            if !raw_server_id.is_empty() && !raw_server_id.contains('/') {
+                return self
+                    .configured_mcp_server(request, authority, raw_server_id, refresh)
+                    .await;
+            }
         }
         if let Some(request_id) = path.strip_prefix("/api/me/remote-interrupts/") {
             return self
@@ -2373,6 +2374,29 @@ impl DesktopTauriProtocol {
             .await
         {
             Ok(AppReply::CurrentUser(user)) => json_response(&CurrentUserResponse { user }),
+            Ok(_) => dependency_response(),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn admin_status(
+        &self,
+        mut request: Request<Vec<u8>>,
+        authority: WindowAuthority,
+    ) -> Response<Vec<u8>> {
+        if request.method() != Method::GET || !request.body().is_empty() {
+            request.body_mut().fill(0);
+            return empty_response(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        if request.uri().query().is_some() {
+            return error_response(AppError::MalformedPayload { field: "query" });
+        }
+        match self
+            .transport
+            .execute(authority.auth, AppCommand::AdminStatus)
+            .await
+        {
+            Ok(AppReply::AdminStatus(status)) => json_response(&status),
             Ok(_) => dependency_response(),
             Err(error) => error_response(error),
         }
@@ -2828,7 +2852,7 @@ impl DesktopTauriProtocol {
         &self,
         mut request: Request<Vec<u8>>,
         authority: WindowAuthority,
-        server_id: &str,
+        raw_server_id: &str,
         refresh: bool,
     ) -> Response<Vec<u8>> {
         let expected_method = if refresh {
@@ -2840,19 +2864,21 @@ impl DesktopTauriProtocol {
             request.body_mut().fill(0);
             return empty_response(StatusCode::METHOD_NOT_ALLOWED);
         }
+        if request.uri().query().is_some() {
+            return error_response(AppError::MalformedPayload { field: "query" });
+        }
         if !authority.is_fresh() {
             return error_response(AppError::SensitiveWriteRefused {
                 reason: SensitiveWriteReason::SessionNotFresh,
             });
         }
+        let Some(server_id) = percent_decode_segment(raw_server_id) else {
+            return error_response(AppError::MalformedPayload { field: "server_id" });
+        };
         let command = if refresh {
-            AppCommand::RefreshMcpServer {
-                server_id: server_id.to_owned(),
-            }
+            AppCommand::RefreshMcpServer { server_id }
         } else {
-            AppCommand::RemoveMcpServer {
-                server_id: server_id.to_owned(),
-            }
+            AppCommand::RemoveMcpServer { server_id }
         };
         match self.transport.execute(authority.auth, command).await {
             Ok(AppReply::McpServerMutation(receipt)) if refresh => json_response(&receipt),
@@ -10118,6 +10144,191 @@ mod tests {
                 .unwrap()
                 .ok
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn admin_status_route_enforces_role_method_query_and_binding_without_freshness() {
+        use openbot_contracts::people::{AdminState, AdminStatus};
+
+        let (protocol, root) = protocol();
+
+        let unbound = protocol
+            .handle(
+                "missing-window",
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/admin/status")
+                    .body(Vec::new())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(unbound.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(unbound.headers()[CACHE_CONTROL], "no-store");
+
+        // Stale admin window (no freshness) must still pass read-only admin probe.
+        protocol
+            .bind_window("stale-admin", admin_auth(), None)
+            .unwrap();
+        let allowed = protocol
+            .handle(
+                "stale-admin",
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/admin/status")
+                    .body(Vec::new())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(allowed.status(), StatusCode::OK);
+        assert_eq!(allowed.headers()[CACHE_CONTROL], "no-store");
+        assert_eq!(
+            serde_json::from_slice::<AdminStatus>(allowed.body()).unwrap(),
+            AdminStatus {
+                status: AdminState::Ok,
+            }
+        );
+
+        let wrong_method = protocol
+            .handle(
+                "stale-admin",
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/admin/status")
+                    .body(Vec::new())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        let non_empty_body = protocol
+            .handle(
+                "stale-admin",
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/admin/status")
+                    .body(b"{}".to_vec())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(non_empty_body.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        let with_query = protocol
+            .handle(
+                "stale-admin",
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/admin/status?probe=1")
+                    .body(Vec::new())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(with_query.status(), StatusCode::BAD_REQUEST);
+
+        protocol
+            .bind_window("regular-user", auth(), Some(Duration::from_secs(60)))
+            .unwrap();
+        let forbidden = protocol
+            .handle(
+                "regular-user",
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/admin/status")
+                    .body(Vec::new())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        assert_eq!(forbidden.headers()[CACHE_CONTROL], "no-store");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn configured_mcp_server_routes_return_404_for_subpaths_and_decode_server_id() {
+        let (protocol, root) = protocol();
+        protocol
+            .bind_window("fresh-plugins", admin_auth(), Some(Duration::from_secs(60)))
+            .unwrap();
+
+        for (method, uri, body) in [
+            (
+                Method::POST,
+                "/api/plugins/servers/google-drive/connect?returnTo=settings",
+                Vec::new(),
+            ),
+            (
+                Method::DELETE,
+                "/api/plugins/servers/google-drive/connect",
+                Vec::new(),
+            ),
+            (
+                Method::POST,
+                "/api/plugins/servers/google-drive/oauth-client",
+                br#"{"clientId":"cid"}"#.to_vec(),
+            ),
+            (Method::POST, "/api/plugins/servers/a/b/refresh", Vec::new()),
+            (Method::DELETE, "/api/plugins/servers/", Vec::new()),
+            (Method::POST, "/api/plugins/servers//refresh", Vec::new()),
+        ] {
+            let reply = protocol
+                .handle(
+                    "fresh-plugins",
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(body)
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(reply.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+
+        let refreshed = protocol
+            .handle(
+                "fresh-plugins",
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/plugins/servers/private%2Dnotes/refresh")
+                    .body(Vec::new())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(refreshed.status(), StatusCode::OK);
+        assert_eq!(refreshed.headers()[CACHE_CONTROL], "no-store");
+        let mutation = serde_json::from_slice::<McpServerMutation>(refreshed.body()).unwrap();
+        assert_eq!(mutation.server_id, "private-notes");
+        assert_eq!(mutation.catalog_generation, 2);
+
+        let removed = protocol
+            .handle(
+                "fresh-plugins",
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/plugins/servers/private%2Dnotes")
+                    .body(Vec::new())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(removed.status(), StatusCode::OK);
+        assert!(
+            serde_json::from_slice::<McpServerRemoved>(removed.body())
+                .unwrap()
+                .ok
+        );
+
+        let bad_encoding = protocol
+            .handle(
+                "fresh-plugins",
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/plugins/servers/private%ZZ/refresh")
+                    .body(Vec::new())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(bad_encoding.status(), StatusCode::BAD_REQUEST);
+
         fs::remove_dir_all(root).unwrap();
     }
 }

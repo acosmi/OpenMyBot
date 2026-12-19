@@ -683,6 +683,11 @@ pub(crate) use wasm::{
     DesktopStructuredConnection, DesktopStructuredHandlers, is_tauri_host, open_desktop_structured,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_tauri_host() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use openbot_contracts::command::{AppEvent, SubscriptionRequest};

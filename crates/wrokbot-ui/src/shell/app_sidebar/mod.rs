@@ -9,6 +9,8 @@ mod channels;
 use leptos::prelude::*;
 use leptos_router::hooks::use_location;
 
+use crate::api::desktop_transport::is_tauri_host;
+use crate::features::admin::server_only_admin_surfaces_visible;
 use crate::features::computer::workspace::is_workbench_route;
 use crate::features::layout::tab_current;
 use crate::i18n::{t, t_string, use_i18n};
@@ -213,6 +215,7 @@ fn SettingsNav() -> impl IntoView {
 fn AdminNav() -> impl IntoView {
     let i18n = use_i18n();
     let location = use_location();
+    let show_server_only = server_only_admin_surfaces_visible(is_tauri_host());
     let nav_current = move |href: &'static str, nested: bool| {
         let location = location.clone();
         Signal::derive(move || tab_current(&location.pathname.get(), href, nested))
@@ -227,18 +230,20 @@ fn AdminNav() -> impl IntoView {
                     label=move || t_string!(i18n, admin.nav_overview).to_owned()
                     current=nav_current("/admin", false)
                 />
-                <SidebarRow
-                    href="/admin/people"
-                    icon=Icon::Users
-                    label=move || t_string!(i18n, admin.nav_people).to_owned()
-                    current=nav_current("/admin/people", false)
-                />
-                <SidebarRow
-                    href="/admin/boundaries"
-                    icon=Icon::Shield
-                    label=move || t_string!(i18n, boundaries.title).to_owned()
-                    current=nav_current("/admin/boundaries", false)
-                />
+                {show_server_only.then(|| view! {
+                    <SidebarRow
+                        href="/admin/people"
+                        icon=Icon::Users
+                        label=move || t_string!(i18n, admin.nav_people).to_owned()
+                        current=nav_current("/admin/people", false)
+                    />
+                    <SidebarRow
+                        href="/admin/boundaries"
+                        icon=Icon::Shield
+                        label=move || t_string!(i18n, boundaries.title).to_owned()
+                        current=nav_current("/admin/boundaries", false)
+                    />
+                })}
                 <SidebarRow
                     href="/admin/credentials"
                     icon=Icon::Key
@@ -269,18 +274,20 @@ fn AdminNav() -> impl IntoView {
                     label=move || t_string!(i18n, admin.nav_components).to_owned()
                     current=nav_current("/admin/components", true)
                 />
-                <SidebarRow
-                    href="/admin/identity-providers"
-                    icon=Icon::Landmark
-                    label=move || t_string!(i18n, admin.nav_identity_providers).to_owned()
-                    current=nav_current("/admin/identity-providers", false)
-                />
-                <SidebarRow
-                    href="/admin/audit"
-                    icon=Icon::ScrollText
-                    label=move || t_string!(i18n, admin.nav_audit).to_owned()
-                    current=nav_current("/admin/audit", false)
-                />
+                {show_server_only.then(|| view! {
+                    <SidebarRow
+                        href="/admin/identity-providers"
+                        icon=Icon::Landmark
+                        label=move || t_string!(i18n, admin.nav_identity_providers).to_owned()
+                        current=nav_current("/admin/identity-providers", false)
+                    />
+                    <SidebarRow
+                        href="/admin/audit"
+                        icon=Icon::ScrollText
+                        label=move || t_string!(i18n, admin.nav_audit).to_owned()
+                        current=nav_current("/admin/audit", false)
+                    />
+                })}
                 <SidebarRow
                     href="/admin/playground"
                     icon=Icon::Code
