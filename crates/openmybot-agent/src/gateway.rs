@@ -454,7 +454,10 @@ impl AgentToolGateway {
                 | AppReply::ArtifactReadClosed(_)
                 | AppReply::RuntimeCapabilities(_)
                 | AppReply::RunCostBudget(_)
-                | AppReply::ScreenSession(_),
+                | AppReply::ScreenSession(_)
+                | AppReply::ScreenControl(_)
+                | AppReply::ScreenInputAccepted(_)
+                | AppReply::ThreadComputer(_),
             ) => Err(AppError::DependencyUnavailable {
                 dependency: "application",
             }),

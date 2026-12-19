@@ -65,7 +65,8 @@ use crate::sandboxed_components::{
     list_sandboxed_components, publish_sandboxed_component, save_sandboxed_component,
 };
 use crate::screen_sessions::{
-    NoScreenSessionAdministration, ScreenSessionAdministration, issue_screen_session,
+    NoScreenSessionAdministration, ScreenSessionAdministration, apply_screen_input,
+    control_screen_session, get_thread_computer, issue_screen_session,
 };
 use crate::service::{AppEventStream, ApplicationService, command_kind, subscription_kind};
 use crate::tool::{
@@ -1755,6 +1756,21 @@ where
             AppCommand::IssueScreenSession(request) => Ok(AppReply::ScreenSession(
                 issue_screen_session(self.screen_sessions.as_ref(), auth, request).await?,
             )),
+            AppCommand::ControlScreenSession(request) => Ok(AppReply::ScreenControl(
+                control_screen_session(self.screen_sessions.as_ref(), auth, request).await?,
+            )),
+            AppCommand::ApplyScreenInput(request) => Ok(AppReply::ScreenInputAccepted(
+                apply_screen_input(self.screen_sessions.as_ref(), auth, request).await?,
+            )),
+            AppCommand::GetThreadComputer { thread_id } => Ok(AppReply::ThreadComputer(
+                get_thread_computer(
+                    self.screen_sessions.as_ref(),
+                    &self.threads,
+                    auth,
+                    &thread_id,
+                )
+                .await?,
+            )),
         }
     }
 }
@@ -3035,5 +3051,258 @@ mod tests {
             },
         ));
         assert!(matches!(perms, Ok(AppReply::NativeOsPermissions(_))));
+    }
+
+    #[test]
+    fn default_screen_port_returns_503_for_all_three_r487_commands_before_thread_lookup() {
+        use openmybot_contracts::ids::{ComputerGeneration, ComputerId, TabId, ThreadId};
+        use openmybot_contracts::screen::{
+            ScreenControlAction, ScreenControlRequest, ScreenInputEvent, ScreenInputRequest,
+            ScreenSessionTarget, ScreenViewerBindingRequest,
+        };
+
+        let service = OpenMyBotApplication::new(FakeChannelReader::empty());
+        let target = ScreenSessionTarget {
+            computer_id: ComputerId::new("comp-1"),
+            computer_generation: ComputerGeneration::new(1),
+            tab_id: TabId::new("tab-1"),
+        };
+        let binding = ScreenViewerBindingRequest::Server {
+            origin: "https://example.invalid".to_owned(),
+        };
+        let cases = [
+            (
+                AppCommand::ControlScreenSession(ScreenControlRequest {
+                    target: target.clone(),
+                    action: ScreenControlAction::Take,
+                    binding: binding.clone(),
+                }),
+                "control_screen_session",
+            ),
+            (
+                AppCommand::ApplyScreenInput(
+                    ScreenInputRequest::new(
+                        target,
+                        vec![ScreenInputEvent::Text {
+                            text: "a".to_owned(),
+                        }],
+                        binding,
+                    )
+                    .expect("valid input"),
+                ),
+                "apply_screen_input",
+            ),
+            (
+                AppCommand::GetThreadComputer {
+                    // Deliberately non-UUID thread_id: default/Server port MUST still fail with
+                    // 503 screen_sessions rather than 400 or 404.
+                    thread_id: ThreadId::new("not-a-uuid"),
+                },
+                "get_thread_computer",
+            ),
+        ];
+
+        for (command, expected_op) in cases {
+            let (reply, span) = capture(service.execute(auth_for("actor-1"), command));
+            assert_eq!(
+                reply,
+                Err(AppError::DependencyUnavailable {
+                    dependency: "screen_sessions",
+                })
+            );
+            assert_eq!(span.value_of("operation"), Some(expected_op));
+        }
+    }
+
+    #[test]
+    fn assembled_screen_port_maps_control_conflict_and_enforces_thread_visibility() {
+        use crate::ports::{ThreadDirectory, ThreadDirectoryError};
+        use crate::screen_sessions::{
+            ScreenSessionAdministration, ScreenSessionAdministrationError,
+        };
+        use openmybot_contracts::ids::{
+            ActorId, ComputerGeneration, ComputerId, DeploymentId, TabId, TenantId, ThreadId,
+        };
+        use openmybot_contracts::screen::{
+            ScreenControlAction, ScreenControlMode, ScreenControlRequest, ScreenControlState,
+            ScreenInputAccepted, ScreenInputEvent, ScreenInputRequest, ScreenSessionRequest,
+            ScreenSessionTarget, ScreenSessionTicket, ScreenViewerBindingRequest,
+            ThreadComputerView,
+        };
+        use std::sync::Arc;
+
+        struct FakeThreads {
+            visible: ThreadId,
+        }
+        #[async_trait]
+        impl ThreadDirectory for FakeThreads {
+            async fn mint_thread_id(
+                &self,
+                _deployment: &DeploymentId,
+            ) -> Result<ThreadId, ThreadDirectoryError> {
+                Ok(self.visible.clone())
+            }
+            async fn thread_known(
+                &self,
+                _deployment: &DeploymentId,
+                _tenant: &TenantId,
+                _actor: &ActorId,
+                thread: &ThreadId,
+            ) -> Result<bool, ThreadDirectoryError> {
+                Ok(thread == &self.visible)
+            }
+        }
+
+        struct FakeDesktopScreen;
+        #[async_trait]
+        impl ScreenSessionAdministration for FakeDesktopScreen {
+            async fn issue(
+                &self,
+                _auth: &AuthContext,
+                _request: ScreenSessionRequest,
+            ) -> Result<ScreenSessionTicket, ScreenSessionAdministrationError> {
+                Err(ScreenSessionAdministrationError::Unavailable)
+            }
+            async fn control(
+                &self,
+                _auth: &AuthContext,
+                request: ScreenControlRequest,
+            ) -> Result<ScreenControlState, ScreenSessionAdministrationError> {
+                match request.action {
+                    ScreenControlAction::Take => Ok(ScreenControlState {
+                        control: ScreenControlMode::Human,
+                    }),
+                    ScreenControlAction::Release => {
+                        Err(ScreenSessionAdministrationError::ControlConflict)
+                    }
+                    ScreenControlAction::Stop => Ok(ScreenControlState {
+                        control: ScreenControlMode::None,
+                    }),
+                }
+            }
+            async fn apply_input(
+                &self,
+                _auth: &AuthContext,
+                _request: ScreenInputRequest,
+            ) -> Result<ScreenInputAccepted, ScreenSessionAdministrationError> {
+                Ok(ScreenInputAccepted { accepted: true })
+            }
+            async fn thread_computer(
+                &self,
+                _auth: &AuthContext,
+                _thread_id: &ThreadId,
+            ) -> Result<ThreadComputerView, ScreenSessionAdministrationError> {
+                Ok(ThreadComputerView {
+                    target: None,
+                    url: None,
+                    title: None,
+                    control: ScreenControlMode::None,
+                })
+            }
+        }
+
+        let visible = ThreadId::new("550e8400-e29b-81d4-a716-446655440000");
+        let invisible = ThreadId::new("550e8400-e29b-81d4-a716-446655440001");
+        let service = OpenMyBotApplication::new(FakeChannelReader::empty())
+            .with_threads(FakeThreads {
+                visible: visible.clone(),
+            })
+            .with_screen_sessions(Arc::new(FakeDesktopScreen));
+
+        let target = ScreenSessionTarget {
+            computer_id: ComputerId::new("comp-1"),
+            computer_generation: ComputerGeneration::new(1),
+            tab_id: TabId::new("tab-1"),
+        };
+        let binding = ScreenViewerBindingRequest::Desktop {
+            origin: "wrokbot://localhost".to_owned(),
+            window_label: "main".to_owned(),
+            window_binding: 1,
+        };
+
+        let (take, _) = capture(service.execute(
+            auth_for("actor-1"),
+            AppCommand::ControlScreenSession(ScreenControlRequest {
+                target: target.clone(),
+                action: ScreenControlAction::Take,
+                binding: binding.clone(),
+            }),
+        ));
+        assert_eq!(
+            take,
+            Ok(AppReply::ScreenControl(ScreenControlState {
+                control: ScreenControlMode::Human,
+            }))
+        );
+
+        let (conflict, _) = capture(service.execute(
+            auth_for("actor-1"),
+            AppCommand::ControlScreenSession(ScreenControlRequest {
+                target: target.clone(),
+                action: ScreenControlAction::Release,
+                binding: binding.clone(),
+            }),
+        ));
+        assert_eq!(
+            conflict,
+            Err(AppError::RequestConflict {
+                resource: "screen_control",
+            })
+        );
+
+        let (input, _) = capture(
+            service.execute(
+                auth_for("actor-1"),
+                AppCommand::ApplyScreenInput(
+                    ScreenInputRequest::new(
+                        target,
+                        vec![ScreenInputEvent::Text {
+                            text: "ok".to_owned(),
+                        }],
+                        binding,
+                    )
+                    .unwrap(),
+                ),
+            ),
+        );
+        assert_eq!(
+            input,
+            Ok(AppReply::ScreenInputAccepted(ScreenInputAccepted {
+                accepted: true,
+            }))
+        );
+
+        let (malformed_thread, _) = capture(service.execute(
+            auth_for("actor-1"),
+            AppCommand::GetThreadComputer {
+                thread_id: ThreadId::new("not-a-uuid"),
+            },
+        ));
+        assert_eq!(
+            malformed_thread,
+            Err(AppError::MalformedPayload { field: "thread_id" })
+        );
+
+        let (hidden_thread, _) = capture(service.execute(
+            auth_for("actor-1"),
+            AppCommand::GetThreadComputer {
+                thread_id: invisible,
+            },
+        ));
+        assert_eq!(hidden_thread, Err(AppError::NotVisible));
+
+        let (visible_view, _) = capture(service.execute(
+            auth_for("actor-1"),
+            AppCommand::GetThreadComputer { thread_id: visible },
+        ));
+        assert_eq!(
+            visible_view,
+            Ok(AppReply::ThreadComputer(ThreadComputerView {
+                target: None,
+                url: None,
+                title: None,
+                control: ScreenControlMode::None,
+            }))
+        );
     }
 }
