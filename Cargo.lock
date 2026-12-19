@@ -4819,6 +4819,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "futures-core",
+ "futures-util",
  "getrandom 0.4.3",
  "http",
  "openmybot-account-bridge",
@@ -4842,6 +4843,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-postgres",
+ "tokio-tungstenite",
  "tracing",
  "url",
  "uuid",

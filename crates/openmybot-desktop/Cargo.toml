@@ -73,6 +73,9 @@ desktop-local-runtime = [
     "dep:openmybot-computer",
     "openmybot-computer/macos-native",
     "dep:url",
+    "dep:futures-util",
+    "dep:time",
+    "dep:tokio-tungstenite",
     "openmybot-infra/server-runtime",
 ]
 # Reviewed macOS product entry; does not change the default typed library graph.
@@ -132,9 +135,12 @@ url = { workspace = true, optional = true }
 # Server graph merely because the workspace has an opt-in Tauri feature. These OS WebView
 # dependencies are used exclusively by tauri_host.rs, so that framing edge stays target-scoped.
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+futures-util = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 sys-locale = { workspace = true, optional = true }
 tauri = { workspace = true, optional = true }
+time = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, optional = true }
@@ -159,6 +165,7 @@ openmybot-windows-sandbox = { workspace = true, optional = true }
 # Enables only Tauri's dependency-free MockRuntime module for native lifecycle tests. Production
 # still receives `tauri` exclusively through the opt-in `tauri-host` feature above.
 tauri = { workspace = true, features = ["test"] }
+openmybot-computer = { workspace = true, features = ["testkit"] }
 
 # ---------------------------------------------------------------------------
 # 刻意**没有**的依赖，每一条都是一次裁决：

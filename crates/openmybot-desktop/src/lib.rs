@@ -181,6 +181,11 @@ pub mod tauri_lifecycle;
     feature = "desktop-local-runtime",
     any(target_os = "macos", target_os = "windows")
 ))]
+pub mod screen_transport;
+#[cfg(all(
+    feature = "desktop-local-runtime",
+    any(target_os = "macos", target_os = "windows")
+))]
 pub mod tauri_background;
 #[cfg(all(
     feature = "tauri-host",
@@ -277,9 +282,15 @@ pub use tauri_lifecycle::{
     any(target_os = "macos", target_os = "windows")
 ))]
 pub use tauri_host::{
-    DESKTOP_TAURI_COMMANDS, DesktopTauriProtocol, TauriHostError, detect_os_locale,
-    register_tauri_protocol,
+    DESKTOP_TAURI_COMMANDS, DesktopScreenUnbindHook, DesktopTauriProtocol, TauriHostError,
+    desktop_main_webview_origin, detect_os_locale, register_tauri_protocol,
 };
+
+#[cfg(all(
+    feature = "desktop-local-runtime",
+    any(target_os = "macos", target_os = "windows")
+))]
+pub use screen_transport::{DesktopScreenTransport, DesktopScreenTransportError};
 
 #[cfg(all(
     feature = "desktop-local-runtime",
