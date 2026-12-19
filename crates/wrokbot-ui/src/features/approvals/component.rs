@@ -13,7 +13,7 @@ use openmybot_contracts::tool::{
 };
 use time::format_description::well_known::Rfc3339;
 
-use super::ApprovalCardView;
+use super::{ApprovalCardView, NativeApprovalActionKind};
 use crate::api::ApiError;
 #[cfg(target_arch = "wasm32")]
 use crate::api::decide_tool_approval;
@@ -164,6 +164,7 @@ impl ToolApprovalActions {
         reference.target_kind.clear();
         reference.target_id.clear();
         reference.arguments.clear();
+        reference.native_window = None;
         reference.change = None;
         self.retained.update(|cards| {
             cards.insert(card.approval_id.clone(), reference);
@@ -454,6 +455,12 @@ fn ApprovalCard(
     let approval_class = card.approval_class;
     let server = card.server.clone();
     let change = card.change.clone();
+    let is_native_window_action = card.is_native_window_action;
+    let tool_title = card.tool_title.clone();
+    let target_kind = card.target_kind.clone();
+    let target_id = card.target_id.clone();
+    let native_window = card.native_window.clone();
+    let arguments = card.arguments.clone();
     view! {
         <article class="ob-approval-card" aria-labelledby=article_heading_id data-approval-id=approval_id>
             <header class="flex items-start justify-between gap-3 px-4 pt-3 pb-2">
@@ -463,14 +470,22 @@ fn ApprovalCard(
                         {if inline {
                             view! {
                                 <h3 id=heading_id class="m-0 text-sm font-medium leading-snug text-fg">
-                                    {card.tool_title}
+                                    {move || if is_native_window_action {
+                                        t_string!(i18n, admin.approval_native_perform_action).to_owned()
+                                    } else {
+                                        tool_title.clone()
+                                    }}
                                 </h3>
                             }
                             .into_any()
                         } else {
                             view! {
                                 <h2 id=heading_id class="m-0 text-base font-medium leading-snug text-fg">
-                                    {card.tool_title}
+                                    {move || if is_native_window_action {
+                                        t_string!(i18n, admin.approval_native_perform_action).to_owned()
+                                    } else {
+                                        tool_title.clone()
+                                    }}
                                 </h2>
                             }
                             .into_any()
@@ -522,8 +537,14 @@ fn ApprovalCard(
                 <div class="ob-approval-fact">
                     <dt>{move || t!(i18n, admin.approval_target)}</dt>
                     <dd>
-                        <span class="ob-target-kind">{card.target_kind}</span>
-                        <code class="ob-target-id">{card.target_id}</code>
+                        <span class="ob-target-kind">
+                            {move || if target_kind == "native_window" {
+                                t_string!(i18n, admin.approval_target_native_window).to_owned()
+                            } else {
+                                target_kind.clone()
+                            }}
+                        </span>
+                        <code class="ob-target-id">{target_id}</code>
                     </dd>
                 </div>
                 <div class="ob-approval-fact">
@@ -548,14 +569,63 @@ fn ApprovalCard(
                         </time>
                     </dd>
                 </div>
+                {native_window.as_ref().map(|native| {
+                    let app_name = native.app_name.clone();
+                    let window_title = native.window_title.clone();
+                    let action_kind = native.action;
+                    let element_ref = native.element_ref;
+                    let element_role = native.element_role.clone();
+                    let element_label = native.element_label.clone();
+                    view! {
+                        <div class="ob-approval-fact">
+                            <dt>{move || t!(i18n, admin.approval_native_window_label)}</dt>
+                            <dd>
+                                <span>{app_name}</span>
+                                <span>{window_title}</span>
+                                <span class="text-xs text-fg-muted">{move || t!(i18n, admin.approval_native_untrusted_display)}</span>
+                            </dd>
+                        </div>
+                        <div class="ob-approval-fact">
+                            <dt>{move || t!(i18n, admin.approval_native_action_label)}</dt>
+                            <dd>{move || match action_kind {
+                                NativeApprovalActionKind::AxPress => t_string!(i18n, admin.approval_native_action_ax_press).to_owned(),
+                                NativeApprovalActionKind::InsertText => t_string!(i18n, admin.approval_native_action_insert_text).to_owned(),
+                            }}</dd>
+                        </div>
+                        <div class="ob-approval-fact">
+                            <dt>{move || t!(i18n, admin.approval_native_element_label)}</dt>
+                            <dd>
+                                <code>{element_role}</code>
+                                <span>{move || if element_label.is_empty() {
+                                    t_string!(i18n, admin.approval_native_element_unlabeled).to_owned()
+                                } else {
+                                    element_label.clone()
+                                }}</span>
+                                <code>{format!("#{element_ref}")}</code>
+                            </dd>
+                        </div>
+                    }
+                })}
             </dl>
 
-            <section class="ob-approval-payload" aria-labelledby=payload_heading_id>
-                <h3 id=arguments_id>
-                    {move || t!(i18n, admin.approval_arguments)}
-                </h3>
-                <pre><code>{card.arguments}</code></pre>
-            </section>
+            {match native_window {
+                Some(native) => native.insert_text.map(|full_text| view! {
+                    <section class="ob-approval-payload" aria-labelledby=payload_heading_id>
+                        <h3 id=arguments_id>
+                            {move || t!(i18n, admin.approval_native_insert_text_label)}
+                        </h3>
+                        <pre><code>{full_text}</code></pre>
+                    </section>
+                }).into_any(),
+                None => view! {
+                    <section class="ob-approval-payload" aria-labelledby=payload_heading_id>
+                        <h3 id=arguments_id>
+                            {move || t!(i18n, admin.approval_arguments)}
+                        </h3>
+                        <pre><code>{arguments}</code></pre>
+                    </section>
+                }.into_any(),
+            }}
             {change.map(|change| view! {
                 <section class="ob-approval-payload">
                     <h3>{move || t!(i18n, admin.approval_change)}</h3>
@@ -1070,5 +1140,59 @@ mod tests {
         assert_eq!(next_retry(MAX_RETRY_MS), MAX_RETRY_MS);
         assert_eq!(next_refresh_epoch(0), Some(1));
         assert_eq!(next_refresh_epoch(u64::MAX), None);
+    }
+
+    #[test]
+    fn begin_clears_native_window_payload_immediately() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let actions = ToolApprovalActions::new();
+            let pending = openmybot_contracts::tool::PendingToolApproval {
+                approval_id: "approval-native-r77".to_owned(),
+                call_id: openmybot_contracts::ids::ToolCallId::new("call-native-r77"),
+                run_id: openmybot_contracts::ids::RunId::new("run-native-r77"),
+                bot_id: openmybot_contracts::ids::BotId::new("bot-1"),
+                tool_name: "native_perform_action".to_owned(),
+                target_kind: "native_window".to_owned(),
+                target_id: "nt-1".to_owned(),
+                effect: ToolApprovalEffect::Write,
+                approval_class: ToolApprovalClass::EveryCall,
+                arguments_summary: serde_json::json!({
+                    "target": "nt-1",
+                    "untrustedDisplay": {
+                        "notice": "Untrusted display text",
+                        "appName": "TextEdit",
+                        "windowTitle": "Draft.txt"
+                    },
+                    "action": "insert_text",
+                    "element": {
+                        "ref": 3,
+                        "role": "text_area",
+                        "label": "Body"
+                    },
+                    "text": "sensitive approved payload"
+                }),
+                change_summary: None,
+                requested_at: time::OffsetDateTime::UNIX_EPOCH,
+                expires_at: time::OffsetDateTime::now_utc() + time::Duration::minutes(5),
+            };
+            let native_card = ApprovalCardView::from_pending(&pending);
+            assert!(native_card.native_window.is_some());
+            actions.refresh.install(
+                actions.refresh.epoch.get_untracked(),
+                Ok(vec![native_card.clone()]),
+            );
+            assert!(actions.begin(&native_card, ToolApprovalDecision::Grant));
+            let retained = actions
+                .retained
+                .get_untracked()
+                .get(&native_card.approval_id)
+                .cloned()
+                .expect("retained source identity");
+            assert!(retained.arguments.is_empty());
+            assert!(retained.native_window.is_none());
+            assert!(retained.target_kind.is_empty());
+            assert!(retained.target_id.is_empty());
+        });
     }
 }

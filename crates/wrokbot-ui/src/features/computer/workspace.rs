@@ -5,7 +5,7 @@ use crate::{
             markdown::MarkdownBody,
             run_observation::{OutputPhase, RunObservation},
         },
-        computer::viewer::ScreenViewer,
+        computer::{native::NativeComputerSection, viewer::ScreenViewer},
     },
     i18n::{t, t_string, use_i18n},
     icons::Icon,
@@ -313,6 +313,11 @@ pub(crate) fn WorkbenchPane(is_workbench_route: Signal<bool>) -> impl IntoView {
                                     />
                                 </Show>
                             </div>
+                            <NativeComputerSection
+                                thread=controls.thread.into()
+                                observation=controls.observation.into()
+                                active=screen_active
+                            />
                         </section>
                         <section
                             id="workspace-results"
