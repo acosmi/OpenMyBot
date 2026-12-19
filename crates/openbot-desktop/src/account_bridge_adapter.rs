@@ -21,6 +21,7 @@ use openbot_application::account_bridge::{
     AccountBridgePluginError, AccountBridgePluginPoll, AccountBridgePluginRefreshed, Uuid,
 };
 use openbot_contracts::account_bridge::{AccountBridgeConnector, AccountBridgeRemoteRevocation};
+use openbot_domain::runtime_capabilities::BridgeSourceFact;
 use openbot_domain::vault::SecretBytes;
 use openbot_infra::provider::account_bridge::{
     AccountBridgeErrorCode, AccountBridgeInferFrame, AccountBridgeInferFrameStream,
@@ -30,7 +31,7 @@ use openbot_infra::provider::account_bridge::{
 use serde_json::{Map, Value};
 
 use crate::account_bridge_supervisor::{
-    AccountBridgeError, AccountBridgeInferStream, AccountBridgeSupervisor,
+    AccountBridgeError, AccountBridgeHelloState, AccountBridgeInferStream, AccountBridgeSupervisor,
 };
 
 /// Single Desktop-owned adapter wrapping [`AccountBridgeSupervisor`] with a permanent shutdown
@@ -38,15 +39,31 @@ use crate::account_bridge_supervisor::{
 /// (`AccountBridgeRuntimeTransport`), and lifecycle shutdown.
 pub struct AccountBridgeDesktopAdapter {
     supervisor: Arc<AccountBridgeSupervisor>,
+    a2_2_proven: bool,
     closed: AtomicBool,
 }
 
 impl AccountBridgeDesktopAdapter {
     /// Wrap a verified [`AccountBridgeSupervisor`] for Desktop Local administration and inference.
+    /// Production construction defaults `a2_2_proven = false` until candidate A2-2 evidence exists.
     #[must_use]
     pub fn new(supervisor: Arc<AccountBridgeSupervisor>) -> Self {
         Self {
             supervisor,
+            a2_2_proven: false,
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn new_with_provenance(
+        supervisor: Arc<AccountBridgeSupervisor>,
+        a2_2_proven: bool,
+    ) -> Self {
+        Self {
+            supervisor,
+            a2_2_proven,
             closed: AtomicBool::new(false),
         }
     }
@@ -55,6 +72,59 @@ impl AccountBridgeDesktopAdapter {
     #[must_use]
     pub fn supervisor(&self) -> &Arc<AccountBridgeSupervisor> {
         &self.supervisor
+    }
+
+    /// Whether observing source health currently requires a read-only disk digest verification.
+    #[must_use]
+    pub(crate) fn needs_disk_digest_check(&self) -> bool {
+        !self.is_closed() && self.supervisor.hello_state() == AccountBridgeHelloState::Untested
+    }
+
+    /// Non-effectful observation of [`BridgeSourceFact`] for async capability collection
+    /// (`spec revision R486`). Never spawns a plugin subprocess. When `hello_state` is `Untested`,
+    /// performs a read-only `O_NOFOLLOW` SHA-256 verification of the staged release tree and
+    /// checks blocked/digest failure before `!a2_2_proven`.
+    #[must_use]
+    pub fn observe_source_fact(&self) -> BridgeSourceFact {
+        if self.is_closed() {
+            return BridgeSourceFact::Unknown;
+        }
+        match self.supervisor.hello_state() {
+            AccountBridgeHelloState::Blocked => return BridgeSourceFact::Blocked,
+            AccountBridgeHelloState::Untested => {
+                if self.supervisor.release().verify_on_disk().is_err() {
+                    self.supervisor.mark_disk_digest_blocked_if_untested();
+                    if self.supervisor.hello_state() == AccountBridgeHelloState::Blocked {
+                        return BridgeSourceFact::Blocked;
+                    }
+                }
+            }
+            AccountBridgeHelloState::Verified => {}
+        }
+        if self.a2_2_proven {
+            BridgeSourceFact::Available
+        } else {
+            BridgeSourceFact::Unknown
+        }
+    }
+
+    /// Pure atomic in-memory observation of [`BridgeSourceFact`] for synchronous tail checks
+    /// (`spec revision R486`). Performs zero disk I/O and zero subprocess launches.
+    #[must_use]
+    pub fn observe_memory_source_fact(&self) -> BridgeSourceFact {
+        if self.is_closed() {
+            return BridgeSourceFact::Unknown;
+        }
+        match self.supervisor.hello_state() {
+            AccountBridgeHelloState::Blocked => BridgeSourceFact::Blocked,
+            AccountBridgeHelloState::Untested | AccountBridgeHelloState::Verified => {
+                if self.a2_2_proven {
+                    BridgeSourceFact::Available
+                } else {
+                    BridgeSourceFact::Unknown
+                }
+            }
+        }
     }
 
     /// Permanently latch shutdown so no concurrent request can respawn a plugin generation, then

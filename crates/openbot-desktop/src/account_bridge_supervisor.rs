@@ -23,6 +23,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use openbot_account_bridge::HELLO_TIMEOUT;
@@ -733,12 +734,29 @@ type TestEgressFactory = Arc<
         + Sync,
 >;
 
+const HELLO_UNTESTED: u8 = 0;
+const HELLO_VERIFIED: u8 = 1;
+const HELLO_BLOCKED: u8 = 2;
+
+/// Non-effectful in-memory observation of the account bridge release digest and `hello` handshake
+/// state (`spec revision R486`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountBridgeHelloState {
+    /// No plugin launch has completed yet and no digest/handshake failure has been recorded.
+    Untested,
+    /// At least one plugin instance completed `hello_ok` with matching version and connector set.
+    Verified,
+    /// Disk digest verification, egress setup, or `hello` handshake failed.
+    Blocked,
+}
+
 /// Single-instance host supervisor for the built-in account bridge subprocess plugin
 /// (spec revision R486).
 pub struct AccountBridgeSupervisor {
     release: VerifiedAccountBridge,
     slot: Mutex<SupervisorSlot>,
     archived_records: Arc<std::sync::Mutex<ArchivedRecords>>,
+    hello_state: AtomicU8,
     #[cfg(test)]
     custom_egress: Option<TestEgressFactory>,
 }
@@ -760,6 +778,7 @@ impl AccountBridgeSupervisor {
                 running: None,
             }),
             archived_records: Arc::new(std::sync::Mutex::new(ArchivedRecords::default())),
+            hello_state: AtomicU8::new(HELLO_UNTESTED),
             #[cfg(test)]
             custom_egress: None,
         }
@@ -780,6 +799,7 @@ impl AccountBridgeSupervisor {
                 running: None,
             }),
             archived_records: Arc::new(std::sync::Mutex::new(ArchivedRecords::default())),
+            hello_state: AtomicU8::new(HELLO_UNTESTED),
             custom_egress: Some(Arc::new(move || Box::pin(factory()))),
         }
     }
@@ -787,6 +807,27 @@ impl AccountBridgeSupervisor {
     /// Borrow the verified release metadata backing this supervisor.
     pub fn release(&self) -> &VerifiedAccountBridge {
         &self.release
+    }
+
+    /// Read the non-effectful in-memory `hello` / release verification state without spawning.
+    #[must_use]
+    pub fn hello_state(&self) -> AccountBridgeHelloState {
+        match self.hello_state.load(Ordering::SeqCst) {
+            HELLO_VERIFIED => AccountBridgeHelloState::Verified,
+            HELLO_BLOCKED => AccountBridgeHelloState::Blocked,
+            _ => AccountBridgeHelloState::Untested,
+        }
+    }
+
+    /// Record a read-only disk digest verification failure only if `hello_state` is still
+    /// [`AccountBridgeHelloState::Untested`], never overwriting a concurrent `Verified` handshake.
+    pub(crate) fn mark_disk_digest_blocked_if_untested(&self) {
+        let _ = self.hello_state.compare_exchange(
+            HELLO_UNTESTED,
+            HELLO_BLOCKED,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
     }
 
     /// Generation of the currently live plugin child, or `None` when idle or exited.
@@ -1068,20 +1109,35 @@ impl AccountBridgeSupervisor {
             slot.running = None;
         }
         if self.release.verify_on_disk().is_err() {
+            self.hello_state.store(HELLO_BLOCKED, Ordering::SeqCst);
             return Err(AccountBridgeError::SourceBlocked {
                 reason: AccountBridgeBlockedReason::DigestMismatch,
                 stderr_tail: StderrTail::default(),
             });
         }
-        let egress = self.start_egress().await?;
+        let egress = match self.start_egress().await {
+            Ok(egress) => egress,
+            Err(err) => {
+                self.hello_state.store(HELLO_BLOCKED, Ordering::SeqCst);
+                return Err(err);
+            }
+        };
         let generation = slot.next_generation;
-        let instance = spawn_and_handshake(
+        let instance = match spawn_and_handshake(
             &self.release,
             egress,
             Arc::clone(&self.archived_records),
             generation,
         )
-        .await?;
+        .await
+        {
+            Ok(instance) => instance,
+            Err(err) => {
+                self.hello_state.store(HELLO_BLOCKED, Ordering::SeqCst);
+                return Err(err);
+            }
+        };
+        self.hello_state.store(HELLO_VERIFIED, Ordering::SeqCst);
         slot.next_generation = slot.next_generation.saturating_add(1);
         slot.running = Some(Arc::clone(&instance));
         Ok(instance)

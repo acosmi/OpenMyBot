@@ -1092,3 +1092,58 @@ fn present_sso_product_permission_hides_the_provider_blocker() {
     assert_eq!(status.state(), CapabilityState::PermissionRequired);
     assert_eq!(status.reason_code(), ReasonCode::ProductPermissionRequired);
 }
+
+#[test]
+fn account_bridge_source_gates_precede_zero_connection_inventory_without_conflicts() {
+    for (source, expected_state, expected_reason) in [
+        (
+            BridgeSourceFact::Blocked,
+            CapabilityState::Unconfigured,
+            ReasonCode::AccountBridgeSourceBlocked,
+        ),
+        (
+            BridgeSourceFact::Unknown,
+            CapabilityState::Unavailable,
+            ReasonCode::AccountBridgeSourceUnproven,
+        ),
+        (
+            BridgeSourceFact::Available,
+            CapabilityState::Unconfigured,
+            ReasonCode::ModelKeyMissing,
+        ),
+    ] {
+        let mut facts = facts_all_ready();
+        facts.account_bridge_source = source;
+        facts.account_bridge_config = ConfigFact::Missing;
+        facts.bridge_model.key = ModelKeyFact::Absent;
+        facts.bridge_model.provider = ProviderFact::Unknown;
+        let status = project_current(&facts)
+            .expect("account bridge source and zero-connection inventory never conflict")
+            .status(CapabilityId::ModelAccountBridge);
+        assert_eq!(status.state(), expected_state);
+        assert_eq!(status.reason_code(), expected_reason);
+    }
+
+    // Level 1 (release dependency) and Level 2 (product permission) still short-circuit before
+    // account_bridge_source.
+    let mut release_missing = facts_all_ready();
+    release_missing.implementations.model_account_bridge = Presence::Present {
+        independent_api: Evidence::Present,
+        release_dependency: Evidence::Missing,
+    };
+    release_missing.account_bridge_source = BridgeSourceFact::Blocked;
+    let status = project_current(&release_missing)
+        .expect("level 1 precedes bridge source")
+        .status(CapabilityId::ModelAccountBridge);
+    assert_eq!(status.state(), CapabilityState::Unavailable);
+    assert_eq!(status.reason_code(), ReasonCode::ReleaseDependencyMissing);
+
+    let mut permission_denied = facts_all_ready();
+    permission_denied.product_permissions[5] = PermissionFact::Denied;
+    permission_denied.account_bridge_source = BridgeSourceFact::Blocked;
+    let status = project_current(&permission_denied)
+        .expect("level 2 precedes bridge source")
+        .status(CapabilityId::ModelAccountBridge);
+    assert_eq!(status.state(), CapabilityState::PermissionRequired);
+    assert_eq!(status.reason_code(), ReasonCode::ProductPermissionRequired);
+}
