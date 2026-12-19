@@ -93,10 +93,7 @@ impl NativeBackend {
         if !completion.is_live() {
             return Err(NativeResult::Cancelled);
         }
-        let reason = NSString::from_str(match locale {
-            ConfirmationLocale::English => "confirm sensitive changes in Wrok Bot",
-            ConfirmationLocale::SimplifiedChinese => "确认 Wrok Bot 中的敏感更改",
-        });
+        let reason = NSString::from_str(locale.reason());
         // SAFETY N2: fixed LAContext class, supported platform, allocation and all first-party
         // handle accesses stay here. No claim about framework deallocation threads is made.
         // Context is never declared Send/Sync or exposed through safe API.
@@ -224,5 +221,45 @@ mod tests {
         ));
         drop(gate);
         drop(NativeGate::acquire().unwrap());
+    }
+
+    #[test]
+    fn confirmation_locale_covers_four_languages_and_os_tag_fallback() {
+        assert_eq!(
+            ConfirmationLocale::English.reason(),
+            "confirm sensitive changes in Wrok Bot"
+        );
+        assert_eq!(
+            ConfirmationLocale::SimplifiedChinese.reason(),
+            "确认 Wrok Bot 中的敏感更改"
+        );
+        assert_eq!(
+            ConfirmationLocale::Japanese.reason(),
+            "Wrok Bot での重要な変更を確認"
+        );
+        assert_eq!(
+            ConfirmationLocale::Korean.reason(),
+            "Wrok Bot의 민감한 변경 사항 확인"
+        );
+        for (tag, expected) in [
+            ("zh", ConfirmationLocale::SimplifiedChinese),
+            ("zh-CN", ConfirmationLocale::SimplifiedChinese),
+            ("zh_Hans_CN", ConfirmationLocale::SimplifiedChinese),
+            ("ja", ConfirmationLocale::Japanese),
+            ("ja-JP", ConfirmationLocale::Japanese),
+            ("ja_JP.UTF-8", ConfirmationLocale::Japanese),
+            ("ko", ConfirmationLocale::Korean),
+            ("ko-KR", ConfirmationLocale::Korean),
+            ("ko_KR", ConfirmationLocale::Korean),
+            ("en-US", ConfirmationLocale::English),
+            ("fr-FR", ConfirmationLocale::English),
+            ("", ConfirmationLocale::English),
+        ] {
+            assert_eq!(
+                ConfirmationLocale::from_language_tag(tag),
+                expected,
+                "{tag}"
+            );
+        }
     }
 }

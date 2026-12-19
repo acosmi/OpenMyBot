@@ -330,6 +330,48 @@ mod tests {
             preferences.stored.lock().unwrap().locale,
             Some(UiLocale::En)
         );
+
+        let ja = send(
+            router(preferences.clone()),
+            Method::PUT,
+            Some("https://app.example.test"),
+            None,
+            None,
+            r#"{"locale":"ja","expectedRevision":2}"#,
+        )
+        .await;
+        assert_eq!(ja.status(), StatusCode::OK);
+        assert!(
+            ja.headers()[SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .starts_with("wrokbot-ui=v1.dark.ja;")
+        );
+        assert_eq!(
+            preferences.stored.lock().unwrap().locale,
+            Some(UiLocale::Ja)
+        );
+
+        let ko = send(
+            router(preferences.clone()),
+            Method::PUT,
+            Some("https://app.example.test"),
+            None,
+            None,
+            r#"{"locale":"ko","expectedRevision":3}"#,
+        )
+        .await;
+        assert_eq!(ko.status(), StatusCode::OK);
+        assert!(
+            ko.headers()[SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .starts_with("wrokbot-ui=v1.dark.ko;")
+        );
+        assert_eq!(
+            preferences.stored.lock().unwrap().locale,
+            Some(UiLocale::Ko)
+        );
     }
 
     #[tokio::test]

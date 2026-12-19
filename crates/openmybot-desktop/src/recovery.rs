@@ -102,10 +102,21 @@ pub async fn run_restore_request(
                 )
                 .map_err(|error| DesktopRestoreError::from_control(&error))?;
             let current = entry::OwnedVerifiedCurrentReconfirmationEntry::new(actual, runtime)?;
-            let native = entry::MacLocalReconfirmation::new(
-                app(),
-                wrok_bot_macos_local_auth::ConfirmationLocale::English,
-            );
+            let os_locale = match crate::tauri_host::detect_os_locale() {
+                openmybot_contracts::ui::UiLocale::En => {
+                    wrok_bot_macos_local_auth::ConfirmationLocale::English
+                }
+                openmybot_contracts::ui::UiLocale::ZhCn => {
+                    wrok_bot_macos_local_auth::ConfirmationLocale::SimplifiedChinese
+                }
+                openmybot_contracts::ui::UiLocale::Ja => {
+                    wrok_bot_macos_local_auth::ConfirmationLocale::Japanese
+                }
+                openmybot_contracts::ui::UiLocale::Ko => {
+                    wrok_bot_macos_local_auth::ConfirmationLocale::Korean
+                }
+            };
+            let native = entry::MacLocalReconfirmation::new(app(), os_locale);
             let request = entry::OriginalLocalConfirmationRequest::new(
                 native,
                 sql.deadline(),

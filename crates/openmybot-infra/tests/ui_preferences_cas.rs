@@ -691,3 +691,54 @@ async fn real_source_lock_timeout_is_unavailable_without_effects_or_automatic_re
         },
     ).await;
 }
+
+#[tokio::test]
+#[ignore = "requires newly owned isolated PostgreSQL"]
+async fn four_locale_cas_round_trips_ja_and_ko_with_stale_protection() {
+    harness::with_temp_database(
+        &harness::admin_config("uiprefcasjako"),
+        "uiprefcasjako",
+        |config| async move {
+            let p = pool::connect(&config).await.unwrap();
+            let store = setup(&p).await;
+            let actor = auth(OWNER, 0);
+
+            let created = store
+                .update(&actor, update(None, None, Some(UiLocale::Ja)))
+                .await
+                .unwrap();
+            assert_eq!(
+                (created.theme, created.locale, created.revision),
+                (None, Some(UiLocale::Ja), Some(1))
+            );
+            assert_eq!(store.get(&actor).await.unwrap(), created);
+
+            let to_ko = store
+                .update(
+                    &actor,
+                    update(Some(1), Some(UiTheme::Dark), Some(UiLocale::Ko)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                (to_ko.theme, to_ko.locale, to_ko.revision),
+                (Some(UiTheme::Dark), Some(UiLocale::Ko), Some(2))
+            );
+            assert_eq!(store.get(&actor).await.unwrap(), to_ko);
+
+            let stale = store
+                .update(&actor, update(Some(1), None, Some(UiLocale::En)))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                stale,
+                Error::StaleSnapshot(to_ko.revision_snapshot().unwrap())
+            );
+            assert_eq!(store.get(&actor).await.unwrap(), to_ko);
+            assert_eq!(revisions(&p, OWNER).await, [1, 2]);
+            p.close();
+            Ok(())
+        },
+    )
+    .await;
+}

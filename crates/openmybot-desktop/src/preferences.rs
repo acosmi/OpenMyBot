@@ -249,6 +249,8 @@ fn parse(raw: &str) -> Result<UiPreferences, UiPreferenceAdministrationError> {
         Some("locale=-") => None,
         Some("locale=en") => Some(UiLocale::En),
         Some("locale=zh-CN") => Some(UiLocale::ZhCn),
+        Some("locale=ja") => Some(UiLocale::Ja),
+        Some("locale=ko") => Some(UiLocale::Ko),
         _ => return Err(UiPreferenceAdministrationError::Corrupt { field: "locale" }),
     };
     if lines.next().is_some() {
@@ -1882,6 +1884,20 @@ mod tests {
         assert_eq!(cache.locale, Some(UiLocale::ZhCn));
         assert_eq!(cache.revision, None);
         assert_eq!(cache.updated_at, None);
+        for locale in [UiLocale::Ja, UiLocale::Ko] {
+            let projected = UiPreferences {
+                theme: Some(UiTheme::Dark),
+                locale: Some(locale),
+                revision: Some(3),
+                updated_at: Some(time::OffsetDateTime::UNIX_EPOCH),
+            };
+            store.project_sync(projected).unwrap();
+            let raw = fs::read_to_string(&path).unwrap();
+            assert!(raw.starts_with("openbot-ui-preferences-v1\n"));
+            let read_back = store.read().unwrap();
+            assert_eq!(read_back.theme, Some(UiTheme::Dark));
+            assert_eq!(read_back.locale, Some(locale));
+        }
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
     }

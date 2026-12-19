@@ -135,6 +135,8 @@ impl LocalConfirmationNative for MacLocalConfirmationNative {
         let locale = match locale {
             UiLocale::En => ConfirmationLocale::English,
             UiLocale::ZhCn => ConfirmationLocale::SimplifiedChinese,
+            UiLocale::Ja => ConfirmationLocale::Japanese,
+            UiLocale::Ko => ConfirmationLocale::Korean,
         };
         let attempt = match self.owner.begin(locale) {
             Ok(attempt) => attempt,

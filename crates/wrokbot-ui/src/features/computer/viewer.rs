@@ -3055,7 +3055,7 @@ mod tests {
         assert!(is_policy_configuration_block(
             RuntimeCapabilityReasonCode::PolicyInvalid
         ));
-        for locale in [Locale::en, Locale::zh_CN] {
+        for locale in [Locale::en, Locale::zh_CN, Locale::ja, Locale::ko] {
             assert!(
                 !browser_capability_reason_text(
                     locale,

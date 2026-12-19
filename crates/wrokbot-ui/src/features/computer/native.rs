@@ -1531,8 +1531,12 @@ mod tests {
         for reason in reasons {
             let en = native_capability_reason_text(Locale::en, reason);
             let zh = native_capability_reason_text(Locale::zh_CN, reason);
+            let ja = native_capability_reason_text(Locale::ja, reason);
+            let ko = native_capability_reason_text(Locale::ko, reason);
             assert!(!en.is_empty());
             assert!(!zh.is_empty());
+            assert!(!ja.is_empty());
+            assert!(!ko.is_empty());
             assert!(!en.to_ascii_lowercase().contains("model source"));
             assert!(!zh.contains("模型来源"));
         }

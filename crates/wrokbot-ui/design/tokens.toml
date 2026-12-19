@@ -260,14 +260,14 @@ font_variant_numeric = "tabular-nums"
 heading_text_wrap = "pretty"
 body_overflow_wrap = "break-word"
 
-# UI spec v5.2 §2.4 E04 CJK typography. This block goes into tokens.css ("typography_cjk" in
-# css_emit_sections) as one `:lang(zh) { … }` rule; Tailwind has no matching namespace.
+# UI spec v5.3 §2.4 E04 CJK typography. This block goes into tokens.css ("typography_cjk" in
+# css_emit_sections) as one `:is(:lang(zh), :lang(ja), :lang(ko)) { … }` rule; Tailwind has no matching namespace.
 # The rule only overrides `--text-*--line-height` for the scale_steps (= size × line_height) and
 # never sets line-height directly: helper/error text and body controls loosen through the
 # variables, while reading containers (1.75/1.95) keep their inherited value.
 # 中英文之间不自动加空格（由文案维护），所以这里没有对应 token。
 [typography.cjk]
-selector = ":lang(zh)"
+selector = ":is(:lang(zh), :lang(ja), :lang(ko))"
 line_height = "1.6"                 # Latin 12/16, 13/18, 14/20 ≈ 1.33–1.43 is cramped for CJK
 scale_steps = ["xs", "sm", "base"]
 hanging_punctuation = "first"       # 支持的引擎生效，不支持无害

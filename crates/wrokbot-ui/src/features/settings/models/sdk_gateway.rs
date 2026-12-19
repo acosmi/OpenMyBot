@@ -1296,5 +1296,7 @@ mod tests {
         assert_eq!(feedback_tone(&refreshed), NoticeTone::Status);
         assert!(feedback_text(Locale::en, &refreshed).contains("4 active"));
         assert!(feedback_text(Locale::zh_CN, &refreshed).contains("4 个可用模型"));
+        assert!(feedback_text(Locale::ja, &refreshed).contains('4'));
+        assert!(feedback_text(Locale::ko, &refreshed).contains('4'));
     }
 }

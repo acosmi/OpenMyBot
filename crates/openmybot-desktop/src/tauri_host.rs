@@ -5102,17 +5102,25 @@ pub(crate) fn register_tauri_protocol_slot(
     ))
 }
 
+/// Map an OS language tag to the closed Desktop UI locale fallback.
+#[must_use]
+fn os_locale_from_tag(locale: &str) -> UiLocale {
+    let normalized = locale.trim().to_ascii_lowercase();
+    if normalized == "zh" || normalized.starts_with("zh-") || normalized.starts_with("zh_") {
+        UiLocale::ZhCn
+    } else if normalized == "ja" || normalized.starts_with("ja-") || normalized.starts_with("ja_") {
+        UiLocale::Ja
+    } else if normalized == "ko" || normalized.starts_with("ko-") || normalized.starts_with("ko_") {
+        UiLocale::Ko
+    } else {
+        UiLocale::En
+    }
+}
+
 /// Detect the first-release Desktop OS fallback without accepting arbitrary locales.
 #[must_use]
 pub fn detect_os_locale() -> UiLocale {
-    sys_locale::get_locale().map_or(UiLocale::En, |locale| {
-        let normalized = locale.to_ascii_lowercase();
-        if normalized == "zh" || normalized.starts_with("zh-") || normalized.starts_with("zh_") {
-            UiLocale::ZhCn
-        } else {
-            UiLocale::En
-        }
-    })
+    sys_locale::get_locale().map_or(UiLocale::En, |locale| os_locale_from_tag(&locale))
 }
 
 fn validate_index(index: &str) -> Result<(), TauriHostError> {
@@ -8358,7 +8366,12 @@ mod tests {
 
     #[test]
     fn window_chrome_index_hint_preserves_all_themes_and_locales_only_for_macos() {
-        for (locale, language) in [(UiLocale::En, "en"), (UiLocale::ZhCn, "zh-CN")] {
+        for (locale, language) in [
+            (UiLocale::En, "en"),
+            (UiLocale::ZhCn, "zh-CN"),
+            (UiLocale::Ja, "ja"),
+            (UiLocale::Ko, "ko"),
+        ] {
             for (theme, class) in [
                 (UiTheme::System, ""),
                 (UiTheme::Light, " class=\"light\""),
@@ -8387,6 +8400,20 @@ mod tests {
                     cfg!(target_os = "macos")
                 );
             }
+        }
+        for (tag, expected) in [
+            ("zh-CN", UiLocale::ZhCn),
+            ("zh_Hans", UiLocale::ZhCn),
+            ("ja", UiLocale::Ja),
+            ("ja-JP", UiLocale::Ja),
+            ("ja_JP.UTF-8", UiLocale::Ja),
+            ("ko", UiLocale::Ko),
+            ("ko-KR", UiLocale::Ko),
+            ("ko_KR", UiLocale::Ko),
+            ("en-US", UiLocale::En),
+            ("fr-FR", UiLocale::En),
+        ] {
+            assert_eq!(os_locale_from_tag(tag), expected, "{tag}");
         }
     }
 

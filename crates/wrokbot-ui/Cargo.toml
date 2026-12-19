@@ -13,7 +13,7 @@ crate-type = ["cdylib", "rlib"]
 
 [package.metadata.leptos-i18n]
 default = "en"
-locales = ["en", "zh-CN"]
+locales = ["en", "zh-CN", "ja", "ko"]
 locales-dir = "locales"
 
 [package.metadata.wrokbot-ui]
