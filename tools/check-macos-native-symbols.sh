@@ -117,4 +117,20 @@ EOF
   fi
 fi
 
-echo "macOS native symbol guard: ok (closed AX/CG/Sec/CF/proc symbol allowlist verified; forbidden CGEvent/CGWindowListCreateImage call sites = 0)"
+# 3. Verify production dependency-tree isolation: Server (all targets) and Windows/Linux Desktop
+#    (--all-features) must never pull in `wrok-bot-macos-accessibility`.
+if [[ -z "${1:-}" ]]; then
+  server_tree=$(cargo tree -p openbot-server --all-features --target all -e no-dev --locked)
+  if grep -Fq 'wrok-bot-macos-accessibility v' <<<"$server_tree"; then
+    fail "wrok-bot-macos-accessibility leaked into openbot-server production dependency tree"
+  fi
+
+  for target in x86_64-pc-windows-msvc aarch64-pc-windows-msvc x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+    non_mac_tree=$(cargo tree -p openbot-desktop --all-features --target "$target" -e no-dev --locked)
+    if grep -Fq 'wrok-bot-macos-accessibility v' <<<"$non_mac_tree"; then
+      fail "wrok-bot-macos-accessibility leaked into openbot-desktop ($target) production dependency tree"
+    fi
+  done
+fi
+
+echo "macOS native symbol guard: ok (closed AX/CG/Sec/CF/proc symbol allowlist, Server/Windows/Linux dep-tree isolation, forbidden CGEvent/CGWindowListCreateImage call sites = 0)"
