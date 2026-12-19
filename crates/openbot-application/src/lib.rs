@@ -91,6 +91,7 @@ pub mod delegation;
 pub mod intelligence_import;
 pub mod mcp_connections;
 pub mod model_connections;
+pub mod native;
 pub mod pending_input;
 pub mod ports;
 pub use pending_input::{
@@ -148,10 +149,16 @@ pub use artifact_read_protocol::{
     PublicArtifactReadControlDelivery, PublicArtifactReadDelivery, PublicArtifactReadTransportBlock,
 };
 pub use builtin_tools::{
-    BUILTIN_TOOL_CATALOG_GENERATION, CommittedMemoryEffect, REMEMBER_TOOL_NAME,
-    RememberToolArguments, RememberToolMemory, RememberToolMemoryRequest, RememberToolScope,
-    builtin_tool_effect, parse_remember_tool_arguments, remember_provider_tool,
-    remember_tool_metadata,
+    BUILTIN_TOOL_CATALOG_GENERATION, CommittedMemoryEffect, NATIVE_LIST_TARGETS_TOOL_NAME,
+    NATIVE_OBSERVE_TOOL_NAME, NATIVE_PERFORM_ACTION_TOOL_NAME, NativeObserveArguments,
+    NativePerformActionArguments, REMEMBER_TOOL_NAME, RememberToolArguments, RememberToolMemory,
+    RememberToolMemoryRequest, RememberToolScope, builtin_tool_effect,
+    native_list_targets_provider_tool, native_list_targets_tool_metadata,
+    native_observe_provider_tool, native_observe_tool_metadata,
+    native_perform_action_provider_tool, native_perform_action_tool_metadata,
+    native_provider_tools, native_tool_metadata, parse_native_list_targets_arguments,
+    parse_native_observe_arguments, parse_native_perform_action_arguments,
+    parse_remember_tool_arguments, remember_provider_tool, remember_tool_metadata,
 };
 pub use chunk::{SEMANTIC_CHUNK_MAX_BYTES, SEMANTIC_CHUNK_MAX_DELAY, SemanticChunkAccumulator};
 pub use components::{
@@ -183,6 +190,14 @@ pub use mcp_connections::{
     list_mcp_admin_page, list_mcp_connections, list_plugins_for_agent, refresh_mcp_server,
     register_mcp_oauth_client, remove_mcp_server, remove_plugin_skill, revoke_plugin,
     save_plugin_skill,
+};
+pub use native::{
+    MAX_NATIVE_INSERT_TEXT_BYTES, MAX_NATIVE_OBSERVATION_OUTPUT_BYTES,
+    MAX_NATIVE_TARGET_HANDLE_BYTES, NativeComputer, NativeControlCommandError, NativeControlFact,
+    NativeElementFrame, NativeListTargetsRequest, NativeNodeRole, NativeObservation,
+    NativeObserveRequest, NativeObservedNode, NativePerformOutcome, NativePerformRequest,
+    NativePostObservation, NativeResolveActionRequest, NativeResolvedAction, NativeTargetSummary,
+    NativeToolAction, NativeToolErrorCode,
 };
 pub use ports::{
     AgentAdministration, AgentAdministrationError, AgentAdministrationScope, AgentDirectory,
@@ -280,12 +295,13 @@ pub use use_cases::{
     MAX_MEMORY_TAGS, MAX_PEOPLE_PAGE, MAX_ROUTING_CANDIDATES, admin_status, begin_thread_run,
     cancel_thread_run, change_person_access, change_person_role, correct_memory, create_agent,
     create_channel, current_user, delete_agent, duplicate_agent, get_action_policy,
-    get_memory_control, get_thread_conversation, get_thread_history, get_thread_status,
-    get_visible_agent, get_visible_channel, health, list_audit_events, list_memories, list_people,
+    get_memory_control, get_native_control_state, get_thread_conversation, get_thread_history,
+    get_thread_status, get_visible_agent, get_visible_channel, grant_native_target, health,
+    list_audit_events, list_memories, list_native_target_candidates, list_people,
     list_visible_agents, list_visible_channels, mint_thread_id, mutate_memory, recall_memories,
-    remember_memory, route_channel_message, set_action_policy, set_agent_hidden,
-    subscribe_channel_activity, subscribe_thread_events, test_agent_connection, update_agent,
-    update_memory_control,
+    remember_memory, request_native_os_permission, revoke_native_target, route_channel_message,
+    set_action_policy, set_agent_hidden, subscribe_channel_activity, subscribe_thread_events,
+    test_agent_connection, update_agent, update_memory_control,
 };
 
 #[cfg(test)]

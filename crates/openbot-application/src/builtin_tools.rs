@@ -18,14 +18,24 @@ use openbot_domain::tool::metadata::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::native::{
+    MAX_NATIVE_INSERT_TEXT_BYTES, MAX_NATIVE_OBSERVATION_OUTPUT_BYTES,
+    MAX_NATIVE_TARGET_HANDLE_BYTES, NativeToolAction,
+};
 use crate::ports::MemoryAdministrationError;
 use crate::provider::ProviderToolDefinition;
 use crate::use_cases::memory::{validate_content, validate_tags};
 
 /// Stable first-party catalog name for the explicit memory tool.
 pub const REMEMBER_TOOL_NAME: &str = "remember";
-/// Initial first-party catalog generation. It changes whenever schema/metadata semantics change.
-pub const BUILTIN_TOOL_CATALOG_GENERATION: u64 = 1;
+/// Stable first-party catalog name for listing authorized native target windows (`spec revision R491`).
+pub const NATIVE_LIST_TARGETS_TOOL_NAME: &str = "native_list_targets";
+/// Stable first-party catalog name for observing an authorized native window (`spec revision R491`).
+pub const NATIVE_OBSERVE_TOOL_NAME: &str = "native_observe";
+/// Stable first-party catalog name for executing an allowlisted native AX action (`spec revision R491`).
+pub const NATIVE_PERFORM_ACTION_TOOL_NAME: &str = "native_perform_action";
+/// First-party catalog generation. Bumped whenever built-in schema/metadata semantics change.
+pub const BUILTIN_TOOL_CATALOG_GENERATION: u64 = 2;
 
 /// Scope vocabulary exposed to the model. Concrete IDs always come from the active run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -136,8 +146,264 @@ pub fn remember_provider_tool() -> ProviderToolDefinition {
 pub fn builtin_tool_effect(name: &str) -> Option<Effect> {
     match name {
         REMEMBER_TOOL_NAME => Some(Effect::Write),
+        NATIVE_LIST_TARGETS_TOOL_NAME | NATIVE_OBSERVE_TOOL_NAME => Some(Effect::Read),
+        NATIVE_PERFORM_ACTION_TOOL_NAME => Some(Effect::Execute),
         _ => None,
     }
+}
+
+/// Closed, model-supplied arguments for `native_observe`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeObserveArguments {
+    target: String,
+}
+
+impl NativeObserveArguments {
+    /// Authorized target handle supplied by the model.
+    #[must_use]
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+}
+
+/// Closed, model-supplied arguments for `native_perform_action`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativePerformActionArguments {
+    target: String,
+    observation: u64,
+    action: NativeToolAction,
+}
+
+impl NativePerformActionArguments {
+    /// Authorized target handle supplied by the model.
+    #[must_use]
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    /// Observation generation (`G1`) bound by the tool call.
+    #[must_use]
+    pub const fn observation(&self) -> u64 {
+        self.observation
+    }
+
+    /// Closed allowlisted native action (`ax_press` or `insert_text`).
+    #[must_use]
+    pub const fn action(&self) -> &NativeToolAction {
+        &self.action
+    }
+
+    /// Consume into `(target, observation, action)` without extra cloning.
+    #[must_use]
+    pub fn into_parts(self) -> (String, u64, NativeToolAction) {
+        (self.target, self.observation, self.action)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeListTargetsWire {}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativeObserveWire {
+    target: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum NativeActionWire {
+    AxPress { element: u8 },
+    InsertText { element: u8, text: String },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct NativePerformActionWire {
+    target: String,
+    observation: u64,
+    action: NativeActionWire,
+}
+
+fn valid_native_target_handle(target: &str) -> bool {
+    !target.is_empty()
+        && target.len() <= MAX_NATIVE_TARGET_HANDLE_BYTES
+        && !target.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+}
+
+/// Parse closed empty arguments `{}` for `native_list_targets`.
+pub fn parse_native_list_targets_arguments(value: &Value) -> Result<(), AppError> {
+    let _wire: NativeListTargetsWire = serde_json::from_value(value.clone())
+        .map_err(|_| AppError::MalformedPayload { field: "arguments" })?;
+    Ok(())
+}
+
+/// Parse closed arguments `{target}` for `native_observe`.
+pub fn parse_native_observe_arguments(value: &Value) -> Result<NativeObserveArguments, AppError> {
+    let wire: NativeObserveWire = serde_json::from_value(value.clone())
+        .map_err(|_| AppError::MalformedPayload { field: "arguments" })?;
+    if !valid_native_target_handle(&wire.target) {
+        return Err(AppError::MalformedPayload { field: "target" });
+    }
+    Ok(NativeObserveArguments {
+        target: wire.target,
+    })
+}
+
+/// Parse closed arguments `{target, observation, action}` for `native_perform_action`.
+pub fn parse_native_perform_action_arguments(
+    value: &Value,
+) -> Result<NativePerformActionArguments, AppError> {
+    let wire: NativePerformActionWire = serde_json::from_value(value.clone())
+        .map_err(|_| AppError::MalformedPayload { field: "arguments" })?;
+    if !valid_native_target_handle(&wire.target) {
+        return Err(AppError::MalformedPayload { field: "target" });
+    }
+    let action = match wire.action {
+        NativeActionWire::AxPress { element } => NativeToolAction::AxPress { element },
+        NativeActionWire::InsertText { element, text } => {
+            if text.is_empty() || text.len() > MAX_NATIVE_INSERT_TEXT_BYTES {
+                return Err(AppError::MalformedPayload { field: "text" });
+            }
+            NativeToolAction::InsertText { element, text }
+        }
+    };
+    Ok(NativePerformActionArguments {
+        target: wire.target,
+        observation: wire.observation,
+        action,
+    })
+}
+
+/// Provider-visible definition for `native_list_targets`.
+#[must_use]
+pub fn native_list_targets_provider_tool() -> ProviderToolDefinition {
+    ProviderToolDefinition {
+        name: NATIVE_LIST_TARGETS_TOOL_NAME.to_owned(),
+        description: "List macOS native windows currently authorized for this thread.".to_owned(),
+        input_schema: native_list_targets_schema(),
+    }
+}
+
+/// Provider-visible definition for `native_observe`.
+#[must_use]
+pub fn native_observe_provider_tool() -> ProviderToolDefinition {
+    ProviderToolDefinition {
+        name: NATIVE_OBSERVE_TOOL_NAME.to_owned(),
+        description: "Capture the accessibility projection of an authorized macOS native window."
+            .to_owned(),
+        input_schema: native_observe_schema(),
+    }
+}
+
+/// Provider-visible definition for `native_perform_action`.
+#[must_use]
+pub fn native_perform_action_provider_tool() -> ProviderToolDefinition {
+    ProviderToolDefinition {
+        name: NATIVE_PERFORM_ACTION_TOOL_NAME.to_owned(),
+        description:
+            "Perform an allowlisted accessibility action (ax_press or insert_text) on an observed element in an authorized macOS native window."
+                .to_owned(),
+        input_schema: native_perform_action_schema(),
+    }
+}
+
+/// All three provider-visible native accessibility tool definitions.
+#[must_use]
+pub fn native_provider_tools() -> [ProviderToolDefinition; 3] {
+    [
+        native_list_targets_provider_tool(),
+        native_observe_provider_tool(),
+        native_perform_action_provider_tool(),
+    ]
+}
+
+/// Authoritative pipeline metadata for `native_list_targets` (`spec revision R491`).
+#[must_use]
+pub fn native_list_targets_tool_metadata() -> ToolMetadata {
+    let schema = native_list_targets_schema();
+    let schema_bytes =
+        serde_json::to_vec(&schema).expect("static native_list_targets schema serializes");
+    ToolMetadata {
+        name: ToolName::new(NATIVE_LIST_TARGETS_TOOL_NAME)
+            .expect("static native_list_targets tool name is valid"),
+        schema_hash: Sha256Digest::of(&schema_bytes),
+        catalog_generation: CatalogGeneration::new(BUILTIN_TOOL_CATALOG_GENERATION),
+        effect: EffectClassification::declared(Effect::Read),
+        idempotency: Idempotency::Idempotent,
+        parallel_safe: false,
+        timeout: Duration::from_secs(5),
+        approval_class: ApprovalClass::NotRequired,
+        sandbox: SandboxRequirement::None,
+        limits: ToolLimits {
+            max_input_bytes: 1024,
+            max_output_bytes: 4 * 1024,
+            max_model_visible_bytes: 4 * 1024,
+        },
+        resource_locks: Vec::new(),
+    }
+}
+
+/// Authoritative pipeline metadata for `native_observe` (`spec revision R491`).
+#[must_use]
+pub fn native_observe_tool_metadata() -> ToolMetadata {
+    let schema = native_observe_schema();
+    let schema_bytes =
+        serde_json::to_vec(&schema).expect("static native_observe schema serializes");
+    ToolMetadata {
+        name: ToolName::new(NATIVE_OBSERVE_TOOL_NAME)
+            .expect("static native_observe tool name is valid"),
+        schema_hash: Sha256Digest::of(&schema_bytes),
+        catalog_generation: CatalogGeneration::new(BUILTIN_TOOL_CATALOG_GENERATION),
+        effect: EffectClassification::declared(Effect::Read),
+        idempotency: Idempotency::Idempotent,
+        parallel_safe: false,
+        timeout: Duration::from_secs(8),
+        approval_class: ApprovalClass::NotRequired,
+        sandbox: SandboxRequirement::None,
+        limits: ToolLimits {
+            max_input_bytes: 1024,
+            max_output_bytes: MAX_NATIVE_OBSERVATION_OUTPUT_BYTES,
+            max_model_visible_bytes: MAX_NATIVE_OBSERVATION_OUTPUT_BYTES,
+        },
+        resource_locks: Vec::new(),
+    }
+}
+
+/// Authoritative pipeline metadata for `native_perform_action` (`spec revision R491`).
+#[must_use]
+pub fn native_perform_action_tool_metadata() -> ToolMetadata {
+    let schema = native_perform_action_schema();
+    let schema_bytes =
+        serde_json::to_vec(&schema).expect("static native_perform_action schema serializes");
+    ToolMetadata {
+        name: ToolName::new(NATIVE_PERFORM_ACTION_TOOL_NAME)
+            .expect("static native_perform_action tool name is valid"),
+        schema_hash: Sha256Digest::of(&schema_bytes),
+        catalog_generation: CatalogGeneration::new(BUILTIN_TOOL_CATALOG_GENERATION),
+        effect: EffectClassification::declared(Effect::Execute),
+        idempotency: Idempotency::NonIdempotent,
+        parallel_safe: false,
+        timeout: Duration::from_secs(15),
+        approval_class: ApprovalClass::EveryCall,
+        sandbox: SandboxRequirement::None,
+        limits: ToolLimits {
+            max_input_bytes: 8 * 1024,
+            max_output_bytes: MAX_NATIVE_OBSERVATION_OUTPUT_BYTES,
+            max_model_visible_bytes: MAX_NATIVE_OBSERVATION_OUTPUT_BYTES,
+        },
+        resource_locks: Vec::new(),
+    }
+}
+
+/// All three authoritative pipeline metadata definitions for native accessibility tools.
+#[must_use]
+pub fn native_tool_metadata() -> [ToolMetadata; 3] {
+    [
+        native_list_targets_tool_metadata(),
+        native_observe_tool_metadata(),
+        native_perform_action_tool_metadata(),
+    ]
 }
 
 /// Authoritative metadata consumed by the unique tool pipeline.
@@ -325,6 +591,78 @@ fn remember_schema() -> Value {
     })
 }
 
+fn native_list_targets_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {},
+        "required": []
+    })
+}
+
+fn native_observe_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "target": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_NATIVE_TARGET_HANDLE_BYTES
+            }
+        },
+        "required": ["target"]
+    })
+}
+
+fn native_perform_action_schema() -> Value {
+    // OpenAI strict=true tool schemas support `anyOf` (never `oneOf`) with closed objects and
+    // every property required in each union branch.
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "target": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_NATIVE_TARGET_HANDLE_BYTES
+            },
+            "observation": {
+                "type": "integer",
+                "minimum": 0
+            },
+            "action": {
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["ax_press"] },
+                            "element": { "type": "integer", "minimum": 0, "maximum": 255 }
+                        },
+                        "required": ["kind", "element"]
+                    },
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["insert_text"] },
+                            "element": { "type": "integer", "minimum": 0, "maximum": 255 },
+                            "text": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": MAX_NATIVE_INSERT_TEXT_BYTES
+                            }
+                        },
+                        "required": ["kind", "element", "text"]
+                    }
+                ]
+            }
+        },
+        "required": ["target", "observation", "action"]
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,5 +713,140 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn native_tools_metadata_schemas_effects_and_closed_parsers_match_contract() {
+        assert_eq!(BUILTIN_TOOL_CATALOG_GENERATION, 2);
+
+        let defs = native_provider_tools();
+        let metas = native_tool_metadata();
+        assert_eq!(defs.len(), 3);
+        assert_eq!(metas.len(), 3);
+
+        for (def, meta) in defs.iter().zip(metas.iter()) {
+            assert_eq!(def.name, meta.name.as_str());
+            assert_eq!(
+                builtin_tool_effect(&def.name),
+                Some(meta.effect.effect()),
+                "builtin_tool_effect must match metadata for {}",
+                def.name
+            );
+            assert_eq!(
+                meta.schema_hash,
+                Sha256Digest::of(&serde_json::to_vec(&def.input_schema).unwrap())
+            );
+            assert_eq!(
+                meta.catalog_generation,
+                CatalogGeneration::new(BUILTIN_TOOL_CATALOG_GENERATION)
+            );
+            assert!(!meta.parallel_safe);
+            assert_eq!(meta.sandbox, SandboxRequirement::None);
+            assert!(meta.resource_locks.is_empty());
+            assert_eq!(
+                def.input_schema["required"].as_array().unwrap().len(),
+                def.input_schema["properties"].as_object().unwrap().len()
+            );
+            assert_eq!(def.input_schema["additionalProperties"], Value::Bool(false));
+        }
+
+        // Exact metadata table values (R491 §10.7 item 12).
+        assert_eq!(metas[0].name.as_str(), NATIVE_LIST_TARGETS_TOOL_NAME);
+        assert_eq!(metas[0].effect.effect(), Effect::Read);
+        assert_eq!(metas[0].idempotency, Idempotency::Idempotent);
+        assert_eq!(metas[0].approval_class, ApprovalClass::NotRequired);
+        assert_eq!(metas[0].timeout, Duration::from_secs(5));
+        assert_eq!(metas[0].limits.max_input_bytes, 1024);
+        assert_eq!(metas[0].limits.max_output_bytes, 4 * 1024);
+        assert_eq!(metas[0].limits.max_model_visible_bytes, 4 * 1024);
+
+        assert_eq!(metas[1].name.as_str(), NATIVE_OBSERVE_TOOL_NAME);
+        assert_eq!(metas[1].effect.effect(), Effect::Read);
+        assert_eq!(metas[1].idempotency, Idempotency::Idempotent);
+        assert_eq!(metas[1].approval_class, ApprovalClass::NotRequired);
+        assert_eq!(metas[1].timeout, Duration::from_secs(8));
+        assert_eq!(metas[1].limits.max_input_bytes, 1024);
+        assert_eq!(metas[1].limits.max_output_bytes, 64 * 1024);
+        assert_eq!(metas[1].limits.max_model_visible_bytes, 64 * 1024);
+
+        assert_eq!(metas[2].name.as_str(), NATIVE_PERFORM_ACTION_TOOL_NAME);
+        assert_eq!(metas[2].effect.effect(), Effect::Execute);
+        assert_eq!(metas[2].idempotency, Idempotency::NonIdempotent);
+        assert_eq!(metas[2].approval_class, ApprovalClass::EveryCall);
+        assert_eq!(metas[2].timeout, Duration::from_secs(15));
+        assert_eq!(metas[2].limits.max_input_bytes, 8 * 1024);
+        assert_eq!(metas[2].limits.max_output_bytes, 64 * 1024);
+        assert_eq!(metas[2].limits.max_model_visible_bytes, 64 * 1024);
+
+        // OpenAI strict=true union guardrail: `anyOf` only, never `oneOf`.
+        let action_schema = &defs[2].input_schema["properties"]["action"];
+        assert!(action_schema.get("oneOf").is_none());
+        let branches = action_schema["anyOf"].as_array().unwrap();
+        assert_eq!(branches.len(), 2);
+        for branch in branches {
+            assert_eq!(branch["additionalProperties"], Value::Bool(false));
+            assert_eq!(
+                branch["required"].as_array().unwrap().len(),
+                branch["properties"].as_object().unwrap().len()
+            );
+        }
+
+        // Closed parser checks.
+        assert!(parse_native_list_targets_arguments(&json!({})).is_ok());
+        assert!(parse_native_list_targets_arguments(&json!({"extra": 1})).is_err());
+
+        assert_eq!(
+            parse_native_observe_arguments(&json!({"target": "nt-1"}))
+                .unwrap()
+                .target(),
+            "nt-1"
+        );
+        assert!(parse_native_observe_arguments(&json!({})).is_err());
+        assert!(parse_native_observe_arguments(&json!({"target": ""})).is_err());
+        assert!(parse_native_observe_arguments(&json!({"target": "nt-1", "extra": true})).is_err());
+
+        let press = parse_native_perform_action_arguments(&json!({
+            "target": "nt-1",
+            "observation": 3,
+            "action": { "kind": "ax_press", "element": 12 }
+        }))
+        .unwrap();
+        assert_eq!(press.target(), "nt-1");
+        assert_eq!(press.observation(), 3);
+        assert_eq!(press.action(), &NativeToolAction::AxPress { element: 12 });
+
+        let insert = parse_native_perform_action_arguments(&json!({
+            "target": "nt-1",
+            "observation": 4,
+            "action": { "kind": "insert_text", "element": 255, "text": "hello" }
+        }))
+        .unwrap();
+        assert_eq!(
+            insert.action(),
+            &NativeToolAction::InsertText {
+                element: 255,
+                text: "hello".to_owned()
+            }
+        );
+
+        // Reject unsupported action kinds, out-of-range element, empty/oversized text, negative observation, unknown/missing fields.
+        for bad in [
+            json!({"target":"nt-1","observation":1,"action":{"kind":"mouse_click","element":1}}),
+            json!({"target":"nt-1","observation":1,"action":{"kind":"key_down","element":1}}),
+            json!({"target":"nt-1","observation":1,"action":{"kind":"ax_press","element":256}}),
+            json!({"target":"nt-1","observation":1,"action":{"kind":"ax_press","element":-1}}),
+            json!({"target":"nt-1","observation":-1,"action":{"kind":"ax_press","element":1}}),
+            json!({"target":"nt-1","observation":1,"action":{"kind":"ax_press","element":1,"text":"extra"}}),
+            json!({"target":"nt-1","observation":1,"action":{"kind":"insert_text","element":1,"text":""}}),
+            json!({"target":"nt-1","observation":1,"action":{"kind":"insert_text","element":1,"text":"a".repeat(4097)}}),
+            json!({"target":"nt-1","observation":1,"action":{"kind":"insert_text","element":1}}),
+            json!({"target":"nt-1","observation":1,"action":{"kind":"ax_press","element":1},"extra":true}),
+            json!({"target":"nt-1","action":{"kind":"ax_press","element":1}}),
+        ] {
+            assert!(
+                parse_native_perform_action_arguments(&bad).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
     }
 }

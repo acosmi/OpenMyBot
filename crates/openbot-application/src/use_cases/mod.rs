@@ -19,6 +19,7 @@ pub mod channels_create;
 pub mod health;
 pub mod list_visible_channels;
 pub mod memory;
+pub mod native;
 pub mod people;
 pub mod policy;
 pub mod routing;
@@ -36,6 +37,10 @@ pub use memory::{
     DEFAULT_MEMORY_PAGE, MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_QUERY_BYTES, MAX_MEMORY_TAG_BYTES,
     MAX_MEMORY_TAGS, correct_memory, get_memory_control, list_memories, mutate_memory,
     recall_memories, remember_memory, update_memory_control,
+};
+pub use native::{
+    get_native_control_state, grant_native_target, list_native_target_candidates,
+    request_native_os_permission, revoke_native_target,
 };
 pub use people::{
     DEFAULT_PEOPLE_PAGE, MAX_PEOPLE_PAGE, admin_status, change_person_access, change_person_role,
