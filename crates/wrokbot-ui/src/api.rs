@@ -46,6 +46,17 @@ fn secret_json<T: serde::Serialize>(
         .map_err(|_| ApiError::InvalidResponse)
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+use openbot_contracts::account_bridge::valid_account_bridge_catalog_cursor;
+use openbot_contracts::account_bridge::{
+    AccountBridgeConnectionDisconnected, AccountBridgeConnectionList, AccountBridgeLoginAttempt,
+    AccountBridgeModelCatalogEntry, AccountBridgeModelCatalogPage,
+    AccountBridgeModelCatalogRefresh, BeginAccountBridgeLogin,
+};
+#[cfg(target_arch = "wasm32")]
+use openbot_contracts::account_bridge::{
+    DisconnectAccountBridgeConnectionBody, RefreshAccountBridgeModelCatalogBody,
+};
 use openbot_contracts::agent::{
     AgentConnectionTestRequest, AgentConnectionVerdict, AgentMutationRequest, AgentProfile,
     CallbackTokenIssued,
@@ -2050,6 +2061,286 @@ pub async fn disconnect_sdk_gateway_connection(
     }
 }
 
+/// Read the actor's bounded list of non-deleted account bridge connections (`spec revision R486`).
+pub async fn list_account_bridge_connections() -> Result<AccountBridgeConnectionList, ApiError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let response = Request::send(Request::get("/api/me/account-bridge-connections")).await?;
+        if response.status() != 200 {
+            return Err(status_error(response.status()));
+        }
+        let list = crate::api::request::Request::decode::<AccountBridgeConnectionList>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)?;
+        if !list.is_valid() {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(list)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Begin one built-in account bridge login attempt (`POST /api/me/account-bridge-logins`).
+pub async fn begin_account_bridge_login(
+    input: BeginAccountBridgeLogin,
+) -> Result<AccountBridgeLoginAttempt, ApiError> {
+    if !input.is_valid() {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let connector = input.connector;
+        let request = Request::post("/api/me/account-bridge-logins")
+            .json(&input)
+            .map_err(|_| ApiError::NotSubmitted)?;
+        let response = Request::send(request).await?;
+        let status = response.status();
+        if status != 201 {
+            return Err(command_error(
+                status,
+                &response.text().await.unwrap_or_default(),
+            ));
+        }
+        let attempt = crate::api::request::Request::decode::<AccountBridgeLoginAttempt>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)?;
+        if !attempt.is_valid() || attempt.connector != connector {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(attempt)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = input;
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Poll one built-in account bridge login attempt (`GET /api/me/account-bridge-logins/{attempt_id}`).
+pub async fn get_account_bridge_login(
+    attempt_id: &str,
+) -> Result<AccountBridgeLoginAttempt, ApiError> {
+    if !valid_sdk_gateway_uuid(attempt_id) {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = account_bridge_login_path(attempt_id)?;
+        let response = Request::send(Request::get(&path)).await?;
+        if response.status() != 200 {
+            return Err(status_error(response.status()));
+        }
+        let attempt = crate::api::request::Request::decode::<AccountBridgeLoginAttempt>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)?;
+        if !attempt.is_valid() || !attempt.attempt_id.eq_ignore_ascii_case(attempt_id) {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(attempt)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = attempt_id;
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Cancel one in-flight account bridge login attempt (`POST /api/me/account-bridge-logins/{attempt_id}/cancel`).
+pub async fn cancel_account_bridge_login(
+    attempt_id: &str,
+) -> Result<AccountBridgeLoginAttempt, ApiError> {
+    if !valid_sdk_gateway_uuid(attempt_id) {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = account_bridge_login_cancel_path(attempt_id)?;
+        let response = Request::send(Request::post(&path)).await?;
+        let status = response.status();
+        if status != 200 {
+            return Err(command_error(
+                status,
+                &response.text().await.unwrap_or_default(),
+            ));
+        }
+        let attempt = crate::api::request::Request::decode::<AccountBridgeLoginAttempt>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)?;
+        if !attempt.is_valid() || !attempt.attempt_id.eq_ignore_ascii_case(attempt_id) {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(attempt)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = attempt_id;
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Refresh one ready account bridge connection's persisted model catalog (`spec revision R486`).
+pub async fn refresh_account_bridge_model_catalog(
+    connection_id: &str,
+    expected_connection_revision: i64,
+) -> Result<AccountBridgeModelCatalogRefresh, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) || expected_connection_revision <= 0 {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = account_bridge_catalog_refresh_path(connection_id)?;
+        let request = Request::post(&path)
+            .json(&RefreshAccountBridgeModelCatalogBody {
+                expected_connection_revision,
+            })
+            .map_err(|_| ApiError::NotSubmitted)?;
+        let response = Request::send(request).await?;
+        let status = response.status();
+        if status != 200 {
+            return Err(command_error(
+                status,
+                &response.text().await.unwrap_or_default(),
+            ));
+        }
+        let receipt =
+            crate::api::request::Request::decode::<AccountBridgeModelCatalogRefresh>(&response)
+                .await
+                .map_err(|_| ApiError::InvalidResponse)?;
+        if !receipt.is_valid() || !receipt.connection_id.eq_ignore_ascii_case(connection_id) {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(receipt)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (connection_id, expected_connection_revision);
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Disconnect one account bridge connection locally and report independent vendor revocation
+/// (`DELETE /api/me/account-bridge-connections/{id}`).
+pub async fn disconnect_account_bridge_connection(
+    connection_id: &str,
+    expected_connection_revision: i64,
+) -> Result<AccountBridgeConnectionDisconnected, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) || expected_connection_revision <= 0 {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = account_bridge_disconnect_path(connection_id)?;
+        let request = Request::delete(&path)
+            .json(&DisconnectAccountBridgeConnectionBody {
+                expected_connection_revision,
+            })
+            .map_err(|_| ApiError::NotSubmitted)?;
+        let response = Request::send(request).await?;
+        let status = response.status();
+        if status != 200 {
+            return Err(command_error(
+                status,
+                &response.text().await.unwrap_or_default(),
+            ));
+        }
+        let disconnected =
+            crate::api::request::Request::decode::<AccountBridgeConnectionDisconnected>(&response)
+                .await
+                .map_err(|_| ApiError::InvalidResponse)?;
+        if !disconnected.is_valid()
+            || !disconnected
+                .connection_id
+                .eq_ignore_ascii_case(connection_id)
+        {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(disconnected)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (connection_id, expected_connection_revision);
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Read one page of the actor's persisted account bridge model catalog (`spec revision R486`).
+pub async fn list_account_bridge_model_catalog_page(
+    cursor: Option<&str>,
+) -> Result<AccountBridgeModelCatalogPage, ApiError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = account_bridge_model_catalog_path(cursor)?;
+        let response = Request::send(Request::get(&path)).await?;
+        if response.status() != 200 {
+            return Err(status_error(response.status()));
+        }
+        crate::api::request::Request::decode::<AccountBridgeModelCatalogPage>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = cursor;
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Read up to `MAX_MODEL_CATALOG_PAGES` pages of the actor's account bridge model catalog with
+/// cursor-cycle and cross-page monotonic `model_id` guards.
+pub async fn list_all_account_bridge_model_catalog()
+-> Result<Vec<AccountBridgeModelCatalogEntry>, ApiError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::collections::BTreeSet;
+
+        let mut entries = Vec::new();
+        let mut cursor = None::<String>;
+        let mut seen = BTreeSet::new();
+        let mut last_model_id = None::<String>;
+        for _ in 0..MAX_MODEL_CATALOG_PAGES {
+            let page = list_account_bridge_model_catalog_page(cursor.as_deref()).await?;
+            if let (Some(prev), Some(first)) = (last_model_id.as_deref(), page.models.first())
+                && first.model_id.as_bytes() <= prev.as_bytes()
+            {
+                return Err(ApiError::InvalidResponse);
+            }
+            if let Some(last) = page.models.last() {
+                last_model_id = Some(last.model_id.clone());
+            }
+            entries.extend(page.models);
+            let Some(next) = page.next_cursor else {
+                return Ok(entries);
+            };
+            if !seen.insert(next.clone()) {
+                return Err(ApiError::InvalidResponse);
+            }
+            cursor = Some(next);
+        }
+        Ok(entries)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Err(ApiError::Unavailable)
+    }
+}
+
 #[cfg(any(target_arch = "wasm32", test))]
 fn custom_model_catalog_path(cursor: Option<&str>) -> Result<String, ApiError> {
     let request = CustomModelCatalogPageRequest {
@@ -2108,6 +2399,53 @@ fn sdk_gateway_disconnect_path(connection_id: &str) -> Result<String, ApiError> 
     }
     Ok(format!(
         "/api/me/sdk-gateway-connections/{connection_id}/disconnect"
+    ))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn account_bridge_model_catalog_path(cursor: Option<&str>) -> Result<String, ApiError> {
+    if cursor.is_some_and(|hex| !valid_account_bridge_catalog_cursor(hex)) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(match cursor {
+        Some(hex) => format!("/api/me/account-bridge-model-catalog?cursor={hex}"),
+        None => "/api/me/account-bridge-model-catalog".to_owned(),
+    })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn account_bridge_login_path(attempt_id: &str) -> Result<String, ApiError> {
+    if !valid_sdk_gateway_uuid(attempt_id) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(format!("/api/me/account-bridge-logins/{attempt_id}"))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn account_bridge_login_cancel_path(attempt_id: &str) -> Result<String, ApiError> {
+    if !valid_sdk_gateway_uuid(attempt_id) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(format!("/api/me/account-bridge-logins/{attempt_id}/cancel"))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn account_bridge_catalog_refresh_path(connection_id: &str) -> Result<String, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(format!(
+        "/api/me/account-bridge-connections/{connection_id}/model-catalog/refresh"
+    ))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn account_bridge_disconnect_path(connection_id: &str) -> Result<String, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(format!(
+        "/api/me/account-bridge-connections/{connection_id}"
     ))
 }
 
@@ -6129,6 +6467,51 @@ mod tests {
         );
         assert_eq!(
             sdk_gateway_model_catalog_path(Some("zzzz")).unwrap_err(),
+            ApiError::InvalidResponse
+        );
+    }
+
+    #[test]
+    fn account_bridge_paths_validate_strict_uuids_and_cursors() {
+        let uuid = "01234567-89ab-4def-8123-456789abcdef";
+        assert_eq!(
+            account_bridge_login_path(uuid).unwrap(),
+            format!("/api/me/account-bridge-logins/{uuid}")
+        );
+        assert_eq!(
+            account_bridge_login_cancel_path(uuid).unwrap(),
+            format!("/api/me/account-bridge-logins/{uuid}/cancel")
+        );
+        assert_eq!(
+            account_bridge_catalog_refresh_path(uuid).unwrap(),
+            format!("/api/me/account-bridge-connections/{uuid}/model-catalog/refresh")
+        );
+        assert_eq!(
+            account_bridge_disconnect_path(uuid).unwrap(),
+            format!("/api/me/account-bridge-connections/{uuid}")
+        );
+        let hex_cursor = openbot_contracts::account_bridge::encode_account_bridge_catalog_cursor(
+            &format!("account_bridge:{uuid}:gpt-5"),
+        );
+        assert_eq!(
+            account_bridge_model_catalog_path(None).unwrap(),
+            "/api/me/account-bridge-model-catalog"
+        );
+        assert_eq!(
+            account_bridge_model_catalog_path(Some(&hex_cursor)).unwrap(),
+            format!("/api/me/account-bridge-model-catalog?cursor={hex_cursor}")
+        );
+
+        assert_eq!(
+            account_bridge_login_path("not-a-uuid").unwrap_err(),
+            ApiError::InvalidResponse
+        );
+        assert_eq!(
+            account_bridge_disconnect_path("../escape").unwrap_err(),
+            ApiError::InvalidResponse
+        );
+        assert_eq!(
+            account_bridge_model_catalog_path(Some("zzzz")).unwrap_err(),
             ApiError::InvalidResponse
         );
     }
