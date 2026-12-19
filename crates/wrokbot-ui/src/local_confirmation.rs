@@ -4,16 +4,16 @@
 
 use leptos::prelude::*;
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::desktop::local_confirmation::{
+use openmybot_contracts::desktop::local_confirmation::{
     LocalConfirmationOutcome, LocalConfirmationReceipt,
 };
-use openbot_contracts::desktop::local_confirmation::{
+use openmybot_contracts::desktop::local_confirmation::{
     LocalConfirmationState, LocalConfirmationStatus,
 };
-use openbot_contracts::runtime_capabilities::{RuntimeCapabilityEntry, RuntimeCapabilityState};
+use openmybot_contracts::runtime_capabilities::{RuntimeCapabilityEntry, RuntimeCapabilityState};
 
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::desktop::local_confirmation::LOCAL_CONFIRMATION_PATH;
+use openmybot_contracts::desktop::local_confirmation::LOCAL_CONFIRMATION_PATH;
 
 use crate::api::ApiError;
 use crate::i18n::{Locale, t, t_string, td_string, use_i18n};
@@ -380,7 +380,7 @@ fn LocalConfirmationBody(control: LocalConfirmationControl) -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use openbot_contracts::runtime_capabilities::{
+    use openmybot_contracts::runtime_capabilities::{
         RuntimeCapabilityId, RuntimeCapabilityReasonCode,
     };
 

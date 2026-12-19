@@ -9,20 +9,22 @@ use core::fmt::Write as _;
 use std::collections::BTreeMap;
 
 use leptos::prelude::*;
-use openbot_contracts::agent::AgentProfile;
+use openmybot_contracts::agent::AgentProfile;
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::command::{AppEvent, SubscriptionRequest, ThreadInputOutcome};
-use openbot_contracts::command::{
+use openmybot_contracts::command::{AppEvent, SubscriptionRequest, ThreadInputOutcome};
+use openmybot_contracts::command::{
     ChannelDetail, PendingInput, PendingInputState, ThreadConversationSnapshot,
     ThreadForegroundRunState, ThreadHistoryMessage, ThreadHistoryRole, ThreadRunAnchor,
     ThreadRunCancellationState, ThreadRunEvent, ThreadRunEventKind,
 };
-use openbot_contracts::components::compiled_component_parameter_schema;
+use openmybot_contracts::components::compiled_component_parameter_schema;
 #[cfg(test)]
-use openbot_contracts::components::{ComponentHumanDecisionAnswer, PendingComponentHumanDecision};
-use openbot_contracts::ids::{BotId, RunId, ThreadId};
-use openbot_contracts::sandboxed::is_sandboxed_component_name;
-use openbot_contracts::text::trim_ecmascript;
+use openmybot_contracts::components::{
+    ComponentHumanDecisionAnswer, PendingComponentHumanDecision,
+};
+use openmybot_contracts::ids::{BotId, RunId, ThreadId};
+use openmybot_contracts::sandboxed::is_sandboxed_component_name;
+use openmybot_contracts::text::trim_ecmascript;
 use sha2::{Digest, Sha256};
 
 use super::artifacts::ArtifactSourceObserver;
@@ -1110,7 +1112,7 @@ fn ConversationSurface(
     let queued = RwSignal::new(Vec::<QueuedMessage>::new());
     let queue_skills_invalid = Signal::derive(move || {
         queued.get().iter().any(|item| {
-            !openbot_contracts::command::valid_selected_skill_slugs(
+            !openmybot_contracts::command::valid_selected_skill_slugs(
                 &item.intent.selected_skill_slugs,
             )
         })
@@ -3110,7 +3112,7 @@ fn open_event_source(
 
 #[cfg(test)]
 mod tests {
-    use openbot_contracts::command::ThreadRunEvent;
+    use openmybot_contracts::command::ThreadRunEvent;
     use time::OffsetDateTime;
 
     use super::*;
@@ -3195,8 +3197,8 @@ mod tests {
             queued_at: time::OffsetDateTime::UNIX_EPOCH,
             message: "next".to_owned(),
             selected_skill_slugs: Vec::new(),
-            model_selection: openbot_contracts::versioned_model_selection::RunModelSelectionV2::new(
-                openbot_contracts::versioned_model_selection::ModelSelectionIntentSource::Custom,
+            model_selection: openmybot_contracts::versioned_model_selection::RunModelSelectionV2::new(
+                openmybot_contracts::versioned_model_selection::ModelSelectionIntentSource::Custom,
                 "01991389-7380-7000-8000-000000000004".to_owned(),
                 3,
                 "custom:01991389-7380-7000-8000-000000000004".to_owned(),
@@ -3207,7 +3209,8 @@ mod tests {
         };
         let mut held = pending.clone();
         held.state = PendingInputState::Held;
-        held.held_reason = Some(openbot_contracts::command::PendingInputHeldReason::StoppedByUser);
+        held.held_reason =
+            Some(openmybot_contracts::command::PendingInputHeldReason::StoppedByUser);
         let running = Some(ThreadForegroundRunState::Running);
         let cancelling = Some(ThreadForegroundRunState::Cancelling);
 
@@ -3699,8 +3702,8 @@ mod tests {
         let answers = BTreeMap::from([(
             pending.decision_id.clone(),
             ComponentHumanDecisionAnswer::Approval(
-                openbot_contracts::components::ComponentApprovalAnswer {
-                    decision: openbot_contracts::components::ComponentApprovalDecision::Approved,
+                openmybot_contracts::components::ComponentApprovalAnswer {
+                    decision: openmybot_contracts::components::ComponentApprovalDecision::Approved,
                     note: None,
                 },
             ),

@@ -7,8 +7,8 @@
 
 use leptos::prelude::*;
 use leptos_router::hooks::use_params_map;
-use openbot_contracts::agent::AgentProfile;
-use openbot_contracts::components::{
+use openmybot_contracts::agent::AgentProfile;
+use openmybot_contracts::components::{
     CompiledComponentKind, ComponentDataFunctionSummary, ComponentRecord, ComponentRecords,
 };
 

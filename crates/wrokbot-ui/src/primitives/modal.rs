@@ -641,14 +641,14 @@ fn sync_body_lock(stack: &mut ModalStack) {
 fn sync_background_inert(stack: &ModalStack) {
     #[cfg(target_arch = "wasm32")]
     if let Some(document) = web_sys::window().and_then(|window| window.document()) {
-        if let Ok(nodes) = document.query_selector_all("[data-openbot-modal-inert]") {
+        if let Ok(nodes) = document.query_selector_all("[data-openmybot-modal-inert]") {
             for index in 0..nodes.length() {
                 if let Some(node) = nodes.item(index) {
                     use wasm_bindgen::JsCast;
                     if let Ok(element) = node.dyn_into::<web_sys::Element>() {
                         _ = element.remove_attribute("inert");
                         _ = element.remove_attribute("aria-hidden");
-                        _ = element.remove_attribute("data-openbot-modal-inert");
+                        _ = element.remove_attribute("data-openmybot-modal-inert");
                     }
                 }
             }
@@ -673,7 +673,7 @@ fn sync_background_inert(stack: &ModalStack) {
                 {
                     _ = child.set_attribute("inert", "");
                     _ = child.set_attribute("aria-hidden", "true");
-                    _ = child.set_attribute("data-openbot-modal-inert", "true");
+                    _ = child.set_attribute("data-openmybot-modal-inert", "true");
                 }
             }
             current = parent;

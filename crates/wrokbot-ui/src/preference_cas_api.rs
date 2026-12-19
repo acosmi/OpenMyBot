@@ -2,7 +2,7 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 use super::ApiError;
-use openbot_contracts::{
+use openmybot_contracts::{
     revision::RevisionSnapshot,
     ui::{UiLocale, UiPreferences, UiTheme, UpdateUiPreferences},
 };

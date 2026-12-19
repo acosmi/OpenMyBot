@@ -268,7 +268,7 @@ mod tests {
     fn initials_palette_and_image_boundary_are_deterministic() {
         assert_eq!(initials("Ada Lovelace"), "AL");
         assert_eq!(initials("  张 三  "), "张");
-        assert_eq!(initials("OpenBot"), "O");
+        assert_eq!(initials("OpenMyBot"), "O");
         assert_eq!(palette_index("principal-1"), palette_index("principal-1"));
         assert!(palette_index("principal-1") < 8);
         assert_same_origin_image("/attachments/avatar.png");

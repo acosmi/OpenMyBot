@@ -1,13 +1,13 @@
 //! Native human-in-the-loop Approval and Choice renderers.
 
 use leptos::prelude::*;
-use openbot_contracts::components::{
+use openmybot_contracts::components::{
     ASK_APPROVAL_COMPONENT_NAME, ASK_CHOICE_COMPONENT_NAME,
     COMPONENT_HUMAN_DECISION_NOTE_MAX_BYTES, ComponentApprovalAnswer, ComponentApprovalDecision,
     ComponentChoiceAnswer, ComponentHumanDecisionAnswer, validate_component_human_decision_answer,
     validate_component_human_decision_arguments,
 };
-use openbot_contracts::text::trim_ecmascript;
+use openmybot_contracts::text::trim_ecmascript;
 use serde_json::{Map, Value};
 
 use crate::i18n::{t, t_string, use_i18n};

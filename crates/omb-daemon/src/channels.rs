@@ -21,9 +21,9 @@ use omb_store::{
     ChannelKind, Command, Content, IdentityKey, KEY_MAX, NormalizedEvent, ReceiverRow,
     touch_heartbeat,
 };
-use openbot_application::RunTerminalNotice;
-use openbot_contracts::ids::ActorId;
-use openbot_infra::auth::single_user::SINGLE_USER_ACTOR_ID;
+use openmybot_application::RunTerminalNotice;
+use openmybot_contracts::ids::ActorId;
+use openmybot_infra::auth::single_user::SINGLE_USER_ACTOR_ID;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -626,15 +626,15 @@ mod tests {
         AcceptOutcome, Disposition, PairStart, PollGapReason, accept_event, open_poll_gap,
         pair_start,
     };
-    use openbot_application::RunTerminalKind;
-    use openbot_application::{BeginDelegatedThreadRun, DelegatedUntrustedMaterial};
-    use openbot_contracts::command::CancelThreadRun;
-    use openbot_contracts::{
+    use openmybot_application::RunTerminalKind;
+    use openmybot_application::{BeginDelegatedThreadRun, DelegatedUntrustedMaterial};
+    use openmybot_contracts::command::CancelThreadRun;
+    use openmybot_contracts::{
         auth::DelegationSource,
         command::{AppCommand, AppReply},
         ids::{BotId, RunId, ThreadId},
     };
-    use openbot_domain::vault::{SecretBytes, SecretKind, SecretPrincipal};
+    use openmybot_domain::vault::{SecretBytes, SecretKind, SecretPrincipal};
     use serde_json::{Value, json};
     use std::time::Duration;
     use tokio_postgres::Client;
@@ -973,7 +973,7 @@ mod tests {
         assert!(
             matches!(
                 error,
-                openbot_contracts::error::AppError::RequestConflict { .. }
+                openmybot_contracts::error::AppError::RequestConflict { .. }
             ),
             "{error:?}"
         );
@@ -1630,7 +1630,7 @@ mod tests {
         assert!(
             matches!(
                 conversation,
-                Err(openbot_contracts::error::AppError::DependencyUnavailable { .. })
+                Err(openmybot_contracts::error::AppError::DependencyUnavailable { .. })
             ),
             "{conversation:?}"
         );

@@ -1,7 +1,7 @@
 //! Agent profile panel with real lifecycle controls and authoritative reloads.
 
 use leptos::prelude::*;
-use openbot_contracts::agent::{AgentProfile as AgentProfileDto, AgentVisibility};
+use openmybot_contracts::agent::{AgentProfile as AgentProfileDto, AgentVisibility};
 
 use crate::api::channel_new_href;
 #[cfg(target_arch = "wasm32")]

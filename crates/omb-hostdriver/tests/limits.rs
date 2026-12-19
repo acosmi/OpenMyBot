@@ -16,7 +16,7 @@ mod harness {
             insert_host_binding_for, insert_sender_in, set_terminal,
         },
     };
-    pub use openbot_application::{
+    pub use openmybot_application::{
         ProviderAdapter, ProviderEvent, ProviderExtensionKey, ProviderFailure, ProviderMessage,
         ProviderMessageRole, ProviderOutputKind, ProviderPortError, ProviderRequest, ProviderRoute,
         ProviderSession, ProviderUsage, StopOutcome,

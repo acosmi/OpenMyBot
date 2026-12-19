@@ -1,11 +1,13 @@
 //! Consume the existing R074/R075 read-only facts. This module has no mutation path.
 
-use openbot_contracts::ids::{RunId, ThreadId};
+use openmybot_contracts::ids::{RunId, ThreadId};
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::reconciliation::MAX_RUN_RECONCILIATION_RESPONSE_BYTES;
+use openmybot_contracts::reconciliation::MAX_RUN_RECONCILIATION_RESPONSE_BYTES;
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::reconciliation::{DEFAULT_RUN_RECONCILIATION_PAGE, valid_reconciliation_id};
-use openbot_contracts::reconciliation::{
+use openmybot_contracts::reconciliation::{
+    DEFAULT_RUN_RECONCILIATION_PAGE, valid_reconciliation_id,
+};
+use openmybot_contracts::reconciliation::{
     RunEffectReceiptsSnapshot, RunReconciliationCursor, RunReconciliationSnapshot,
 };
 
@@ -61,8 +63,11 @@ fn read_path(
     if !valid_reconciliation_id(thread.as_str()) || !valid_reconciliation_id(run.as_str()) {
         return Err(ApiError::InvalidResponse);
     }
-    openbot_contracts::reconciliation::validate_page(after, Some(DEFAULT_RUN_RECONCILIATION_PAGE))
-        .map_err(|_| ApiError::InvalidResponse)?;
+    openmybot_contracts::reconciliation::validate_page(
+        after,
+        Some(DEFAULT_RUN_RECONCILIATION_PAGE),
+    )
+    .map_err(|_| ApiError::InvalidResponse)?;
     let mut path = format!(
         "/api/threads/{}/runs/{}/reconciliation{}?limit={DEFAULT_RUN_RECONCILIATION_PAGE}",
         super::encode_url_component(thread.as_str()),
@@ -271,7 +276,7 @@ async fn bounded_body(response: gloo_net::http::Response) -> Result<Vec<u8>, Api
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openbot_contracts::reconciliation::RunReconciliationStatus;
+    use openmybot_contracts::reconciliation::RunReconciliationStatus;
 
     #[test]
     fn exact_original_identity_and_complete_cursor_are_encoded_once() {

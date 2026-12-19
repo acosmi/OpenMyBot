@@ -10,7 +10,7 @@ use crate::primitives::{
     SecretInputStatus, Select, SelectContent, SelectItem, SelectTrigger, TechnicalDetails,
 };
 use leptos::prelude::*;
-use openbot_contracts::credential_admin::{
+use openmybot_contracts::credential_admin::{
     CredentialExternalRevocation, CredentialModelReference, CredentialPage, CredentialRecordKind,
     CredentialStatus, CredentialWrite, MAX_CREDENTIAL_SECRET_BYTES, ManualCredentialKind,
 };

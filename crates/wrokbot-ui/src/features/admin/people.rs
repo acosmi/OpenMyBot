@@ -1,11 +1,11 @@
 //! Administrator people journey backed by the existing typed production API.
 
 use leptos::prelude::*;
-use openbot_contracts::auth::Role;
-use openbot_contracts::ids::ActorId;
+use openmybot_contracts::auth::Role;
+use openmybot_contracts::ids::ActorId;
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::people::PeoplePage;
-use openbot_contracts::people::Person;
+use openmybot_contracts::people::PeoplePage;
+use openmybot_contracts::people::Person;
 
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::api::ApiError;

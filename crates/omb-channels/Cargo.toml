@@ -15,8 +15,8 @@ testkit = []
 
 [dependencies]
 omb-channel-sdk = { path = "../omb-channel-sdk" }
-openbot-infra = { path = "../openbot-infra" }
-openbot-domain = { path = "../openbot-domain" }
+openmybot-infra = { path = "../openmybot-infra" }
+openmybot-domain = { path = "../openmybot-domain" }
 serde.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
 serde_json.workspace = true

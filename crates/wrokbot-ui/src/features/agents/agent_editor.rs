@@ -1,7 +1,7 @@
 //! Shared create/edit Agent form backed only by typed lifecycle APIs.
 
 use leptos::prelude::*;
-use openbot_contracts::agent::{
+use openmybot_contracts::agent::{
     AgentAuthInput, AgentConnectionFailure, AgentConnectionTestRequest, AgentMutationRequest,
     AgentProfile, AgentVisibility, MAX_AGENT_AUTH_BYTES, MAX_AGENT_NAME_BYTES,
     MAX_AGENT_ROLE_DESCRIPTION_BYTES, MAX_AGENT_TITLE_BYTES,
@@ -157,7 +157,7 @@ pub fn AgentEditor(
         save_error.set(false);
         let Ok(request) = build() else {
             #[cfg(target_arch = "wasm32")]
-            if (!openbot_contracts::text::trim_ecmascript(&endpoint.get_untracked()).is_empty()
+            if (!openmybot_contracts::text::trim_ecmascript(&endpoint.get_untracked()).is_empty()
                 || auth.status().get_untracked() != SecretInputStatus::Empty)
                 && let Some(details) = remote_details.get_untracked()
             {
@@ -198,14 +198,14 @@ pub fn AgentEditor(
             return;
         };
         let endpoint_raw = endpoint.get_untracked();
-        let endpoint_value = openbot_contracts::text::trim_ecmascript(&endpoint_raw);
+        let endpoint_value = openmybot_contracts::text::trim_ecmascript(&endpoint_raw);
         if endpoint_value.is_empty() {
             connection.set(Some(ConnectionState::Rejected(
                 AgentConnectionFailure::DestinationRejected,
             )));
             return;
         }
-        let auth_value = openbot_contracts::text::trim_ecmascript(&auth_raw);
+        let auth_value = openmybot_contracts::text::trim_ecmascript(&auth_raw);
         let request = AgentConnectionTestRequest {
             endpoint: endpoint_value.to_owned(),
             auth: if auth_value.is_empty() {
@@ -270,7 +270,7 @@ pub fn AgentEditor(
     });
     let invalid_role = Signal::derive(move || {
         let raw = role.get();
-        let value = openbot_contracts::text::trim_ecmascript(&raw);
+        let value = openmybot_contracts::text::trim_ecmascript(&raw);
         attempted.get()
             && (value.is_empty()
                 || value.len() > MAX_AGENT_ROLE_DESCRIPTION_BYTES
@@ -325,7 +325,7 @@ pub fn AgentEditor(
                     disabled=Signal::derive(move || {
                         pending.get()
                             || connection_pending.get()
-                            || openbot_contracts::text::trim_ecmascript(&endpoint.get()).is_empty()
+                            || openmybot_contracts::text::trim_ecmascript(&endpoint.get()).is_empty()
                     })
                     on_activate=test
                 >
@@ -776,11 +776,11 @@ fn build_agent_request(
     endpoint: &str,
     auth: &str,
 ) -> Result<AgentMutationRequest, ()> {
-    let name = openbot_contracts::text::trim_ecmascript(name);
-    let title = openbot_contracts::text::trim_ecmascript(title);
-    let role = openbot_contracts::text::trim_ecmascript(role);
-    let endpoint = openbot_contracts::text::trim_ecmascript(endpoint);
-    let auth = openbot_contracts::text::trim_ecmascript(auth);
+    let name = openmybot_contracts::text::trim_ecmascript(name);
+    let title = openmybot_contracts::text::trim_ecmascript(title);
+    let role = openmybot_contracts::text::trim_ecmascript(role);
+    let endpoint = openmybot_contracts::text::trim_ecmascript(endpoint);
+    let auth = openmybot_contracts::text::trim_ecmascript(auth);
     if !bounded_line(name, MAX_AGENT_NAME_BYTES)
         || !bounded_line(title, MAX_AGENT_TITLE_BYTES)
         || role.is_empty()
@@ -814,7 +814,7 @@ fn build_agent_request(
 }
 
 fn bounded_line(value: &str, maximum: usize) -> bool {
-    let value = openbot_contracts::text::trim_ecmascript(value);
+    let value = openmybot_contracts::text::trim_ecmascript(value);
     !value.is_empty() && value.len() <= maximum && !value.chars().any(char::is_control)
 }
 
@@ -837,7 +837,7 @@ fn agent_form_invalid_signal(
                                 let auth_state = auth.get();
                                 auth_state == SecretInputStatus::Invalid
                                     || (auth_state == SecretInputStatus::Valid
-                                        && openbot_contracts::text::trim_ecmascript(endpoint)
+                                        && openmybot_contracts::text::trim_ecmascript(endpoint)
                                             .is_empty())
                                     || build_agent_request(
                                         name,

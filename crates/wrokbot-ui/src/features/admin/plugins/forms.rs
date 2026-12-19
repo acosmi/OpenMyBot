@@ -1,5 +1,5 @@
 use leptos::prelude::*;
-use openbot_contracts::mcp::{
+use openmybot_contracts::mcp::{
     McpCustomServerRegistration, McpOAuthClientAuthMethod, McpOAuthClientRegistration,
 };
 

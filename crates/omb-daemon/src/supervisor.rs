@@ -26,9 +26,9 @@ use omb_store::{
     StoreError, Suspension, accept_event, close_poll_gaps, latest_event, open_poll_gap,
     suspend_receiver,
 };
-use openbot_contracts::ids::ActorId;
-use openbot_domain::vault::{SecretKind, SecretPrincipal};
-use openbot_infra::vault::CredentialRecordVault;
+use openmybot_contracts::ids::ActorId;
+use openmybot_domain::vault::{SecretKind, SecretPrincipal};
+use openmybot_infra::vault::CredentialRecordVault;
 use rustix::process::{Pid, Signal};
 use std::{
     collections::{HashMap, VecDeque},
@@ -305,9 +305,9 @@ async fn spawn(
         .env("LANG", "en_US.UTF-8")
         .env("TERM", "dumb")
         .env("TMPDIR", &tmp)
-        .env("OPENMYBOT_PLUGIN_ROOT", &root)
-        .env("OPENMYBOT_PLUGIN_DATA", &data)
-        .env("OPENMYBOT_CHANNEL_PLUGIN", "1")
+        .env("OPENBOT_PLUGIN_ROOT", &root)
+        .env("OPENBOT_PLUGIN_DATA", &data)
+        .env("OPENBOT_CHANNEL_PLUGIN", "1")
         .current_dir(&root)
         .process_group(0)
         .stdin(Stdio::piped())
@@ -807,8 +807,8 @@ pub(crate) mod tests {
     };
     use omb_channel_sdk::{PLUGIN_MAX, protocol::EventKind};
     use omb_store::testkit;
-    use openbot_domain::vault::SecretBytes;
-    use openbot_infra::auth::single_user::SINGLE_USER_ACTOR_ID;
+    use openmybot_domain::vault::SecretBytes;
+    use openmybot_infra::auth::single_user::SINGLE_USER_ACTOR_ID;
     use serde_json::{Value, json};
     use tokio_postgres::Client;
 

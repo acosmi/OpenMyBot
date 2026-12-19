@@ -21,7 +21,7 @@ MODULE = re.compile(
 CFG = re.compile(r"#\s*\[\s*cfg\s*\((?P<predicate>[^\]]*)\)\s*\]")
 ALL = re.compile(r"all\s*\((?P<members>.*)\)", re.DOTALL)
 PATH_ATTRIBUTE = re.compile(r'#\s*\[\s*path\s*=\s*"([^"\\]+)"\s*\]')
-CONSTRUCTOR = re.compile(r"\bOpenBotApplication\s*::\s*new\b")
+CONSTRUCTOR = re.compile(r"\bOpenMyBotApplication\s*::\s*new\b")
 
 
 def _test_only(attrs: str) -> bool:
@@ -140,8 +140,8 @@ def production_owners(sources: dict[str, str]) -> set[str]:
     }
 
 
-SERVER = "crates/openbot-server/src/main.rs"
-ASSEMBLY = "crates/openbot-infra/src/application_assembly.rs"
+SERVER = "crates/openmybot-server/src/main.rs"
+ASSEMBLY = "crates/openmybot-infra/src/application_assembly.rs"
 
 
 def _direct(tokens: list[str], shape: str) -> int:
@@ -178,7 +178,7 @@ def _server_input(server: list[str]) -> None:
         or "assemble_with_automation" in server
     ):
         raise GuardError("Server may only consume the scoped assembly entry")
-    imports = _direct(server, "use openbot_infra::application_assembly::{")
+    imports = _direct(server, "use openmybot_infra::application_assembly::{")
     names = _split_arguments(server[imports:_paired(server, imports - 1, "{", "}")])
     if [entry] not in names or server.count(entry) != 2:
         raise GuardError("expected the Infra Server import and one direct use")
@@ -238,16 +238,16 @@ def check_assembly(server_source: str, assembly_source: str) -> None:
     if infra.count("assemble_with_automation") != 4:
         raise GuardError("unexpected shared assembly reference")
     _unique(infra, ("PostgresAutomationAuthority", "::", "new"), "scoped authority constructor")
-    _unique(infra, ("OpenBotApplication", "::", "new"), "shared application constructor")
+    _unique(infra, ("OpenMyBotApplication", "::", "new"), "shared application constructor")
     _unique(infra, tuple(_tokens("Arc<dyn ApplicationService> =")), "typed application boundary")
     _unique(infra, tuple(_tokens("Arc::new(application)")), "application erasure")
     scoped_authority = _direct(shared, """
         let automation_enabled = automation_authority.is_some();
         let delegation_authority = automation_authority
-            .map(|authority| Arc::new(authority) as Arc<dyn openbot_application::DelegationAuthority>)
+            .map(|authority| Arc::new(authority) as Arc<dyn openmybot_application::DelegationAuthority>)
             .or(delegation_authority);
     """)
-    created = _direct(shared, "let application = OpenBotApplication::new(")
+    created = _direct(shared, "let application = OpenMyBotApplication::new(")
     erased = _direct(shared, "let application: Arc<dyn ApplicationService> = Arc::new(application);")
     if not scoped_authority < created < erased:
         raise GuardError("expected shared authority, constructor, then typed erasure")
@@ -258,7 +258,7 @@ def repository_sources(root: Path) -> dict[str, str]:
     paths = [
         root / ASSEMBLY,
         root / SERVER,
-        *sorted((root / "crates/openbot-desktop/src").rglob("*.rs")),
+        *sorted((root / "crates/openmybot-desktop/src").rglob("*.rs")),
     ]
     return {path.relative_to(root).as_posix(): path.read_text(encoding="utf-8") for path in paths}
 

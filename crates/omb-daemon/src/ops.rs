@@ -17,17 +17,17 @@ use omb_store::{
     Settled, Sha256Prefix, StoreError, TIMER_LIST_PAGE_SIZE, TimerSchedule, accept_host_begin,
     binding_run, binding_runs, cancel_pending, cancel_state, host_binding_state,
 };
-use openbot_application::ApplicationService;
-use openbot_contracts::{
+use openmybot_application::ApplicationService;
+use openmybot_contracts::{
     command::{
         AppCommand, AppReply, CancelThreadRun, ThreadForegroundRunState, ThreadRunCancellationState,
     },
     error::AppError,
     ids::{ActorId, RunId, ThreadId},
 };
-use openbot_domain::vault::{SecretBytes, SecretKind, SecretPrincipal, ServiceId};
-use openbot_infra::vault::CredentialRecordVault;
-use openbot_server::SingleUserAuthResolver;
+use openmybot_domain::vault::{SecretBytes, SecretKind, SecretPrincipal, ServiceId};
+use openmybot_infra::vault::CredentialRecordVault;
+use openmybot_server::SingleUserAuthResolver;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -1501,16 +1501,16 @@ mod tests {
         Claim, DispatchCoalescing, DispatchOutcome, Suspension, TerminalKind, claim_dispatch,
         lock_dispatch, record_dispatch, record_terminal, testkit,
     };
-    use openbot_application::{
+    use openmybot_application::{
         BeginDelegatedThreadRun, DelegatedUntrustedMaterial, RunTerminalKind,
     };
-    use openbot_contracts::{
+    use openmybot_contracts::{
         auth::DelegationSource,
         command::{AppEvent, SubscriptionRequest, ThreadRunEventKind},
         ids::{BotId, thread::ThreadIdentity},
         reconciliation::RunReconciliationStatus,
     };
-    use openbot_infra::auth::single_user::SINGLE_USER_ACTOR_ID;
+    use openmybot_infra::auth::single_user::SINGLE_USER_ACTOR_ID;
     use std::{collections::HashMap, path::Path, time::Duration};
     use tokio::{sync::Semaphore, task::JoinSet};
     use tokio_postgres::Client;

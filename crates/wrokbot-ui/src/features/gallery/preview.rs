@@ -2,8 +2,8 @@
 
 use leptos::prelude::*;
 #[cfg(test)]
-use openbot_contracts::components::compiled_component_manifest;
-use openbot_contracts::components::{
+use openmybot_contracts::components::compiled_component_manifest;
+use openmybot_contracts::components::{
     ASK_APPROVAL_COMPONENT_NAME, ASK_CHOICE_COMPONENT_NAME, ComponentApprovalAnswer,
     ComponentApprovalDecision, ComponentChoiceAnswer, ComponentHumanDecisionAnswer,
     SHOW_ACTIVITY_REPORT_COMPONENT_NAME, SHOW_AREA_CHART_COMPONENT_NAME,

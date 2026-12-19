@@ -15,7 +15,7 @@ use crate::primitives::{
 };
 use crate::revision_editor::{Apply, AttemptToken, EditorCore, FailureClass, Phase};
 use leptos::prelude::*;
-use openbot_contracts::mcp::{McpAdminSkill, PluginSkillMutation};
+use openmybot_contracts::mcp::{McpAdminSkill, PluginSkillMutation};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SkillDialog {
@@ -79,7 +79,7 @@ struct SkillEditor {
     core: RwSignal<EditorCore>,
     known: RwSignal<Option<McpAdminSkill>>,
     latest: RwSignal<Option<McpAdminSkill>>,
-    remote_hint: RwSignal<Option<openbot_contracts::revision::RevisionSnapshot>>,
+    remote_hint: RwSignal<Option<openmybot_contracts::revision::RevisionSnapshot>>,
     original: RwSignal<Option<FrozenSkillSave>>,
     title: RwSignal<String>,
     summary: RwSignal<String>,

@@ -47,62 +47,62 @@ fn secret_json<T: serde::Serialize>(
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::account_bridge::valid_account_bridge_catalog_cursor;
-use openbot_contracts::account_bridge::{
+use openmybot_contracts::account_bridge::valid_account_bridge_catalog_cursor;
+use openmybot_contracts::account_bridge::{
     AccountBridgeConnectionDisconnected, AccountBridgeConnectionList, AccountBridgeLoginAttempt,
     AccountBridgeModelCatalogEntry, AccountBridgeModelCatalogPage,
     AccountBridgeModelCatalogRefresh, BeginAccountBridgeLogin,
 };
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::account_bridge::{
+use openmybot_contracts::account_bridge::{
     DisconnectAccountBridgeConnectionBody, RefreshAccountBridgeModelCatalogBody,
 };
-use openbot_contracts::agent::{
+use openmybot_contracts::agent::{
     AgentConnectionTestRequest, AgentConnectionVerdict, AgentMutationRequest, AgentProfile,
     CallbackTokenIssued,
 };
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::agent::{AgentProfileResponse, AgentProfilesResponse};
+use openmybot_contracts::agent::{AgentProfileResponse, AgentProfilesResponse};
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::audit::AuditEventView;
-use openbot_contracts::audit::AuditPage;
-use openbot_contracts::auth::{AuthProviderId, AuthenticationCapabilities};
+use openmybot_contracts::audit::AuditEventView;
+use openmybot_contracts::audit::AuditPage;
+use openmybot_contracts::auth::{AuthProviderId, AuthenticationCapabilities};
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::auth::{
+use openmybot_contracts::auth::{
     AuthenticationStartResponse, EnterpriseSsoRoutingAccepted, EnterpriseSsoStartRequest,
     MAX_SSO_ROUTING_EMAIL_BYTES,
 };
-use openbot_contracts::budget::{RunCostBudgetPreference, RunCostCapInput};
+use openmybot_contracts::budget::{RunCostBudgetPreference, RunCostCapInput};
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::command::MAX_CHANNEL_ROUTING_REASON_CODE_POINTS;
+use openmybot_contracts::command::MAX_CHANNEL_ROUTING_REASON_CODE_POINTS;
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::command::ThreadRunCancellationState;
+use openmybot_contracts::command::ThreadRunCancellationState;
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::command::{
+use openmybot_contracts::command::{
     BeginThreadRunBody, CreateChannelRequest, PendingInputReceipt, PendingInputState,
     RouteChannelRequest, SetThreadTitleBody, StopThreadWorkBody, ThreadCompleted, ThreadMinted,
     ThreadStatus, ThreadTitleSet,
 };
-use openbot_contracts::command::{
+use openmybot_contracts::command::{
     BeginThreadRunV2Body, BotThreadPage, PendingInputs, ThreadForegroundRunState,
     ThreadInputOutcome, ThreadStatusFilter, ThreadWorkStopped,
 };
-use openbot_contracts::command::{
+use openmybot_contracts::command::{
     ChannelDetail, ChannelPage, ChannelRoutingDecision, MAX_THREAD_MESSAGE_BYTES,
     ThreadConversationSnapshot, ThreadRunAnchor, ThreadRunCancellation, ThreadRunStarted,
 };
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::components::{
+use openmybot_contracts::components::{
     BOT_ACTIVITY_FUNCTION_NAME, ComponentDecisionRefusal, ComponentFunctionData,
     RECENT_REFUSALS_FUNCTION_NAME, is_component_human_decision_name,
     validate_component_human_decision_arguments,
 };
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::components::{
+use openmybot_contracts::components::{
     ComponentAgentGrantRequest, ComponentDraftRequest, ComponentFunctionGrantRequest,
     ComponentGovernanceReceipt, ComponentPublicationRequest,
 };
-use openbot_contracts::components::{
+use openmybot_contracts::components::{
     ComponentCatalogueAdded, ComponentCatalogueRequest, ComponentDataFunctions, ComponentDecision,
     ComponentDecisionRequest, ComponentFunctionCall, ComponentFunctionCallRequest,
     ComponentHumanDecisionAnswer, ComponentHumanDecisionResolved, ComponentRecord,
@@ -110,67 +110,67 @@ use openbot_contracts::components::{
     PendingComponentHumanDecisions, compiled_component_manifest, component_data_function_manifest,
 };
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::custom_model_catalog::CustomModelCatalogPageRequest;
-use openbot_contracts::custom_model_catalog::{CustomModelCatalogEntry, CustomModelCatalogPage};
+use openmybot_contracts::custom_model_catalog::CustomModelCatalogPageRequest;
+use openmybot_contracts::custom_model_catalog::{CustomModelCatalogEntry, CustomModelCatalogPage};
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::identity_provider::{IdentityProviderRemoved, IdentityProvidersResponse};
-use openbot_contracts::identity_provider::{
+use openmybot_contracts::identity_provider::{IdentityProviderRemoved, IdentityProvidersResponse};
+use openmybot_contracts::identity_provider::{
     MAX_IDENTITY_PROVIDER_DOMAINS, MAX_IDENTITY_PROVIDER_ID_BYTES, RegisterIdentityProviderRequest,
     RegisteredIdentityProvider,
 };
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::identity_provider::{
+use openmybot_contracts::identity_provider::{
     MAX_IDENTITY_PROVIDER_URL_BYTES, MAX_IDENTITY_PROVIDERS,
 };
-use openbot_contracts::ids::{BotId, ChannelId, RunId, ThreadId};
-use openbot_contracts::mcp::{McpConnectionDisconnected, McpConnections, McpOAuthAuthorization};
+use openmybot_contracts::ids::{BotId, ChannelId, RunId, ThreadId};
+use openmybot_contracts::mcp::{McpConnectionDisconnected, McpConnections, McpOAuthAuthorization};
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::memory::UpdateMemoryControl;
-use openbot_contracts::memory::{
+use openmybot_contracts::memory::UpdateMemoryControl;
+use openmybot_contracts::memory::{
     CorrectMemory, MemoryControl, MemoryMutation, MemoryPage, MemoryRecord,
 };
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::memory::{MemoryScope, MemoryStatus};
+use openmybot_contracts::memory::{MemoryScope, MemoryStatus};
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::people::{
+use openmybot_contracts::people::{
     AdminState, AdminStatus, ChangePersonAccess, ChangePersonRole, CurrentUserResponse,
     PersonResponse,
 };
-use openbot_contracts::people::{CurrentUser, PeoplePage, Person};
-use openbot_contracts::policy::ActionPolicyDocument;
+use openmybot_contracts::people::{CurrentUser, PeoplePage, Person};
+use openmybot_contracts::policy::ActionPolicyDocument;
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::policy::ActionPolicyResponse;
-use openbot_contracts::remote_interrupt::{
+use openmybot_contracts::policy::ActionPolicyResponse;
+use openmybot_contracts::remote_interrupt::{
     PendingRemoteInterrupts, RemoteInterruptAnswer, RemoteInterruptResolved,
     is_remote_interrupt_request_id,
 };
-use openbot_contracts::runtime_capabilities::RuntimeCapabilitiesResponse;
+use openmybot_contracts::runtime_capabilities::RuntimeCapabilitiesResponse;
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::sandboxed::SandboxedComponentDeleted;
+use openmybot_contracts::sandboxed::SandboxedComponentDeleted;
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::sandboxed::{PublishedSandboxedComponent, SandboxedComponentRecord};
-use openbot_contracts::sandboxed::{
+use openmybot_contracts::sandboxed::{PublishedSandboxedComponent, SandboxedComponentRecord};
+use openmybot_contracts::sandboxed::{
     PublishedSandboxedComponents, SandboxedComponentResponse, SandboxedComponents,
     SaveSandboxedComponentRequest, is_sandboxed_component_name,
 };
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::sdk_gateway_login::{
+use openmybot_contracts::sdk_gateway_login::{
     BeginSdkGatewayLogin, DisconnectSdkGatewayConnectionBody,
 };
-use openbot_contracts::sdk_gateway_login::{
+use openmybot_contracts::sdk_gateway_login::{
     SdkGatewayConnectionList, SdkGatewayDisconnected, SdkGatewayLogin,
     valid_sdk_gateway_connection_name, valid_sdk_gateway_uuid,
 };
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::sdk_gateway_model_catalog::RefreshSdkGatewayModelCatalogBody;
+use openmybot_contracts::sdk_gateway_model_catalog::RefreshSdkGatewayModelCatalogBody;
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::sdk_gateway_model_catalog::valid_sdk_gateway_catalog_cursor;
-use openbot_contracts::sdk_gateway_model_catalog::{
+use openmybot_contracts::sdk_gateway_model_catalog::valid_sdk_gateway_catalog_cursor;
+use openmybot_contracts::sdk_gateway_model_catalog::{
     SdkGatewayModelCatalogEntry, SdkGatewayModelCatalogPage, SdkGatewayModelCatalogRefresh,
 };
-use openbot_contracts::tool::{PendingToolApprovals, ToolApprovalDecision, ToolApprovalResolved};
-use openbot_contracts::ui::{SessionStatus, UiPreferences, UpdateUiPreferences};
-use openbot_contracts::versioned_model_selection::RunModelSelectionV2;
+use openmybot_contracts::tool::{PendingToolApprovals, ToolApprovalDecision, ToolApprovalResolved};
+use openmybot_contracts::ui::{SessionStatus, UiPreferences, UpdateUiPreferences};
+use openmybot_contracts::versioned_model_selection::RunModelSelectionV2;
 
 /// Stable, payload-free failure categories suitable for localized presentation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -464,7 +464,7 @@ async fn save_component_draft_write(
     description: &str,
 ) -> Result<ComponentRecord, ApiError> {
     validate_component_name(name).map_err(not_submitted)?;
-    let description = openbot_contracts::text::trim_ecmascript(description);
+    let description = openmybot_contracts::text::trim_ecmascript(description);
     if description.is_empty()
         || description.len() > MAX_COMPONENT_DESCRIPTION_BYTES
         || description.as_bytes().contains(&0)
@@ -597,7 +597,7 @@ pub(crate) async fn save_sandboxed_component_draft_cas(
             .map_err(CasWriteError::Unknown)?;
             if response.status() == 409 {
                 let snapshot =
-                    Request::decode::<openbot_contracts::revision::RevisionSnapshot>(&response)
+                    Request::decode::<openmybot_contracts::revision::RevisionSnapshot>(&response)
                         .await
                         .map_err(|_| CasWriteError::Unknown(ApiError::InvalidResponse))?;
                 if snapshot.current_revision() <= expected {
@@ -698,7 +698,7 @@ async fn publish_sandboxed_component_write(
         let response = Request::send(
             Request::post(&path)
                 .json(
-                    &openbot_contracts::sandboxed::SandboxedComponentRevisionRequest {
+                    &openmybot_contracts::sandboxed::SandboxedComponentRevisionRequest {
                         expected_revision,
                     },
                 )
@@ -802,7 +802,7 @@ async fn delete_sandboxed_component_write(
         let response = Request::send(
             Request::delete(&path)
                 .json(
-                    &openbot_contracts::sandboxed::SandboxedComponentRevisionRequest {
+                    &openmybot_contracts::sandboxed::SandboxedComponentRevisionRequest {
                         expected_revision,
                     },
                 )
@@ -1198,7 +1198,7 @@ pub async fn create_channel(agent_id: &BotId) -> Result<ChannelDetail, ApiError>
             return Err(status_error(response.status()));
         }
         let channel = crate::api::request::Request::decode::<
-            openbot_contracts::command::ChannelDetailResponse,
+            openmybot_contracts::command::ChannelDetailResponse,
         >(&response)
         .await
         .map(|response| response.channel)
@@ -1223,7 +1223,7 @@ pub async fn route_channel_message(
     text: &str,
     agent_id: Option<&BotId>,
 ) -> Result<ChannelRoutingDecision, ApiError> {
-    let text = openbot_contracts::text::trim_ecmascript(text);
+    let text = openmybot_contracts::text::trim_ecmascript(text);
     if text.is_empty() || text.len() > MAX_THREAD_MESSAGE_BYTES || text.as_bytes().contains(&0) {
         return Err(ApiError::InvalidResponse);
     }
@@ -1323,9 +1323,9 @@ pub async fn begin_thread_run_with_skills_and_model(
     anchor: ThreadRunAnchor,
     message: &str,
     selected_skill_slugs: &[String],
-    model_selection: Option<&openbot_contracts::model_connections::RunModelSelection>,
+    model_selection: Option<&openmybot_contracts::model_connections::RunModelSelection>,
 ) -> Result<ThreadRunStarted, ApiError> {
-    if !openbot_contracts::command::valid_selected_skill_slugs(selected_skill_slugs) {
+    if !openmybot_contracts::command::valid_selected_skill_slugs(selected_skill_slugs) {
         return Err(ApiError::InvalidResponse);
     }
     if model_selection.is_some_and(|selection| !selection.is_valid()) {
@@ -1393,7 +1393,7 @@ pub async fn begin_thread_run_v2(
     selected_skill_slugs: &[String],
     model_selection: &RunModelSelectionV2,
 ) -> Result<ThreadRunStarted, ApiError> {
-    if !openbot_contracts::command::valid_selected_skill_slugs(selected_skill_slugs) {
+    if !openmybot_contracts::command::valid_selected_skill_slugs(selected_skill_slugs) {
         return Err(ApiError::InvalidResponse);
     }
     validate_agent_id(agent_id.as_str())?;
@@ -1588,7 +1588,7 @@ pub async fn list_pending_inputs(thread_id: &ThreadId) -> Result<PendingInputs, 
         let inputs = crate::api::request::Request::decode::<PendingInputs>(&response)
             .await
             .map_err(|_| ApiError::InvalidResponse)?;
-        if inputs.items.len() > openbot_contracts::command::THREAD_PENDING_INPUTS_MAX as usize {
+        if inputs.items.len() > openmybot_contracts::command::THREAD_PENDING_INPUTS_MAX as usize {
             return Err(ApiError::InvalidResponse);
         }
         Ok(inputs)
@@ -2605,7 +2605,7 @@ pub async fn load_thread_conversation(
         let cancellable_matches = !snapshot.active_run_cancellable
             || matches!(
                 snapshot.active_run_state,
-                Some(openbot_contracts::command::ThreadForegroundRunState::Running)
+                Some(openmybot_contracts::command::ThreadForegroundRunState::Running)
             );
         if !active_shape_matches
             || !cancellable_matches
@@ -2940,7 +2940,7 @@ struct AgentWriteIntent {
     name: String,
     title: String,
     role_description: String,
-    visibility: openbot_contracts::agent::AgentVisibility,
+    visibility: openmybot_contracts::agent::AgentVisibility,
     endpoint: Option<String>,
     replacement_auth: bool,
 }
@@ -2948,11 +2948,11 @@ struct AgentWriteIntent {
 #[cfg(any(target_arch = "wasm32", test))]
 impl AgentWriteIntent {
     fn new(request: &AgentMutationRequest) -> Result<Self, ApiError> {
-        use openbot_contracts::agent::{
+        use openmybot_contracts::agent::{
             MAX_AGENT_ENDPOINT_BYTES, MAX_AGENT_NAME_BYTES, MAX_AGENT_ROLE_DESCRIPTION_BYTES,
             MAX_AGENT_TITLE_BYTES,
         };
-        use openbot_contracts::text::trim_ecmascript;
+        use openmybot_contracts::text::trim_ecmascript;
         let name = trim_ecmascript(&request.name);
         let title = trim_ecmascript(&request.title);
         let role_description = trim_ecmascript(&request.role_description);
@@ -3024,7 +3024,7 @@ fn validate_agent_duplicate_receipt(
 ) -> Result<(), ApiError> {
     validate_agent_id(profile.id.as_str())?;
     if profile.id.as_str() == source_id
-        || profile.visibility != openbot_contracts::agent::AgentVisibility::Private
+        || profile.visibility != openmybot_contracts::agent::AgentVisibility::Private
         || profile.endpoint.is_some()
         || profile.has_auth
         || profile.has_callback_token
@@ -3097,7 +3097,7 @@ pub async fn load_channel(channel_id: &str) -> Result<ChannelDetail, ApiError> {
         if !response.ok() {
             return Err(status_error(response.status()));
         }
-        crate::api::request::Request::decode::<openbot_contracts::command::ChannelDetailResponse>(
+        crate::api::request::Request::decode::<openmybot_contracts::command::ChannelDetailResponse>(
             &response,
         )
         .await
@@ -3195,14 +3195,16 @@ pub async fn list_memories(cursor: Option<&str>) -> Result<MemoryPage, ApiError>
 /// Recall only the current actor's User-scope entries through the existing read-only endpoint.
 pub async fn recall_user_memories(
     query: &str,
-) -> Result<openbot_contracts::memory::MemoryRecall, ApiError> {
+) -> Result<openmybot_contracts::memory::MemoryRecall, ApiError> {
     if query.trim().is_empty() || query.len() > 4096 || query.as_bytes().contains(&0) {
         return Err(ApiError::NotSubmitted);
     }
     #[cfg(target_arch = "wasm32")]
     {
         use crate::api::request::Request;
-        use openbot_contracts::memory::{MemoryRecall, MemoryScope, MemoryStatus, RecallMemories};
+        use openmybot_contracts::memory::{
+            MemoryRecall, MemoryScope, MemoryStatus, RecallMemories,
+        };
         let input = RecallMemories {
             query: query.to_owned(),
             tags: Vec::new(),
@@ -3242,7 +3244,7 @@ pub async fn recall_user_memories(
 
 /// Persist an explicitly reviewed message memory. No owner or origin is accepted from the renderer.
 pub async fn remember_memory_record(
-    input: openbot_contracts::memory::RememberMemory,
+    input: openmybot_contracts::memory::RememberMemory,
 ) -> Result<MemoryRecord, ApiError> {
     if input.content.trim().is_empty()
         || input.content.len() > 64 * 1024
@@ -3267,7 +3269,7 @@ pub async fn remember_memory_record(
             .map_err(|_| ApiError::InvalidResponse)?;
         validate_memory_record(&record)?;
         if record.status != MemoryStatus::Active
-            || record.origin != openbot_contracts::memory::MemoryOrigin::UserAction
+            || record.origin != openmybot_contracts::memory::MemoryOrigin::UserAction
             || record.content.as_deref() != Some(input.content.as_str())
             || record.scope != input.scope
             || record.memory_kind != input.memory_kind
@@ -3761,7 +3763,7 @@ pub async fn load_people_page(search: &str, cursor: Option<&str>) -> Result<Peop
 /// Commit one role mutation for a Server-selected person row.
 pub async fn change_person_role(
     user_id: &str,
-    role: openbot_contracts::auth::Role,
+    role: openmybot_contracts::auth::Role,
 ) -> Result<Person, ApiError> {
     crate::configuration_writes::track(
         crate::configuration_writes::ConfigurationKind::People,
@@ -3773,7 +3775,7 @@ pub async fn change_person_role(
 
 async fn change_person_role_write(
     user_id: &str,
-    role: openbot_contracts::auth::Role,
+    role: openmybot_contracts::auth::Role,
 ) -> Result<Person, ApiError> {
     let path = person_mutation_path(user_id, "role").map_err(not_submitted)?;
     #[cfg(target_arch = "wasm32")]
@@ -4022,7 +4024,7 @@ fn validate_ui_preference_receipt(
 #[cfg(test)]
 mod ui_preference_receipt_tests {
     use super::*;
-    use openbot_contracts::ui::UiTheme;
+    use openmybot_contracts::ui::UiTheme;
 
     #[test]
     fn preference_get_and_save_require_committed_metadata_and_exact_expected_revision() {
@@ -4405,7 +4407,7 @@ fn validate_published_sandboxed_component(
 #[cfg(any(target_arch = "wasm32", test))]
 fn validate_component_record(record: &ComponentRecord) -> Result<(), ApiError> {
     validate_component_name(&record.name)?;
-    if record.kind == openbot_contracts::components::CompiledComponentKind::Sandboxed
+    if record.kind == openmybot_contracts::components::CompiledComponentKind::Sandboxed
         && (!is_sandboxed_component_name(&record.name) || !record.functions.is_empty())
     {
         return Err(ApiError::InvalidResponse);
@@ -5368,7 +5370,7 @@ pub(crate) fn is_sensitive_write_session_not_fresh(body: &str) -> bool {
     body.len() <= MAX_ERROR_CODE_BODY_BYTES
         && serde_json::from_str::<RefusalCode>(body).is_ok_and(|envelope| {
             envelope.code
-                == openbot_contracts::error::ErrorCode::SENSITIVE_WRITE_SESSION_NOT_FRESH.as_str()
+                == openmybot_contracts::error::ErrorCode::SENSITIVE_WRITE_SESSION_NOT_FRESH.as_str()
         })
 }
 
@@ -5427,11 +5429,11 @@ fn status_error(status: u16) -> ApiError {
 mod tests {
     use std::collections::BTreeMap;
 
-    use openbot_contracts::components::{
+    use openmybot_contracts::components::{
         ASK_APPROVAL_COMPONENT_NAME, CompiledComponentKind, PendingComponentHumanDecision,
         SHOW_QUOTE_COMPONENT_NAME,
     };
-    use openbot_contracts::memory::{MemoryKind, MemoryOrigin, MemorySensitivity};
+    use openmybot_contracts::memory::{MemoryKind, MemoryOrigin, MemorySensitivity};
     use time::OffsetDateTime;
 
     use super::*;
@@ -5477,7 +5479,7 @@ mod tests {
             "/api/me/remote-interrupts/018f6f8a-5f4b-7c2d-8a31-111111111111"
         );
         assert!(remote_interrupt_answer_path("").is_err());
-        let interrupt = openbot_contracts::remote_interrupt::PendingRemoteInterrupt {
+        let interrupt = openmybot_contracts::remote_interrupt::PendingRemoteInterrupt {
             request_id: "018f6f8a-5f4b-7c2d-8a31-111111111111".to_owned(),
             run_id: "run-1".to_owned(),
             agent_id: "bot-1".to_owned(),
@@ -5553,7 +5555,7 @@ mod tests {
     fn mcp_page() -> McpConnections {
         McpConnections {
             available_server_ids: vec!["google-drive".to_owned()],
-            connections: vec![openbot_contracts::mcp::McpConnection {
+            connections: vec![openmybot_contracts::mcp::McpConnection {
                 server_id: "google-drive".to_owned(),
                 scope: "https://www.googleapis.com/auth/drive.readonly".to_owned(),
                 connected_at: OffsetDateTime::UNIX_EPOCH,
@@ -5635,7 +5637,7 @@ mod tests {
         );
 
         let grants = GrantedCompiledComponents {
-            components: vec![openbot_contracts::components::GrantedCompiledComponent {
+            components: vec![openmybot_contracts::components::GrantedCompiledComponent {
                 name: SHOW_QUOTE_COMPONENT_NAME.to_owned(),
                 description: "published quote".to_owned(),
             }],
@@ -5686,9 +5688,9 @@ mod tests {
         };
         assert!(validate_component_data_functions(&functions).is_ok());
         let valid_call = ComponentFunctionCall::succeeded(ComponentFunctionData::BotActivity(
-            openbot_contracts::components::BotActivityReport {
+            openmybot_contracts::components::BotActivityReport {
                 days: 7,
-                rows: vec![openbot_contracts::components::BotActivityRow {
+                rows: vec![openmybot_contracts::components::BotActivityRow {
                     bot: "agent-one".to_owned(),
                     actions: 3,
                 }],
@@ -5705,7 +5707,7 @@ mod tests {
         assert_eq!(
             validate_component_function_call(
                 &ComponentFunctionCall::failed(
-                    openbot_contracts::components::ComponentFunctionError::ReadFailed,
+                    openmybot_contracts::components::ComponentFunctionError::ReadFailed,
                 ),
                 BOT_ACTIVITY_FUNCTION_NAME,
                 200,
@@ -6056,8 +6058,8 @@ mod tests {
             ApiError::InvalidResponse
         );
         let event = AuditEventView {
-            id: openbot_contracts::ids::AuditEventId::new("event-1"),
-            actor_user_id: Some(openbot_contracts::ids::ActorId::new("actor-1")),
+            id: openmybot_contracts::ids::AuditEventId::new("event-1"),
+            actor_user_id: Some(openmybot_contracts::ids::ActorId::new("actor-1")),
             event_type: "tool.approval_granted".to_owned(),
             target_type: "tool_approval".to_owned(),
             target_id: Some("approval-1".to_owned()),
@@ -6099,11 +6101,11 @@ mod tests {
         );
 
         let person = Person {
-            id: openbot_contracts::ids::ActorId::new("person-1"),
+            id: openmybot_contracts::ids::ActorId::new("person-1"),
             email: "person-1@example.test".to_owned(),
             name: Some("Person One".to_owned()),
             image: None,
-            role: openbot_contracts::auth::Role::User,
+            role: openmybot_contracts::auth::Role::User,
             providers: vec!["google".to_owned(), "okta".to_owned()],
             last_signed_in_at: Some(OffsetDateTime::UNIX_EPOCH),
             revoked: false,
@@ -6147,7 +6149,7 @@ mod tests {
             provider_id: "acme-saml".to_owned(),
             issuer: "urn:acme:idp".to_owned(),
             domain: "acme.example,second.example".to_owned(),
-            protocol: openbot_contracts::identity_provider::SsoProtocol::Saml,
+            protocol: openmybot_contracts::identity_provider::SsoProtocol::Saml,
             registered_by: Some("actor".to_owned()),
         };
         assert!(validate_identity_providers(core::slice::from_ref(&provider)).is_ok());
@@ -6160,14 +6162,14 @@ mod tests {
             provider_id: "other-saml".to_owned(),
             issuer: "urn:other:idp".to_owned(),
             domain: "second.example".to_owned(),
-            protocol: openbot_contracts::identity_provider::SsoProtocol::Saml,
+            protocol: openmybot_contracts::identity_provider::SsoProtocol::Saml,
             registered_by: None,
         };
         let first = RegisteredIdentityProvider {
             provider_id: "acme-saml".to_owned(),
             issuer: "urn:acme:idp".to_owned(),
             domain: "acme.example,second.example".to_owned(),
-            protocol: openbot_contracts::identity_provider::SsoProtocol::Saml,
+            protocol: openmybot_contracts::identity_provider::SsoProtocol::Saml,
             registered_by: None,
         };
         assert_eq!(
@@ -6179,7 +6181,7 @@ mod tests {
     #[test]
     fn action_policy_receipt_must_be_present_and_exact() {
         let requested = ActionPolicyDocument {
-            mode: openbot_contracts::policy::ActionPolicyMode::DryRun,
+            mode: openmybot_contracts::policy::ActionPolicyMode::DryRun,
             deny: vec!["intent == \"activate\"".to_owned()],
             allow: vec!["true".to_owned()],
         };
@@ -6214,7 +6216,7 @@ mod tests {
 
     #[test]
     fn agent_write_ack_must_bind_target_and_normalized_public_intent() {
-        use openbot_contracts::agent::AgentVisibility;
+        use openmybot_contracts::agent::AgentVisibility;
         let request = AgentMutationRequest {
             name: "\u{FEFF}Ada ".into(),
             title: " Assistant ".into(),
@@ -6498,7 +6500,7 @@ mod tests {
             format!("/api/me/custom-model-catalog?cursor={uuid}")
         );
         let hex_cursor =
-            openbot_contracts::sdk_gateway_model_catalog::encode_sdk_gateway_catalog_cursor(
+            openmybot_contracts::sdk_gateway_model_catalog::encode_sdk_gateway_catalog_cursor(
                 &format!("sdk_gateway:{uuid}:gpt-5"),
             );
         assert_eq!(
@@ -6547,7 +6549,7 @@ mod tests {
             account_bridge_disconnect_path(uuid).unwrap(),
             format!("/api/me/account-bridge-connections/{uuid}")
         );
-        let hex_cursor = openbot_contracts::account_bridge::encode_account_bridge_catalog_cursor(
+        let hex_cursor = openmybot_contracts::account_bridge::encode_account_bridge_catalog_cursor(
             &format!("account_bridge:{uuid}:gpt-5"),
         );
         assert_eq!(

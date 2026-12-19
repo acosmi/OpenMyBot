@@ -2,7 +2,7 @@
 
 use leptos::prelude::*;
 use leptos::{ev::KeyboardEvent, html};
-pub use openbot_contracts::ui::UiTheme as Theme;
+pub use openmybot_contracts::ui::UiTheme as Theme;
 
 use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;

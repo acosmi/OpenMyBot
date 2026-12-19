@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 #[cfg(any(test, target_arch = "wasm32"))]
-use openbot_contracts::desktop::DesktopStructuredEventFrame;
+use openmybot_contracts::desktop::DesktopStructuredEventFrame;
 
 #[cfg(any(test, target_arch = "wasm32"))]
 const MAX_REORDERED_CHANNEL_FRAMES: usize = 257;
@@ -160,8 +160,8 @@ mod wasm {
     use std::rc::Rc;
 
     use js_sys::{Function, JSON, Promise, Reflect};
-    use openbot_contracts::command::{AppEvent, SubscriptionRequest};
-    use openbot_contracts::desktop::{
+    use openmybot_contracts::command::{AppEvent, SubscriptionRequest};
+    use openmybot_contracts::desktop::{
         DESKTOP_STRUCTURED_CLOSE_COMMAND, DESKTOP_STRUCTURED_OPEN_COMMAND,
         DESKTOP_STRUCTURED_SUBSCRIPTION_ID_EXCLUSIVE_LIMIT, DesktopStructuredEventFrame,
         DesktopStructuredStreamKind, DesktopStructuredSubscriptionCloseRequest,
@@ -690,8 +690,8 @@ pub(crate) fn is_tauri_host() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use openbot_contracts::command::{AppEvent, SubscriptionRequest};
-    use openbot_contracts::desktop::{
+    use openmybot_contracts::command::{AppEvent, SubscriptionRequest};
+    use openmybot_contracts::desktop::{
         DesktopStructuredEventFrame, DesktopStructuredGapCause, DesktopStructuredSequenceGap,
         DesktopStructuredStreamKind, DesktopStructuredTerminalReason,
     };

@@ -6,7 +6,7 @@ use crate::{
     primitives::{Badge, BadgeTone, Button, ButtonSize, ButtonVariant, Notice, NoticeTone},
 };
 use leptos::prelude::*;
-use openbot_contracts::auth::Role;
+use openmybot_contracts::auth::Role;
 
 #[component]
 pub(super) fn AccountSummary() -> impl IntoView {

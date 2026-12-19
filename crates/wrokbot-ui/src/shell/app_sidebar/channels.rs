@@ -7,10 +7,10 @@ use std::collections::HashSet;
 use leptos::prelude::*;
 use leptos_router::hooks::use_location;
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::command::ChannelPage;
-use openbot_contracts::command::ChannelSummary;
+use openmybot_contracts::command::ChannelPage;
+use openmybot_contracts::command::ChannelSummary;
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::command::{AppEvent, SubscriptionRequest};
+use openmybot_contracts::command::{AppEvent, SubscriptionRequest};
 
 use crate::api::channel_route_href;
 #[cfg(target_arch = "wasm32")]
@@ -222,7 +222,7 @@ fn install_channel_socket(reload_generation: RwSignal<u64>) {
     leptos::task::spawn_local_scoped_with_cancellation(async move {
         use futures_util::StreamExt as _;
         use gloo_net::websocket::{Message, futures::WebSocket};
-        use openbot_contracts::command::ChannelActivityEvent;
+        use openmybot_contracts::command::ChannelActivityEvent;
 
         let mut retry = FIRST_RETRY_MS;
         loop {
@@ -345,7 +345,7 @@ fn next_retry(current: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openbot_contracts::ids::ChannelId;
+    use openmybot_contracts::ids::ChannelId;
     use time::macros::datetime;
 
     fn channel(id: &str, name: &str, message: Option<&str>) -> ChannelSummary {

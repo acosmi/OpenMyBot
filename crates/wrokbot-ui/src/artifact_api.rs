@@ -1,7 +1,7 @@
 //! Selected native USER saves and current metadata. A registration ACK is not a byte reader.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
-use openbot_contracts::{
+use openmybot_contracts::{
     artifacts::{
         ArtifactGoneStatus, ArtifactMetadata, ArtifactRegistrationReceipt, ArtifactRetentionClass,
         ArtifactWorkspace, MAX_ARTIFACT_BYTES, SaveRunMessageTextArtifact,
@@ -436,7 +436,7 @@ pub(crate) async fn metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openbot_contracts::{
+    use openmybot_contracts::{
         artifacts::ArtifactRecordMetadata,
         ids::{DeploymentId, RunId, TenantId, ThreadId},
     };

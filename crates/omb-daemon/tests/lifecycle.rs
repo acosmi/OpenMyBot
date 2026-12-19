@@ -1717,14 +1717,14 @@ async fn daemon_serves_status_run_and_refusals_for_approve_deny_cancel_over_the_
 }
 
 #[tokio::test]
-#[ignore = "own PG17.11 and OMB_TEST_OPENMYBOT_BIN; serial"]
+#[ignore = "own PG17.11 and OMB_TEST_OPENBOT_BIN; serial"]
 async fn cli_approve_checks_the_input_fingerprint_on_the_running_daemon() {
     if child_entry().await {
         return;
     }
     let binary = PathBuf::from(
-        std::env::var_os("OMB_TEST_OPENMYBOT_BIN")
-            .expect("OMB_TEST_OPENMYBOT_BIN: absolute path of the test CLI"),
+        std::env::var_os("OMB_TEST_OPENBOT_BIN")
+            .expect("OMB_TEST_OPENBOT_BIN: absolute path of the test CLI"),
     );
     assert!(binary.is_absolute());
     let fixture = Fixture::new();
@@ -2759,7 +2759,7 @@ async fn daemon_resumed_after_sigstop_records_daemon_suspended_gap_and_resumes_h
 
 // ---- Layer 2: the real CrabCode host under the release binary ---------------------------------
 
-use openbot_contracts::ids::{DeploymentId, thread::ThreadIdentity};
+use openmybot_contracts::ids::{DeploymentId, thread::ThreadIdentity};
 use sha2::Digest as _;
 
 /// The release binary's daemon in a process group of its own, with only `HOME` (the real home:
@@ -2850,7 +2850,7 @@ async fn real_crabcode_daemon_recheck_with_cli_approve_and_cancel() {
         PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} is required")))
     };
     let crabcode = required("OMB_REAL_CRABCODE_BIN");
-    let binary = required("OMB_REAL_OPENMYBOT_BIN");
+    let binary = required("OMB_REAL_OPENBOT_BIN");
     assert!(crabcode.is_absolute() && binary.is_absolute());
     let sandbox = fs::canonicalize(required("OMB_REAL_RECHECK_SANDBOX")).unwrap();
     let report_path = required("OMB_REAL_RECHECK_REPORT");

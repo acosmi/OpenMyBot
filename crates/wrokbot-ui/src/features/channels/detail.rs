@@ -2,7 +2,7 @@
 
 use leptos::prelude::*;
 use leptos_router::hooks::use_params_map;
-use openbot_contracts::command::ChannelDetail;
+use openmybot_contracts::command::ChannelDetail;
 
 #[cfg(target_arch = "wasm32")]
 use crate::api::load_channel;

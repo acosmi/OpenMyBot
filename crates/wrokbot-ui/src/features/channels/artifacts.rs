@@ -2,7 +2,7 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 use leptos::prelude::*;
-use openbot_contracts::{
+use openmybot_contracts::{
     artifacts::{
         ArtifactGoneStatus, ArtifactMetadata, ArtifactRegistrationReceipt,
         SaveRunMessageTextArtifact,
@@ -125,9 +125,9 @@ impl SourceJoin {
             || !ThreadIdentity::is_plausible(&thread)
             || intent.message.is_empty()
             || intent.message.len() > MAX_THREAD_MESSAGE_BYTES
-            || !openbot_contracts::artifacts::is_valid_artifact_identity(intent.run_id.as_str())
-            || !openbot_contracts::artifacts::is_valid_artifact_identity(intent.agent_id.as_str())
-            || !openbot_contracts::artifacts::is_valid_artifact_identity(actor.actor.as_str())
+            || !openmybot_contracts::artifacts::is_valid_artifact_identity(intent.run_id.as_str())
+            || !openmybot_contracts::artifacts::is_valid_artifact_identity(intent.agent_id.as_str())
+            || !openmybot_contracts::artifacts::is_valid_artifact_identity(actor.actor.as_str())
         {
             return None;
         }
@@ -186,7 +186,7 @@ impl SourceJoin {
         if event.terminal
             || payload.run_id != self.run
             || payload.bot_id != self.bot
-            || !openbot_contracts::artifacts::is_valid_artifact_identity(&payload.message_id)
+            || !openmybot_contracts::artifacts::is_valid_artifact_identity(&payload.message_id)
             || self
                 .started
                 .as_ref()
@@ -289,8 +289,8 @@ struct OriginIntent {
     bot: BotId,
     text_sha256: String,
     skills: Vec<String>,
-    model: Option<openbot_contracts::model_connections::RunModelSelection>,
-    model_v2: Option<openbot_contracts::versioned_model_selection::RunModelSelectionV2>,
+    model: Option<openmybot_contracts::model_connections::RunModelSelection>,
+    model_v2: Option<openmybot_contracts::versioned_model_selection::RunModelSelectionV2>,
 }
 
 impl OriginIntent {
@@ -299,18 +299,18 @@ impl OriginIntent {
         bot: &BotId,
         text: &str,
         skills: &[String],
-        model: &Option<openbot_contracts::model_connections::RunModelSelection>,
-        model_v2: &Option<openbot_contracts::versioned_model_selection::RunModelSelectionV2>,
+        model: &Option<openmybot_contracts::model_connections::RunModelSelection>,
+        model_v2: &Option<openmybot_contracts::versioned_model_selection::RunModelSelectionV2>,
     ) -> Option<Self> {
         if text.is_empty()
             || text.len() > MAX_THREAD_MESSAGE_BYTES
-            || !openbot_contracts::artifacts::is_valid_artifact_identity(run.as_str())
-            || !openbot_contracts::artifacts::is_valid_artifact_identity(bot.as_str())
-            || !openbot_contracts::command::valid_selected_skill_slugs(skills)
+            || !openmybot_contracts::artifacts::is_valid_artifact_identity(run.as_str())
+            || !openmybot_contracts::artifacts::is_valid_artifact_identity(bot.as_str())
+            || !openmybot_contracts::command::valid_selected_skill_slugs(skills)
             || (model.is_some() && model_v2.is_some())
             || model.as_ref().is_some_and(|model| !model.is_valid())
             || model_v2.as_ref().is_some_and(|model| {
-                !openbot_contracts::versioned_model_selection::VersionedRunModelSelection::V2(
+                !openmybot_contracts::versioned_model_selection::VersionedRunModelSelection::V2(
                     model.clone(),
                 )
                 .is_valid()
@@ -384,14 +384,14 @@ fn handoff_budget(
 ) -> Option<usize> {
     if intent.message.is_empty()
         || intent.message.len() > MAX_THREAD_MESSAGE_BYTES
-        || !openbot_contracts::command::valid_selected_skill_slugs(&intent.selected_skill_slugs)
+        || !openmybot_contracts::command::valid_selected_skill_slugs(&intent.selected_skill_slugs)
         || (intent.model_selection.is_some() && intent.model_selection_v2.is_some())
         || intent
             .model_selection
             .as_ref()
             .is_some_and(|model| !model.is_valid())
         || intent.model_selection_v2.as_ref().is_some_and(|model| {
-            !openbot_contracts::versioned_model_selection::VersionedRunModelSelection::V2(
+            !openmybot_contracts::versioned_model_selection::VersionedRunModelSelection::V2(
                 model.clone(),
             )
             .is_valid()
@@ -1704,8 +1704,8 @@ impl ArtifactActions {
         bot: &BotId,
         text: &str,
         skills: &[String],
-        model: &Option<openbot_contracts::model_connections::RunModelSelection>,
-        model_v2: &Option<openbot_contracts::versioned_model_selection::RunModelSelectionV2>,
+        model: &Option<openmybot_contracts::model_connections::RunModelSelection>,
+        model_v2: &Option<openmybot_contracts::versioned_model_selection::RunModelSelectionV2>,
     ) -> Option<ChannelOriginLease> {
         let owner = Owner::current()?.downgrade();
         let intent = OriginIntent::new(run, bot, text, skills, model, model_v2)?;
@@ -2341,7 +2341,7 @@ mod tests {
 
     fn snapshot() -> ThreadConversationSnapshot {
         ThreadConversationSnapshot {
-            messages: vec![openbot_contracts::command::ThreadHistoryMessage {
+            messages: vec![openmybot_contracts::command::ThreadHistoryMessage {
                 id: "exact-message".into(),
                 role: ThreadHistoryRole::User,
                 content: intent().message,
@@ -2954,7 +2954,7 @@ mod tests {
                 "thread" => observer.thread.set(Some(ThreadId::new("other-thread"))),
                 "bot" => observer.bot.set_value(Some(BotId::new("other-bot"))),
                 "anchor" => observer.anchor.set_value(ThreadRunAnchor::Channel {
-                    channel_id: openbot_contracts::ids::ChannelId::new("other-channel"),
+                    channel_id: openmybot_contracts::ids::ChannelId::new("other-channel"),
                 }),
                 "mount" => observer.state.update(|state| {
                     let join = state.join.as_mut().unwrap();
@@ -3074,10 +3074,10 @@ mod tests {
     fn channel_intent() -> RunIntent {
         let mut intent = intent();
         intent.anchor = ThreadRunAnchor::Channel {
-            channel_id: openbot_contracts::ids::ChannelId::new("channel-1"),
+            channel_id: openmybot_contracts::ids::ChannelId::new("channel-1"),
         };
         intent.selected_skill_slugs = vec!["review".into(), "summarize".into()];
-        intent.model_selection = Some(openbot_contracts::model_connections::RunModelSelection {
+        intent.model_selection = Some(openmybot_contracts::model_connections::RunModelSelection {
             connection_id: "01991389-7380-7000-8000-000000000001".into(),
             expected_revision: 1,
         });
@@ -3221,7 +3221,7 @@ mod tests {
                 1 => bot = BotId::new("other-bot"),
                 _ => {
                     anchor = ThreadRunAnchor::Channel {
-                        channel_id: openbot_contracts::ids::ChannelId::new("other-channel"),
+                        channel_id: openmybot_contracts::ids::ChannelId::new("other-channel"),
                     }
                 }
             }
@@ -3732,8 +3732,8 @@ mod tests {
     #[test]
     fn channel_handoff_tracks_model_selection_v2_and_enforces_mutual_exclusion_and_budget() {
         let conn = "01991389-7380-7000-8000-000000000099";
-        let v2 = openbot_contracts::versioned_model_selection::RunModelSelectionV2::new(
-            openbot_contracts::versioned_model_selection::ModelSelectionIntentSource::SdkGateway,
+        let v2 = openmybot_contracts::versioned_model_selection::RunModelSelectionV2::new(
+            openmybot_contracts::versioned_model_selection::ModelSelectionIntentSource::SdkGateway,
             conn.to_owned(),
             2,
             format!("sdk_gateway:{conn}:openai:gpt-5"),
@@ -3750,8 +3750,8 @@ mod tests {
         // Changing v2 revision or model breaks match.
         let mut drifted = intent.clone();
         drifted.model_selection_v2 = Some(
-            openbot_contracts::versioned_model_selection::RunModelSelectionV2::new(
-                openbot_contracts::versioned_model_selection::ModelSelectionIntentSource::SdkGateway,
+            openmybot_contracts::versioned_model_selection::RunModelSelectionV2::new(
+                openmybot_contracts::versioned_model_selection::ModelSelectionIntentSource::SdkGateway,
                 conn.to_owned(),
                 2,
                 format!("sdk_gateway:{conn}:openai:gpt-5"),

@@ -1,6 +1,6 @@
 # `cargo xtask <子命令>` 的唯一入口。
 #
-# xtask 是 `openbot-testkit` 的 bin target（`required-features = ["xtask"]`），
+# xtask 是 `openmybot-testkit` 的 bin target（`required-features = ["xtask"]`），
 # 刻意不是第 11 个 crate —— 理由见仓根 Cargo.toml 顶部注释与 v3 §5.1。
 # 结尾的 `--` 把用户参数原样透传给二进制，而不是被 `cargo run` 自己吃掉。
 [alias]
@@ -11,7 +11,7 @@
 # `failed to remove file target/debug/xtask.exe: 拒绝访问 (os error 5)`，
 # 同一条命令在 Linux 上却恒绿。判据本身钉在 `xtask.rs::driver_conflicts_with_child_target`，
 # 改了这里而没改那里，`cargo xtask ci` 会当场拒跑并打印两条路径。
-xtask = "run -p openbot-testkit --features xtask --target-dir target-xtask --bin xtask --"
+xtask = "run -p openmybot-testkit --features xtask --target-dir target-xtask --bin xtask --"
 
 # samael/xmlsec 在 macOS 必须让 Rust `libxml` crate 与 Homebrew xmlsec1 加载**同一份** libxml2。
 # 否则前者经 Xcode pkg-config 落到 `/usr/lib/libxml2.2.dylib`，后者加载 Homebrew 2.15，

@@ -11,7 +11,7 @@ use crate::{
     revision_editor::{Apply, AttemptToken, EditorCore, FailureClass, Phase},
 };
 use leptos::prelude::*;
-use openbot_contracts::model_connections::ModelConnection;
+use openmybot_contracts::model_connections::ModelConnection;
 
 #[derive(Clone, Copy)]
 enum ReadChoice {
@@ -28,7 +28,7 @@ struct ModelDriver {
     name: RwSignal<String>,
     model: RwSignal<String>,
     latest: RwSignal<Option<ModelConnection>>,
-    hint: RwSignal<Option<openbot_contracts::revision::RevisionSnapshot>>,
+    hint: RwSignal<Option<openmybot_contracts::revision::RevisionSnapshot>>,
     retained: StoredValue<Option<(AttemptToken, MetadataChange)>>,
     reading: RwSignal<bool>,
     read_failed: RwSignal<bool>,
@@ -249,7 +249,7 @@ impl ModelDriver {
                 if let Some(Some(hint)) = self.hint.try_get_untracked()
                     && (row.revision < hint.current_revision()
                         || row.revision == hint.current_revision()
-                            && openbot_contracts::revision::RevisionSnapshot::from_public(
+                            && openmybot_contracts::revision::RevisionSnapshot::from_public(
                                 row.revision,
                                 row.updated_at,
                                 &row,

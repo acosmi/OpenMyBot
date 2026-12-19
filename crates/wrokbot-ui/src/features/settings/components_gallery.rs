@@ -4,7 +4,7 @@
 
 use leptos::prelude::*;
 use leptos_router::hooks::use_params_map;
-use openbot_contracts::components::{CompiledComponentKind, ComponentRecord, ComponentRecords};
+use openmybot_contracts::components::{CompiledComponentKind, ComponentRecord, ComponentRecords};
 
 use crate::api::component_gallery_href;
 #[cfg(target_arch = "wasm32")]

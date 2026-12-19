@@ -2,12 +2,12 @@
 
 use leptos::prelude::*;
 use leptos_router::hooks::{use_navigate, use_query_map};
-use openbot_contracts::agent::AgentProfile;
-use openbot_contracts::command::ChannelDetail;
-use openbot_contracts::ids::{BotId, RunId};
-use openbot_contracts::model_connections::RunModelSelection;
-use openbot_contracts::text::trim_ecmascript;
-use openbot_contracts::versioned_model_selection::RunModelSelectionV2;
+use openmybot_contracts::agent::AgentProfile;
+use openmybot_contracts::command::ChannelDetail;
+use openmybot_contracts::ids::{BotId, RunId};
+use openmybot_contracts::model_connections::RunModelSelection;
+use openmybot_contracts::text::trim_ecmascript;
+use openmybot_contracts::versioned_model_selection::RunModelSelectionV2;
 
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::api::ApiError;
@@ -163,7 +163,7 @@ pub(crate) struct StartFailure {
 pub(crate) struct StartedChannel {
     pub(crate) attempt: StartAttempt,
     pub(crate) channel: ChannelDetail,
-    pub(crate) ack: Option<openbot_contracts::command::ThreadRunStarted>,
+    pub(crate) ack: Option<openmybot_contracts::command::ThreadRunStarted>,
     pub(crate) handoff: Option<super::artifacts::ChannelHandoffToken>,
 }
 
@@ -181,7 +181,7 @@ impl StartedChannel {
     fn acknowledged(
         attempt: StartAttempt,
         channel: ChannelDetail,
-        ack: openbot_contracts::command::ThreadRunStarted,
+        ack: openmybot_contracts::command::ThreadRunStarted,
         handoff: Option<super::artifacts::ChannelHandoffToken>,
     ) -> Self {
         Self {
@@ -259,7 +259,7 @@ pub(crate) async fn execute_start_attempt(
             error: None,
         }));
     };
-    let anchor = openbot_contracts::command::ThreadRunAnchor::Channel {
+    let anchor = openmybot_contracts::command::ThreadRunAnchor::Channel {
         channel_id: channel.id.clone(),
     };
     let intent = RunIntent {
@@ -920,7 +920,7 @@ fn install_recipient_loader(
 
 #[cfg(test)]
 mod tests {
-    use openbot_contracts::ids::{ChannelId, ThreadId};
+    use openmybot_contracts::ids::{ChannelId, ThreadId};
 
     use super::*;
 
@@ -1017,7 +1017,7 @@ mod tests {
             "runId": "opaque run", "messageSequence": 0,
             "eventSequence": 0, "replayed": false
         });
-        let ack: openbot_contracts::command::ThreadRunStarted =
+        let ack: openmybot_contracts::command::ThreadRunStarted =
             serde_json::from_value(packet.clone()).unwrap();
         let started = StartedChannel::acknowledged(attempt.clone(), channel, ack, None);
         assert_eq!(started.ack.as_ref().unwrap().message_sequence, 0);
@@ -1028,13 +1028,13 @@ mod tests {
             let mut missing = packet.clone();
             missing.as_object_mut().unwrap().remove(field);
             assert!(
-                serde_json::from_value::<openbot_contracts::command::ThreadRunStarted>(missing)
+                serde_json::from_value::<openmybot_contracts::command::ThreadRunStarted>(missing)
                     .is_err()
             );
             let mut null = packet.clone();
             null[field] = serde_json::Value::Null;
             assert!(
-                serde_json::from_value::<openbot_contracts::command::ThreadRunStarted>(null)
+                serde_json::from_value::<openmybot_contracts::command::ThreadRunStarted>(null)
                     .is_err()
             );
         }

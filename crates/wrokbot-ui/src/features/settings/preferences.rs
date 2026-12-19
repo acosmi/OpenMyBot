@@ -1,7 +1,7 @@
 //! Deployment-scoped user preferences at `/settings`.
 
 use leptos::prelude::*;
-use openbot_contracts::budget::{RunCostBudgetPreference, RunCostCapInput};
+use openmybot_contracts::budget::{RunCostBudgetPreference, RunCostCapInput};
 
 #[cfg(target_arch = "wasm32")]
 use crate::api::{load_run_cost_budget, replace_run_cost_budget};

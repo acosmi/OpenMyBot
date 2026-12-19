@@ -11,9 +11,9 @@ use crate::{
     plugins::Plugins,
 };
 use omb_hostdriver::{HostDriver, HostDriverConfig, HostKind, Limits, VersionWindow};
-use openbot_application::RunTerminalNotice;
-use openbot_contracts::ids::ActorId;
-use openbot_infra::auth::single_user::SINGLE_USER_ACTOR_ID;
+use openmybot_application::RunTerminalNotice;
+use openmybot_contracts::ids::ActorId;
+use openmybot_infra::auth::single_user::SINGLE_USER_ACTOR_ID;
 use std::{os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     net::UnixListener,

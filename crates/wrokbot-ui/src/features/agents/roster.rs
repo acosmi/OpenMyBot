@@ -3,7 +3,7 @@
 use crate::shell::layout::set_shell_title;
 use leptos::prelude::*;
 use leptos_router::hooks::{use_navigate, use_query_map};
-use openbot_contracts::agent::{AgentProfile, AgentVisibility};
+use openmybot_contracts::agent::{AgentProfile, AgentVisibility};
 
 #[cfg(target_arch = "wasm32")]
 use crate::api::list_agents_with_abort_signal;
@@ -351,7 +351,7 @@ impl Drop for AgentRosterReadAbort {
 
 #[cfg(test)]
 mod tests {
-    use openbot_contracts::ids::BotId;
+    use openmybot_contracts::ids::BotId;
 
     use super::*;
 

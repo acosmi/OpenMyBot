@@ -2,11 +2,11 @@
 
 use leptos::prelude::*;
 use leptos_router::hooks::use_navigate;
-use openbot_contracts::agent::AgentProfile;
+use openmybot_contracts::agent::AgentProfile;
 #[cfg(test)]
-use openbot_contracts::agent::AgentVisibility;
-use openbot_contracts::ids::BotId;
-use openbot_contracts::text::trim_ecmascript;
+use openmybot_contracts::agent::AgentVisibility;
+use openmybot_contracts::ids::BotId;
+use openmybot_contracts::text::trim_ecmascript;
 
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::api::ApiError;
@@ -796,7 +796,7 @@ fn insert_mention(
 
 #[cfg(test)]
 mod tests {
-    use openbot_contracts::ids::BotId;
+    use openmybot_contracts::ids::BotId;
 
     use super::*;
 

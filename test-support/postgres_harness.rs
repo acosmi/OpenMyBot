@@ -6,7 +6,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use openbot_infra::db::pool::{self, DatabaseConfig};
+use openmybot_infra::db::pool::{self, DatabaseConfig};
 
 pub(crate) const ENV_KEY: &str = "OPENBOT_TEST_DATABASE_URL";
 
@@ -24,7 +24,7 @@ pub(crate) fn admin_config(test_name: &str) -> DatabaseConfig {
     url
         .parse::<DatabaseConfig>()
         .unwrap_or_else(|error| panic!("{ENV_KEY} 无法解析：{error}"))
-        .with_application_name("openbot-postgres-integration-test")
+        .with_application_name("openmybot-postgres-integration-test")
         .with_max_pool_size(2)
 }
 
@@ -34,7 +34,7 @@ pub(crate) fn unique_database_name(tag: &str) -> String {
         .expect("系统时钟应当晚于 UNIX 纪元")
         .as_nanos();
     let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    format!("openbot_it_{tag}_{}_{nanos}_{seq}", std::process::id())
+    format!("openmybot_it_{tag}_{}_{nanos}_{seq}", std::process::id())
 }
 
 pub(crate) async fn run_utility(admin: &DatabaseConfig, sql: &str) -> Result<(), String> {

@@ -3,7 +3,7 @@
 //! argument or environment variable carries them. Test builds also take `--api-base <loopback url>`.
 use omb_channel_sdk::plugin::run_channel_plugin;
 use omb_channels::{FeishuEndpoint, FeishuPlugin};
-use openbot_infra::net::safe_http::{EgressPolicy, SafeDialer};
+use openmybot_infra::net::safe_http::{EgressPolicy, SafeDialer};
 use std::process::ExitCode;
 
 #[tokio::main(flavor = "current_thread")]

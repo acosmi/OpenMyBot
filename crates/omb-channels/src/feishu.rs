@@ -16,7 +16,7 @@ use omb_channel_sdk::{
         VerifyFailure,
     },
 };
-use openbot_infra::net::safe_http::{
+use openmybot_infra::net::safe_http::{
     AuthorizationValue, SafeHttpBudget, SafeHttpError, SafeHttpRequest,
 };
 use serde_json::{Value, json};

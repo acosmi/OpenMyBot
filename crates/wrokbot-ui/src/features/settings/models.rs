@@ -169,9 +169,9 @@ fn CustomConnections(editor: EditorLocation) -> impl IntoView {
                             let edit_id = row.id.clone();
                             let delete_id = row.id;
                             let label = match row.protocol {
-                                openbot_contracts::model_connections::CustomModelProtocol::OpenaiChatCompletions => "OpenAI · Chat Completions",
-                                openbot_contracts::model_connections::CustomModelProtocol::OpenaiResponses => "OpenAI · Responses",
-                                openbot_contracts::model_connections::CustomModelProtocol::AnthropicMessages => "Anthropic · Messages",
+                                openmybot_contracts::model_connections::CustomModelProtocol::OpenaiChatCompletions => "OpenAI · Chat Completions",
+                                openmybot_contracts::model_connections::CustomModelProtocol::OpenaiResponses => "OpenAI · Responses",
+                                openmybot_contracts::model_connections::CustomModelProtocol::AnthropicMessages => "Anthropic · Messages",
                             };
                             view! {
                                 <div class="ob-compact-row">

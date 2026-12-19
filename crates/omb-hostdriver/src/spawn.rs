@@ -105,7 +105,7 @@ impl SpawnSpec<'_> {
             .env("LANG", "en_US.UTF-8")
             .env("TERM", "dumb")
             .env("TMPDIR", self.host_dir.join("tmp"))
-            .env("OPENMYBOT_HOST_DRIVER_CHILD", "1");
+            .env("OPENBOT_HOST_DRIVER_CHILD", "1");
         if self.profile.env_layout == HostEnvLayout::Dsh {
             command
                 .env("DSH_HOME", self.host_dir.join("home"))
@@ -378,7 +378,7 @@ mod tests {
                 ("LANG", "en_US.UTF-8"),
                 ("TERM", "dumb"),
                 ("TMPDIR", "/data/hosts/crabcode/tmp"),
-                ("OPENMYBOT_HOST_DRIVER_CHILD", "1"),
+                ("OPENBOT_HOST_DRIVER_CHILD", "1"),
                 ("CRABCODE_CONFIG_DIR", "cfg"),
             ]
             .into_iter()
@@ -410,7 +410,7 @@ mod tests {
                 ("LANG", "en_US.UTF-8"),
                 ("TERM", "dumb"),
                 ("TMPDIR", "/data/hosts/dsh/tmp"),
-                ("OPENMYBOT_HOST_DRIVER_CHILD", "1"),
+                ("OPENBOT_HOST_DRIVER_CHILD", "1"),
                 ("DSH_HOME", "/data/hosts/dsh/home"),
                 ("DSH_AGENTS_HOME", "/data/hosts/dsh/agents"),
                 ("DSH_TELEMETRY_DISABLED", "1"),
@@ -443,7 +443,7 @@ mod tests {
                 ("LANG", "en_US.UTF-8"),
                 ("TERM", "dumb"),
                 ("TMPDIR", "/data/hosts/agy/tmp"),
-                ("OPENMYBOT_HOST_DRIVER_CHILD", "1"),
+                ("OPENBOT_HOST_DRIVER_CHILD", "1"),
             ]
             .into_iter()
             .map(|(k, v)| (k.to_owned(), Some(v.to_owned())))

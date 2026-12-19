@@ -2,10 +2,10 @@
 
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
-use openbot_contracts::policy::{
+use openmybot_contracts::policy::{
     ActionPolicyDocument, ActionPolicyMode, MAX_ACTION_POLICY_EXPRESSION_BYTES,
 };
-use openbot_contracts::text::trim_ecmascript;
+use openmybot_contracts::text::trim_ecmascript;
 
 #[cfg(target_arch = "wasm32")]
 use crate::api::{load_action_policy, save_action_policy};
