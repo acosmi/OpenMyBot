@@ -774,6 +774,27 @@ mod tests {
         }
         // Normal-priority request succeeds after guards drop.
         let _ = boundary.self_code_identity().expect("unblocked after drop");
+
+        // Two-thread concurrency regression: rapid action-priority drop must never lose a
+        // Condvar wakeup for concurrent normal-priority requests.
+        std::thread::scope(|s| {
+            let b = &boundary;
+            let t_prio = s.spawn(move || {
+                for _ in 0..100 {
+                    let guard = b.enter_action_priority();
+                    std::thread::yield_now();
+                    drop(guard);
+                }
+            });
+            let t_normal = s.spawn(move || {
+                for _ in 0..100 {
+                    b.release_window(WindowHandle(u64::MAX))
+                        .expect("normal request completes without lost wakeup");
+                }
+            });
+            t_prio.join().expect("priority thread");
+            t_normal.join().expect("normal thread");
+        });
         drop(boundary);
 
         // Re-acquiring after drop succeeds cleanly.

@@ -1502,6 +1502,9 @@ impl Drop for ActionPriorityInnerGuard<'_> {
         if let Some(worker) = self.worker {
             let prev = worker.action_priority_depth.fetch_sub(1, Ordering::AcqRel);
             if prev == 1 {
+                // Serialize against the worker thread's predicate check + `cv.wait` under `queue.0`
+                // so a concurrent `normal` request can never miss the wakeup signal.
+                let _lock = worker.queue.0.lock();
                 worker.queue.1.notify_all();
             }
         }
