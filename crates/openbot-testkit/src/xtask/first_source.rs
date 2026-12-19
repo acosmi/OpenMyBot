@@ -111,6 +111,8 @@ struct HistoryOracle {
     revision_row_sha256: BTreeMap<String, String>,
     #[serde(rename = "section24_1BodySha256")]
     section24_1_body_sha256: String,
+    #[serde(default)]
+    historical_active_line_sha256: BTreeSet<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -397,10 +399,17 @@ pub(crate) fn evaluate(root: &Path, baseline_manifest: &Path) -> FirstSourceRepo
         &mut diagnostics,
     );
     if let Some(history) = history.as_ref() {
+        let valid_historical_line_digests = history.historical_active_line_sha256.len()
+            <= MAX_PACKAGE_FILES
+            && history
+                .historical_active_line_sha256
+                .iter()
+                .all(|digest| is_sha256_hex(digest));
         if history.baseline_last_revision != manifest.last_revision
             || history.baseline_last_revision == 0
             || history.baseline_last_revision > MAX_REVISIONS
             || history.revision_row_sha256.len() != manifest.last_revision as usize
+            || !valid_historical_line_digests
         {
             push_error(
                 &mut diagnostics,
@@ -449,6 +458,7 @@ pub(crate) fn evaluate(root: &Path, baseline_manifest: &Path) -> FirstSourceRepo
         root,
         &spec_path,
         &spec_text,
+        history.as_ref(),
         &mut diagnostics,
         &mut historical_unresolved,
         &mut uncovered,
@@ -689,13 +699,17 @@ struct RevisionRow {
 }
 
 fn parse_revision_rows(text: &str) -> Vec<RevisionRow> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let Some((start, end)) = revision_table_range(&lines) else {
+        return Vec::new();
+    };
     let mut rows = Vec::new();
-    for (idx, line) in text.split_inclusive('\n').enumerate() {
+    for (offset, line) in lines[(start - 1)..end].iter().enumerate() {
         let trimmed = line.trim_end_matches(['\n', '\r']);
         if let Some(number) = revision_row_number(trimmed) {
             rows.push(RevisionRow {
                 number,
-                line_no: idx + 1,
+                line_no: start + offset,
                 sha256: sha256_hex(line.as_bytes()),
             });
         }
@@ -706,7 +720,7 @@ fn parse_revision_rows(text: &str) -> Vec<RevisionRow> {
 fn revision_row_number(line: &str) -> Option<u32> {
     let rest = line.strip_prefix("| R")?;
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
+    if digits.is_empty() || digits.starts_with('0') {
         return None;
     }
     let after = &rest[digits.len()..];
@@ -861,7 +875,7 @@ fn check_header_index_entries(
             &format!("page header must name current {version_token} and {revision_token}"),
         );
     }
-    let index = section_after(spec_text, "### 0.7 ", "## 1.").unwrap_or("");
+    let index = section_0_7(spec_text);
     let index_pair = format!("{version_token} / {revision_token}");
     let pair_pattern = Regex::new(&format!(
         r"\b{}\s*/\s*{}\b",
@@ -888,8 +902,10 @@ fn check_header_index_entries(
         };
         match read_utf8(&path, MAX_DOCUMENT_BYTES, root) {
             Ok(text) => {
-                let pointer = text.lines().find(|line| line.contains(spec_rel));
-                if !pointer.is_some_and(|line| pair_pattern.is_match(line)) {
+                let has_pointer = text
+                    .lines()
+                    .any(|line| line.contains(spec_rel) && pair_pattern.is_match(line));
+                if !has_pointer {
                     push_error(
                         diagnostics,
                         "entry_pointer",
@@ -996,7 +1012,7 @@ fn check_engine_join(
             ),
         );
     }
-    let index = section_after(spec_text, "### 0.7 ", "## 1.").unwrap_or("");
+    let index = section_0_7(spec_text);
     if !index.contains(&format!("ENGINE_PROTOCOL_VERSION={protocol}"))
         || !index.contains(&format!("ENGINE_RELEASE_EPOCH={epoch}"))
     {
@@ -1089,7 +1105,7 @@ fn check_gui(
             return;
         }
     };
-    let index = section_after(spec_text, "### 0.7 ", "## 1.").unwrap_or("");
+    let index = section_0_7(spec_text);
     if !index.contains(&current.gui_source) || !index.contains(&gui_version) {
         push_error(
             diagnostics,
@@ -1258,6 +1274,7 @@ fn check_references(
     root: &Path,
     spec_path: &Path,
     spec_text: &str,
+    history: Option<&HistoryOracle>,
     diagnostics: &mut Vec<Diagnostic>,
     historical_unresolved: &mut Vec<String>,
     uncovered: &mut BTreeSet<String>,
@@ -1265,6 +1282,7 @@ fn check_references(
     let active = active_ranges(spec_text);
     let historical = historical_ranges(spec_text);
     let spec_dir = spec_path.parent().unwrap_or(root);
+    let spec_rel = rel_display(root, spec_path);
     let md_re = Regex::new(r"\]\(([^)]+)\)").expect("markdown link regex");
     let tick_re =
         Regex::new(r"`((?:docs|crates|tools|parity|fixtures|inventory|examples|apps)/[^`]+)`")
@@ -1273,6 +1291,7 @@ fn check_references(
     let mut ctx = RefCtx {
         root,
         spec_dir,
+        spec_rel: &spec_rel,
         diagnostics,
         historical_unresolved,
         uncovered,
@@ -1289,8 +1308,12 @@ fn check_references(
         .expect("external section references");
     for (idx, line) in spec_text.split_inclusive('\n').enumerate() {
         let line_no = idx + 1;
-        let in_active = in_ranges(line_no, &active);
-        let in_historical = in_ranges(line_no, &historical);
+        let base_active = in_ranges(line_no, &active);
+        let base_historical = in_ranges(line_no, &historical);
+        let verified_historical_quote =
+            base_active && history.is_some_and(|h| is_verified_historical_active_line(line, h));
+        let in_active = base_active && !base_historical && !verified_historical_quote;
+        let in_historical = base_historical || verified_historical_quote;
         if in_active {
             let local_references = external_link_re.replace_all(line, "");
             for section in section_re.captures_iter(&local_references) {
@@ -1298,7 +1321,7 @@ fn check_references(
                     push_error(
                         ctx.diagnostics,
                         "section_reference_unresolved",
-                        DEFAULT_SPEC_RELPATH,
+                        ctx.spec_rel,
                         &format!("line {line_no}"),
                         "active section reference does not resolve to a heading",
                     );
@@ -1323,7 +1346,7 @@ fn check_references(
                 push_error(
                     ctx.diagnostics,
                     "active_path_unresolved",
-                    DEFAULT_SPEC_RELPATH,
+                    ctx.spec_rel,
                     &format!("line {line_no}"),
                     &format!("active spec cites absolute path {path}"),
                 );
@@ -1343,6 +1366,7 @@ fn check_references(
 struct RefCtx<'a> {
     root: &'a Path,
     spec_dir: &'a Path,
+    spec_rel: &'a str,
     diagnostics: &'a mut Vec<Diagnostic>,
     historical_unresolved: &'a mut Vec<String>,
     uncovered: &'a mut BTreeSet<String>,
@@ -1378,7 +1402,7 @@ fn classify_ref(
             push_error(
                 ctx.diagnostics,
                 "active_path_unresolved",
-                DEFAULT_SPEC_RELPATH,
+                ctx.spec_rel,
                 &format!("line {line_no}"),
                 &format!("active spec cites non-repo path {target}"),
             );
@@ -1392,10 +1416,7 @@ fn classify_ref(
         ctx.uncovered.insert("external_url".into());
         return;
     }
-    let from_root = ctx.root.join(target);
-    let from_spec = ctx.spec_dir.join(target);
-    let exists = file_exists_under(ctx.root, &from_root) || file_exists_under(ctx.root, &from_spec);
-    if exists {
+    if resolves_active_local_ref(ctx.root, ctx.spec_dir, target) {
         return;
     }
     if in_historical {
@@ -1405,7 +1426,7 @@ fn classify_ref(
         push_error(
             ctx.diagnostics,
             "active_path_unresolved",
-            DEFAULT_SPEC_RELPATH,
+            ctx.spec_rel,
             &format!("line {line_no}"),
             &format!("active spec local path does not resolve: {target}"),
         );
@@ -1417,14 +1438,236 @@ fn classify_ref(
     }
 }
 
-fn file_exists_under(root: &Path, candidate: &Path) -> bool {
-    let Ok(root_canon) = root.canonicalize() else {
+fn resolves_active_local_ref(root: &Path, spec_dir: &Path, target: &str) -> bool {
+    // 1. Exact regular non-symlink file confined under root (must not end with `/`).
+    if !target.ends_with('/')
+        && (regular_file_exists_under(root, root, target)
+            || regular_file_exists_under(root, spec_dir, target))
+    {
+        return true;
+    }
+    // 2. Source file with valid `:line`, `:start-end`, or comma-separated line ranges.
+    if let Some(path_part) = strip_valid_line_spec(target)
+        && (regular_file_exists_under(root, root, path_part)
+            || regular_file_exists_under(root, spec_dir, path_part))
+    {
+        return true;
+    }
+    // 3. Explicit directory reference ending in `/` resolving to a real confined directory.
+    if let Some(dir_part) = target.strip_suffix('/')
+        && !dir_part.is_empty()
+        && !dir_part.ends_with('/')
+        && !dir_part.contains('*')
+        && (dir_exists_under(root, root, dir_part) || dir_exists_under(root, spec_dir, dir_part))
+    {
+        return true;
+    }
+    // 4. Bounded workspace package prefix glob (`<dir>/<prefix>*`, e.g. `crates/omb-*`).
+    if workspace_glob_exists_under(root, target) {
+        return true;
+    }
+    false
+}
+
+fn strip_valid_line_spec(target: &str) -> Option<&str> {
+    let (path_part, spec) = target.rsplit_once(':')?;
+    if path_part.is_empty()
+        || spec.is_empty()
+        || path_part.ends_with('/')
+        || path_part.contains('*')
+    {
+        return None;
+    }
+    for segment in spec.split(',') {
+        if segment.is_empty() {
+            return None;
+        }
+        if let Some((start_s, end_s)) = segment.split_once('-') {
+            if start_s.is_empty()
+                || end_s.is_empty()
+                || !start_s.bytes().all(|b| b.is_ascii_digit())
+                || !end_s.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let start: u64 = start_s.parse().ok()?;
+            let end: u64 = end_s.parse().ok()?;
+            if start == 0 || start > end {
+                return None;
+            }
+        } else {
+            if !segment.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let line: u64 = segment.parse().ok()?;
+            if line == 0 {
+                return None;
+            }
+        }
+    }
+    Some(path_part)
+}
+
+fn resolve_confined_no_symlink(root: &Path, base: &Path, relative: &str) -> Option<PathBuf> {
+    if relative.is_empty() || relative.contains('\0') {
+        return None;
+    }
+    let rel_path = Path::new(relative);
+    if rel_path.is_absolute() || looks_like_windows_abs(relative) {
+        return None;
+    }
+    let base_rel = base.strip_prefix(root).ok()?;
+    let mut cur = root.to_path_buf();
+    for component in base_rel.components() {
+        match component {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let meta = std::fs::symlink_metadata(&cur).ok()?;
+                if !meta.file_type().is_dir() {
+                    return None;
+                }
+            }
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    for component in rel_path.components() {
+        match component {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let meta = std::fs::symlink_metadata(&cur).ok()?;
+                if meta.file_type().is_symlink() {
+                    return None;
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if cur == root {
+                    return None;
+                }
+                let meta = std::fs::symlink_metadata(&cur).ok()?;
+                if !meta.file_type().is_dir() {
+                    return None;
+                }
+                if !cur.pop() || !cur.starts_with(root) {
+                    return None;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(cur)
+}
+
+fn regular_file_exists_under(root: &Path, base: &Path, relative: &str) -> bool {
+    let Some(resolved) = resolve_confined_no_symlink(root, base, relative) else {
         return false;
     };
-    let Ok(canon) = candidate.canonicalize() else {
+    std::fs::symlink_metadata(&resolved)
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn dir_exists_under(root: &Path, base: &Path, relative: &str) -> bool {
+    let Some(resolved) = resolve_confined_no_symlink(root, base, relative) else {
         return false;
     };
-    canon.starts_with(&root_canon) && canon.is_file()
+    std::fs::symlink_metadata(&resolved)
+        .map(|meta| meta.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+fn workspace_glob_exists_under(root: &Path, target: &str) -> bool {
+    let Some(without_star) = target.strip_suffix('*') else {
+        return false;
+    };
+    if without_star.contains('*') || without_star.contains(':') {
+        return false;
+    }
+    let Some((parent_rel, prefix)) = without_star.rsplit_once('/') else {
+        return false;
+    };
+    if parent_rel != "crates"
+        || prefix.is_empty()
+        || !prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    {
+        return false;
+    }
+    let Some(parent_dir) = resolve_confined_no_symlink(root, root, parent_rel) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(&parent_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !name.starts_with(prefix) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let cargo_toml = path.join("Cargo.toml");
+        if std::fs::symlink_metadata(&cargo_toml)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_verified_historical_active_line(line: &str, history: &HistoryOracle) -> bool {
+    if history.historical_active_line_sha256.is_empty() {
+        return false;
+    }
+    let Some(rev) = leading_historical_revision(line) else {
+        return false;
+    };
+    if rev == 0 || rev > history.baseline_last_revision {
+        return false;
+    }
+    history
+        .historical_active_line_sha256
+        .contains(&sha256_hex(line.as_bytes()))
+}
+
+fn leading_historical_revision(line: &str) -> Option<u32> {
+    let trimmed = line.trim_start();
+    let rest = trimmed
+        .strip_prefix("> R")
+        .or_else(|| trimmed.strip_prefix("**R"))
+        .or_else(|| trimmed.strip_prefix('R'))?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || digits.starts_with('0') {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn section_0_7(spec_text: &str) -> &str {
+    let Some(body) = section_after(spec_text, "### 0.7 ", "\n## 1.")
+        .or_else(|| section_after(spec_text, "### 0.7 ", "## 1."))
+    else {
+        return "";
+    };
+    body.split_once("\n### 0.8 ").map_or(body, |(head, _)| head)
 }
 
 fn looks_like_windows_abs(path: &str) -> bool {
@@ -1441,20 +1684,25 @@ fn active_ranges(text: &str) -> Vec<(usize, usize)> {
     if let Some(end) = heading_line(&lines, "## 0.") {
         ranges.push((1, end.saturating_sub(1).max(1)));
     }
-    if let Some(range) = heading_range(&lines, "### 0.7 ", "## 1.") {
+    if let Some((start_0_7, end_0_7_to_1)) = heading_range_strict(&lines, "### 0.7 ", "## 1.") {
+        let end_0_7 = heading_line_after(&lines, start_0_7, "### 0.8 ")
+            .filter(|&line_0_8| line_0_8 <= end_0_7_to_1)
+            .map_or(end_0_7_to_1, |line_0_8| line_0_8 - 1);
+        ranges.push((start_0_7, end_0_7));
+    }
+    if let Some(range) = heading_range_strict(&lines, "### 24.2 ", "### 24.3 ") {
         ranges.push(range);
     }
-    if let Some(range) = heading_range(&lines, "### 24.2 ", "### 24.3 ") {
+    if let Some(range) = heading_range_strict(&lines, "### 24.3 ", "### 24.4 ") {
         ranges.push(range);
     }
-    if let Some(range) = heading_range(&lines, "### 24.3 ", "### 24.4 ") {
+    if let Some(range) = heading_range_strict(&lines, "### 24.4 ", "## 25.") {
         ranges.push(range);
     }
-    if let Some(range) = heading_range(&lines, "### 24.4 ", "## 25.") {
-        ranges.push(range);
-    }
-    if let Some(start) = heading_line(&lines, "### 28.6 ") {
-        ranges.push((start, lines.len()));
+    if let Some(start_28_6) = heading_line(&lines, "### 28.6 ") {
+        let end_28_6 = heading_line_after(&lines, start_28_6, "### 28.7 ")
+            .map_or(lines.len(), |line_28_7| line_28_7 - 1);
+        ranges.push((start_28_6, end_28_6));
     }
     ranges
 }
@@ -1462,28 +1710,56 @@ fn active_ranges(text: &str) -> Vec<(usize, usize)> {
 fn historical_ranges(text: &str) -> Vec<(usize, usize)> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let mut ranges = Vec::new();
-    if let Some(range) = heading_range(&lines, "### 24.1 ", "### 24.2 ") {
+    if let Some((start_0_7, end_0_7_to_1)) = heading_range_strict(&lines, "### 0.7 ", "## 1.")
+        && let Some(line_0_8) = heading_line_after(&lines, start_0_7, "### 0.8 ")
+        && line_0_8 <= end_0_7_to_1
+    {
+        ranges.push((line_0_8, end_0_7_to_1));
+    }
+    if let Some(range) = heading_range_strict(&lines, "### 24.1 ", "### 24.2 ") {
         ranges.push(range);
     }
-    if let Some(range) = heading_range(&lines, "### 28.1 ", "### 28.2 ") {
+    if let Some(range) = revision_table_range(&lines) {
         ranges.push(range);
-    } else if let Some(range) = heading_range(&lines, "### 28.1 ", "### 28.6 ") {
-        ranges.push(range);
+    }
+    if let Some(start_28_6) = heading_line(&lines, "### 28.6 ")
+        && let Some(line_28_7) = heading_line_after(&lines, start_28_6, "### 28.7 ")
+    {
+        ranges.push((line_28_7, lines.len()));
     }
     ranges
 }
 
-fn heading_line(lines: &[&str], prefix: &str) -> Option<usize> {
-    lines
-        .iter()
-        .position(|line| line.starts_with(prefix))
-        .map(|i| i + 1)
+fn revision_table_range(lines: &[&str]) -> Option<(usize, usize)> {
+    let start = heading_line(lines, "### 28.1 ")?;
+    let end_28_2 = heading_line_after(lines, start, "### 28.2 ");
+    let end_28_6 = heading_line_after(lines, start, "### 28.6 ");
+    let end = match (end_28_2, end_28_6) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    Some((start, end - 1))
 }
 
-fn heading_range(lines: &[&str], start: &str, end: &str) -> Option<(usize, usize)> {
+fn heading_line(lines: &[&str], prefix: &str) -> Option<usize> {
+    heading_line_after(lines, 0, prefix)
+}
+
+fn heading_line_after(lines: &[&str], after_line: usize, prefix: &str) -> Option<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .skip(after_line)
+        .find(|(_, line)| line.starts_with(prefix))
+        .map(|(i, _)| i + 1)
+}
+
+fn heading_range_strict(lines: &[&str], start: &str, end: &str) -> Option<(usize, usize)> {
     let start_line = heading_line(lines, start)?;
-    let end_line = heading_line(lines, end).unwrap_or(lines.len() + 1);
-    Some((start_line, end_line.saturating_sub(1).max(start_line)))
+    let end_line = heading_line_after(lines, start_line, end)?;
+    Some((start_line, end_line - 1))
 }
 
 fn in_ranges(line: usize, ranges: &[(usize, usize)]) -> bool {
@@ -2508,6 +2784,445 @@ mod tests {
             report.ok,
             "on-disk positive fixture must pass: {:?}",
             report.diagnostics
+        );
+    }
+
+    #[test]
+    fn v7_f01_f02_parses_only_section_28_1_and_ignores_body_r01_to_r07_test_ids() {
+        let harness = Harness::positive();
+        let spec = synthetic_spec(241, SpecMut::default()).replacen(
+            "### 7.3e SDK\n",
+            "### 7.3e SDK\n\
+             | R01 | body test case 1 |\n\
+             | R02 | body test case 2 |\n\
+             | R07 | body test case 7 |\n\
+             | R1 | stray non-table row outside 28.1 |\n",
+            1,
+        );
+        write_repo_tree(&harness.repo, 241, &spec);
+        let rows = parse_revision_rows(&spec);
+        assert_eq!(rows.len(), 241);
+        assert_eq!(rows.first().map(|r| r.number), Some(1));
+        assert_eq!(rows.last().map(|r| r.number), Some(241));
+        let report = harness.evaluate();
+        assert!(
+            report.ok,
+            "body R01-R07 test rows must not collide with §28.1 formal revisions: {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn v7_f05_modified_section_24_1_body_fails() {
+        let harness = Harness::positive();
+        let spec = synthetic_spec(240, SpecMut::default()).replacen(
+            "以下按原批次保留。",
+            "以下按原批次保留（篡改）。",
+            1,
+        );
+        harness.rewrite_spec(&spec);
+        assert_only(&harness.evaluate(), "historical_acceptance_bytes");
+    }
+
+    #[test]
+    fn v7_f08_f09_historical_mirrors_require_trusted_digest_and_reject_new_abs_paths() {
+        let repo = TempTree::new("repo-f08");
+        let package = TempTree::new("pkg-f08");
+        let frozen_mirror =
+            "> R200 历史快照登记：旧工作树 `/home/example/worktree/old`，不作当前要求。\n";
+        let spec = synthetic_spec(240, SpecMut::default())
+            .replacen(
+                "## 0. 最终裁决\n",
+                &format!("{frozen_mirror}\n## 0. 最终裁决\n"),
+                1,
+            )
+            .replacen(
+                "## 1. 第一真源\n",
+                &format!(
+                    "{frozen_mirror}\n\
+                     ### 0.8 历史审计快照\n\
+                     旧路径 `/home/example/snapshot/0.8.md` 与 `docs/historical-only.md`。\n\
+                     ### 0.16 历史对照\n\
+                     旧源码 `crates/legacy/gone.rs:12`。\n\
+                     ## 1. 第一真源\n"
+                ),
+                1,
+            )
+            .replacen(
+                "<!-- first-source-current",
+                &format!(
+                    "{frozen_mirror}\n\
+                     ### 28.7 正文旧批次原文\n\
+                     旧文档 `docs/archived-batch.md` 与 `/home/example/old-28-7.md`。\n\n\
+                     <!-- first-source-current"
+                ),
+                1,
+            );
+        write_repo_tree(&repo, 240, &spec);
+        write_package_with_historical_lines(&package, 240, &spec, &[frozen_mirror]);
+
+        // F08: frozen mirror + §0.8/§0.16/§28.7 historical paths pass and are reported.
+        let report = evaluate(&repo.root, &package.root.join("MANIFEST.json"));
+        assert!(
+            report.ok,
+            "verified historical mirrors and §0.8/§28.7 must pass: {:?}",
+            report.diagnostics
+        );
+        assert!(
+            report
+                .historical_unresolved
+                .iter()
+                .any(|item| item.contains("/home/example/worktree/old"))
+        );
+        assert!(
+            report
+                .historical_unresolved
+                .iter()
+                .any(|item| item.contains("docs/archived-batch.md"))
+        );
+
+        // F09a: adding a new unauthorized absolute path even on a `> R200` line MUST fail.
+        let spec_new_abs = spec.replacen(
+            "## 0. 最终裁决\n",
+            "> R200 新增越界路径 `/home/attacker/new-abs-path`。\n## 0. 最终裁决\n",
+            1,
+        );
+        let spec_new_abs = spec_new_abs
+            .replacen("修订到 R240", "修订到 R241", 1)
+            .replacen("v5 / R240", "v5 / R241", 1)
+            .replacen("(R240)", "(R241)", 2)
+            .replacen("\"last_revision\":240", "\"last_revision\":241", 1)
+            .replacen(
+                "### 28.2 keep",
+                &format!("{}\n### 28.2 keep", stub_row(241)),
+                1,
+            );
+        write_repo_tree(&repo, 241, &spec_new_abs);
+        let bad = evaluate(&repo.root, &package.root.join("MANIFEST.json"));
+        assert!(!bad.ok);
+        assert!(
+            codes(&bad).contains(&"active_path_unresolved".into()),
+            "untrusted `> R200` absolute path must fail: {:?}",
+            bad.diagnostics
+        );
+    }
+
+    #[test]
+    fn v7_f10_f11_semantic_paths_and_disguised_missing_files() {
+        let harness = Harness::positive();
+        harness
+            .repo
+            .write("crates/openbot-infra/sql/native_0001.sql", "-- sql\n");
+        harness.repo.write(
+            "crates/omb-core/Cargo.toml",
+            "[package]\nname = \"omb-core\"\n",
+        );
+        harness.repo.write(
+            "crates/openbot-testkit/src/xtask/acceptance.rs",
+            "fn a() {}\n",
+        );
+        harness.repo.write("docs/history/v5.1.md", "archived\n");
+        harness
+            .repo
+            .write("crates/not-a-crate/readme.txt", "no Cargo.toml\n");
+
+        // F10 positive: valid directory, workspace package glob, and source line specs.
+        let good_spec = synthetic_spec(241, SpecMut::default()).replacen(
+            "## 1. 第一真源\n",
+            "Valid refs: `crates/openbot-infra/sql/`, `docs/history/`, `crates/omb-*`, \
+             `crates/openbot-testkit/src/xtask/acceptance.rs:65`, \
+             `crates/openbot-testkit/src/xtask/acceptance.rs:75-139`, \
+             `crates/openbot-testkit/src/xtask/acceptance.rs:46,48,465-491`.\n\
+             ## 1. 第一真源\n",
+            1,
+        );
+        write_repo_tree(&harness.repo, 241, &good_spec);
+        let ok_report = harness.evaluate();
+        assert!(
+            ok_report.ok,
+            "valid semantic refs must pass: {:?}",
+            ok_report.diagnostics
+        );
+
+        // F10/F11 negative: disguised missing files, bad line ranges, empty globs, missing contract input.
+        for bad_ref in [
+            "crates/openbot-testkit/src/xtask/missing.rs:10",
+            "crates/openbot-testkit/src/xtask/acceptance.rs:20-10",
+            "crates/openbot-testkit/src/xtask/acceptance.rs:0",
+            "crates/openbot-testkit/src/xtask/acceptance.rs/",
+            "crates/missing-dir/",
+            "crates/nonexistent-*",
+            "crates/not-a-*",
+            "crates/./not-a-*",
+            "docs/h*",
+            "parity/overlay/v4.yaml",
+        ] {
+            let bad_spec = synthetic_spec(241, SpecMut::default()).replacen(
+                "## 1. 第一真源\n",
+                &format!("Broken ref: `{bad_ref}`.\n## 1. 第一真源\n"),
+                1,
+            );
+            write_repo_tree(&harness.repo, 241, &bad_spec);
+            let report = harness.evaluate();
+            assert!(
+                !report.ok && codes(&report).contains(&"active_path_unresolved".into()),
+                "bad ref `{bad_ref}` must fail with active_path_unresolved: {:?}",
+                report.diagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn v7_f12_rejects_symlink_and_traversal_in_active_references() {
+        let harness = Harness::positive();
+        harness.repo.write(
+            "crates/omb-core/Cargo.toml",
+            "[package]\nname = \"omb-core\"\n",
+        );
+        harness.repo.write("docs/history/v5.1.md", "archived\n");
+        std::os::unix::fs::symlink(
+            harness.repo.root.join("docs/gui.md"),
+            harness.repo.root.join("docs/gui-link.md"),
+        )
+        .expect("symlink file");
+        std::os::unix::fs::symlink(
+            harness.repo.root.join("docs/history"),
+            harness.repo.root.join("docs/symlink-dir"),
+        )
+        .expect("symlink dir");
+        for bad_ref in [
+            "docs/gui-link.md",
+            "../../etc/hosts",
+            "crates/missing-dir/../omb-core/Cargo.toml",
+            "docs/symlink-dir/../gui.md",
+        ] {
+            let bad_spec = synthetic_spec(241, SpecMut::default()).replacen(
+                "## 1. 第一真源\n",
+                &format!("See [ref]({bad_ref}).\n## 1. 第一真源\n"),
+                1,
+            );
+            write_repo_tree(&harness.repo, 241, &bad_spec);
+            let report = harness.evaluate();
+            assert!(
+                !report.ok && codes(&report).contains(&"active_path_unresolved".into()),
+                "symlink or traversal `{bad_ref}` must fail: {:?}",
+                report.diagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn v7_strict_heading_ranges_no_dead_fallbacks_or_spoofed_exemptions() {
+        // 1. Document without `### 0.8 ` and without `### 28.2 `:
+        //    - obsolete `§99.1` inside historical `§24.1` and `§28.1` must NOT be flagged active;
+        //    - a fake `| R999 |` row inside `§28.6` must NOT be parsed as a revision row.
+        let base_spec = synthetic_spec(240, SpecMut::default())
+            .replacen("### 28.2 keep\n\n", "", 1)
+            .replacen(
+                "上游 `server/src/config.ts` 不在本仓。\n",
+                "上游 `server/src/config.ts` 不在本仓；历史见 §99.1。\n",
+                1,
+            );
+        let spec_241 = base_spec
+            .replacen("修订到 R240", "修订到 R241", 1)
+            .replacen("v5 / R240", "v5 / R241", 1)
+            .replacen("(R240)", "(R241)", 2)
+            .replacen("\"last_revision\":240", "\"last_revision\":241", 1)
+            .replacen(
+                "### 28.6 ",
+                "| R241 | §test | old | old §99.1 | new | ev |\n\n### 28.6 ",
+                1,
+            )
+            .replacen(
+                "see https://example.invalid/spec-ref",
+                "| R999 | §28.6 | decoy | decoy | decoy | decoy |\nsee https://example.invalid/spec-ref",
+                1,
+            );
+        assert_eq!(parse_revision_rows(&spec_241).len(), 241);
+        let repo = TempTree::new("strict-ranges-repo");
+        let pkg = TempTree::new("strict-ranges-pkg");
+        write_repo_tree(&repo, 241, &spec_241);
+        write_package(&pkg, 240, &base_spec);
+        let ok = evaluate(&repo.root, &pkg.root.join("MANIFEST.json"));
+        assert!(
+            ok.ok,
+            "doc without 0.8/28.2 must isolate historical sections and 28.1 table: {:?}",
+            ok.diagnostics
+        );
+
+        // 2. Spoofed `### 0.8 ` before `### 0.7 ` must NOT exempt a broken ref in active `§0.7`.
+        let h_spoof_08 = Harness::positive();
+        let spoof_08 = synthetic_spec(241, SpecMut::default())
+            .replacen("### 0.7 ", "### 0.8 spoofed early heading\n\n### 0.7 ", 1)
+            .replacen(
+                "## 1. 第一真源\n",
+                "Broken active ref: `crates/missing-spoof.rs`.\n## 1. 第一真源\n",
+                1,
+            );
+        write_repo_tree(&h_spoof_08.repo, 241, &spoof_08);
+        let r_spoof_08 = h_spoof_08.evaluate();
+        assert!(
+            !r_spoof_08.ok && codes(&r_spoof_08).contains(&"active_path_unresolved".into()),
+            "spoofed early `### 0.8 ` must not exempt active §0.7: {:?}",
+            r_spoof_08.diagnostics
+        );
+
+        // 3. Spoofed `### 28.7 ` before `### 28.6 ` must NOT exempt a broken ref in active `§28.6`.
+        let h_spoof_287 = Harness::positive();
+        let spoof_287 = synthetic_spec(241, SpecMut::default())
+            .replacen(
+                "### 28.6 ",
+                "### 28.7 spoofed early heading\n\n### 28.6 ",
+                1,
+            )
+            .replacen(
+                "see https://example.invalid/spec-ref",
+                "Broken active ref: `crates/missing-spoof-286.rs`.\nsee https://example.invalid/spec-ref",
+                1,
+            );
+        write_repo_tree(&h_spoof_287.repo, 241, &spoof_287);
+        let r_spoof_287 = h_spoof_287.evaluate();
+        assert!(
+            !r_spoof_287.ok && codes(&r_spoof_287).contains(&"active_path_unresolved".into()),
+            "spoofed early `### 28.7 ` must not exempt active §28.6: {:?}",
+            r_spoof_287.diagnostics
+        );
+    }
+
+    #[test]
+    fn v7_f13_f14_same_revision_drift_and_approved_erratum_baseline() {
+        let harness = Harness::positive();
+        // F13: same last_revision with unapproved prose edit triggers spec_bytes_drift.
+        let edited = synthetic_spec(240, SpecMut::default()).replacen(
+            "A0–A7 remain required.",
+            "A0–A7 remain strictly required.",
+            1,
+        );
+        harness.rewrite_spec(&edited);
+        assert_only(&harness.evaluate(), "spec_bytes_drift");
+
+        // F14: independently approved erratum package B1 matching the approved target passes.
+        let approved_pkg = TempTree::new("pkg-b1");
+        write_package(&approved_pkg, 240, &edited);
+        let report = evaluate(&harness.repo.root, &approved_pkg.root.join("MANIFEST.json"));
+        assert!(
+            report.ok,
+            "approved same-revision erratum with matching trusted B1 must pass: {:?}",
+            report.diagnostics
+        );
+        assert_eq!(report.spec_matches_frozen_bytes, Some(true));
+    }
+
+    #[test]
+    fn v7_f15_f16_f18_f19_engine_pair_matrix_manifest_schema_and_missing_input() {
+        // F15: old product (4/5/2) + new spec (5/6/2) -> protocol/epoch mismatch.
+        let h_f15 = Harness::positive();
+        let spec_562 = synthetic_spec(
+            241,
+            SpecMut {
+                metadata_protocol: Some(5),
+                metadata_epoch: Some(6),
+                ..SpecMut::default()
+            },
+        )
+        .replacen(
+            "`ENGINE_PROTOCOL_VERSION=4`、`ENGINE_RELEASE_EPOCH=5`",
+            "`ENGINE_PROTOCOL_VERSION=5`、`ENGINE_RELEASE_EPOCH=6`",
+            1,
+        );
+        write_repo_tree(&h_f15.repo, 241, &spec_562);
+        let r_f15 = h_f15.evaluate();
+        assert!(!r_f15.ok);
+        assert!(codes(&r_f15).contains(&"engine_protocol_join".into()));
+        assert!(codes(&r_f15).contains(&"engine_epoch_join".into()));
+
+        // F16: new product (5/6/2) + old spec (4/5/2) -> protocol/epoch mismatch.
+        let h_f16 = Harness::positive();
+        h_f16.repo.write(
+            ENGINE_CONSTANTS_RELPATH,
+            "pub const ENGINE_PROTOCOL_VERSION: u16 = 5;\npub const ENGINE_RELEASE_EPOCH: u64 = 6;\n",
+        );
+        h_f16.repo.write(
+            ENGINE_DESCRIPTOR_RELPATH,
+            "{\"schema\":\"openbot-engine-protocol\",\"version\":5,\"release_epoch\":6}\n",
+        );
+        let r_f16 = h_f16.evaluate();
+        assert!(!r_f16.ok);
+        assert!(codes(&r_f16).contains(&"engine_protocol_join".into()));
+        assert!(codes(&r_f16).contains(&"engine_epoch_join".into()));
+
+        // F18: premature manifest schema 3 while bundle is 2 -> rejected.
+        let h_f18 = Harness::positive();
+        let spec_schema3 = synthetic_spec(
+            241,
+            SpecMut {
+                metadata_manifest: Some(3),
+                ..SpecMut::default()
+            },
+        );
+        write_repo_tree(&h_f18.repo, 241, &spec_schema3);
+        assert_only(&h_f18.evaluate(), "engine_manifest_join");
+
+        // F19: missing required entry file -> rejected.
+        let h_f19 = Harness::positive();
+        fs::remove_file(h_f19.repo.root.join("handoff.md")).expect("remove entry");
+        let r_f19 = h_f19.evaluate();
+        assert!(!r_f19.ok);
+        assert!(codes(&r_f19).contains(&"missing_file".into()));
+    }
+
+    fn write_package_with_historical_lines(
+        package: &TempTree,
+        last_revision: u32,
+        spec: &str,
+        historical_lines: &[&str],
+    ) {
+        let mut revision_row_sha256 = BTreeMap::new();
+        for row in parse_revision_rows(spec) {
+            if row.number <= last_revision {
+                revision_row_sha256.insert(row.number.to_string(), row.sha256);
+            }
+        }
+        let body = section_after(spec, "### 24.1 ", "### 24.2 ").expect("24.1");
+        let historical_active_line_sha256: Vec<String> = historical_lines
+            .iter()
+            .map(|line| sha256_hex(line.as_bytes()))
+            .collect();
+        let history = serde_json::json!({
+            "sourcePath": DEFAULT_SPEC_RELPATH,
+            "specSha256": sha256_hex(spec.as_bytes()),
+            "baselineLastRevision": last_revision,
+            "rowEncoding": "UTF-8; original full Markdown row including trailing LF",
+            "revisionRowSha256": revision_row_sha256,
+            "section24_1BodySha256": sha256_hex(body.as_bytes()),
+            "historicalActiveLineSha256": historical_active_line_sha256,
+            "note": "Compare against candidate input; do not regenerate this oracle from that candidate."
+        });
+        let history_bytes = serde_json::to_vec_pretty(&history).expect("history json");
+        package.write("reference/history.json", &history_bytes);
+        let mut files = BTreeMap::new();
+        files.insert(
+            "reference/history.json".to_string(),
+            serde_json::json!({
+                "bytes": history_bytes.len(),
+                "sha256": sha256_hex(&history_bytes)
+            }),
+        );
+        let manifest = serde_json::json!({
+            "schemaVersion": 1,
+            "purpose": "external-task-inputs; not product acceptance",
+            "sourceCommit": "52ea4d0a651b5919561aed8fd56b14fcfb4401b2",
+            "specPath": DEFAULT_SPEC_RELPATH,
+            "specVersion": "v5",
+            "lastRevision": last_revision,
+            "specSha256": sha256_hex(spec.as_bytes()),
+            "historyFile": "reference/history.json",
+            "entryPaths": ENTRY_RELPATHS,
+            "files": files
+        });
+        package.write(
+            "MANIFEST.json",
+            serde_json::to_vec_pretty(&manifest).expect("manifest"),
         );
     }
 }
