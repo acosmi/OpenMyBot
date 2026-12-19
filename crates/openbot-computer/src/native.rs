@@ -20,9 +20,9 @@ pub use control::{
     NativeControlHolder, NativeReceipt, NativeSessionEpoch,
 };
 pub use identity::{
-    BootId, CoordinateTransform, LogicalRect, MouseButton, NativeAction, NativeActionCategory,
-    NativeDisplayId, NativeKey, NativeModifier, NativeTarget, NativeTargetHandle, NativeWindowId,
-    ObservationGeneration, OsSessionId,
+    AxElementRef, BootId, CoordinateTransform, LogicalRect, MouseButton, NativeAction,
+    NativeActionCategory, NativeDisplayId, NativeKey, NativeModifier, NativeTarget,
+    NativeTargetHandle, NativeWindowId, ObservationGeneration, OsSessionId,
 };
 pub use pixel_egress::{
     EgressContext, EgressReceipt, EgressStatus, MAX_PIXEL_HEIGHT, MAX_PIXEL_PAYLOAD_BYTES,

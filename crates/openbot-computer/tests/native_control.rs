@@ -185,6 +185,10 @@ async fn test_full_injection_receipt_and_redaction() {
     let secret_text = "super_secret_password_123".to_string();
     let action = NativeAction::InsertText {
         text: secret_text.clone(),
+        element: openbot_computer::native::AxElementRef {
+            observation: ObservationGeneration::new(1),
+            index: 0,
+        },
     };
     assert_eq!(action.category(), NativeActionCategory::Text);
 

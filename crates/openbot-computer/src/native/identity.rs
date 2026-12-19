@@ -159,6 +159,10 @@ impl fmt::Display for NativeTargetHandle {
 }
 
 /// Logical rectangle coordinates.
+///
+/// For macOS accessibility element projections (`spec revision R491`), coordinates are
+/// window-local logical points with origin at the window's top-left corner (`x` right, `y` down,
+/// in points); moving or resizing a window on the same display does not invalidate the target.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LogicalRect {
     pub x: f64,
@@ -392,19 +396,53 @@ pub enum NativeActionCategory {
     Accessibility,
 }
 
+/// Element reference bound to a specific observation generation and projected node index
+/// (`spec revision R491`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AxElementRef {
+    /// Observation generation from which this element index was projected.
+    pub observation: ObservationGeneration,
+    /// Zero-based index inside that observation's projected node table.
+    pub index: u16,
+}
+
 /// Closed native action categories (§10.7).
 ///
 /// Implements custom Debug to ensure text content and sensitive inputs are redacted.
 #[derive(Clone, PartialEq)]
 pub enum NativeAction {
-    MouseMove { x: f64, y: f64 },
-    MouseDown { button: MouseButton, x: f64, y: f64 },
-    MouseUp { button: MouseButton, x: f64, y: f64 },
-    MouseWheel { delta_x: f64, delta_y: f64 },
-    KeyDown { key: NativeKey },
-    KeyUp { key: NativeKey },
-    InsertText { text: String },
-    AxAction { action_name: String },
+    MouseMove {
+        x: f64,
+        y: f64,
+    },
+    MouseDown {
+        button: MouseButton,
+        x: f64,
+        y: f64,
+    },
+    MouseUp {
+        button: MouseButton,
+        x: f64,
+        y: f64,
+    },
+    MouseWheel {
+        delta_x: f64,
+        delta_y: f64,
+    },
+    KeyDown {
+        key: NativeKey,
+    },
+    KeyUp {
+        key: NativeKey,
+    },
+    InsertText {
+        text: String,
+        element: AxElementRef,
+    },
+    AxAction {
+        action_name: String,
+        element: AxElementRef,
+    },
 }
 
 impl NativeAction {
@@ -452,12 +490,12 @@ impl NativeAction {
                     return Err("non_finite_wheel_delta");
                 }
             }
-            Self::InsertText { text } => {
+            Self::InsertText { text, .. } => {
                 if text.len() > 4096 {
                     return Err("insert_text_payload_too_large");
                 }
             }
-            Self::AxAction { action_name } => {
+            Self::AxAction { action_name, .. } => {
                 if action_name.len() > 128 {
                     return Err("ax_action_name_too_long");
                 }
@@ -508,13 +546,18 @@ impl fmt::Debug for NativeAction {
                 .finish(),
             Self::KeyDown { key } => f.debug_struct("KeyDown").field("key", key).finish(),
             Self::KeyUp { key } => f.debug_struct("KeyUp").field("key", key).finish(),
-            Self::InsertText { .. } => f
+            Self::InsertText { element, .. } => f
                 .debug_struct("InsertText")
                 .field("text", &"[REDACTED_TEXT]")
+                .field("element", element)
                 .finish(),
-            Self::AxAction { action_name } => f
+            Self::AxAction {
+                action_name,
+                element,
+            } => f
                 .debug_struct("AxAction")
                 .field("action_name", action_name)
+                .field("element", element)
                 .finish(),
         }
     }
