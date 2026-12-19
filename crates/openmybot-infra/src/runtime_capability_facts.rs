@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::db::pool::DatabasePool as Pool;
+use openmybot_application::native::{NativeComputer, NativeControlFact};
 use openmybot_application::runtime_capabilities::{
     CapabilityDeadline, RuntimeCapabilitiesCollectionError as Error, RuntimeCapabilitiesCollector,
     RuntimeCapabilityHostScope, RuntimeCapabilityObservation, RuntimeCapabilityTailWitness,
@@ -119,6 +120,7 @@ pub(crate) struct RuntimeCapabilityAssemblyFactsInput {
         crate::memory_admin::PostgresMemoryAdministration,
     >,
     pub models: Arc<crate::model_connections::PostgresModelConnections>,
+    pub native_computer: Option<Arc<dyn NativeComputer>>,
 }
 
 /// Own-pool raw observation capability. Only the actual application assembly constructs it.
@@ -131,6 +133,7 @@ pub struct PostgresRuntimeCapabilityFacts {
     default_key_id: String,
     environment_key: Option<Arc<SecretBytes>>,
     sdk_gateway_origin: String,
+    native_computer: Option<Arc<dyn NativeComputer>>,
     _workspace: WorkspaceReaders,
     workers: Arc<Workers>,
 }
@@ -242,6 +245,19 @@ impl RuntimeCapabilityJointSnapshot {
     pub fn with_local_confirmation(mut self, fact: LocalConfirmationFact) -> Self {
         self.facts.implementations.local_confirmation = supported();
         self.facts.local_confirmation = fact;
+        self
+    }
+    /// Attach macOS Desktop Local native accessibility control facts (`spec revision R491`).
+    ///
+    /// Sets `native_control` implementation & release dependency to `Present`, populates
+    /// `native_source` and `os_accessibility`, and sets `os_input` to the same value as
+    /// `os_accessibility` (the R491 slice writes solely through Accessibility).
+    #[must_use]
+    pub fn with_native_control(mut self, fact: NativeControlFact) -> Self {
+        self.facts.implementations.native_control = supported();
+        self.facts.native_source = fact.source;
+        self.facts.os_accessibility = fact.accessibility;
+        self.facts.os_input = fact.accessibility;
         self
     }
     /// Attach Desktop Local SDK Gateway support, level-1 release dependency evidence, and v2 selection inventory facts (`spec revision R489`).
@@ -386,6 +402,7 @@ impl PostgresRuntimeCapabilityFacts {
             threads,
             tools,
             models,
+            native_computer,
         } = input;
         if !policy.owns_pool(&pool) || !vault.matches_tenant(&tenant) {
             return Err(Error::MissingHostSource);
@@ -402,6 +419,7 @@ impl PostgresRuntimeCapabilityFacts {
             default_key_id,
             environment_key,
             sdk_gateway_origin,
+            native_computer,
             _workspace: WorkspaceReaders {
                 _channels: channels,
                 _people: people,
@@ -502,14 +520,27 @@ impl PostgresRuntimeCapabilityFacts {
         {
             return Err(Error::NotCurrent);
         }
-        self.observe(
-            auth,
-            Authority::Canonical(DESKTOP_LOCAL_EMAIL),
-            scope,
-            None,
-            deadline,
-        )
-        .await
+        let mut snapshot = self
+            .observe(
+                auth,
+                Authority::Canonical(DESKTOP_LOCAL_EMAIL),
+                scope,
+                None,
+                deadline,
+            )
+            .await?;
+        if let Some(native) = &self.native_computer {
+            deadline.check()?;
+            let fact = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline.deadline()),
+                native.facts(),
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?;
+            deadline.check()?;
+            snapshot = snapshot.with_native_control(fact);
+        }
+        Ok(snapshot)
     }
 
     async fn observe(
@@ -1903,6 +1934,7 @@ mod consumers {
                     )
                     .unwrap(),
                 ),
+                native_computer: None,
             })
             .unwrap();
         let auth = AuthContextBuilder::from_verified_session(
@@ -2094,6 +2126,7 @@ mod consumers {
                     )
                     .unwrap(),
                 ),
+                native_computer: None,
             })
             .unwrap();
         let auth = AuthContextBuilder::from_verified_session(
@@ -2490,5 +2523,176 @@ mod consumers {
         .with_sdk_gateway(Evidence::Missing)
         .with_account_bridge(Evidence::Missing, BridgeSourceFact::Available);
         assert_eq!(c.facts.selection_v2_config, ConfigFact::Missing);
+    }
+
+    #[test]
+    fn with_native_control_covers_all_eight_closed_table_rows_with_zero_503_and_keeps_pixel_egress_unsupported()
+     {
+        let native_idx = 7usize; // CapabilityId::NativeControl ordinal in RuntimeCapabilityFacts::product_permissions
+        let project_native = |facts: RuntimeCapabilityFacts| {
+            let binding = BindingClaim::declare(
+                ActorId::new("local-owner"),
+                AuthGeneration::new(0),
+                HostMode::DesktopLocal,
+                SessionLiveness::Active,
+                Some(WindowBindingClaim::declare("main", 1).expect("window claim")),
+            )
+            .expect("binding claim");
+            let runtime = std::num::NonZeroU64::new(1).expect("runtime epoch");
+            let report = project_runtime_capabilities(RuntimeCapabilityRequest {
+                current_runtime: runtime,
+                observed_runtime: runtime,
+                current_binding: &binding,
+                observed_binding: &binding,
+                revision: "rev-native-test",
+                facts: &facts,
+            })
+            .expect("native_control must never cause a cross-state 503 projection fault");
+            let native = report.status(CapabilityId::NativeControl);
+            let pixel = report.status(CapabilityId::PixelEgress);
+            assert_eq!(pixel.state(), CapabilityState::Unsupported);
+            assert_eq!(pixel.reason_code(), ReasonCode::IndependentApiMissing);
+            native
+        };
+
+        let make_snapshot = |mut facts: RuntimeCapabilityFacts| RuntimeCapabilityJointSnapshot {
+            facts: {
+                facts.product_permissions = [PermissionFact::Granted; 13];
+                facts.acting_policy = PolicyFact::Configured;
+                facts.model_key = ModelKeyFact::Present;
+                facts.model_provider = ProviderFact::Available;
+                facts
+            },
+            custom_v2_config: ConfigFact::Missing,
+            sdk_v2_config: ConfigFact::Missing,
+            bridge_v2_config: ConfigFact::Missing,
+            sdk_release: Evidence::Missing,
+            bridge_release: Evidence::Missing,
+            bridge_source: BridgeSourceFact::Unknown,
+            tail: Arc::new(NoopTail),
+        };
+
+        // Row 1: host is not macOS Desktop Local (`with_native_control` never called).
+        let row1 = project_native(make_snapshot(base_facts()).facts);
+        assert_eq!(row1.state(), CapabilityState::Unsupported);
+        assert_eq!(row1.reason_code(), ReasonCode::IndependentApiMissing);
+
+        // Row 2: level 2 product permission Denied.
+        let mut snap = make_snapshot(base_facts()).with_native_control(NativeControlFact {
+            source: SourceFact::Present,
+            accessibility: PermissionFact::Granted,
+        });
+        snap.facts.product_permissions[native_idx] = PermissionFact::Denied;
+        let row2 = project_native(snap.facts);
+        assert_eq!(row2.state(), CapabilityState::PermissionRequired);
+        assert_eq!(row2.reason_code(), ReasonCode::ProductPermissionRequired);
+
+        // Row 3: level 3 acting policy Unconfigured / Empty / Invalid.
+        for (policy_fact, expected_reason) in [
+            (PolicyFact::Unconfigured, ReasonCode::PolicyUnconfigured),
+            (PolicyFact::Empty, ReasonCode::PolicyEmpty),
+            (PolicyFact::Invalid, ReasonCode::PolicyInvalid),
+        ] {
+            let mut snap = make_snapshot(base_facts()).with_native_control(NativeControlFact {
+                source: SourceFact::Absent,
+                accessibility: PermissionFact::Denied,
+            });
+            snap.facts.acting_policy = policy_fact;
+            let row3 = project_native(snap.facts);
+            assert_eq!(row3.state(), CapabilityState::Unconfigured);
+            assert_eq!(row3.reason_code(), expected_reason);
+        }
+
+        // Row 4: level 3 acting policy Unknown.
+        let mut snap = make_snapshot(base_facts()).with_native_control(NativeControlFact {
+            source: SourceFact::Present,
+            accessibility: PermissionFact::Denied,
+        });
+        snap.facts.acting_policy = PolicyFact::Unknown;
+        let row4 = project_native(snap.facts);
+        assert_eq!(row4.state(), CapabilityState::Unavailable);
+        assert_eq!(row4.reason_code(), ReasonCode::PolicyUnproven);
+
+        // Row 5: level 4 native_source Absent (lock held by another process).
+        let snap = make_snapshot(base_facts()).with_native_control(NativeControlFact {
+            source: SourceFact::Absent,
+            accessibility: PermissionFact::Unknown,
+        });
+        let row5 = project_native(snap.facts);
+        assert_eq!(row5.state(), CapabilityState::Unavailable);
+        assert_eq!(row5.reason_code(), ReasonCode::NativeSourceMissing);
+
+        // Row 6: level 4 native_source Unknown (process-level unresolved effect).
+        let snap = make_snapshot(base_facts()).with_native_control(NativeControlFact {
+            source: SourceFact::Unknown,
+            accessibility: PermissionFact::Unknown,
+        });
+        let row6 = project_native(snap.facts);
+        assert_eq!(row6.state(), CapabilityState::Unavailable);
+        assert_eq!(row6.reason_code(), ReasonCode::SourceUnproven);
+
+        // Row 7: level 5 os_accessibility Denied (os_input mirrors os_accessibility -> zero 503).
+        let snap = make_snapshot(base_facts()).with_native_control(NativeControlFact {
+            source: SourceFact::Present,
+            accessibility: PermissionFact::Denied,
+        });
+        assert_eq!(snap.facts.os_accessibility, PermissionFact::Denied);
+        assert_eq!(snap.facts.os_input, PermissionFact::Denied);
+        let row7 = project_native(snap.facts);
+        assert_eq!(row7.state(), CapabilityState::PermissionRequired);
+        assert_eq!(
+            row7.reason_code(),
+            ReasonCode::OsPermissionAccessibilityRequired
+        );
+
+        // Row 8: all checks satisfied -> ready / current_checks_available.
+        let snap = make_snapshot(base_facts()).with_native_control(NativeControlFact {
+            source: SourceFact::Present,
+            accessibility: PermissionFact::Granted,
+        });
+        assert_eq!(snap.facts.os_accessibility, PermissionFact::Granted);
+        assert_eq!(snap.facts.os_input, PermissionFact::Granted);
+        let row8 = project_native(snap.facts);
+        assert_eq!(row8.state(), CapabilityState::Ready);
+        assert_eq!(row8.reason_code(), ReasonCode::CurrentChecksAvailable);
+
+        // Exhaustive Cartesian product across every fact dimension never produces a 503 fault.
+        for prod in [
+            PermissionFact::Granted,
+            PermissionFact::Denied,
+            PermissionFact::Unknown,
+            PermissionFact::Expired,
+        ] {
+            for policy_fact in [
+                PolicyFact::Configured,
+                PolicyFact::Unconfigured,
+                PolicyFact::Empty,
+                PolicyFact::Invalid,
+                PolicyFact::Unknown,
+            ] {
+                for source in [
+                    SourceFact::Present,
+                    SourceFact::Absent,
+                    SourceFact::Unknown,
+                    SourceFact::Expired,
+                ] {
+                    for accessibility in [
+                        PermissionFact::Granted,
+                        PermissionFact::Denied,
+                        PermissionFact::Unknown,
+                        PermissionFact::Expired,
+                    ] {
+                        let mut snap =
+                            make_snapshot(base_facts()).with_native_control(NativeControlFact {
+                                source,
+                                accessibility,
+                            });
+                        snap.facts.product_permissions[native_idx] = prod;
+                        snap.facts.acting_policy = policy_fact;
+                        let _ = project_native(snap.facts);
+                    }
+                }
+            }
+        }
     }
 }

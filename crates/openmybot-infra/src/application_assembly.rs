@@ -127,12 +127,32 @@ impl core::fmt::Debug for DesktopAccountBridgeAssemblyInput {
     }
 }
 
-/// Desktop Local optional provider/authority composition inputs (`spec revision R486`/`R489`/`R490`).
+/// Desktop Local native accessibility control wiring (`spec revision R491`).
+pub struct DesktopNativeAssemblyInput {
+    /// Non-Serde macOS native accessibility control port.
+    pub port: Arc<dyn openmybot_application::native::NativeComputer>,
+    /// Expose the three native built-in tools in the tool control plane only when this process
+    /// holds the native owner lock (`spec revision R491`).
+    pub expose_tools: bool,
+}
+
+impl core::fmt::Debug for DesktopNativeAssemblyInput {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("DesktopNativeAssemblyInput")
+            .field("expose_tools", &self.expose_tools)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Desktop Local optional provider/authority composition inputs (`spec revision R486`/`R489`/`R490`/`R491`).
 pub struct DesktopSdkGatewayAssemblyInput {
     /// Optional SDK Gateway composition config (`None` when budgets do not enable SDK Gateway).
     pub sdk_gateway: Option<DesktopSdkGatewayConfig>,
     /// Optional built-in Account Bridge wiring (`Some` when release manifest verifies v4 `account_bridge`).
     pub account_bridge: Option<DesktopAccountBridgeAssemblyInput>,
+    /// Optional macOS Desktop Local native accessibility control wiring (`spec revision R491`).
+    pub native_computer: Option<DesktopNativeAssemblyInput>,
 }
 
 impl core::fmt::Debug for DesktopSdkGatewayAssemblyInput {
@@ -141,6 +161,7 @@ impl core::fmt::Debug for DesktopSdkGatewayAssemblyInput {
             .debug_struct("DesktopSdkGatewayAssemblyInput")
             .field("sdk_gateway", &self.sdk_gateway.is_some())
             .field("account_bridge", &self.account_bridge.is_some())
+            .field("native_computer", &self.native_computer.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -519,9 +540,13 @@ async fn assemble_with_automation(
         )
         .map_err(|_| fail("remote_interrupts"))?,
     );
-    let (sdk_gateway_config, account_bridge_input) = match sdk_gateway {
-        Some(desktop) => (desktop.sdk_gateway, desktop.account_bridge),
-        None => (None, None),
+    let (sdk_gateway_config, account_bridge_input, native_computer_input) = match sdk_gateway {
+        Some(desktop) => (
+            desktop.sdk_gateway,
+            desktop.account_bridge,
+            desktop.native_computer,
+        ),
+        None => (None, None, None),
     };
     let sdk_gateway_origin = match &sdk_gateway_config {
         Some(config) => crate::gateway_authority::normalize_gateway_origin(&config.origin)
@@ -767,6 +792,12 @@ async fn assemble_with_automation(
     .with_tool_approvals(tool_approvals.clone())
     .with_tool_cancellations(tool_cancellations.clone())
     .with_mcp_credentials(mcp_credentials);
+    let tool_control = match &native_computer_input {
+        Some(native) if native.expose_tools => {
+            tool_control.with_native_computer(Arc::clone(&native.port))
+        }
+        _ => tool_control,
+    };
     let tool_journal = PostgresToolJournal::new(pool.clone(), audit_key.to_vec())
         .map_err(|_| fail("tool_journal"))?;
     let callback_tokens = PostgresAgentCallbackTokens::new(
@@ -878,6 +909,9 @@ async fn assemble_with_automation(
                 threads: thread_directory.clone(),
                 tools: tool_control.clone(),
                 models: model_connections.clone(),
+                native_computer: native_computer_input
+                    .as_ref()
+                    .map(|native| Arc::clone(&native.port)),
             })
             .map(Arc::new)
         })
@@ -973,6 +1007,10 @@ async fn assemble_with_automation(
     };
     let application = match account_bridge_admin {
         Some(bridge) => application.with_account_bridge(bridge),
+        None => application,
+    };
+    let application = match native_computer_input {
+        Some(native) => application.with_native_computer(native.port),
         None => application,
     };
     let application = match runtime_capability_collector {

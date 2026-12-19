@@ -10,13 +10,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
+use openmybot_application::native::NativeComputer;
 use openmybot_application::{
-    AgentAuthorizationError, AgentAuthorizationSource, AuthorizedToolCall, ExecutableToolCall,
-    REMEMBER_TOOL_NAME, RememberToolArguments, RememberToolMemory, RememberToolMemoryRequest,
-    ResolvedToolScope, ToolApprovalPresentation, ToolApprovalRequest, ToolCallSequence,
-    ToolCallSequenceError, ToolCancellationRegistry, ToolControlPlane, ToolExecutionCancellation,
-    ToolExecutionReport, ToolPolicyEvaluation, ToolPortError, ToolPreflightRefusal,
-    parse_remember_tool_arguments, remember_tool_metadata,
+    AgentAuthorizationError, AgentAuthorizationSource, AuthorizedToolCall,
+    BUILTIN_TOOL_CATALOG_GENERATION, ExecutableToolCall, REMEMBER_TOOL_NAME, RememberToolArguments,
+    RememberToolMemory, RememberToolMemoryRequest, ResolvedToolScope, ToolApprovalPresentation,
+    ToolApprovalRequest, ToolCallSequence, ToolCallSequenceError, ToolCancellationRegistry,
+    ToolControlPlane, ToolExecutionCancellation, ToolExecutionReport, ToolPolicyEvaluation,
+    ToolPortError, ToolPreflightRefusal, parse_remember_tool_arguments, remember_tool_metadata,
 };
 use openmybot_contracts::auth::{AuthContext, AuthContextBuilder, AuthGeneration, Role};
 use openmybot_contracts::ids::{ActorId, ComputerGeneration, DeploymentId, RunId, TenantId};
@@ -254,6 +255,7 @@ pub struct PostgresBuiltInToolControlPlane<M> {
     drive: Option<GoogleDriveRestTransport>,
     approvals: Option<Arc<PostgresToolApprovalCoordinator>>,
     cancellations: Option<Arc<ToolCancellationRegistry>>,
+    native: Option<Arc<dyn NativeComputer>>,
     recovery_gate: crate::recovery_control::RecoveryReadGate,
 }
 
@@ -266,6 +268,7 @@ struct McpToolRuntime {
 
 enum ResolvedToolKind {
     Remember(RememberToolArguments),
+    Native(crate::native_tools::ParsedNativeToolArguments),
     Mcp(GrantedMcpTool, bool),
 }
 
@@ -290,6 +293,7 @@ impl<M> PostgresBuiltInToolControlPlane<M> {
             drive: None,
             approvals: None,
             cancellations: None,
+            native: None,
             recovery_gate,
         }
     }
@@ -334,6 +338,15 @@ impl<M> PostgresBuiltInToolControlPlane<M> {
         }
         self
     }
+
+    /// Attach the macOS Desktop Local native accessibility control port (`spec revision R491`).
+    ///
+    /// Without this attachment, the three native built-in tools remain invisible in the catalog.
+    #[must_use]
+    pub fn with_native_computer(mut self, native: Arc<dyn NativeComputer>) -> Self {
+        self.native = Some(native);
+        self
+    }
 }
 
 impl<M> core::fmt::Debug for PostgresBuiltInToolControlPlane<M> {
@@ -347,6 +360,7 @@ impl<M> core::fmt::Debug for PostgresBuiltInToolControlPlane<M> {
             .field("drive", &self.drive.is_some())
             .field("approvals", &self.approvals.is_some())
             .field("cancellations", &self.cancellations.is_some())
+            .field("native", &self.native.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -414,14 +428,23 @@ impl<M> PostgresBuiltInToolControlPlane<M> {
             .and_then(|value| u64::try_from(value).ok())
             .map(AuthGeneration::new)
             .unwrap_or_else(|| request.auth_generation.next());
-        let catalog_generation = match &self.mcp {
-            Some(runtime) => runtime
-                .catalog
-                .binding(&request.bot, &request.actor, request.tool.as_str())
-                .await
-                .map(|tool| tool.catalog_generation)
-                .unwrap_or_else(|_| different_catalog_generation(request.catalog_generation)),
-            None => different_catalog_generation(request.catalog_generation),
+        let catalog_generation = if crate::native_tools::is_native_tool_name(request.tool.as_str())
+        {
+            if self.native.is_some() {
+                openmybot_contracts::ids::CatalogGeneration::new(BUILTIN_TOOL_CATALOG_GENERATION)
+            } else {
+                different_catalog_generation(request.catalog_generation)
+            }
+        } else {
+            match &self.mcp {
+                Some(runtime) => runtime
+                    .catalog
+                    .binding(&request.bot, &request.actor, request.tool.as_str())
+                    .await
+                    .map(|tool| tool.catalog_generation)
+                    .unwrap_or_else(|_| different_catalog_generation(request.catalog_generation)),
+                None => different_catalog_generation(request.catalog_generation),
+            }
         };
         Ok(ApprovalObservation {
             actor: request.actor.clone(),
@@ -459,6 +482,12 @@ where
     async fn metadata(&self, name: &ToolName) -> Result<ToolMetadata, ToolPortError> {
         if name.as_str() == REMEMBER_TOOL_NAME {
             Ok(remember_tool_metadata())
+        } else if crate::native_tools::is_native_tool_name(name.as_str()) {
+            if self.native.is_none() {
+                return Err(ToolPortError::NotVisible);
+            }
+            crate::native_tools::native_tool_metadata(name.as_str())
+                .ok_or(ToolPortError::NotVisible)
         } else {
             let runtime = self.mcp.as_ref().ok_or(ToolPortError::NotVisible)?;
             let tool = runtime
@@ -485,6 +514,19 @@ where
                 parse_remember_tool_arguments(arguments.as_value())
                     .map_err(|_| ToolPortError::InvalidInput { field: "arguments" })?,
             )
+        } else if crate::native_tools::is_native_tool_name(metadata.name.as_str()) {
+            if self.native.is_none() {
+                return Err(ToolPortError::NotVisible);
+            }
+            if crate::native_tools::native_tool_metadata(metadata.name.as_str()).as_ref()
+                != Some(metadata)
+            {
+                return Err(ToolPortError::NotVisible);
+            }
+            ResolvedToolKind::Native(crate::native_tools::parse_native_tool_arguments(
+                metadata.name.as_str(),
+                arguments.as_value(),
+            )?)
         } else {
             let runtime = self.mcp.as_ref().ok_or(ToolPortError::NotVisible)?;
             let tool = runtime
@@ -597,6 +639,18 @@ where
                     None,
                     None,
                 )
+            }
+            ResolvedToolKind::Native(parsed) => {
+                let native = self.native.as_deref().ok_or(ToolPortError::NotVisible)?;
+                crate::native_tools::resolve_native_scope(
+                    native,
+                    &self.policy.compiled(),
+                    auth,
+                    invocation,
+                    &thread_id,
+                    parsed,
+                )
+                .await
             }
             ResolvedToolKind::Mcp(tool, contains_secret) => {
                 let read_only = tool.effect == Effect::Read;
@@ -719,6 +773,19 @@ where
     async fn execute(&self, call: AuthorizedToolCall) -> ToolExecutionReport {
         let started = Instant::now();
         let (call, redeemed) = call.redeem();
+        if crate::native_tools::is_native_tool_name(call.metadata().name.as_str()) {
+            return crate::native_tools::execute_native_tool(
+                self.native.as_deref(),
+                &self.pool,
+                &self.deployment,
+                &self.tenant,
+                self.cancellations.as_deref(),
+                call,
+                redeemed,
+                started,
+            )
+            .await;
+        }
         if call.metadata().name.as_str() != REMEMBER_TOOL_NAME {
             // One worker admission for this call chain: SQL steps
             // (5 s precedent), then up to two bearer resolutions (one OAuth round each)

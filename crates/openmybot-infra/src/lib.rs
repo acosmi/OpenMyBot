@@ -194,6 +194,8 @@ pub mod model_dataset;
 #[cfg(feature = "server-runtime")]
 mod model_runtime;
 #[cfg(feature = "server-runtime")]
+pub mod native_tools;
+#[cfg(feature = "server-runtime")]
 pub mod net;
 #[cfg(feature = "server-runtime")]
 pub mod policy;

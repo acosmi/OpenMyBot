@@ -4361,6 +4361,7 @@ pub(crate) async fn prepare_desktop_local_runtime(
         Some(DesktopSdkGatewayAssemblyInput {
             sdk_gateway: sdk_gateway_config,
             account_bridge: account_bridge_assembly,
+            native_computer: None,
         })
     } else {
         None
