@@ -41,6 +41,7 @@ pub fn Kbd(#[prop(optional)] modifier: Option<KbdModifier>, key: KbdKey) -> impl
             {visible}
         </kbd>
     }
+    .into_any()
 }
 
 fn chord_labels(

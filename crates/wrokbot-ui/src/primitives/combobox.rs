@@ -111,6 +111,7 @@ pub fn ComboboxInput(
             </span>
         </div>
     }
+    .into_any()
 }
 
 /// Popup/listbox surface.
@@ -122,7 +123,7 @@ pub fn ComboboxContent(children: Children) -> impl IntoView {
 /// Scrollable options collection.
 #[component]
 pub fn ComboboxList(children: Children) -> impl IntoView {
-    view! { <div class="ob-combobox-list" role="presentation">{children()}</div> }
+    view! { <div class="ob-combobox-list" role="presentation">{children()}</div> }.into_any()
 }
 
 /// One rich suggestion. `label` is the filter/typeahead/accessible text source.
@@ -150,12 +151,13 @@ pub fn ComboboxEmpty(children: Children) -> impl IntoView {
             {children()}
         </div>
     }
+    .into_any()
 }
 
 /// Decorative separator between suggestion groups.
 #[component]
 pub fn ComboboxSeparator() -> impl IntoView {
-    view! { <div class="ob-listbox-separator" role="separator"></div> }
+    view! { <div class="ob-listbox-separator" role="separator"></div> }.into_any()
 }
 
 const fn explicit_bool(value: bool) -> &'static str {

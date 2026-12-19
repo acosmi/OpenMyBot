@@ -245,6 +245,7 @@ fn ModalCloseButton(id: String) -> impl IntoView {
             "×"
         </button>
     }
+    .into_any()
 }
 
 pub(crate) fn modal_close(id: Option<String>, children: Children) -> impl IntoView {
@@ -270,14 +271,15 @@ pub(crate) fn modal_close(id: Option<String>, children: Children) -> impl IntoVi
             }
         >{children()}</button>
     }
+    .into_any()
 }
 
 pub(crate) fn modal_body(children: Children) -> impl IntoView {
-    view! { <div class="ob-modal-body">{children()}</div> }
+    view! { <div class="ob-modal-body">{children()}</div> }.into_any()
 }
 
 pub(crate) fn modal_footer(children: Children) -> impl IntoView {
-    view! { <footer class="ob-modal-footer">{children()}</footer> }
+    view! { <footer class="ob-modal-footer">{children()}</footer> }.into_any()
 }
 
 fn modal_context() -> ModalContext {

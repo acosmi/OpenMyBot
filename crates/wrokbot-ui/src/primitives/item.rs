@@ -98,22 +98,22 @@ fn ItemSelection(#[prop(into)] selected: MaybeProp<bool>) -> impl IntoView {
 
 #[component]
 pub fn ItemMedia(children: Children) -> impl IntoView {
-    view! { <span class="ob-item-media">{children()}</span> }
+    view! { <span class="ob-item-media">{children()}</span> }.into_any()
 }
 
 #[component]
 pub fn ItemTitle(children: Children) -> impl IntoView {
-    view! { <span class="ob-item-title">{children()}</span> }
+    view! { <span class="ob-item-title">{children()}</span> }.into_any()
 }
 
 #[component]
 pub fn ItemDescription(children: Children) -> impl IntoView {
-    view! { <span class="ob-item-description">{children()}</span> }
+    view! { <span class="ob-item-description">{children()}</span> }.into_any()
 }
 
 #[component]
 pub fn ItemActions(children: Children) -> impl IntoView {
-    view! { <span class="ob-item-actions">{children()}</span> }
+    view! { <span class="ob-item-actions">{children()}</span> }.into_any()
 }
 
 fn assert_internal_href(href: &str) {

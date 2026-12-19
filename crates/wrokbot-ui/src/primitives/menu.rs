@@ -74,6 +74,7 @@ pub fn Menu(
             <span class="ob-menu-root">{children()}</span>
         </Provider>
     }
+    .into_any()
 }
 
 /// Root menu button.
@@ -134,6 +135,7 @@ pub fn MenuTrigger(
             }
         >{children()}</button>
     }
+    .into_any()
 }
 
 /// Root or submenu popup.
@@ -170,6 +172,7 @@ pub fn MenuContent(children: Children) -> impl IntoView {
             {children()}
         </div>
     }
+    .into_any()
 }
 
 /// Action item. Disabled items are skipped by keyboard focus and cannot activate.
@@ -213,12 +216,13 @@ pub fn MenuItem(
             }
         >{children()}</button>
     }
+    .into_any()
 }
 
 /// Decorative separator inside a menu.
 #[component]
 pub fn MenuSeparator() -> impl IntoView {
-    view! { <div class="ob-menu-separator" role="separator"></div> }
+    view! { <div class="ob-menu-separator" role="separator"></div> }.into_any()
 }
 
 /// One nested submenu provider. Nested submenus beyond one level are intentionally unsupported.
@@ -258,6 +262,7 @@ pub fn MenuSub(#[prop(into)] id: String, children: Children) -> impl IntoView {
             >{children()}</span>
         </Provider>
     }
+    .into_any()
 }
 
 /// Parent menuitem that opens its submenu with Right/Enter/Space.
@@ -320,6 +325,7 @@ pub fn MenuSubTrigger(
             <span aria-hidden="true">"›"</span>
         </button>
     }
+    .into_any()
 }
 
 fn menu_context() -> MenuContext {

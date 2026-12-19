@@ -2556,6 +2556,7 @@ fn ConversationSurface(
         </div>
         </ConversationWorkspace>
     }
+    .into_any()
 }
 
 #[component]

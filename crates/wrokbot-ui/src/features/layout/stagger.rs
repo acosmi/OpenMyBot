@@ -10,5 +10,5 @@ pub fn StaggerItem(
     children: Children,
 ) -> impl IntoView {
     let _ = index;
-    view! { <div class="ob-library-item">{children()}</div> }
+    view! { <div class="ob-library-item">{children()}</div> }.into_any()
 }

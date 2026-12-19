@@ -19,7 +19,7 @@ pub enum ToastPreviewState {
 /// Fixed polite-status viewport. Toast itself stays layout-agnostic for design/gallery embedding.
 #[component]
 pub fn ToastViewport(children: Children) -> impl IntoView {
-    view! { <div class="ob-toast-viewport">{children()}</div> }
+    view! { <div class="ob-toast-viewport">{children()}</div> }.into_any()
 }
 
 /// Visible, polite feedback. Business code owns the `visible` signal.
@@ -75,6 +75,7 @@ pub fn Toast(
             </button>
         </div>
     }
+    .into_any()
 }
 
 fn dismiss(visible: RwSignal<bool>, on_dismiss: Option<UnsyncCallback<()>>) {

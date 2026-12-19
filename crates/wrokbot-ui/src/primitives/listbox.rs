@@ -132,6 +132,7 @@ pub(crate) fn listbox_root(options: ListboxRootOptions, children: Children) -> i
             <div class="ob-listbox-root" data-kind=kind_token>{children()}</div>
         </Provider>
     }
+    .into_any()
 }
 
 pub(crate) fn listbox_popup(children: Children) -> impl IntoView {
@@ -156,6 +157,7 @@ pub(crate) fn listbox_popup(children: Children) -> impl IntoView {
             {children()}
         </div>
     }
+    .into_any()
 }
 
 pub(crate) fn listbox_option(
@@ -253,6 +255,7 @@ pub(crate) fn listbox_option(
             </Show>
         </button>
     }
+    .into_any()
 }
 
 pub(crate) fn use_listbox_context() -> ListboxContext {

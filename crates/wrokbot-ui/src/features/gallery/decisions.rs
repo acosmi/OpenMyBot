@@ -19,9 +19,7 @@ use crate::primitives::{
 
 use super::{GalleryBadge, GalleryFrame, GalleryTone, RefusedCard};
 
-#[derive(Clone)]
 struct ApprovalDetail {
-    key: usize,
     label: String,
     value: String,
 }
@@ -95,14 +93,25 @@ fn approval_card(
         .into_iter()
         .flatten()
         .filter_map(Value::as_object)
-        .enumerate()
-        .map(|(key, detail)| ApprovalDetail {
-            key,
+        .map(|detail| ApprovalDetail {
             label: string(detail, "label"),
             value: string(detail, "value"),
         })
         .collect::<Vec<_>>();
-    let details = StoredValue::new(details);
+    let detail_list = (!details.is_empty()).then(|| {
+        let rows = details
+            .into_iter()
+            .map(|detail| {
+                view! {
+                    <div class="ob-gallery-decision-detail">
+                        <dt>{detail.label}</dt>
+                        <dd>{detail.value}</dd>
+                    </div>
+                }
+            })
+            .collect_view();
+        view! { <dl class="ob-gallery-decision-details">{rows}</dl> }
+    });
     let approve_label = StoredValue::new(optional_string(object, "approveLabel"));
     let decline_label = StoredValue::new(optional_string(object, "rejectLabel"));
     let note = RwSignal::new(String::new());
@@ -149,20 +158,7 @@ fn approval_card(
     view! {
         <GalleryFrame title=title action=action>
             <p class="ob-gallery-decision-summary">{summary}</p>
-            <Show when=move || !details.get_value().is_empty()>
-                <dl class="ob-gallery-decision-details">
-                    <For
-                        each=move || details.get_value()
-                        key=|detail| detail.key
-                        children=move |detail| view! {
-                            <div class="ob-gallery-decision-detail">
-                                <dt>{detail.label}</dt>
-                                <dd>{detail.value}</dd>
-                            </div>
-                        }
-                    />
-                </dl>
-            </Show>
+            {detail_list}
             <Show when=move || answer.get().is_none()>
                 <div class="ob-gallery-decision-controls">
                     <Input
@@ -291,81 +287,81 @@ fn choice_card(
         </div>
     }
     .into_any();
+    let option_rows = options
+        .into_iter()
+        .map(|option| {
+            let answer_value = answer;
+            let selected_id = option.id.clone();
+            let callback = on_answer;
+            let callback_id = option.id.clone();
+            let callback_label = option.label.clone();
+            let keyboard_callback = on_answer;
+            let keyboard_id = option.id;
+            let keyboard_label = option.label.clone();
+            view! {
+                <li>
+                    <button
+                        type="button"
+                        class="ob-gallery-choice-option"
+                        data-selected=move || {
+                            let recorded = match answer_value.get() {
+                                Some(ComponentHumanDecisionAnswer::Choice(choice)) => {
+                                    Some(choice.choice)
+                                }
+                                _ => None,
+                            };
+                            (recorded.as_deref() == Some(selected_id.as_str())
+                                || selected.get().as_deref() == Some(selected_id.as_str()))
+                                .then_some("true")
+                        }
+                        disabled=move || blocked.get() || answer_value.get().is_some() || submitting.get()
+                        on:click=move |_| {
+                            let Some(callback) = callback.as_ref() else { return; };
+                            selected.set(Some(callback_id.clone()));
+                            callback.run(ComponentHumanDecisionAnswer::Choice(
+                                ComponentChoiceAnswer {
+                                    choice: callback_id.clone(),
+                                    label: callback_label.clone(),
+                                },
+                            ));
+                        }
+                        on:keydown=move |event| {
+                            if !matches!(event.key().as_str(), "Enter" | " ")
+                                || answer_value.get_untracked().is_some()
+                                || submitting.get_untracked()
+                                || blocked.get_untracked()
+                            {
+                                return;
+                            }
+                            let Some(callback) = keyboard_callback.as_ref() else { return; };
+                            event.prevent_default();
+                            selected.set(Some(keyboard_id.clone()));
+                            callback.run(ComponentHumanDecisionAnswer::Choice(
+                                ComponentChoiceAnswer {
+                                    choice: keyboard_id.clone(),
+                                    label: keyboard_label.clone(),
+                                },
+                            ));
+                        }
+                    >
+                        <span class="ob-gallery-choice-mark" aria-hidden="true">
+                            <IconView icon=Icon::Check size=IconSize::Inline />
+                        </span>
+                        <span class="ob-gallery-choice-copy">
+                            <strong>{option.label}</strong>
+                            {option.description.map(|description| view! {
+                                <span>{description}</span>
+                            })}
+                        </span>
+                    </button>
+                </li>
+            }
+        })
+        .collect_view();
     view! {
         <GalleryFrame title=title caption=summary action=action>
             <ul class="ob-gallery-choice-list">
-                <For
-                    each=move || options.clone()
-                    key=|option| option.id.clone()
-                    children=move |option| {
-                        let answer_value = answer;
-                        let selected_id = option.id.clone();
-                        let callback = on_answer;
-                        let callback_id = option.id.clone();
-                        let callback_label = option.label.clone();
-                        let keyboard_callback = on_answer;
-                        let keyboard_id = option.id.clone();
-                        let keyboard_label = option.label.clone();
-                        view! {
-                            <li>
-                                <button
-                                    type="button"
-                                    class="ob-gallery-choice-option"
-                                    data-selected=move || {
-                                        let recorded = match answer_value.get() {
-                                            Some(ComponentHumanDecisionAnswer::Choice(choice)) => {
-                                                Some(choice.choice)
-                                            }
-                                            _ => None,
-                                        };
-                                        (recorded.as_deref() == Some(selected_id.as_str())
-                                            || selected.get().as_deref() == Some(selected_id.as_str()))
-                                            .then_some("true")
-                                    }
-                                    disabled=move || blocked.get() || answer_value.get().is_some() || submitting.get()
-                                    on:click=move |_| {
-                                        let Some(callback) = callback.as_ref() else { return; };
-                                        selected.set(Some(callback_id.clone()));
-                                        callback.run(ComponentHumanDecisionAnswer::Choice(
-                                            ComponentChoiceAnswer {
-                                                choice: callback_id.clone(),
-                                                label: callback_label.clone(),
-                                            },
-                                        ));
-                                    }
-                                    on:keydown=move |event| {
-                                        if !matches!(event.key().as_str(), "Enter" | " ")
-                                            || answer_value.get_untracked().is_some()
-                                            || submitting.get_untracked()
-                                            || blocked.get_untracked()
-                                        {
-                                            return;
-                                        }
-                                        let Some(callback) = keyboard_callback.as_ref() else { return; };
-                                        event.prevent_default();
-                                        selected.set(Some(keyboard_id.clone()));
-                                        callback.run(ComponentHumanDecisionAnswer::Choice(
-                                            ComponentChoiceAnswer {
-                                                choice: keyboard_id.clone(),
-                                                label: keyboard_label.clone(),
-                                            },
-                                        ));
-                                    }
-                                >
-                                    <span class="ob-gallery-choice-mark" aria-hidden="true">
-                                        <IconView icon=Icon::Check size=IconSize::Inline />
-                                    </span>
-                                    <span class="ob-gallery-choice-copy">
-                                        <strong>{option.label}</strong>
-                                        {option.description.map(|description| view! {
-                                            <span>{description}</span>
-                                        })}
-                                    </span>
-                                </button>
-                            </li>
-                        }
-                    }
-                />
+                {option_rows}
             </ul>
             <Show when=move || error.get()>
                 <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>

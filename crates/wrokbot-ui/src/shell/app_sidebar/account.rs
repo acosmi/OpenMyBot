@@ -206,6 +206,7 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
             </div>
         </details>
     }
+    .into_any()
 }
 
 /// The section root itself or any page beneath it, never a sibling that only shares the prefix.

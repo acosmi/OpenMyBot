@@ -49,6 +49,7 @@ pub fn AppLayout(children: Children) -> impl IntoView {
     crate::features::agents::AgentDirectory::provide();
     crate::features::agents::NewBotModalControl::provide();
     BotWork::provide();
+    crate::features::channels::thread_history_deletion::ThreadHistoryDeletionControl::provide();
     ShellAccount::provide();
     provide_context(ShellTitle(RwSignal::new(Vec::new())));
 
@@ -121,6 +122,7 @@ pub fn AppLayout(children: Children) -> impl IntoView {
                 </div>
             </div>
             <crate::features::agents::NewBotModal />
+            <crate::features::channels::thread_history_deletion::ThreadHistoryDeletionDialog />
             <crate::local_confirmation::LocalConfirmationDialog />
         </SidebarProvider>
     }

@@ -158,6 +158,11 @@ pub(crate) fn WorkbenchPane(is_workbench_route: Signal<bool>) -> impl IntoView {
             && controls.open.get()
             && controls.tab.get() == WorkspaceTab::Computer
     });
+    let results_active = Signal::derive(move || {
+        is_workbench_route.get()
+            && controls.open.get()
+            && controls.tab.get() == WorkspaceTab::Results
+    });
 
     view! {
         <div
@@ -339,6 +344,11 @@ pub(crate) fn WorkbenchPane(is_workbench_route: Signal<bool>) -> impl IntoView {
                                     />
                                 }
                             />
+                            {crate::features::channels::run_artifacts::run_artifacts_section(
+                                results_active,
+                                controls.thread.into(),
+                                controls.observation.into(),
+                            )}
                             <Show when=move || !controls.activity.with(Vec::is_empty)>
                                 <h3>{move || t!(i18n, computer.activity_title)}</h3>
                                 <For

@@ -33,4 +33,5 @@ pub fn EmptyState(
             <p class="ob-empty-body">{move || body.get()}</p>
         </section>
     }
+    .into_any()
 }

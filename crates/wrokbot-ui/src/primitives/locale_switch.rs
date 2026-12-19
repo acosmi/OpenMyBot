@@ -119,6 +119,7 @@ pub fn LocaleSwitch(#[prop(into)] id: String) -> impl IntoView {
             </Show>
         </div>
     }
+    .into_any()
 }
 
 fn locale_label(i18n: leptos_i18n::I18nContext<Locale>, locale: Locale) -> impl IntoView {

@@ -220,6 +220,7 @@ pub fn Sidebar(children: Children) -> impl IntoView {
             {modal}
         </aside>
     }
+    .into_any()
 }
 
 // Handle every real link in the mobile nav, including custom account and history links.
@@ -289,42 +290,43 @@ pub fn SidebarTrigger(
             <IconView icon=Icon::PanelLeft size=IconSize::Navigation />
         </button>
     }
+    .into_any()
 }
 
 /// Brand/top controls slot.
 #[component]
 pub fn SidebarHeader(children: Children) -> impl IntoView {
-    view! { <header class="ob-sidebar-header" on:mousedown=crate::api::desktop_chrome::start_drag>{children()}</header> }
+    view! { <header class="ob-sidebar-header" on:mousedown=crate::api::desktop_chrome::start_drag>{children()}</header> }.into_any()
 }
 
 /// Scrollable primary groups slot.
 #[component]
 pub fn SidebarContent(children: Children) -> impl IntoView {
-    view! { <div class="ob-sidebar-content">{children()}</div> }
+    view! { <div class="ob-sidebar-content">{children()}</div> }.into_any()
 }
 
 /// Bottom-pinned user/settings slot.
 #[component]
 pub fn SidebarFooter(children: Children) -> impl IntoView {
-    view! { <footer class="ob-sidebar-footer">{children()}</footer> }
+    view! { <footer class="ob-sidebar-footer">{children()}</footer> }.into_any()
 }
 
 /// Navigation group.
 #[component]
 pub fn SidebarGroup(children: Children) -> impl IntoView {
-    view! { <div class="ob-sidebar-group">{children()}</div> }
+    view! { <div class="ob-sidebar-group">{children()}</div> }.into_any()
 }
 
 /// Group heading hidden visually in rail state.
 #[component]
 pub fn SidebarGroupLabel(children: Children) -> impl IntoView {
-    view! { <div class="ob-sidebar-group-label">{children()}</div> }
+    view! { <div class="ob-sidebar-group-label">{children()}</div> }.into_any()
 }
 
 /// Semantic navigation list.
 #[component]
 pub fn SidebarNavList(children: Children) -> impl IntoView {
-    view! { <ul class="ob-sidebar-list">{children()}</ul> }
+    view! { <ul class="ob-sidebar-list">{children()}</ul> }.into_any()
 }
 
 /// The one sidebar navigation row: a same-origin link, or a button when the destination is not a
@@ -367,6 +369,9 @@ pub fn SidebarRow(
     /// Row-end controls.
     #[prop(optional, into)]
     actions: Option<ViewFn>,
+    /// Reveal `actions` on row hover or focus while keeping `<Menu>` a direct child.
+    #[prop(optional)]
+    hover_actions: bool,
     /// Content shown beneath the row.
     #[prop(optional, into)]
     below: Option<ViewFn>,
@@ -440,9 +445,18 @@ pub fn SidebarRow(
     };
     view! {
         <li class="ob-sidebar-row">
-            <div class="ob-sidebar-row-line">
+            <div class="ob-sidebar-row-line group">
                 {main}
-                {actions.map(|actions| view! { <span class="ob-sidebar-row-actions">{actions.run()}</span> })}
+                {actions.map(|actions| if hover_actions {
+                    view! {
+                        <span class="ob-sidebar-row-actions opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100">
+                            {actions.run()}
+                        </span>
+                    }
+                    .into_any()
+                } else {
+                    view! { <span class="ob-sidebar-row-actions">{actions.run()}</span> }.into_any()
+                })}
             </div>
             {below.map(|below| below.run())}
         </li>

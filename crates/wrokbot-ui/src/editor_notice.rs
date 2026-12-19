@@ -71,4 +71,5 @@ pub(crate) fn EditorNotice(
             </Show>
         </div>
     }
+    .into_any()
 }
