@@ -246,6 +246,24 @@ async fn preference_cas_has_exact_axum_tauri_parity_on_the_same_application() {
                 ..stored(4)
             },
         ),
+        (
+            stored(4),
+            json!({"locale":"ja","expectedRevision":4}),
+            UiPreferences {
+                locale: Some(UiLocale::Ja),
+                revision: Some(5),
+                ..stored(4)
+            },
+        ),
+        (
+            stored(4),
+            json!({"locale":"ko","expectedRevision":4}),
+            UiPreferences {
+                locale: Some(UiLocale::Ko),
+                revision: Some(5),
+                ..stored(4)
+            },
+        ),
     ] {
         preferences.configure(current);
         let update: UpdateUiPreferences = serde_json::from_value(body.clone()).unwrap();

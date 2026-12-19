@@ -19,38 +19,86 @@ const CSS_LIMIT: usize = 128 * 1024;
 const CSS_WARN: usize = 120 * 1024;
 const FONT_LIMIT: usize = 800 * 1024;
 
-pub(crate) fn i18n_check(root: &Path) -> Result<()> {
-    let locales = root.join(UI_DIR).join("locales");
-    let en = read_locale(&locales.join("en.json"))?;
-    let zh = read_locale(&locales.join("zh-CN.json"))?;
+const UI_LOCALES: [&str; 4] = ["en", "zh-CN", "ja", "ko"];
+const LANGUAGE_AUTONYMS: [(&str, &str); 4] = [
+    ("shell.language_english", "English"),
+    ("shell.language_simplified_chinese", "简体中文"),
+    ("shell.language_japanese", "日本語"),
+    ("shell.language_korean", "한국어"),
+];
 
-    let en_keys = en.keys().cloned().collect::<BTreeSet<_>>();
-    let zh_keys = zh.keys().cloned().collect::<BTreeSet<_>>();
-    if en_keys != zh_keys {
-        bail!(
-            "i18n key drift: en_only={:?}, zh-CN_only={:?}",
-            en_keys.difference(&zh_keys).collect::<Vec<_>>(),
-            zh_keys.difference(&en_keys).collect::<Vec<_>>()
-        );
+pub(crate) fn i18n_check(root: &Path) -> Result<()> {
+    let locales_dir = root.join(UI_DIR).join("locales");
+    let loaded = UI_LOCALES
+        .iter()
+        .map(|code| {
+            Ok((
+                *code,
+                read_locale(&locales_dir.join(format!("{code}.json")))?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let leaf_count = validate_locale_maps(&loaded)?;
+    println!(
+        "i18n-check: ok ({leaf_count} leaf keys; en/zh-CN/ja/ko key, placeholder, non-empty, and autonym sets exact)"
+    );
+    Ok(())
+}
+
+fn validate_locale_maps(locales: &[(&str, BTreeMap<String, String>)]) -> Result<usize> {
+    let (base_code, base) = locales
+        .first()
+        .ok_or_else(|| anyhow!("no locales provided"))?;
+    let base_keys = base.keys().cloned().collect::<BTreeSet<_>>();
+    let mut base_placeholders = BTreeMap::new();
+    for (key, value) in base {
+        if value.trim().is_empty() {
+            bail!("{base_code}.json key `{key}` is empty");
+        }
+        let placeholders = placeholder_names(value)
+            .with_context(|| format!("{base_code}.json key `{key}` has malformed interpolation"))?;
+        base_placeholders.insert(key.as_str(), placeholders);
     }
 
-    for key in &en_keys {
-        let en_placeholders = placeholder_names(en.get(key).expect("key set was checked"))
-            .with_context(|| format!("en.json key `{key}` has malformed interpolation"))?;
-        let zh_placeholders = placeholder_names(zh.get(key).expect("key set was checked"))
-            .with_context(|| format!("zh-CN.json key `{key}` has malformed interpolation"))?;
-        if en_placeholders != zh_placeholders {
+    for (code, map) in locales {
+        let keys = map.keys().cloned().collect::<BTreeSet<_>>();
+        if keys != base_keys {
             bail!(
-                "i18n placeholder drift at `{key}`: en={en_placeholders:?}, zh-CN={zh_placeholders:?}"
+                "i18n key drift ({code}): {base_code}_only={:?}, {code}_only={:?}",
+                base_keys.difference(&keys).collect::<Vec<_>>(),
+                keys.difference(&base_keys).collect::<Vec<_>>()
             );
+        }
+        for key in &base_keys {
+            let value = map.get(key).expect("key set was checked");
+            if value.trim().is_empty() {
+                bail!("{code}.json key `{key}` is empty");
+            }
+            let placeholders = placeholder_names(value)
+                .with_context(|| format!("{code}.json key `{key}` has malformed interpolation"))?;
+            let expected = base_placeholders
+                .get(key.as_str())
+                .expect("base placeholders checked");
+            if &placeholders != expected {
+                bail!(
+                    "i18n placeholder drift at `{key}`: {base_code}={expected:?}, {code}={placeholders:?}"
+                );
+            }
+        }
+        for (autonym_key, expected) in LANGUAGE_AUTONYMS {
+            let actual = map
+                .get(autonym_key)
+                .map(String::as_str)
+                .ok_or_else(|| anyhow!("{code}.json missing autonym key `{autonym_key}`"))?;
+            if actual != expected {
+                bail!(
+                    "i18n autonym drift at `{code}.json` `{autonym_key}`: expected `{expected}`, got `{actual}`"
+                );
+            }
         }
     }
 
-    println!(
-        "i18n-check: ok ({} leaf keys; en/zh-CN key and placeholder sets exact)",
-        en_keys.len()
-    );
-    Ok(())
+    Ok(base_keys.len())
 }
 
 pub(crate) fn design_lint(root: &Path) -> Result<()> {
@@ -795,5 +843,46 @@ mod tests {
             compiled_css_classes(".ob-card{display:block}.md\\:grid{display:grid}").unwrap();
         assert!(classes.contains("ob-card"));
         assert!(classes.contains("md:grid"));
+    }
+
+    #[test]
+    fn four_locale_validator_enforces_keys_placeholders_nonempty_and_autonyms() {
+        let make = |greeting: &str| {
+            BTreeMap::from([
+                ("greeting".to_owned(), greeting.to_owned()),
+                ("shell.language_english".to_owned(), "English".to_owned()),
+                (
+                    "shell.language_simplified_chinese".to_owned(),
+                    "简体中文".to_owned(),
+                ),
+                ("shell.language_japanese".to_owned(), "日本語".to_owned()),
+                ("shell.language_korean".to_owned(), "한국어".to_owned()),
+            ])
+        };
+        let valid = vec![
+            ("en", make("Hello {{ name }}")),
+            ("zh-CN", make("你好 {{ name }}")),
+            ("ja", make("こんにちは {{ name }}")),
+            ("ko", make("안녕하세요 {{ name }}")),
+        ];
+        assert_eq!(validate_locale_maps(&valid).unwrap(), 5);
+
+        let mut bad_autonym = valid.clone();
+        bad_autonym[1]
+            .1
+            .insert("shell.language_english".to_owned(), "英语".to_owned());
+        assert!(validate_locale_maps(&bad_autonym).is_err());
+
+        let mut empty_value = valid.clone();
+        empty_value[2]
+            .1
+            .insert("greeting".to_owned(), "   ".to_owned());
+        assert!(validate_locale_maps(&empty_value).is_err());
+
+        let mut bad_placeholder = valid.clone();
+        bad_placeholder[3]
+            .1
+            .insert("greeting".to_owned(), "안녕하세요 {{ user }}".to_owned());
+        assert!(validate_locale_maps(&bad_placeholder).is_err());
     }
 }

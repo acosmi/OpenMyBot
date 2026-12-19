@@ -46,15 +46,38 @@ pub enum UiLocale {
     /// Simplified Chinese.
     #[serde(rename = "zh-CN")]
     ZhCn,
+    /// Japanese.
+    #[serde(rename = "ja")]
+    Ja,
+    /// Korean.
+    #[serde(rename = "ko")]
+    Ko,
 }
 
 impl UiLocale {
+    /// Complete closed set of supported UI locales in canonical display order.
+    pub const ALL: [Self; 4] = [Self::En, Self::ZhCn, Self::Ja, Self::Ko];
+
     /// Stable BCP 47 cookie/HTML/database value.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::En => "en",
             Self::ZhCn => "zh-CN",
+            Self::Ja => "ja",
+            Self::Ko => "ko",
+        }
+    }
+
+    /// Parse one exact canonical wire/cookie/database locale tag.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "en" => Some(Self::En),
+            "zh-CN" => Some(Self::ZhCn),
+            "ja" => Some(Self::Ja),
+            "ko" => Some(Self::Ko),
+            _ => None,
         }
     }
 }
@@ -134,7 +157,27 @@ mod tests {
             .is_err()
         );
         assert!(serde_json::from_str::<UiTheme>(r#""sepia""#).is_err());
-        assert!(serde_json::from_str::<UiLocale>(r#""zh""#).is_err());
+        for (locale, wire) in [
+            (UiLocale::En, r#""en""#),
+            (UiLocale::ZhCn, r#""zh-CN""#),
+            (UiLocale::Ja, r#""ja""#),
+            (UiLocale::Ko, r#""ko""#),
+        ] {
+            assert_eq!(serde_json::to_string(&locale).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<UiLocale>(wire).unwrap(), locale);
+            assert_eq!(UiLocale::parse(locale.as_str()), Some(locale));
+        }
+        assert_eq!(
+            UiLocale::ALL,
+            [UiLocale::En, UiLocale::ZhCn, UiLocale::Ja, UiLocale::Ko]
+        );
+        for invalid in ["zh", "ja-JP", "ko-KR", "JA", "KO", "fr", ""] {
+            assert_eq!(UiLocale::parse(invalid), None);
+            assert!(
+                serde_json::from_str::<UiLocale>(&format!(r#""{invalid}""#)).is_err(),
+                "{invalid}"
+            );
+        }
         assert_eq!(
             serde_json::to_string(&SessionStatus { revocable: true }).unwrap(),
             r#"{"revocable":true}"#

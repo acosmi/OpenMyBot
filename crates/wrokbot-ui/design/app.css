@@ -10,7 +10,7 @@
  * G6 的本地闸门会实际运行 Tailwind/Trunk；不得再把未编译的 CSS 当作已验证产物。
  */
 
-@import "tailwindcss";
+@import "tailwindcss" source(none);
 @source "../src";                      /* 扫描 .rs 里的 class 字面量 */
 @import "./tokens.css";                /* build.rs 从 tokens.toml 生成，三块同源 */
 
@@ -335,8 +335,8 @@ summary:focus-visible,
   text-wrap: pretty;
   overflow-wrap: anywhere;
 }
-/* UI spec v5.2 §2.4 E04: CJK text takes no case transform or tracking. */
-:lang(zh) :is(.ob-eyebrow, .ob-agent-profile-role h4, .ob-agent-callback h4, .ob-page-title, .ob-agent-card-name, .ob-assistant-identity h1) {
+/* UI spec v5.3 §2.4 E04: CJK text takes no case transform or tracking. */
+:is(:lang(zh), :lang(ja), :lang(ko)) :is(.ob-eyebrow, .ob-agent-profile-role h4, .ob-agent-callback h4, .ob-page-title, .ob-agent-card-name, .ob-assistant-identity h1) {
   letter-spacing: 0;
   text-transform: none;
 }

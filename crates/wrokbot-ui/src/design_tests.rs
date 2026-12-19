@@ -190,7 +190,7 @@ fn app_css_references_only_defined_custom_properties() {
 fn cjk_rule_overrides_scale_line_heights_without_setting_line_height() {
     let generated = include_str!("../design/tokens.css");
     let rule = generated
-        .split_once(":lang(zh) {")
+        .split_once(":is(:lang(zh), :lang(ja), :lang(ko)) {")
         .expect("generated CJK rule")
         .1
         .split_once('}')

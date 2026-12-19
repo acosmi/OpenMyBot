@@ -307,11 +307,7 @@ fn decode(row: &Row) -> Result<UiPreferences, Error> {
     let locale = row
         .try_get::<_, Option<String>>("locale")
         .map_err(|_| Error::Corrupt { field: "locale" })?
-        .map(|v| match v.as_str() {
-            "en" => Ok(UiLocale::En),
-            "zh-CN" => Ok(UiLocale::ZhCn),
-            _ => Err(Error::Corrupt { field: "locale" }),
-        })
+        .map(|v| UiLocale::parse(v.as_str()).ok_or(Error::Corrupt { field: "locale" }))
         .transpose()?;
     let revision: i64 = row
         .try_get("revision")

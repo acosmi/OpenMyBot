@@ -1498,8 +1498,9 @@ mod tests {
         ] {
             let fb = BridgeFeedback::LoginState(state);
             assert_eq!(feedback_tone(&fb), expected_tone, "{state:?}");
-            assert!(!feedback_text(Locale::en, &fb).is_empty());
-            assert!(!feedback_text(Locale::zh_CN, &fb).is_empty());
+            for locale in [Locale::en, Locale::zh_CN, Locale::ja, Locale::ko] {
+                assert!(!feedback_text(locale, &fb).is_empty());
+            }
         }
 
         let refreshed = BridgeFeedback::CatalogRefreshed(AccountBridgeModelCatalogRefresh {
@@ -1512,5 +1513,7 @@ mod tests {
         assert_eq!(feedback_tone(&refreshed), NoticeTone::Status);
         assert!(feedback_text(Locale::en, &refreshed).contains("6 active, 1 retired"));
         assert!(feedback_text(Locale::zh_CN, &refreshed).contains("6 个可用，1 个已下线"));
+        assert!(feedback_text(Locale::ja, &refreshed).contains('6'));
+        assert!(feedback_text(Locale::ko, &refreshed).contains('6'));
     }
 }

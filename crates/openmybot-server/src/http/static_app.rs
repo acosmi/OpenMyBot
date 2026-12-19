@@ -256,11 +256,7 @@ fn ui_cookie(headers: &HeaderMap) -> Option<FirstFramePreferences> {
                 Some("dark") => UiTheme::Dark,
                 _ => return None,
             };
-            let locale = match parts.next() {
-                Some("en") => UiLocale::En,
-                Some("zh-CN") => UiLocale::ZhCn,
-                _ => return None,
-            };
+            let locale = parts.next().and_then(UiLocale::parse)?;
             if parts.next().is_some() {
                 return None;
             }
@@ -283,6 +279,10 @@ fn accept_language(headers: &HeaderMap) -> UiLocale {
         let tag = parts.next().unwrap_or("").trim().to_ascii_lowercase();
         let locale = if tag == "zh" || tag.starts_with("zh-") {
             UiLocale::ZhCn
+        } else if tag == "ja" || tag.starts_with("ja-") {
+            UiLocale::Ja
+        } else if tag == "ko" || tag.starts_with("ko-") {
+            UiLocale::Ko
         } else if tag == "en" || tag.starts_with("en-") {
             UiLocale::En
         } else {
@@ -315,10 +315,7 @@ fn accept_language(headers: &HeaderMap) -> UiLocale {
 }
 
 fn render_index(index: &str, preferences: FirstFramePreferences) -> String {
-    let locale = match preferences.locale {
-        UiLocale::En => "en",
-        UiLocale::ZhCn => "zh-CN",
-    };
+    let locale = preferences.locale.as_str();
     let replacement = match preferences.theme {
         UiTheme::System => format!("<html lang=\"{locale}\">"),
         UiTheme::Light => format!("<html lang=\"{locale}\" class=\"light\">"),
@@ -416,6 +413,39 @@ mod tests {
             HeaderValue::from_static("en-US;q=0.4, zh-CN;q=0.9"),
         );
         assert_eq!(accept_language(&headers), UiLocale::ZhCn);
+        headers.insert(
+            axum::http::header::ACCEPT_LANGUAGE,
+            HeaderValue::from_static("en-US;q=0.4, ja-JP;q=0.9"),
+        );
+        assert_eq!(accept_language(&headers), UiLocale::Ja);
+        headers.insert(
+            axum::http::header::ACCEPT_LANGUAGE,
+            HeaderValue::from_static("ko-KR, en;q=0.5"),
+        );
+        assert_eq!(accept_language(&headers), UiLocale::Ko);
+        headers.insert(
+            axum::http::header::ACCEPT_LANGUAGE,
+            HeaderValue::from_static("fr-FR;q=0.9, de;q=0.8"),
+        );
+        assert_eq!(accept_language(&headers), UiLocale::En);
+        for (cookie_val, expected_locale, expected_lang) in [
+            (
+                "wrokbot-ui=v1.dark.ja",
+                UiLocale::Ja,
+                "lang=\"ja\" class=\"dark\"",
+            ),
+            (
+                "wrokbot-ui=v1.light.ko",
+                UiLocale::Ko,
+                "lang=\"ko\" class=\"light\"",
+            ),
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(COOKIE, HeaderValue::from_static(cookie_val));
+            let prefs = first_frame_preferences(&h);
+            assert_eq!(prefs.locale, expected_locale);
+            assert!(render_index(INDEX, prefs).contains(expected_lang));
+        }
         assert!(is_spa_path("/approvals"));
         assert!(!is_spa_path("/api/missing"));
         assert!(!is_spa_path("/missing.js"));

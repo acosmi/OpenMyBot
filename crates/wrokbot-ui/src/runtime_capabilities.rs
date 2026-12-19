@@ -567,10 +567,9 @@ mod tests {
                 SourceSurfacePolicy::ReadOnlyBlocked(reason),
                 "{id:?} / {reason:?}"
             );
-            assert!(
-                !capability_reason_text(Locale::en, reason).is_empty()
-                    && !capability_reason_text(Locale::zh_CN, reason).is_empty()
-            );
+            for locale in [Locale::en, Locale::zh_CN, Locale::ja, Locale::ko] {
+                assert!(!capability_reason_text(locale, reason).is_empty());
+            }
         }
     }
 

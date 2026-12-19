@@ -114,10 +114,12 @@ pub(crate) fn bot_mascot_src(avatar_seed: &str, name_hint: Option<&str>) -> &'st
     };
     let contains_any = |needles: &[&str]| needles.iter().any(|needle| combined.contains(needle));
 
-    if contains_any(&["meal", "cook", "做饭", "菜单", "食谱"]) {
+    if contains_any(&[
+        "meal", "cook", "做饭", "菜单", "食谱", "献立", "料理", "식단", "요리",
+    ]) {
         return "/brand/bots/general-cream.svg";
     }
-    if contains_any(&["trip", "travel", "出行", "行程", "旅行"]) {
+    if contains_any(&["trip", "travel", "出行", "行程", "旅行", "旅程", "여행"]) {
         return "/brand/bots/general-mint.svg";
     }
     if contains_any(&[
@@ -134,6 +136,17 @@ pub(crate) fn bot_mascot_src(avatar_seed: &str, name_hint: Option<&str>) -> &'st
         "跟进",
         "增长",
         "运营",
+        "コンテンツ企画",
+        "顧客",
+        "協業",
+        "フォローアップ",
+        "グロース",
+        "콘텐츠 기획",
+        "고객",
+        "협업",
+        "후속",
+        "성장",
+        "운영",
     ]) {
         return "/brand/bots/biz-growth.svg";
     }
@@ -144,38 +157,122 @@ pub(crate) fn bot_mascot_src(avatar_seed: &str, name_hint: Option<&str>) -> &'st
         "研究",
         "分析",
         "对照",
+        "リサーチ",
+        "比較",
+        "리서치",
+        "비교",
+        "분석",
     ]) {
         return "/brand/bots/office-research.svg";
     }
-    if contains_any(&["observation", "观察"]) {
+    if contains_any(&["observation", "观察", "観察", "관찰"]) {
         return "/brand/bots/dev-data.svg";
     }
-    if contains_any(&["code change", "code review", "变更审阅", "审阅", "审查"]) {
-        return "/brand/bots/dev-review.svg";
-    }
-    if contains_any(&["weekly work", "weekly review", "工作回顾", "周报"]) {
-        return "/brand/bots/office-tasks.svg";
-    }
-    if contains_any(&["review"]) {
+    if contains_any(&[
+        "code change",
+        "code review",
+        "变更审阅",
+        "审阅",
+        "审查",
+        "コード変更レビュー",
+        "コードレビュー",
+        "코드 변경 리뷰",
+        "코드 리뷰",
+    ]) {
         return "/brand/bots/dev-review.svg";
     }
     if contains_any(&[
-        "issue", "repro", "code", "dev", "eng", "复现", "代码", "研发",
+        "weekly work",
+        "weekly review",
+        "工作回顾",
+        "周报",
+        "週次",
+        "振り返り",
+        "주간 업무",
+        "회고",
+    ]) {
+        return "/brand/bots/office-tasks.svg";
+    }
+    if contains_any(&["review", "レビュー", "리뷰"]) {
+        return "/brand/bots/dev-review.svg";
+    }
+    if contains_any(&[
+        "issue",
+        "repro",
+        "code",
+        "dev",
+        "eng",
+        "复现",
+        "代码",
+        "研发",
+        "不具合",
+        "再現",
+        "コード",
+        "開発",
+        "이슈",
+        "재현",
+        "코드",
+        "개발",
     ]) {
         return "/brand/bots/dev-code.svg";
     }
-    if contains_any(&["data", "sql", "metric", "数据"]) {
+    if contains_any(&[
+        "data",
+        "sql",
+        "metric",
+        "数据",
+        "データ",
+        "指標",
+        "데이터",
+        "지표",
+    ]) {
         return "/brand/bots/dev-data.svg";
     }
-    if contains_any(&["computer", "browser", "screen", "电脑", "浏览器"]) {
+    if contains_any(&[
+        "computer",
+        "browser",
+        "screen",
+        "电脑",
+        "浏览器",
+        "コンピュータ",
+        "ブラウザ",
+        "컴퓨터",
+        "브라우저",
+    ]) {
         return "/brand/bots/dev-computer.svg";
     }
     if contains_any(&[
-        "article", "edit", "writ", "copy", "文章", "编辑", "写作", "文案",
+        "article",
+        "edit",
+        "writ",
+        "copy",
+        "文章",
+        "编辑",
+        "写作",
+        "文案",
+        "記事",
+        "編集",
+        "執筆",
+        "편집",
+        "글쓰기",
+        "작성",
     ]) {
         return "/brand/bots/office-writing.svg";
     }
-    if contains_any(&["note", "meet", "brief", "纪要", "会议", "笔记"]) {
+    if contains_any(&[
+        "note",
+        "meet",
+        "brief",
+        "纪要",
+        "会议",
+        "笔记",
+        "会議",
+        "議事録",
+        "メモ",
+        "회의",
+        "회의록",
+        "메모",
+    ]) {
         return "/brand/bots/office-notes.svg";
     }
     if contains_any(&[
@@ -186,21 +283,55 @@ pub(crate) fn bot_mascot_src(avatar_seed: &str, name_hint: Option<&str>) -> &'st
         "待办",
         "计划",
         "排期",
+        "タスク",
+        "予定",
+        "作業",
+        "일정",
+        "계획",
     ]) {
         return "/brand/bots/office-tasks.svg";
     }
-    if contains_any(&["financ", "budget", "财务", "预算"]) {
+    if contains_any(&[
+        "financ", "budget", "财务", "预算", "財務", "予算", "재무", "예산",
+    ]) {
         return "/brand/bots/biz-finance.svg";
     }
-    if contains_any(&["legal", "compliance", "法务", "合规"]) {
+    if contains_any(&[
+        "legal",
+        "compliance",
+        "法务",
+        "合规",
+        "法務",
+        "コンプライアンス",
+        "법무",
+        "컴플라이언스",
+    ]) {
         return "/brand/bots/biz-legal.svg";
     }
-    if contains_any(&["guard", "sec", "boundar", "安全", "守卫"]) {
+    if contains_any(&[
+        "guard",
+        "sec",
+        "boundar",
+        "安全",
+        "守卫",
+        "セキュリティ",
+        "境界",
+        "보안",
+        "경계",
+    ]) {
         return "/brand/bots/biz-guard.svg";
     }
 
     let hash = stable_hash_prefix(avatar_seed);
-    if contains_any(&["assistant", "bot", "helper", "wrok", "助手"]) {
+    if contains_any(&[
+        "assistant",
+        "bot",
+        "helper",
+        "wrok",
+        "助手",
+        "アシスタント",
+        "어시스턴트",
+    ]) {
         return GENERAL_MASCOTS[(hash as usize) % GENERAL_MASCOTS.len()].1;
     }
     BOT_MASCOTS[(hash as usize) % BOT_MASCOTS.len()].1
@@ -244,7 +375,12 @@ fn initials(name: &str) -> String {
 fn is_cjk(character: char) -> bool {
     matches!(
         character as u32,
-        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F
+        0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2FA1F
     )
 }
 
