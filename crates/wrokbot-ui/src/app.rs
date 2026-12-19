@@ -174,9 +174,7 @@ fn AdminAuditRoute() -> impl IntoView {
 
 #[component]
 fn AdminBoundariesRoute() -> impl IntoView {
-    server_only_admin_route(ServerOnlyAdminSurface::Boundaries, || {
-        view! { <AdminBoundariesPage /> }.into_any()
-    })
+    view! { <AdminShell><AdminBoundariesPage /></AdminShell> }.into_any()
 }
 
 #[component]

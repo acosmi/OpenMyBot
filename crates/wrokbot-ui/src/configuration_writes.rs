@@ -680,6 +680,7 @@ fn definite_rejection(error: ApiError) -> bool {
     matches!(
         error,
         ApiError::NotSubmitted
+            | ApiError::BadRequest
             | ApiError::Unauthorized
             | ApiError::LocalConfirmationRequired
             | ApiError::Forbidden
@@ -722,6 +723,7 @@ mod tests {
             for result in [
                 Ok(()),
                 Err(ApiError::NotSubmitted),
+                Err(ApiError::BadRequest),
                 Err(ApiError::Unauthorized),
                 Err(ApiError::LocalConfirmationRequired),
                 Err(ApiError::Forbidden),
@@ -742,6 +744,18 @@ mod tests {
             assert!(writes.begin(&key));
             assert!(writes.complete_with_conflict_policy(&key, Err(ApiError::Server), true));
             assert_eq!(writes.status(key.0, &key.1), Some(WriteStatus::Unknown));
+
+            // Invalid CEL 400 (BadRequest) releases $policy lock; proxy 400 (Server) keeps Unknown.
+            let policy_key = (ConfigurationKind::Boundaries, "$policy".to_owned());
+            assert!(writes.begin(&policy_key));
+            assert!(writes.complete(&policy_key, Err(ApiError::BadRequest)));
+            assert!(!writes.locked(policy_key.0, &policy_key.1));
+            assert!(writes.begin(&policy_key));
+            assert!(writes.complete(&policy_key, Err(ApiError::Server)));
+            assert_eq!(
+                writes.status(policy_key.0, &policy_key.1),
+                Some(WriteStatus::Unknown)
+            );
         });
     }
 

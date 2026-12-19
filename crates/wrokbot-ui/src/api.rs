@@ -33,6 +33,9 @@ pub(crate) mod credentials;
 #[path = "native_control_api.rs"]
 pub(crate) mod native_control;
 
+#[path = "screen_control_api.rs"]
+pub(crate) mod screen_control;
+
 /// Serialize a sensitive request without a serde_json::Value copy. The temporary Rust JSON buffer
 /// is zeroized before awaiting the browser request; JS/network buffers remain browser-owned.
 #[cfg(target_arch = "wasm32")]
@@ -3711,7 +3714,7 @@ async fn save_action_policy_write(
         )
         .await?;
         if response.status() != 200 {
-            return Err(response_error(&response).await);
+            return Err(action_policy_save_response_error(&response).await);
         }
         let response = crate::api::request::Request::decode::<ActionPolicyResponse>(&response)
             .await
@@ -5733,6 +5736,55 @@ fn is_authentication_configuration_conflict(body: &str) -> bool {
 
 #[cfg(any(target_arch = "wasm32", test))]
 #[inline(never)]
+fn is_deterministic_policy_bad_request(body: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct PolicyRefusalCode {
+        code: String,
+    }
+    body.len() <= MAX_ERROR_CODE_BODY_BYTES
+        && serde_json::from_str::<PolicyRefusalCode>(body).is_ok_and(|envelope| {
+            matches!(
+                envelope.code.as_str(),
+                "malformed_payload" | "invalid_input"
+            )
+        })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(never)]
+pub(crate) fn action_policy_save_status_error(status: u16, body: &str) -> ApiError {
+    if status == 401 {
+        return status_error_with_body(status, body);
+    }
+    if status == 400 {
+        return if is_deterministic_policy_bad_request(body) {
+            ApiError::BadRequest
+        } else {
+            ApiError::Server
+        };
+    }
+    status_error(status)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn action_policy_save_response_error<'a>(
+    response: &'a gloo_net::http::Response,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ApiError> + 'a>> {
+    Box::pin(async move {
+        let status = response.status();
+        if matches!(status, 400 | 401) {
+            let body = crate::api::request::read_body(response)
+                .await
+                .unwrap_or_default();
+            return action_policy_save_status_error(status, &body);
+        }
+        status_error(status)
+    })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(never)]
 pub(crate) fn identity_provider_update_status_error(status: u16, body: &str) -> ApiError {
     if status == 401 {
         return status_error_with_body(status, body);
@@ -6929,6 +6981,54 @@ mod tests {
         assert_eq!(command_error(202, ""), ApiError::ReconciliationRequired);
         // Generic read status_error retains existing behavior for read routes.
         assert_eq!(status_error(400), ApiError::Server);
+    }
+
+    #[test]
+    fn action_policy_save_error_distinguishes_bounded_cel_400_from_html_proxy_400() {
+        assert_eq!(
+            action_policy_save_status_error(400, r#"{"code":"malformed_payload"}"#),
+            ApiError::BadRequest
+        );
+        assert_eq!(
+            action_policy_save_status_error(
+                400,
+                r#"{"code":"malformed_payload","field":"deny[0]"}"#
+            ),
+            ApiError::BadRequest
+        );
+        assert_eq!(
+            action_policy_save_status_error(400, r#"{"code":"invalid_input"}"#),
+            ApiError::BadRequest
+        );
+        // Unverified proxy/HTML 400 or unknown/oversize bodies must remain fail-closed Server.
+        assert_eq!(
+            action_policy_save_status_error(400, "<html>Bad Request</html>"),
+            ApiError::Server
+        );
+        assert_eq!(
+            action_policy_save_status_error(400, r#"{"code":"unknown"}"#),
+            ApiError::Server
+        );
+        assert_eq!(action_policy_save_status_error(400, "{}"), ApiError::Server);
+        let oversized = format!(
+            r#"{{"code":"malformed_payload","pad":"{}"}}"#,
+            "x".repeat(MAX_ERROR_CODE_BODY_BYTES + 16)
+        );
+        assert_eq!(
+            action_policy_save_status_error(400, &oversized),
+            ApiError::Server
+        );
+        assert_eq!(
+            action_policy_save_status_error(
+                401,
+                r#"{"code":"identity_sensitive_write_session_not_fresh"}"#
+            ),
+            ApiError::LocalConfirmationRequired
+        );
+        assert_eq!(
+            action_policy_save_status_error(401, "{}"),
+            ApiError::Unauthorized
+        );
     }
 
     #[test]

@@ -237,13 +237,13 @@ fn AdminNav() -> impl IntoView {
                         label=move || t_string!(i18n, admin.nav_people).to_owned()
                         current=nav_current("/admin/people", false)
                     />
-                    <SidebarRow
-                        href="/admin/boundaries"
-                        icon=Icon::Shield
-                        label=move || t_string!(i18n, boundaries.title).to_owned()
-                        current=nav_current("/admin/boundaries", false)
-                    />
                 })}
+                <SidebarRow
+                    href="/admin/boundaries"
+                    icon=Icon::Shield
+                    label=move || t_string!(i18n, boundaries.title).to_owned()
+                    current=nav_current("/admin/boundaries", false)
+                />
                 <SidebarRow
                     href="/admin/credentials"
                     icon=Icon::Key

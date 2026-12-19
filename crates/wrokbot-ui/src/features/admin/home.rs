@@ -30,13 +30,13 @@ pub fn AdminHomePage() -> impl IntoView {
                         title=move || t_string!(i18n, admin.nav_people).to_owned()
                         description=move || t_string!(i18n, admin.people_intro).to_owned()
                     />
-                    <AdminOverviewRow
-                        href="/admin/boundaries"
-                        icon=Icon::Shield
-                        title=move || t_string!(i18n, boundaries.title).to_owned()
-                        description=move || t_string!(i18n, boundaries.intro).to_owned()
-                    />
                 })}
+                <AdminOverviewRow
+                    href="/admin/boundaries"
+                    icon=Icon::Shield
+                    title=move || t_string!(i18n, boundaries.title).to_owned()
+                    description=move || t_string!(i18n, boundaries.intro).to_owned()
+                />
                 <AdminOverviewRow
                     href="/admin/plugins"
                     icon=Icon::Plug

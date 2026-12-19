@@ -5,7 +5,7 @@ use crate::{
             markdown::MarkdownBody,
             run_observation::{OutputPhase, RunObservation},
         },
-        computer::{native::NativeComputerSection, viewer::ScreenViewer},
+        computer::{native::NativeComputerSection, viewer::BrowserComputerSection},
     },
     i18n::{t, t_string, use_i18n},
     icons::Icon,
@@ -281,38 +281,12 @@ pub(crate) fn WorkbenchPane(is_workbench_route: Signal<bool>) -> impl IntoView {
                             aria-labelledby="workspace-computer-tab"
                             hidden=move || controls.tab.get() != WorkspaceTab::Computer
                         >
-                            <div class="ob-computer-bar">
-                                <span class="ob-computer-target-pill">
-                                    <IconView icon=Icon::Monitor size=IconSize::Inline />
-                                    <span>
-                                        {move || match controls.target.get() {
-                                            Some(target) => target.computer_id.as_str().to_owned(),
-                                            None => t_string!(i18n, computer.target_idle).to_owned(),
-                                        }}
-                                    </span>
-                                </span>
-                                <span class="ob-computer-target-pill">
-                                    {move || t!(i18n, computer.status_readonly)}
-                                </span>
-                            </div>
-                            <div class="ob-computer-stage">
-                                <Show
-                                    when=move || controls.target.get().is_some()
-                                    fallback=move || view! {
-                                        <span class="text-fg-muted" aria-hidden="true">
-                                            <IconView icon=Icon::Monitor size=IconSize::Navigation />
-                                        </span>
-                                        <p class="ob-computer-empty-hint">
-                                            {move || t!(i18n, computer.empty_hint)}
-                                        </p>
-                                    }
-                                >
-                                    <ScreenViewer
-                                        target=controls.target.into()
-                                        active=screen_active
-                                    />
-                                </Show>
-                            </div>
+                            <BrowserComputerSection
+                                thread=controls.thread.into()
+                                observation=controls.observation.into()
+                                explicit_target=controls.target.into()
+                                active=screen_active
+                            />
                             <NativeComputerSection
                                 thread=controls.thread.into()
                                 observation=controls.observation.into()
