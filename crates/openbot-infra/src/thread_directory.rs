@@ -150,6 +150,7 @@ pub struct PostgresThreadDirectory {
     model_dataset_binding:
         Option<std::sync::Arc<crate::model_dataset::PostgresModelDatasetBinding>>,
     sdk_gateway_accounts: Option<SdkGatewayDirectoryBinding>,
+    account_bridge_enabled: bool,
     recovery_gate: crate::recovery_control::RecoveryReadGate,
 }
 
@@ -165,6 +166,7 @@ impl PostgresThreadDirectory {
             runtime: None,
             model_dataset_binding: None,
             sdk_gateway_accounts: None,
+            account_bridge_enabled: false,
             recovery_gate,
         }
     }
@@ -196,6 +198,7 @@ impl PostgresThreadDirectory {
             }),
             model_dataset_binding: None,
             sdk_gateway_accounts: None,
+            account_bridge_enabled: false,
             recovery_gate,
         })
     }
@@ -237,10 +240,21 @@ impl PostgresThreadDirectory {
         Ok(self)
     }
 
-    fn sdk_gateway_origin_for_v2(
+    /// Enable built-in Account Bridge v2 run acceptance once on Desktop hosts that assemble the bridge (`spec revision R486`).
+    pub fn with_account_bridge_enabled(mut self) -> Result<Self, ThreadDirectoryError> {
+        if self.account_bridge_enabled {
+            return Err(ThreadDirectoryError::Corrupt {
+                field: "account_bridge_enabled",
+            });
+        }
+        self.account_bridge_enabled = true;
+        Ok(self)
+    }
+
+    fn v2_source_access(
         &self,
         request: &BeginThreadRunV2Request,
-    ) -> Result<Option<&str>, ThreadDirectoryError> {
+    ) -> Result<crate::model_runtime::V2SourceAccess<'_>, ThreadDirectoryError> {
         use openbot_contracts::versioned_model_selection::{
             ModelSelectionIntentSource, VersionedRunModelSelection,
         };
@@ -250,17 +264,32 @@ impl PostgresThreadDirectory {
             });
         }
         match request.command.model_selection.source() {
-            ModelSelectionIntentSource::Custom => Ok(None),
+            ModelSelectionIntentSource::Custom => Ok(crate::model_runtime::V2SourceAccess {
+                sdk_origin: None,
+                account_bridge_enabled: self.account_bridge_enabled,
+            }),
             ModelSelectionIntentSource::SdkGateway => self
                 .sdk_gateway_accounts
                 .as_ref()
-                .map(|binding| Some(binding.origin.as_str()))
+                .map(|binding| crate::model_runtime::V2SourceAccess {
+                    sdk_origin: Some(binding.origin.as_str()),
+                    account_bridge_enabled: self.account_bridge_enabled,
+                })
                 .ok_or(ThreadDirectoryError::InvalidInput {
                     field: "model_selection",
                 }),
-            ModelSelectionIntentSource::AccountBridge => Err(ThreadDirectoryError::InvalidInput {
-                field: "model_selection",
-            }),
+            ModelSelectionIntentSource::AccountBridge => {
+                if self.account_bridge_enabled {
+                    Ok(crate::model_runtime::V2SourceAccess {
+                        sdk_origin: None,
+                        account_bridge_enabled: true,
+                    })
+                } else {
+                    Err(ThreadDirectoryError::InvalidInput {
+                        field: "model_selection",
+                    })
+                }
+            }
         }
     }
 
@@ -460,7 +489,7 @@ impl PostgresThreadDirectory {
     ) -> Result<ThreadRunStarted, ThreadDirectoryError> {
         artifact_refs::validate_materials(&request.command.artifact_refs, &materials)?;
         let deadline = std::time::Instant::now() + CUSTOM_MODEL_V2_ACCEPT_TIMEOUT;
-        let sdk_origin = self.sdk_gateway_origin_for_v2(&request)?;
+        let source_access = self.v2_source_access(&request)?;
         let runtime = self
             .runtime
             .as_ref()
@@ -469,7 +498,12 @@ impl PostgresThreadDirectory {
         match tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
             self.begin_v2_guarded(
-                &request, runtime, deadline, &progress, &materials, sdk_origin,
+                &request,
+                runtime,
+                deadline,
+                &progress,
+                &materials,
+                source_access,
             ),
         )
         .await
@@ -656,7 +690,7 @@ impl PostgresThreadDirectory {
         deadline: std::time::Instant,
         progress: &V2BeginProgress,
         materials: &[RunInputArtifactMaterial],
-        sdk_origin: Option<&str>,
+        source_access: crate::model_runtime::V2SourceAccess<'_>,
     ) -> Result<ThreadRunStarted, ThreadDirectoryError> {
         // The worker admission is held from the first read to the Run's COMMIT.
         let admission = self
@@ -700,7 +734,7 @@ impl PostgresThreadDirectory {
             request,
             materials,
             &admission,
-            sdk_origin,
+            source_access,
         )
         .await;
         match outcome {
@@ -931,18 +965,22 @@ impl ThreadDirectory for PostgresThreadDirectory {
                         ) {
                             Err(ThreadDirectoryError::Unavailable.into_app_error())
                         } else {
-                            match self
-                                .sdk_gateway_origin_for_v2(&request)
-                                .and_then(|sdk_origin| {
-                                    artifact_refs::validate_materials(
-                                        &request.command.artifact_refs,
-                                        &materials,
-                                    )
-                                    .map(|()| sdk_origin)
-                                }) {
-                                Ok(sdk_origin) => apply_begin_v2_observed(
-                                    &original, runtime, &request, &materials, &schema, None,
-                                    &admission, sdk_origin,
+                            match self.v2_source_access(&request).and_then(|source_access| {
+                                artifact_refs::validate_materials(
+                                    &request.command.artifact_refs,
+                                    &materials,
+                                )
+                                .map(|()| source_access)
+                            }) {
+                                Ok(source_access) => apply_begin_v2_observed(
+                                    &original,
+                                    runtime,
+                                    &request,
+                                    &materials,
+                                    &schema,
+                                    None,
+                                    &admission,
+                                    source_access,
                                 )
                                 .await
                                 .map(|_| ())
@@ -1578,7 +1616,7 @@ impl ThreadDirectory for PostgresThreadDirectory {
         request: BeginThreadRunV2Request,
         materials: Option<Vec<RunInputArtifactMaterial>>,
     ) -> Result<SubmitThreadInputAttempt, ThreadDirectoryError> {
-        let sdk_origin = self.sdk_gateway_origin_for_v2(&request)?;
+        let source_access = self.v2_source_access(&request)?;
         let runtime = self
             .runtime
             .as_ref()
@@ -1623,7 +1661,7 @@ impl ThreadDirectory for PostgresThreadDirectory {
                 &request,
                 materials.as_deref(),
                 &admission,
-                sdk_origin,
+                source_access,
             )
             .await
             {
@@ -1805,7 +1843,7 @@ impl ThreadDirectory for PostgresThreadDirectory {
         request: BeginThreadRunV2Request,
     ) -> Result<Option<ThreadRunStarted>, ThreadDirectoryError> {
         artifact_refs::validate_ids(&request.command.artifact_refs)?;
-        let _sdk_origin = self.sdk_gateway_origin_for_v2(&request)?;
+        let _source_access = self.v2_source_access(&request)?;
         if self.runtime.is_none() {
             return Err(ThreadDirectoryError::Unavailable);
         }
@@ -2976,7 +3014,7 @@ async fn apply_submit_input(
     request: &BeginThreadRunV2Request,
     materials: Option<&[RunInputArtifactMaterial]>,
     admission: &crate::recovery_control::RecoveryWorkerLease<'_>,
-    sdk_origin: Option<&str>,
+    source_access: crate::model_runtime::V2SourceAccess<'_>,
 ) -> Result<SubmissionOutcome, ThreadDirectoryError> {
     let tx = original.as_transaction();
     let schema = crate::thread_history_writer::CurrentWriterSchema::observe(tx)
@@ -3118,7 +3156,7 @@ async fn apply_submit_input(
             &schema,
             Some(now),
             admission,
-            sdk_origin,
+            source_access,
         )
         .await
         {
@@ -4121,7 +4159,7 @@ async fn apply_begin_v2(
     request: &BeginThreadRunV2Request,
     materials: &[RunInputArtifactMaterial],
     admission: &crate::recovery_control::RecoveryWorkerLease<'_>,
-    sdk_origin: Option<&str>,
+    source_access: crate::model_runtime::V2SourceAccess<'_>,
 ) -> Result<BeginOutcome, ThreadDirectoryError> {
     let transaction = model_transaction.as_transaction();
     // One same-transaction observation of the strict current schema, before any lock;
@@ -4144,7 +4182,7 @@ async fn apply_begin_v2(
         &schema,
         None,
         admission,
-        sdk_origin,
+        source_access,
     )
     .await
 }
@@ -4158,7 +4196,7 @@ async fn apply_begin_v2_observed(
     schema: &crate::thread_history_writer::CurrentWriterSchema<'_, '_>,
     accepted_at: Option<OffsetDateTime>,
     admission: &crate::recovery_control::RecoveryWorkerLease<'_>,
-    sdk_origin: Option<&str>,
+    source_access: crate::model_runtime::V2SourceAccess<'_>,
 ) -> Result<BeginOutcome, ThreadDirectoryError> {
     let transaction = model_transaction.as_transaction();
     crate::model_runtime::validate_actor_v2(transaction, request).await?;
@@ -4254,7 +4292,7 @@ async fn apply_begin_v2_observed(
     crate::model_runtime::validate_target_v2(transaction, request).await?;
     let skill_snapshots = skills::resolve_v2(transaction, request).await?;
     let model_snapshot =
-        crate::model_runtime::resolve_v2(transaction, request, admission, sdk_origin).await?;
+        crate::model_runtime::resolve_v2(transaction, request, admission, source_access).await?;
     let dataset = model_transaction
         .verify_current_dataset()
         .await
@@ -4355,7 +4393,7 @@ async fn apply_begin_v2_observed(
         let field = match command.model_selection.source() {
             ModelSelectionIntentSource::Custom => "custom_model_unpriced",
             ModelSelectionIntentSource::SdkGateway => "sdk_gateway_unpriced",
-            ModelSelectionIntentSource::AccountBridge => "model_selection",
+            ModelSelectionIntentSource::AccountBridge => "account_bridge_unpriced",
         };
         return Err(ThreadDirectoryError::InvalidInput { field });
     }

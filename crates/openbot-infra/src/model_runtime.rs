@@ -584,10 +584,9 @@ pub(crate) async fn classify_selection_storage<C: tokio_postgres::GenericClient 
         {
             use openbot_contracts::versioned_model_selection::ModelSelectionIntentSource;
             match value.source() {
-                ModelSelectionIntentSource::Custom | ModelSelectionIntentSource::SdkGateway => {
-                    Ok(StoredSelectionKind::V2)
-                }
-                ModelSelectionIntentSource::AccountBridge => Err(bad()),
+                ModelSelectionIntentSource::Custom
+                | ModelSelectionIntentSource::SdkGateway
+                | ModelSelectionIntentSource::AccountBridge => Ok(StoredSelectionKind::V2),
             }
         }
         _ => Err(bad()),
@@ -603,6 +602,45 @@ fn valid_sdk_model_name(model: &str) -> bool {
 
 fn valid_sdk_account_subject(subject: &str) -> bool {
     !subject.is_empty() && subject.len() <= 256 && !subject.chars().any(char::is_control)
+}
+
+fn valid_account_bridge_model_name(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= openbot_contracts::account_bridge::MAX_ACCOUNT_BRIDGE_MODEL_BYTES
+        && model.trim() == model
+        && !model.chars().any(char::is_control)
+}
+
+fn valid_account_bridge_account_subject(subject: &str) -> bool {
+    !subject.is_empty()
+        && subject.len() <= openbot_contracts::account_bridge::MAX_ACCOUNT_BRIDGE_ACCOUNT_ID_BYTES
+        && !subject.chars().any(char::is_control)
+}
+
+fn validate_account_bridge_model_id_shape(
+    intent: &openbot_contracts::versioned_model_selection::RunModelSelectionV2,
+) -> Result<(Uuid, &str), Error> {
+    let id = Uuid::parse_str(intent.connection_id()).map_err(|_| Error::InvalidInput {
+        field: "model_selection",
+    })?;
+    let canonical_id = id.to_string();
+    if intent.connection_id() != canonical_id {
+        return Err(Error::InvalidInput {
+            field: "model_selection",
+        });
+    }
+    let prefix = format!("account_bridge:{canonical_id}:");
+    let Some(model) = intent.model_id().strip_prefix(&prefix) else {
+        return Err(Error::InvalidInput {
+            field: "model_selection",
+        });
+    };
+    if !valid_account_bridge_model_name(model) {
+        return Err(Error::InvalidInput {
+            field: "model_selection",
+        });
+    }
+    Ok((id, model))
 }
 
 fn is_canonical_https_origin(endpoint: &str) -> bool {
@@ -667,9 +705,7 @@ pub(crate) async fn validate_actor_v2(
             validate_sdk_gateway_model_id_shape(&request.command.model_selection)?;
         }
         ModelSelectionIntentSource::AccountBridge => {
-            return Err(Error::InvalidInput {
-                field: "model_selection",
-            });
+            validate_account_bridge_model_id_shape(&request.command.model_selection)?;
         }
     }
     let generation = i64::try_from(request.auth_generation.get()).map_err(|_| Error::NotVisible)?;
@@ -905,9 +941,26 @@ pub(crate) struct SdkSelectionSnapshotV2 {
     catalog_revision: i64,
 }
 
+pub(crate) struct AccountBridgeSelectionSnapshotV2 {
+    connection_id: Uuid,
+    connection_revision: i64,
+    account_subject: String,
+    connector: openbot_contracts::account_bridge::AccountBridgeConnector,
+    model: String,
+    model_id: String,
+    catalog_revision: i64,
+}
+
 pub(crate) enum SelectionSnapshotV2 {
     Custom(CustomSelectionSnapshotV2),
     SdkGateway(SdkSelectionSnapshotV2),
+    AccountBridge(AccountBridgeSelectionSnapshotV2),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct V2SourceAccess<'a> {
+    pub(crate) sdk_origin: Option<&'a str>,
+    pub(crate) account_bridge_enabled: bool,
 }
 
 async fn require_sdk_confirmed(
@@ -940,8 +993,9 @@ pub(crate) async fn resolve_v2(
     tx: &Transaction<'_>,
     request: &openbot_application::BeginThreadRunV2Request,
     admission: &crate::recovery_control::RecoveryWorkerLease<'_>,
-    sdk_origin: Option<&str>,
+    source_access: V2SourceAccess<'_>,
 ) -> Result<SelectionSnapshotV2, Error> {
+    let sdk_origin = source_access.sdk_origin;
     use openbot_contracts::versioned_model_selection::ModelSelectionIntentSource;
     let selection = &request.command.model_selection;
     match selection.source() {
@@ -1127,9 +1181,90 @@ pub(crate) async fn resolve_v2(
                 catalog_revision,
             }))
         }
-        ModelSelectionIntentSource::AccountBridge => Err(Error::InvalidInput {
-            field: "model_selection",
-        }),
+        ModelSelectionIntentSource::AccountBridge => {
+            if !source_access.account_bridge_enabled {
+                return Err(Error::InvalidInput {
+                    field: "model_selection",
+                });
+            }
+            let (id, expected_model) = validate_account_bridge_model_id_shape(selection)?;
+            let actor_generation =
+                i64::try_from(request.auth_generation.get()).map_err(|_| Error::NotVisible)?;
+            // 1. Lock operable Account Bridge connection FOR SHARE (all operability conditions -> 404).
+            let row = tx
+                .query_opt(
+                    "SELECT c.id,c.revision,c.connector_id,c.account_id
+                     FROM public.account_bridge_connections c
+                     WHERE c.id=$1 AND c.deployment_id=$2 AND c.tenant_id=$3 AND c.owner_user_id=$4
+                       AND c.enabled AND c.deleted_at IS NULL AND c.state='ready'
+                       AND c.pending_operation_id IS NULL AND c.auth_generation=$5
+                     FOR SHARE OF c",
+                    &[
+                        &id,
+                        &request.deployment.as_str(),
+                        &request.tenant.as_str(),
+                        &request.actor.as_str(),
+                        &actor_generation,
+                    ],
+                )
+                .await
+                .map_err(|_| Error::Unavailable)?
+                .ok_or(Error::NotVisible)?;
+            // 2. Lock active (non-retired) Account Bridge model catalog entry FOR SHARE (-> 404).
+            let catalog = tx
+                .query_opt(
+                    "SELECT cat.model_id,cat.catalog_revision,cat.model
+                     FROM public.account_bridge_model_catalogs cat
+                     WHERE cat.model_id=$1 AND cat.connection_id=$2
+                       AND cat.deployment_id=$3 AND cat.tenant_id=$4 AND cat.owner_user_id=$5
+                       AND NOT cat.retired
+                     FOR SHARE OF cat",
+                    &[
+                        &selection.model_id(),
+                        &id,
+                        &request.deployment.as_str(),
+                        &request.tenant.as_str(),
+                        &request.actor.as_str(),
+                    ],
+                )
+                .await
+                .map_err(|_| Error::Unavailable)?
+                .ok_or(Error::NotVisible)?;
+            // 3. Compare expected revisions only after connection & catalog operability pass (-> 409).
+            let connection_revision: i64 = value(&row, "revision")?;
+            let catalog_revision: i64 = value(&catalog, "catalog_revision")?;
+            if connection_revision != selection.expected_connection_revision()
+                || catalog_revision != selection.expected_catalog_revision()
+            {
+                return Err(Error::RequestConflict);
+            }
+            let connector_id: String = value(&row, "connector_id")?;
+            let connector =
+                openbot_contracts::account_bridge::AccountBridgeConnector::parse(&connector_id)
+                    .ok_or_else(corrupt)?;
+            let account_subject: String = value(&row, "account_id")?;
+            let model_id: String = value(&catalog, "model_id")?;
+            let model: String = value(&catalog, "model")?;
+            if !valid_account_bridge_account_subject(&account_subject)
+                || model != expected_model
+                || !valid_account_bridge_model_name(&model)
+                || model_id != selection.model_id()
+                || model_id != format!("account_bridge:{id}:{model}")
+            {
+                return Err(corrupt());
+            }
+            Ok(SelectionSnapshotV2::AccountBridge(
+                AccountBridgeSelectionSnapshotV2 {
+                    connection_id: id,
+                    connection_revision,
+                    account_subject,
+                    connector,
+                    model,
+                    model_id,
+                    catalog_revision,
+                },
+            ))
+        }
     }
 }
 
@@ -1312,6 +1447,106 @@ async fn verify_final_v2_authority_sdk(
     .map(|row| row.get("current"))
 }
 
+struct FinalV2AuthorityAccountBridge<'a> {
+    deployment: &'a str,
+    tenant: &'a str,
+    actor: &'a str,
+    user_auth_generation: i64,
+    thread: &'a str,
+    bot: &'a str,
+    anchor_kind: &'a str,
+    anchor_id: &'a str,
+    fencing: i64,
+    run: Option<&'a str>,
+    connection_id: &'a Uuid,
+    connection_revision: i64,
+    account_subject: &'a str,
+    connector: &'a str,
+    model: &'a str,
+    model_id: &'a str,
+    catalog_revision: i64,
+    dataset: &'a crate::model_dataset::ModelDatasetFacts,
+}
+
+async fn verify_final_v2_authority_account_bridge(
+    tx: &Transaction<'_>,
+    current: FinalV2AuthorityAccountBridge<'_>,
+) -> Result<bool, tokio_postgres::Error> {
+    let c = current;
+    tx.query_one(
+        "SELECT EXISTS(
+        SELECT 1 FROM public.users u
+        JOIN public.threads t ON t.thread_id=$5
+        JOIN public.thread_leases l ON l.thread_id=t.thread_id AND l.fencing_token=$9
+        JOIN public.agents a ON a.id=$6
+        JOIN public.agent_profiles p ON p.agent_id=a.id
+        LEFT JOIN public.deployment_packages dp ON dp.id=a.package_id
+        JOIN public.account_bridge_connections ac ON ac.id=$11
+        JOIN public.account_bridge_model_catalogs abc ON abc.connection_id=ac.id AND abc.model_id=$16
+        JOIN openbot_internal.artifact_dataset_bindings d ON d.deployment_id=$1 AND d.tenant_id=$2
+        WHERE u.id=$3 AND coalesce(u.auth_generation,0)=$4
+          AND EXISTS(SELECT 1 FROM public.user_roles ur WHERE ur.user_id=u.id AND ur.role IN ('user','admin'))
+          AND NOT EXISTS(SELECT 1 FROM public.revoked_access ra WHERE ra.email=lower(u.email))
+          AND t.deployment_id=$1 AND t.tenant_id=$2 AND t.status='active'
+          AND t.anchor_kind=$7 AND t.anchor_id=$8 AND l.expires_at>clock_timestamp()
+          AND a.type='built_in' AND p.deleted_at IS NULL
+          AND (a.package_id IS NULL OR dp.tenant_id=$2)
+          AND (p.visibility='public' OR p.owner_user_id=$3 OR EXISTS(
+            SELECT 1 FROM public.user_roles ur WHERE ur.user_id=$3 AND ur.role='admin'))
+          AND ((t.anchor_kind='direct_bot' AND t.anchor_id=a.id AND EXISTS(
+            SELECT 1 FROM public.thread_memberships tm WHERE tm.thread_id=t.thread_id AND tm.user_id=$3))
+            OR (t.anchor_kind='channel' AND EXISTS(
+            SELECT 1 FROM public.channels ch JOIN public.channel_memberships cm ON cm.channel_id=ch.id AND cm.user_id=$3
+            JOIN public.channel_agents ca ON ca.channel_id=ch.id AND ca.agent_id=a.id
+            LEFT JOIN public.deployment_packages cp ON cp.id=ch.package_id
+            WHERE ch.id=t.anchor_id AND (ch.package_id IS NULL OR cp.tenant_id=$2))))
+          AND ($10::text IS NULL OR EXISTS(
+            SELECT 1 FROM public.runs r
+            JOIN openbot_internal.run_model_selection_v2_snapshots rs ON rs.run_id=r.run_id
+            WHERE r.run_id=$10 AND r.thread_id=t.thread_id AND r.bot_id=a.id AND r.actor_id=u.id
+              AND r.fencing_token=l.fencing_token AND r.status='running'
+              AND rs.deployment_id=$1 AND rs.tenant_id=$2 AND rs.owner_user_id=$3
+              AND rs.source='account_bridge' AND rs.auth_generation=coalesce(u.auth_generation,0)
+              AND rs.connection_id=$11 AND rs.connection_revision=$12 AND rs.account_subject=$13
+              AND rs.protocol='anthropic_messages' AND rs.endpoint=$14 AND rs.model=$15 AND rs.model_id=$16
+              AND rs.catalog_revision=$17 AND rs.secret_id IS NULL AND rs.created_at=r.created_at
+              AND rs.credential_policy='account_bridge_strict_token_v1'))
+          AND ac.deployment_id=$1 AND ac.tenant_id=$2 AND ac.owner_user_id=$3 AND ac.revision=$12
+          AND ac.account_id=$13 AND ac.connector_id=$14 AND ac.enabled AND ac.deleted_at IS NULL
+          AND ac.state='ready' AND ac.pending_operation_id IS NULL
+          AND ac.auth_generation=coalesce(u.auth_generation,0)
+          AND abc.deployment_id=$1 AND abc.tenant_id=$2 AND abc.owner_user_id=$3
+          AND abc.catalog_revision=$17 AND abc.model=$15 AND NOT abc.retired
+          AND d.dataset_id=$18 AND d.binding_schema=$19 AND d.initial_origin=$20 AND d.created_at=$21
+        ) AS current",
+        &[
+            &c.deployment,
+            &c.tenant,
+            &c.actor,
+            &c.user_auth_generation,
+            &c.thread,
+            &c.bot,
+            &c.anchor_kind,
+            &c.anchor_id,
+            &c.fencing,
+            &c.run,
+            &c.connection_id,
+            &c.connection_revision,
+            &c.account_subject,
+            &c.connector,
+            &c.model,
+            &c.model_id,
+            &c.catalog_revision,
+            &c.dataset.dataset_id(),
+            &c.dataset.binding_schema(),
+            &c.dataset.initial_origin().as_str(),
+            &c.dataset.created_at(),
+        ],
+    )
+    .await
+    .map(|row| row.get("current"))
+}
+
 pub(crate) async fn verify_accept_v2_current(
     tx: &Transaction<'_>,
     request: &openbot_application::BeginThreadRunV2Request,
@@ -1373,6 +1608,31 @@ pub(crate) async fn verify_accept_v2_current(
                 account_subject: &s.account_subject,
                 protocol: s.protocol.as_str(),
                 endpoint: &s.endpoint,
+                model: &s.model,
+                model_id: &s.model_id,
+                catalog_revision: s.catalog_revision,
+                dataset,
+            },
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?,
+        SelectionSnapshotV2::AccountBridge(s) => verify_final_v2_authority_account_bridge(
+            tx,
+            FinalV2AuthorityAccountBridge {
+                deployment: request.deployment.as_str(),
+                tenant: request.tenant.as_str(),
+                actor: request.actor.as_str(),
+                user_auth_generation: auth_generation,
+                thread: request.command.thread_id.as_str(),
+                bot: request.command.bot_id.as_str(),
+                anchor_kind,
+                anchor_id,
+                fencing,
+                run: None,
+                connection_id: &s.connection_id,
+                connection_revision: s.connection_revision,
+                account_subject: &s.account_subject,
+                connector: s.connector.as_str(),
                 model: &s.model,
                 model_id: &s.model_id,
                 catalog_revision: s.catalog_revision,
@@ -1447,6 +1707,35 @@ pub(crate) async fn insert_v2(
                     &s.account_subject,
                     &s.protocol.as_str(),
                     &s.endpoint,
+                    &s.model,
+                    &now,
+                    &s.model_id,
+                    &s.catalog_revision,
+                    &dataset.dataset_id(),
+                    &dataset.binding_schema(),
+                    &dataset.initial_origin().as_str(),
+                    &dataset.created_at(),
+                ],
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?,
+        SelectionSnapshotV2::AccountBridge(s) => tx
+            .execute(
+                "INSERT INTO openbot_internal.run_model_selection_v2_snapshots(
+                run_id,deployment_id,tenant_id,owner_user_id,auth_generation,connection_id,connection_revision,
+                secret_id,account_subject,protocol,endpoint,model,created_at,snapshot_schema,source,model_id,catalog_revision,
+                dataset_id,dataset_binding_schema,dataset_initial_origin,dataset_binding_created_at,credential_policy)
+                VALUES($1,$2,$3,$4,$5,$6,$7,NULL,$8,'anthropic_messages',$9,$10,$11,2,'account_bridge',$12,$13,$14,$15,$16,$17,'account_bridge_strict_token_v1')",
+                &[
+                    &request.command.run_id.as_str(),
+                    &request.deployment.as_str(),
+                    &request.tenant.as_str(),
+                    &request.actor.as_str(),
+                    &generation,
+                    &s.connection_id,
+                    &s.connection_revision,
+                    &s.account_subject,
+                    &s.connector.as_str(),
                     &s.model,
                     &now,
                     &s.model_id,
@@ -1542,7 +1831,26 @@ pub(crate) async fn verify_v2_replay_snapshot(
                 return Err(corrupt());
             }
         }
-        ModelSelectionIntentSource::AccountBridge => return Err(corrupt()),
+        ModelSelectionIntentSource::AccountBridge => {
+            if stored.source != "account_bridge"
+                || stored.secret_id.is_some()
+                || !stored
+                    .account_subject
+                    .as_deref()
+                    .is_some_and(valid_account_bridge_account_subject)
+                || stored.protocol != "anthropic_messages"
+                || openbot_contracts::account_bridge::AccountBridgeConnector::parse(
+                    &stored.endpoint,
+                )
+                .is_none()
+                || !valid_account_bridge_model_name(&stored.model)
+                || stored.model_id
+                    != format!("account_bridge:{}:{}", stored.connection_id, stored.model)
+                || stored.credential_policy != "account_bridge_strict_token_v1"
+            {
+                return Err(corrupt());
+            }
+        }
     }
     Ok(())
 }
@@ -1580,6 +1888,17 @@ fn sdk_protocol_from_text(
 pub(crate) enum ContextModelRoute {
     Custom(openbot_application::RunModelBinding),
     SdkGateway(openbot_application::SdkGatewayRunBinding),
+    AccountBridge(openbot_application::AccountBridgeRunBinding),
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LoadedAccountBridgeSelection {
+    pub(crate) binding: openbot_application::AccountBridgeRunBinding,
+    pub(crate) connection_id: Uuid,
+    pub(crate) connection_revision: i64,
+    pub(crate) current_user_auth_generation: openbot_contracts::auth::AuthGeneration,
+    pub(crate) actor_roles: Vec<openbot_contracts::auth::Role>,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1650,7 +1969,11 @@ pub(crate) async fn load_v2_for_context(
                 .await
                 .map(ContextModelRoute::SdkGateway)
         }
-        ModelSelectionIntentSource::AccountBridge => Err(bad()),
+        ModelSelectionIntentSource::AccountBridge => {
+            load_account_bridge_v2_for_context(transaction, deployment, tenant, lease)
+                .await
+                .map(ContextModelRoute::AccountBridge)
+        }
     }
 }
 
@@ -2348,6 +2671,669 @@ pub(crate) async fn load_sdk_v2_for_start(
         current_user_auth_generation,
         actor_roles,
         request_betas,
+    })
+}
+
+async fn load_account_bridge_v2_for_context(
+    transaction: &crate::model_dataset::ModelDatasetTransaction<'_>,
+    deployment: &openbot_contracts::ids::DeploymentId,
+    tenant: &openbot_contracts::ids::TenantId,
+    lease: &openbot_application::RunExecutionLease,
+) -> Result<openbot_application::AccountBridgeRunBinding, openbot_application::AgentContextError> {
+    use openbot_application::{
+        AccountBridgeRunBinding, AgentContextError as E, RunModelCredentialPolicy,
+        RunModelDatasetSnapshot, RunModelV2Snapshot,
+    };
+    use openbot_contracts::account_bridge::AccountBridgeConnector;
+    use openbot_contracts::versioned_model_selection::{
+        ModelSelectionIntentSource, RunModelSelectionV2,
+    };
+    let bad = || E::Corrupt {
+        field: "model_selection_v2",
+    };
+    let tx = transaction.as_transaction();
+    let row = tx
+        .query_opt(
+            "SELECT s.*,r.created_at AS run_created_at,m.content AS input_content,
+                t.anchor_kind,t.anchor_id
+             FROM public.runs r JOIN public.threads t ON t.thread_id=r.thread_id
+             JOIN openbot_internal.run_model_selection_v2_snapshots s ON s.run_id=r.run_id
+             JOIN public.messages m ON m.message_id=r.run_id||':input'
+             WHERE r.run_id=$1 AND r.thread_id=$2 AND r.bot_id=$3 AND r.actor_id=$4 AND r.fencing_token=$5
+               AND r.status='running' AND t.status='active' AND t.deployment_id=$6 AND t.tenant_id=$7
+               AND m.role='user' AND m.run_id=r.run_id AND m.thread_id=t.thread_id AND m.actor_id=r.actor_id",
+            &[
+                &lease.run_id().as_str(),
+                &lease.thread_id().as_str(),
+                &lease.bot_id().as_str(),
+                &lease.actor_id().as_str(),
+                &lease.fencing().get(),
+                &deployment.as_str(),
+                &tenant.as_str(),
+            ],
+        )
+        .await
+        .map_err(|_| E::Unavailable)?
+        .ok_or(E::Stale)?;
+    let s = crate::db::tables::run_model_selection_v2_snapshots::Row::try_from(&row)
+        .map_err(|_| bad())?;
+    let input: serde_json::Value = row.try_get("input_content").map_err(|_| bad())?;
+    let object = input.as_object().ok_or_else(bad)?;
+    if object.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "text" | "modelSelection" | "runAnchor" | "selectedSkillSlugs" | "artifactRefs"
+        )
+    }) || object
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .is_none()
+    {
+        return Err(bad());
+    }
+    if let Some(value) = object.get("selectedSkillSlugs") {
+        let skills: Vec<String> = serde_json::from_value(value.clone()).map_err(|_| bad())?;
+        if !openbot_contracts::command::valid_selected_skill_slugs(&skills) {
+            return Err(bad());
+        }
+    }
+    if let Some(value) = object.get("artifactRefs") {
+        let refs: Vec<String> = serde_json::from_value(value.clone()).map_err(|_| bad())?;
+        crate::thread_directory::artifact_refs::validate_ids(&refs).map_err(|_| bad())?;
+    }
+    let intent_value = input.get("modelSelection").cloned().ok_or_else(bad)?;
+    let selection: RunModelSelectionV2 = serde_json::from_value(intent_value).map_err(|_| bad())?;
+    let anchor: ThreadRunAnchor =
+        serde_json::from_value(input.get("runAnchor").cloned().ok_or_else(bad)?)
+            .map_err(|_| bad())?;
+    let anchor_kind: String = row.try_get("anchor_kind").map_err(|_| bad())?;
+    let anchor_id: String = row.try_get("anchor_id").map_err(|_| bad())?;
+    let anchor_matches = match anchor {
+        ThreadRunAnchor::DirectBot => {
+            anchor_kind == "direct_bot" && anchor_id == lease.bot_id().as_str()
+        }
+        ThreadRunAnchor::Channel { channel_id } => {
+            anchor_kind == "channel" && anchor_id == channel_id.as_str()
+        }
+    };
+    let generation = u64::try_from(s.auth_generation).map_err(|_| bad())?;
+    let account_subject = s
+        .account_subject
+        .filter(|value| s.secret_id.is_none() && valid_account_bridge_account_subject(value))
+        .ok_or_else(bad)?;
+    let connector = AccountBridgeConnector::parse(&s.endpoint).ok_or_else(bad)?;
+    if !anchor_matches
+        || selection.source() != ModelSelectionIntentSource::AccountBridge
+        || s.snapshot_schema != 2
+        || s.source != "account_bridge"
+        || s.run_id != lease.run_id().as_str()
+        || s.deployment_id != deployment.as_str()
+        || s.tenant_id != tenant.as_str()
+        || s.owner_user_id != lease.actor_id().as_str()
+        || selection.connection_id() != s.connection_id.to_string()
+        || selection.expected_connection_revision() != s.connection_revision
+        || selection.model_id() != s.model_id
+        || selection.expected_catalog_revision() != s.catalog_revision
+        || s.protocol != "anthropic_messages"
+        || !valid_account_bridge_model_name(&s.model)
+        || s.model_id != format!("account_bridge:{}:{}", s.connection_id, s.model)
+        || s.created_at
+            != row
+                .try_get::<_, OffsetDateTime>("run_created_at")
+                .map_err(|_| bad())?
+        || s.credential_policy != "account_bridge_strict_token_v1"
+    {
+        return Err(bad());
+    }
+    tx.query_opt(
+        "SELECT u.id FROM public.users u WHERE u.id=$1
+         AND EXISTS(SELECT 1 FROM public.user_roles ur WHERE ur.user_id=u.id AND ur.role IN ('user','admin'))
+         AND NOT EXISTS(SELECT 1 FROM public.revoked_access ra WHERE ra.email=lower(u.email))",
+        &[&lease.actor_id().as_str()],
+    )
+    .await
+    .map_err(|_| E::Unavailable)?
+    .ok_or(E::Stale)?;
+    if !lock_v2_roles(
+        tx,
+        lease.actor_id().as_str(),
+        SelectionPurpose::ContextCheck,
+    )
+    .await
+    .map_err(|_| E::Unavailable)?
+    {
+        return Err(E::Stale);
+    }
+    let target = tx
+        .query_opt(
+            "SELECT t.thread_id,a.package_id IS NOT NULL AS packaged
+             FROM public.threads t JOIN public.runs r ON r.thread_id=t.thread_id
+             JOIN public.thread_leases l ON l.thread_id=t.thread_id AND l.fencing_token=r.fencing_token
+             JOIN public.agents a ON a.id=r.bot_id JOIN public.agent_profiles p ON p.agent_id=a.id
+             LEFT JOIN public.deployment_packages dp ON dp.id=a.package_id
+             WHERE r.run_id=$1 AND t.thread_id=$2 AND r.bot_id=$3 AND r.actor_id=$4 AND r.fencing_token=$5
+               AND r.status='running' AND t.status='active' AND t.deployment_id=$6 AND t.tenant_id=$7
+               AND l.expires_at>clock_timestamp() AND a.type='built_in' AND p.deleted_at IS NULL
+               AND (a.package_id IS NULL OR dp.tenant_id=$7)
+               AND (p.visibility='public' OR p.owner_user_id=$4 OR EXISTS(SELECT 1 FROM public.user_roles ur WHERE ur.user_id=$4 AND ur.role='admin'))
+               AND ((t.anchor_kind='direct_bot' AND t.anchor_id=a.id AND EXISTS(SELECT 1 FROM public.thread_memberships tm
+                 WHERE tm.thread_id=t.thread_id AND tm.user_id=$4)) OR (t.anchor_kind='channel' AND EXISTS(
+                 SELECT 1 FROM public.channels ch JOIN public.channel_memberships cm ON cm.channel_id=ch.id AND cm.user_id=$4
+                 JOIN public.channel_agents ca ON ca.channel_id=ch.id AND ca.agent_id=a.id
+                 LEFT JOIN public.deployment_packages cp ON cp.id=ch.package_id
+                 WHERE ch.id=t.anchor_id AND (ch.package_id IS NULL OR cp.tenant_id=$7))))",
+            &[
+                &lease.run_id().as_str(),
+                &lease.thread_id().as_str(),
+                &lease.bot_id().as_str(),
+                &lease.actor_id().as_str(),
+                &lease.fencing().get(),
+                &deployment.as_str(),
+                &tenant.as_str(),
+            ],
+        )
+        .await
+        .map_err(|_| E::Unavailable)?
+        .ok_or(E::Stale)?;
+    let channel = (anchor_kind == "channel").then_some(anchor_id.as_str());
+    if !lock_v2_agent_package(
+        tx,
+        lease.bot_id().as_str(),
+        tenant.as_str(),
+        target.try_get("packaged").map_err(|_| bad())?,
+        SelectionPurpose::ContextCheck,
+    )
+    .await
+    .map_err(|_| E::Unavailable)?
+        || !lock_v2_anchor_membership(
+            tx,
+            lease.bot_id().as_str(),
+            lease.actor_id().as_str(),
+            tenant.as_str(),
+            Some(lease.thread_id().as_str()),
+            channel,
+            SelectionPurpose::ContextCheck,
+        )
+        .await
+        .map_err(|_| E::Unavailable)?
+    {
+        return Err(E::Stale);
+    }
+    let dataset = transaction
+        .verify_current_dataset()
+        .await
+        .map_err(|error| match error {
+            crate::model_dataset::ModelDatasetError::InvalidBinding => bad(),
+            crate::model_dataset::ModelDatasetError::Unavailable => E::Unavailable,
+        })?;
+    if dataset.deployment() != deployment
+        || dataset.tenant() != tenant
+        || s.dataset_id != dataset.dataset_id()
+        || s.dataset_binding_schema != dataset.binding_schema()
+        || s.dataset_initial_origin != dataset.initial_origin().as_str()
+        || s.dataset_binding_created_at != dataset.created_at()
+    {
+        return Err(bad());
+    }
+    let pure_dataset = RunModelDatasetSnapshot::new(
+        s.dataset_id,
+        s.dataset_binding_schema,
+        dataset.initial_origin(),
+        s.dataset_binding_created_at,
+    )?;
+    let snapshot = RunModelV2Snapshot::new(
+        selection,
+        pure_dataset,
+        RunModelCredentialPolicy::AccountBridgeStrictTokenV1,
+    )?;
+    AccountBridgeRunBinding::from_verified_v2_snapshot(
+        lease,
+        deployment.clone(),
+        tenant.clone(),
+        openbot_contracts::auth::AuthGeneration::new(generation),
+        snapshot,
+        account_subject,
+        connector,
+        s.model,
+    )
+}
+
+pub(crate) async fn load_account_bridge_v2_for_start(
+    transaction: &crate::model_dataset::ModelDatasetTransaction<'_>,
+    deployment: &openbot_contracts::ids::DeploymentId,
+    tenant: &openbot_contracts::ids::TenantId,
+    expected: &openbot_application::AccountBridgeRunBinding,
+) -> Result<LoadedAccountBridgeSelection, openbot_application::ProviderPortError> {
+    use openbot_application::{
+        AccountBridgeRunBinding, AgentContextError, ProviderPortError, RunModelCredentialPolicy,
+        RunModelDatasetSnapshot, RunModelV2Snapshot,
+    };
+    use openbot_contracts::account_bridge::AccountBridgeConnector;
+    use openbot_contracts::auth::{AuthGeneration, Role};
+    use openbot_contracts::versioned_model_selection::{
+        ModelSelectionIntentSource, RunModelSelectionV2,
+    };
+    let invalid = |field: &'static str| ProviderPortError::InvalidRequest { field };
+    if expected.deployment() != deployment || expected.tenant() != tenant {
+        return Err(invalid("account_bridge_scope"));
+    }
+    let lease = expected
+        .identity_lease()
+        .map_err(|_| invalid("account_bridge_binding"))?;
+    let tx = transaction.as_transaction();
+    match classify_selection_storage(tx, deployment, tenant, &lease).await {
+        Ok(StoredSelectionKind::V2) => {}
+        Err(AgentContextError::Unavailable) => return Err(ProviderPortError::Unavailable),
+        _ => return Err(invalid("account_bridge_binding")),
+    }
+    let row = tx
+        .query_opt(
+            "SELECT s.*,r.created_at AS run_created_at,m.content AS input_content,
+                t.anchor_kind,t.anchor_id,
+                (r.budget_cost_currency IS NOT NULL OR r.budget_max_cost_micro_units IS NOT NULL) AS has_cost_cap
+             FROM public.runs r JOIN public.threads t ON t.thread_id=r.thread_id
+             JOIN openbot_internal.run_model_selection_v2_snapshots s ON s.run_id=r.run_id
+             JOIN public.messages m ON m.message_id=r.run_id||':input'
+             WHERE r.run_id=$1 AND r.thread_id=$2 AND r.bot_id=$3 AND r.actor_id=$4 AND r.fencing_token=$5
+               AND r.status='running' AND t.status='active' AND t.deployment_id=$6 AND t.tenant_id=$7
+               AND m.role='user' AND m.run_id=r.run_id AND m.thread_id=t.thread_id AND m.actor_id=r.actor_id",
+            &[
+                &lease.run_id().as_str(),
+                &lease.thread_id().as_str(),
+                &lease.bot_id().as_str(),
+                &lease.actor_id().as_str(),
+                &lease.fencing().get(),
+                &deployment.as_str(),
+                &tenant.as_str(),
+            ],
+        )
+        .await
+        .map_err(|_| ProviderPortError::Unavailable)?
+        .ok_or_else(|| invalid("account_bridge_binding"))?;
+    // (i) Cost cap check precedes binding and credential checks.
+    if row
+        .try_get::<_, bool>("has_cost_cap")
+        .map_err(|_| invalid("account_bridge_binding"))?
+    {
+        return Err(invalid("account_bridge_unpriced"));
+    }
+    let s = crate::db::tables::run_model_selection_v2_snapshots::Row::try_from(&row)
+        .map_err(|_| invalid("account_bridge_binding"))?;
+    let input: serde_json::Value = row
+        .try_get("input_content")
+        .map_err(|_| invalid("account_bridge_binding"))?;
+    let object = input
+        .as_object()
+        .ok_or_else(|| invalid("account_bridge_binding"))?;
+    if object.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "text" | "modelSelection" | "runAnchor" | "selectedSkillSlugs" | "artifactRefs"
+        )
+    }) || object
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .is_none()
+    {
+        return Err(invalid("account_bridge_binding"));
+    }
+    if let Some(value) = object.get("selectedSkillSlugs") {
+        let skills: Vec<String> =
+            serde_json::from_value(value.clone()).map_err(|_| invalid("account_bridge_binding"))?;
+        if !openbot_contracts::command::valid_selected_skill_slugs(&skills) {
+            return Err(invalid("account_bridge_binding"));
+        }
+    }
+    if let Some(value) = object.get("artifactRefs") {
+        let refs: Vec<String> =
+            serde_json::from_value(value.clone()).map_err(|_| invalid("account_bridge_binding"))?;
+        crate::thread_directory::artifact_refs::validate_ids(&refs)
+            .map_err(|_| invalid("account_bridge_binding"))?;
+    }
+    let intent_value = input
+        .get("modelSelection")
+        .cloned()
+        .ok_or_else(|| invalid("account_bridge_binding"))?;
+    let selection: RunModelSelectionV2 =
+        serde_json::from_value(intent_value).map_err(|_| invalid("account_bridge_binding"))?;
+    let anchor: ThreadRunAnchor = serde_json::from_value(
+        input
+            .get("runAnchor")
+            .cloned()
+            .ok_or_else(|| invalid("account_bridge_binding"))?,
+    )
+    .map_err(|_| invalid("account_bridge_binding"))?;
+    let anchor_kind: String = row
+        .try_get("anchor_kind")
+        .map_err(|_| invalid("account_bridge_binding"))?;
+    let anchor_id: String = row
+        .try_get("anchor_id")
+        .map_err(|_| invalid("account_bridge_binding"))?;
+    let anchor_matches = match anchor {
+        ThreadRunAnchor::DirectBot => {
+            anchor_kind == "direct_bot" && anchor_id == lease.bot_id().as_str()
+        }
+        ThreadRunAnchor::Channel { channel_id } => {
+            anchor_kind == "channel" && anchor_id == channel_id.as_str()
+        }
+    };
+    let snapshot_generation =
+        u64::try_from(s.auth_generation).map_err(|_| invalid("account_bridge_binding"))?;
+    let account_subject = s
+        .account_subject
+        .filter(|value| s.secret_id.is_none() && valid_account_bridge_account_subject(value))
+        .ok_or_else(|| invalid("account_bridge_binding"))?;
+    let connector = AccountBridgeConnector::parse(&s.endpoint)
+        .ok_or_else(|| invalid("account_bridge_binding"))?;
+    if !anchor_matches
+        || selection.source() != ModelSelectionIntentSource::AccountBridge
+        || s.snapshot_schema != 2
+        || s.source != "account_bridge"
+        || s.run_id != lease.run_id().as_str()
+        || s.deployment_id != deployment.as_str()
+        || s.tenant_id != tenant.as_str()
+        || s.owner_user_id != lease.actor_id().as_str()
+        || selection.connection_id() != s.connection_id.to_string()
+        || selection.expected_connection_revision() != s.connection_revision
+        || selection.model_id() != s.model_id
+        || selection.expected_catalog_revision() != s.catalog_revision
+        || s.protocol != "anthropic_messages"
+        || !valid_account_bridge_model_name(&s.model)
+        || s.model_id != format!("account_bridge:{}:{}", s.connection_id, s.model)
+        || s.created_at
+            != row
+                .try_get::<_, OffsetDateTime>("run_created_at")
+                .map_err(|_| invalid("account_bridge_binding"))?
+        || s.credential_policy != "account_bridge_strict_token_v1"
+    {
+        return Err(invalid("account_bridge_binding"));
+    }
+
+    // (ii) FOR SHARE re-read of user, roles, thread/run/lease/target, connection, catalog, dataset, and binding equality.
+    let user_row = tx
+        .query_opt(
+            "SELECT coalesce(u.auth_generation,0) AS current_auth_generation
+             FROM public.users u
+             WHERE u.id=$1
+               AND EXISTS(SELECT 1 FROM public.user_roles ur WHERE ur.user_id=u.id AND ur.role IN ('user','admin'))
+               AND NOT EXISTS(SELECT 1 FROM public.revoked_access ra WHERE ra.email=lower(u.email))
+             FOR SHARE OF u",
+            &[&lease.actor_id().as_str()],
+        )
+        .await
+        .map_err(|_| ProviderPortError::Unavailable)?
+        .ok_or_else(|| invalid("account_bridge_binding"))?;
+    let current_user_auth_generation_i64: i64 = user_row
+        .try_get("current_auth_generation")
+        .map_err(|_| invalid("account_bridge_binding"))?;
+    let current_user_auth_generation = AuthGeneration::new(
+        u64::try_from(current_user_auth_generation_i64)
+            .map_err(|_| invalid("account_bridge_credential"))?,
+    );
+    let role_rows = tx
+        .query(
+            "SELECT ur.role::text AS role FROM public.user_roles ur
+             WHERE ur.user_id=$1 AND ur.role IN ('user','admin')
+             ORDER BY ur.role
+             FOR SHARE OF ur",
+            &[&lease.actor_id().as_str()],
+        )
+        .await
+        .map_err(|_| ProviderPortError::Unavailable)?;
+    if role_rows.is_empty() {
+        return Err(invalid("account_bridge_binding"));
+    }
+    let mut actor_roles = Vec::with_capacity(role_rows.len());
+    for role_row in role_rows {
+        let role_name: String = role_row
+            .try_get("role")
+            .map_err(|_| invalid("account_bridge_binding"))?;
+        match role_name.as_str() {
+            "user" => actor_roles.push(Role::User),
+            "admin" => actor_roles.push(Role::Admin),
+            _ => return Err(invalid("account_bridge_binding")),
+        }
+    }
+    let target = tx
+        .query_opt(
+            "SELECT t.thread_id,a.package_id IS NOT NULL AS packaged
+             FROM public.threads t JOIN public.runs r ON r.thread_id=t.thread_id
+             JOIN public.thread_leases l ON l.thread_id=t.thread_id AND l.fencing_token=r.fencing_token
+             JOIN public.agents a ON a.id=r.bot_id JOIN public.agent_profiles p ON p.agent_id=a.id
+             LEFT JOIN public.deployment_packages dp ON dp.id=a.package_id
+             WHERE r.run_id=$1 AND t.thread_id=$2 AND r.bot_id=$3 AND r.actor_id=$4 AND r.fencing_token=$5
+               AND r.status='running' AND t.status='active' AND t.deployment_id=$6 AND t.tenant_id=$7
+               AND l.expires_at>clock_timestamp() AND a.type='built_in' AND p.deleted_at IS NULL
+               AND (a.package_id IS NULL OR dp.tenant_id=$7)
+               AND (p.visibility='public' OR p.owner_user_id=$4 OR EXISTS(SELECT 1 FROM public.user_roles ur WHERE ur.user_id=$4 AND ur.role='admin'))
+               AND ((t.anchor_kind='direct_bot' AND t.anchor_id=a.id AND EXISTS(SELECT 1 FROM public.thread_memberships tm
+                 WHERE tm.thread_id=t.thread_id AND tm.user_id=$4)) OR (t.anchor_kind='channel' AND EXISTS(
+                 SELECT 1 FROM public.channels ch JOIN public.channel_memberships cm ON cm.channel_id=ch.id AND cm.user_id=$4
+                 JOIN public.channel_agents ca ON ca.channel_id=ch.id AND ca.agent_id=a.id
+                 LEFT JOIN public.deployment_packages cp ON cp.id=ch.package_id
+                 WHERE ch.id=t.anchor_id AND (ch.package_id IS NULL OR cp.tenant_id=$7))))
+             FOR SHARE OF t,r,l,a,p",
+            &[
+                &lease.run_id().as_str(),
+                &lease.thread_id().as_str(),
+                &lease.bot_id().as_str(),
+                &lease.actor_id().as_str(),
+                &lease.fencing().get(),
+                &deployment.as_str(),
+                &tenant.as_str(),
+            ],
+        )
+        .await
+        .map_err(|_| ProviderPortError::Unavailable)?
+        .ok_or_else(|| invalid("account_bridge_binding"))?;
+    let channel = (anchor_kind == "channel").then_some(anchor_id.as_str());
+    if !lock_v2_agent_package(
+        tx,
+        lease.bot_id().as_str(),
+        tenant.as_str(),
+        target
+            .try_get("packaged")
+            .map_err(|_| invalid("account_bridge_binding"))?,
+        SelectionPurpose::AuthorizedStart,
+    )
+    .await
+    .map_err(|_| ProviderPortError::Unavailable)?
+        || !lock_v2_anchor_membership(
+            tx,
+            lease.bot_id().as_str(),
+            lease.actor_id().as_str(),
+            tenant.as_str(),
+            Some(lease.thread_id().as_str()),
+            channel,
+            SelectionPurpose::AuthorizedStart,
+        )
+        .await
+        .map_err(|_| ProviderPortError::Unavailable)?
+    {
+        return Err(invalid("account_bridge_binding"));
+    }
+
+    // Lock connection FOR SHARE without filtering state or auth_generation so (iii)/(iv) errors are not masked.
+    let conn = tx
+        .query_opt(
+            "SELECT c.revision,c.connector_id,c.account_id,c.enabled,c.deleted_at,c.state,c.auth_generation,c.pending_operation_id
+             FROM public.account_bridge_connections c
+             WHERE c.id=$1 AND c.deployment_id=$2 AND c.tenant_id=$3 AND c.owner_user_id=$4
+             FOR SHARE OF c",
+            &[
+                &s.connection_id,
+                &deployment.as_str(),
+                &tenant.as_str(),
+                &lease.actor_id().as_str(),
+            ],
+        )
+        .await
+        .map_err(|_| ProviderPortError::Unavailable)?
+        .ok_or_else(|| invalid("account_bridge_binding"))?;
+    let conn_deleted: Option<OffsetDateTime> = conn
+        .try_get("deleted_at")
+        .map_err(|_| invalid("account_bridge_binding"))?;
+    let conn_enabled: bool = conn
+        .try_get("enabled")
+        .map_err(|_| invalid("account_bridge_binding"))?;
+    let conn_revision: i64 = conn
+        .try_get("revision")
+        .map_err(|_| invalid("account_bridge_binding"))?;
+    let conn_connector_id: String = conn
+        .try_get("connector_id")
+        .map_err(|_| invalid("account_bridge_binding"))?;
+    let conn_account_id: String = conn
+        .try_get("account_id")
+        .map_err(|_| invalid("account_bridge_binding"))?;
+    let conn_state: String = conn
+        .try_get("state")
+        .map_err(|_| invalid("account_bridge_binding"))?;
+    let conn_auth_generation: i64 = conn
+        .try_get("auth_generation")
+        .map_err(|_| invalid("account_bridge_binding"))?;
+    let conn_pending_op: Option<Uuid> = conn
+        .try_get("pending_operation_id")
+        .map_err(|_| invalid("account_bridge_binding"))?;
+    if conn_deleted.is_some()
+        || !conn_enabled
+        || conn_revision != s.connection_revision
+        || conn_connector_id != s.endpoint
+        || conn_account_id != account_subject
+    {
+        return Err(invalid("account_bridge_binding"));
+    }
+
+    let catalog = tx
+        .query_opt(
+            "SELECT cat.catalog_revision,cat.model,cat.retired
+             FROM public.account_bridge_model_catalogs cat
+             WHERE cat.model_id=$1 AND cat.connection_id=$2
+               AND cat.deployment_id=$3 AND cat.tenant_id=$4 AND cat.owner_user_id=$5
+             FOR SHARE OF cat",
+            &[
+                &s.model_id,
+                &s.connection_id,
+                &deployment.as_str(),
+                &tenant.as_str(),
+                &lease.actor_id().as_str(),
+            ],
+        )
+        .await
+        .map_err(|_| ProviderPortError::Unavailable)?
+        .ok_or_else(|| invalid("account_bridge_binding"))?;
+    let cat_retired: bool = catalog
+        .try_get("retired")
+        .map_err(|_| invalid("account_bridge_binding"))?;
+    let cat_revision: i64 = catalog
+        .try_get("catalog_revision")
+        .map_err(|_| invalid("account_bridge_binding"))?;
+    let cat_model: String = catalog
+        .try_get("model")
+        .map_err(|_| invalid("account_bridge_binding"))?;
+    if cat_retired || cat_revision != s.catalog_revision || cat_model != s.model {
+        return Err(invalid("account_bridge_binding"));
+    }
+
+    let dataset = transaction
+        .verify_current_dataset()
+        .await
+        .map_err(|error| match error {
+            crate::model_dataset::ModelDatasetError::InvalidBinding => {
+                invalid("account_bridge_binding")
+            }
+            crate::model_dataset::ModelDatasetError::Unavailable => ProviderPortError::Unavailable,
+        })?;
+    if dataset.deployment() != deployment
+        || dataset.tenant() != tenant
+        || s.dataset_id != dataset.dataset_id()
+        || s.dataset_binding_schema != dataset.binding_schema()
+        || s.dataset_initial_origin != dataset.initial_origin().as_str()
+        || s.dataset_binding_created_at != dataset.created_at()
+    {
+        return Err(invalid("account_bridge_binding"));
+    }
+    let pure_dataset = RunModelDatasetSnapshot::new(
+        s.dataset_id.clone(),
+        s.dataset_binding_schema,
+        dataset.initial_origin(),
+        s.dataset_binding_created_at,
+    )
+    .map_err(|_| invalid("account_bridge_binding"))?;
+    let snapshot = RunModelV2Snapshot::new(
+        selection,
+        pure_dataset,
+        RunModelCredentialPolicy::AccountBridgeStrictTokenV1,
+    )
+    .map_err(|_| invalid("account_bridge_binding"))?;
+    let binding = AccountBridgeRunBinding::from_verified_v2_snapshot(
+        &lease,
+        deployment.clone(),
+        tenant.clone(),
+        AuthGeneration::new(snapshot_generation),
+        snapshot,
+        account_subject.clone(),
+        connector,
+        s.model.clone(),
+    )
+    .map_err(|_| invalid("account_bridge_binding"))?;
+    if &binding != expected {
+        return Err(invalid("account_bridge_binding"));
+    }
+
+    // (iii) Credential checks precede rotation_pending (stale generation in rotation_pending is credential error, non-retryable).
+    if matches!(conn_state.as_str(), "missing" | "auth_required")
+        || conn_auth_generation != current_user_auth_generation_i64
+        || s.auth_generation != current_user_auth_generation_i64
+    {
+        return Err(invalid("account_bridge_credential"));
+    }
+
+    // (iv) Active concurrent rotation within current generation returns retryable Unavailable.
+    if conn_state == "rotation_pending" {
+        return Err(ProviderPortError::Unavailable);
+    }
+    if conn_pending_op.is_some() {
+        return Err(invalid("account_bridge_binding"));
+    }
+    if conn_state != "ready" {
+        return Err(invalid("account_bridge_credential"));
+    }
+
+    // (v) Single-statement RC final check on ready state.
+    if !verify_final_v2_authority_account_bridge(
+        tx,
+        FinalV2AuthorityAccountBridge {
+            deployment: deployment.as_str(),
+            tenant: tenant.as_str(),
+            actor: lease.actor_id().as_str(),
+            user_auth_generation: current_user_auth_generation_i64,
+            thread: lease.thread_id().as_str(),
+            bot: lease.bot_id().as_str(),
+            anchor_kind: &anchor_kind,
+            anchor_id: &anchor_id,
+            fencing: lease.fencing().get(),
+            run: Some(lease.run_id().as_str()),
+            connection_id: &s.connection_id,
+            connection_revision: s.connection_revision,
+            account_subject: &account_subject,
+            connector: &s.endpoint,
+            model: &s.model,
+            model_id: &s.model_id,
+            catalog_revision: s.catalog_revision,
+            dataset: &dataset,
+        },
+    )
+    .await
+    .map_err(|_| ProviderPortError::Unavailable)?
+    {
+        return Err(invalid("account_bridge_binding"));
+    }
+    Ok(LoadedAccountBridgeSelection {
+        binding,
+        connection_id: s.connection_id,
+        connection_revision: s.connection_revision,
+        current_user_auth_generation,
+        actor_roles,
     })
 }
 

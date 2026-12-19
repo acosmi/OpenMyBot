@@ -15,6 +15,7 @@ pub struct ProviderRouter {
     remote_agui: Option<Arc<dyn ProviderAdapter>>,
     custom: Option<Arc<dyn ProviderAdapter>>,
     sdk_gateway: Option<Arc<dyn ProviderAdapter>>,
+    account_bridge: Option<Arc<dyn ProviderAdapter>>,
 }
 
 impl ProviderRouter {
@@ -31,6 +32,7 @@ impl ProviderRouter {
             remote_agui: None,
             custom: None,
             sdk_gateway: None,
+            account_bridge: None,
         }
     }
 
@@ -61,6 +63,13 @@ impl ProviderRouter {
         self.sdk_gateway = Some(sdk_gateway);
         self
     }
+
+    /// Attach the built-in Account Bridge v2 adapter; absence fails closed without fallback.
+    #[must_use]
+    pub fn with_account_bridge(mut self, account_bridge: Arc<dyn ProviderAdapter>) -> Self {
+        self.account_bridge = Some(account_bridge);
+        self
+    }
 }
 
 impl core::fmt::Debug for ProviderRouter {
@@ -72,6 +81,7 @@ impl core::fmt::Debug for ProviderRouter {
             .field("remote_agui", &self.remote_agui.is_some())
             .field("custom", &self.custom.is_some())
             .field("sdk_gateway", &self.sdk_gateway.is_some())
+            .field("account_bridge", &self.account_bridge.is_some())
             .finish()
     }
 }
@@ -97,6 +107,12 @@ impl ProviderAdapter for ProviderRouter {
                 Some(provider) => provider.start(request).await,
                 None => Err(ProviderPortError::InvalidRequest {
                     field: "sdk_gateway_unavailable",
+                }),
+            },
+            ProviderRoute::AccountBridgeModel(_) => match &self.account_bridge {
+                Some(provider) => provider.start(request).await,
+                None => Err(ProviderPortError::InvalidRequest {
+                    field: "account_bridge_unavailable",
                 }),
             },
             ProviderRoute::PackageOpenAi => self.package_openai.start(request).await,
@@ -292,6 +308,94 @@ mod tests {
             Some(ProviderEvent::ResponseStarted { response_id }) if response_id == "sdk-gateway"
         ));
         assert_eq!(sdk.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(package.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn account_bridge_route_fails_closed_with_account_bridge_unavailable() {
+        use openbot_application::{
+            AccountBridgeRunBinding, RunExecutionLease, RunModelCredentialPolicy,
+            RunModelDatasetInitialOrigin, RunModelDatasetSnapshot, RunModelV2Snapshot,
+        };
+        use openbot_contracts::account_bridge::AccountBridgeConnector;
+        use openbot_contracts::auth::AuthGeneration;
+        use openbot_contracts::ids::{ActorId, BotId, DeploymentId, RunId, TenantId, ThreadId};
+        use openbot_contracts::versioned_model_selection::{
+            ModelSelectionIntentSource, RunModelSelectionV2,
+        };
+        use openbot_domain::thread::FencingToken;
+
+        let package = Arc::new(CountingProvider {
+            id: "package",
+            calls: AtomicUsize::new(0),
+        });
+        let router = ProviderRouter::new(package.clone(), None);
+        let lease = RunExecutionLease::new(
+            RunId::new("run-bridge-1"),
+            ThreadId::new("550e8400-e29b-41d4-a716-446655440000"),
+            BotId::new("bot-1"),
+            ActorId::new("actor-1"),
+            FencingToken::new(1).unwrap(),
+            0,
+        )
+        .unwrap();
+        let selection = RunModelSelectionV2::new(
+            ModelSelectionIntentSource::AccountBridge,
+            "01234567-89ab-4def-8123-456789abcdef".to_owned(),
+            2,
+            "account_bridge:01234567-89ab-4def-8123-456789abcdef:gpt-5".to_owned(),
+            3,
+        )
+        .unwrap();
+        let dataset = RunModelDatasetSnapshot::new(
+            "dataset-1".to_owned(),
+            1,
+            RunModelDatasetInitialOrigin::DesktopCanary,
+            time::OffsetDateTime::UNIX_EPOCH,
+        )
+        .unwrap();
+        let snapshot = RunModelV2Snapshot::new(
+            selection,
+            dataset,
+            RunModelCredentialPolicy::AccountBridgeStrictTokenV1,
+        )
+        .unwrap();
+        let binding = AccountBridgeRunBinding::from_verified_v2_snapshot(
+            &lease,
+            DeploymentId::new("dep"),
+            TenantId::new("ten"),
+            AuthGeneration::new(1),
+            snapshot,
+            "acct-bridge-1".to_owned(),
+            AccountBridgeConnector::Openai,
+            "gpt-5".to_owned(),
+        )
+        .unwrap();
+        assert_eq!(
+            router
+                .start(request(ProviderRoute::AccountBridgeModel(binding.clone())))
+                .await
+                .err(),
+            Some(ProviderPortError::InvalidRequest {
+                field: "account_bridge_unavailable",
+            })
+        );
+        assert_eq!(package.calls.load(Ordering::SeqCst), 0);
+
+        let bridge = Arc::new(CountingProvider {
+            id: "account-bridge",
+            calls: AtomicUsize::new(0),
+        });
+        let router_with_bridge = router.with_account_bridge(bridge.clone());
+        let mut bridge_session = router_with_bridge
+            .start(request(ProviderRoute::AccountBridgeModel(binding)))
+            .await
+            .unwrap();
+        assert!(matches!(
+            bridge_session.next_event().await.unwrap(),
+            Some(ProviderEvent::ResponseStarted { response_id }) if response_id == "account-bridge"
+        ));
+        assert_eq!(bridge.calls.load(Ordering::SeqCst), 1);
         assert_eq!(package.calls.load(Ordering::SeqCst), 0);
     }
 }

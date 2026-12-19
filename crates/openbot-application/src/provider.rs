@@ -276,6 +276,8 @@ pub enum ProviderRoute {
     CustomModel(RunModelBinding),
     /// Desktop Local SDK gateway model selection frozen to this run, revalidated before every start.
     SdkGatewayModel(SdkGatewayRunBinding),
+    /// Desktop Local built-in account bridge model selection frozen to this run, revalidated before every start.
+    AccountBridgeModel(AccountBridgeRunBinding),
 }
 
 impl ProviderRoute {
@@ -287,6 +289,7 @@ impl ProviderRoute {
             Self::Managed => "managed",
             Self::CustomModel(_) => "custom_model",
             Self::SdkGatewayModel(_) => "sdk_gateway_model",
+            Self::AccountBridgeModel(_) => "account_bridge_model",
             Self::RemoteAgUi(_) => "remote_ag_ui",
             Self::Extension(_) => "extension",
         }
@@ -325,6 +328,8 @@ pub enum RunModelCredentialPolicy {
     CustomFixedSecretRevisionV1,
     /// 使用同一 `account_subject` 的 SDK 网关 strict token 状态机。
     SdkGatewayStrictTokenV1,
+    /// 使用同一 `account_subject` 与连接器的内置账户桥 strict token 状态机。
+    AccountBridgeStrictTokenV1,
 }
 
 impl RunModelCredentialPolicy {
@@ -333,6 +338,7 @@ impl RunModelCredentialPolicy {
         match self {
             Self::CustomFixedSecretRevisionV1 => "custom_fixed_secret_revision_v1",
             Self::SdkGatewayStrictTokenV1 => "sdk_gateway_strict_token_v1",
+            Self::AccountBridgeStrictTokenV1 => "account_bridge_strict_token_v1",
         }
     }
 }
@@ -429,6 +435,9 @@ impl RunModelV2Snapshot {
             ) | (
                 ModelSelectionIntentSource::SdkGateway,
                 RunModelCredentialPolicy::SdkGatewayStrictTokenV1,
+            ) | (
+                ModelSelectionIntentSource::AccountBridge,
+                RunModelCredentialPolicy::AccountBridgeStrictTokenV1,
             )
         );
         if !VersionedRunModelSelection::V2(selection.clone()).is_valid() || !valid_pair {
@@ -528,6 +537,14 @@ mod custom_model_v2_value_tests {
                 RunModelCredentialPolicy::CustomFixedSecretRevisionV1,
             ),
             (
+                ModelSelectionIntentSource::Custom,
+                RunModelCredentialPolicy::AccountBridgeStrictTokenV1,
+            ),
+            (
+                ModelSelectionIntentSource::SdkGateway,
+                RunModelCredentialPolicy::AccountBridgeStrictTokenV1,
+            ),
+            (
                 ModelSelectionIntentSource::AccountBridge,
                 RunModelCredentialPolicy::CustomFixedSecretRevisionV1,
             ),
@@ -543,6 +560,24 @@ mod custom_model_v2_value_tests {
                 })
             );
         }
+        let bridge_selection = RunModelSelectionV2::new(
+            ModelSelectionIntentSource::AccountBridge,
+            "ABCDEF12-ABCD-4BCD-8ABC-ABCDEF123456".to_owned(),
+            2,
+            "account_bridge:abcdef12-abcd-4bcd-8abc-abcdef123456:gpt-5".to_owned(),
+            5,
+        )
+        .unwrap();
+        let bridge_snapshot = RunModelV2Snapshot::new(
+            bridge_selection,
+            dataset.clone(),
+            RunModelCredentialPolicy::AccountBridgeStrictTokenV1,
+        )
+        .unwrap();
+        assert_eq!(
+            bridge_snapshot.credential_policy().as_str(),
+            "account_bridge_strict_token_v1"
+        );
         let sdk_selection = RunModelSelectionV2::new(
             ModelSelectionIntentSource::SdkGateway,
             "ABCDEF12-ABCD-4BCD-8ABC-ABCDEF123456".to_owned(),
@@ -979,6 +1014,325 @@ impl SdkGatewayRunBinding {
 impl core::fmt::Debug for SdkGatewayRunBinding {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("SdkGatewayRunBinding([redacted])")
+    }
+}
+
+/// Concrete Rust-only built-in account bridge routing evidence frozen to one Run (spec revision R486).
+/// Infra must re-verify live PostgreSQL snapshot, connection, and catalog authority on every start.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccountBridgeRunBinding {
+    deployment: openbot_contracts::ids::DeploymentId,
+    tenant: openbot_contracts::ids::TenantId,
+    run_id: openbot_contracts::ids::RunId,
+    thread_id: openbot_contracts::ids::ThreadId,
+    bot_id: openbot_contracts::ids::BotId,
+    actor: openbot_contracts::ids::ActorId,
+    fencing: openbot_domain::thread::FencingToken,
+    auth_generation: openbot_contracts::auth::AuthGeneration,
+    connection_id: String,
+    connection_revision: i64,
+    account_subject: String,
+    connector: openbot_contracts::account_bridge::AccountBridgeConnector,
+    model: String,
+    v2_snapshot: Box<RunModelV2Snapshot>,
+}
+
+impl AccountBridgeRunBinding {
+    /// Construct from a verified PostgreSQL account bridge v2 run snapshot; not an authorization grant.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_verified_v2_snapshot(
+        lease: &RunExecutionLease,
+        deployment: openbot_contracts::ids::DeploymentId,
+        tenant: openbot_contracts::ids::TenantId,
+        auth_generation: openbot_contracts::auth::AuthGeneration,
+        snapshot: RunModelV2Snapshot,
+        account_subject: String,
+        connector: openbot_contracts::account_bridge::AccountBridgeConnector,
+        model: String,
+    ) -> Result<Self, AgentContextError> {
+        let invalid = || AgentContextError::Corrupt {
+            field: "account_bridge_run_binding",
+        };
+        if snapshot.selection().source()
+            != openbot_contracts::versioned_model_selection::ModelSelectionIntentSource::AccountBridge
+            || snapshot.credential_policy() != RunModelCredentialPolicy::AccountBridgeStrictTokenV1
+        {
+            return Err(invalid());
+        }
+        let common_selection = openbot_contracts::model_connections::RunModelSelection {
+            connection_id: snapshot.selection().connection_id().to_owned(),
+            expected_revision: snapshot.selection().expected_connection_revision(),
+        };
+        if !common_selection.is_valid()
+            || i64::try_from(auth_generation.get()).is_err()
+            || [
+                deployment.as_str(),
+                tenant.as_str(),
+                lease.run_id().as_str(),
+                lease.thread_id().as_str(),
+                lease.bot_id().as_str(),
+                lease.actor_id().as_str(),
+            ]
+            .into_iter()
+            .any(|value| value.is_empty() || value.as_bytes().contains(&0))
+        {
+            return Err(invalid());
+        }
+        if account_subject.is_empty()
+            || account_subject.len()
+                > openbot_contracts::account_bridge::MAX_ACCOUNT_BRIDGE_ACCOUNT_ID_BYTES
+            || account_subject.chars().any(char::is_control)
+        {
+            return Err(invalid());
+        }
+        if model.is_empty()
+            || model.len() > openbot_contracts::account_bridge::MAX_ACCOUNT_BRIDGE_MODEL_BYTES
+            || model.trim() != model
+            || model.chars().any(char::is_control)
+        {
+            return Err(invalid());
+        }
+        let connection_id = common_selection.connection_id.to_ascii_lowercase();
+        let expected_model_id = format!("account_bridge:{connection_id}:{model}");
+        if snapshot.selection().model_id() != expected_model_id {
+            return Err(invalid());
+        }
+        Ok(Self {
+            deployment,
+            tenant,
+            run_id: lease.run_id().clone(),
+            thread_id: lease.thread_id().clone(),
+            bot_id: lease.bot_id().clone(),
+            actor: lease.actor_id().clone(),
+            fencing: lease.fencing(),
+            auth_generation,
+            connection_id,
+            connection_revision: common_selection.expected_revision,
+            account_subject,
+            connector,
+            model,
+            v2_snapshot: Box::new(snapshot),
+        })
+    }
+
+    /// Borrow the immutable account bridge v2 selection snapshot.
+    pub fn v2_snapshot(&self) -> &RunModelV2Snapshot {
+        &self.v2_snapshot
+    }
+
+    /// Compare immutable run identity only; journal sequence advances across sampling rounds.
+    pub fn matches_lease(&self, lease: &RunExecutionLease) -> bool {
+        self.run_id == *lease.run_id()
+            && self.thread_id == *lease.thread_id()
+            && self.bot_id == *lease.bot_id()
+            && self.actor == *lease.actor_id()
+            && self.fencing == lease.fencing()
+    }
+
+    /// Reconstruct the identity used for a fresh read; sequence zero is never a write capability.
+    pub fn identity_lease(&self) -> Result<RunExecutionLease, AgentContextError> {
+        RunExecutionLease::new(
+            self.run_id.clone(),
+            self.thread_id.clone(),
+            self.bot_id.clone(),
+            self.actor.clone(),
+            self.fencing,
+            0,
+        )
+        .map_err(|_| AgentContextError::Corrupt {
+            field: "account_bridge_run_binding",
+        })
+    }
+
+    /// Fixed deployment identity.
+    pub fn deployment(&self) -> &openbot_contracts::ids::DeploymentId {
+        &self.deployment
+    }
+    /// Fixed tenant identity.
+    pub fn tenant(&self) -> &openbot_contracts::ids::TenantId {
+        &self.tenant
+    }
+    /// Current-authority comparison generation frozen when Begin committed.
+    pub const fn auth_generation(&self) -> openbot_contracts::auth::AuthGeneration {
+        self.auth_generation
+    }
+    /// Owning principal, never selected by the renderer.
+    pub fn actor(&self) -> &openbot_contracts::ids::ActorId {
+        &self.actor
+    }
+    /// Canonical lowercase connection UUID.
+    pub fn connection_id(&self) -> &str {
+        &self.connection_id
+    }
+    /// Frozen connection revision.
+    pub const fn connection_revision(&self) -> i64 {
+        self.connection_revision
+    }
+    /// Frozen vendor account subject (`account_id`), never a secret token.
+    pub fn account_subject(&self) -> &str {
+        &self.account_subject
+    }
+    /// Frozen closed account bridge connector.
+    pub const fn connector(&self) -> openbot_contracts::account_bridge::AccountBridgeConnector {
+        self.connector
+    }
+    /// Frozen connector model identifier.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+}
+
+impl core::fmt::Debug for AccountBridgeRunBinding {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("AccountBridgeRunBinding([redacted])")
+    }
+}
+
+#[cfg(test)]
+mod account_bridge_run_binding_tests {
+    use openbot_contracts::account_bridge::AccountBridgeConnector;
+    use openbot_contracts::auth::AuthGeneration;
+    use openbot_contracts::ids::{ActorId, BotId, DeploymentId, RunId, TenantId, ThreadId};
+    use openbot_contracts::versioned_model_selection::{
+        ModelSelectionIntentSource, RunModelSelectionV2,
+    };
+    use openbot_domain::thread::FencingToken;
+
+    use super::*;
+
+    const CONN_UPPER: &str = "01234567-89AB-4DEF-8123-456789ABCDEF";
+    const CONN_LOWER: &str = "01234567-89ab-4def-8123-456789abcdef";
+
+    fn lease() -> RunExecutionLease {
+        RunExecutionLease::new(
+            RunId::new("run-bridge-1"),
+            ThreadId::new("thread-1"),
+            BotId::new("bot-1"),
+            ActorId::new("owner-1"),
+            FencingToken::new(1).unwrap(),
+            0,
+        )
+        .unwrap()
+    }
+
+    fn snapshot(model: &str) -> RunModelV2Snapshot {
+        let dataset = RunModelDatasetSnapshot::new(
+            "dataset-1".to_owned(),
+            1,
+            RunModelDatasetInitialOrigin::DesktopCanary,
+            time::OffsetDateTime::UNIX_EPOCH,
+        )
+        .unwrap();
+        let selection = RunModelSelectionV2::new(
+            ModelSelectionIntentSource::AccountBridge,
+            CONN_UPPER.to_owned(),
+            2,
+            format!("account_bridge:{CONN_LOWER}:{model}"),
+            3,
+        )
+        .unwrap();
+        RunModelV2Snapshot::new(
+            selection,
+            dataset,
+            RunModelCredentialPolicy::AccountBridgeStrictTokenV1,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn account_bridge_run_binding_enforces_connector_subject_model_and_redacts_debug() {
+        let binding = AccountBridgeRunBinding::from_verified_v2_snapshot(
+            &lease(),
+            DeploymentId::new("dep"),
+            TenantId::new("ten"),
+            AuthGeneration::new(4),
+            snapshot("gpt-5"),
+            "acct-secret-subject".to_owned(),
+            AccountBridgeConnector::Openai,
+            "gpt-5".to_owned(),
+        )
+        .unwrap();
+        assert_eq!(binding.connection_id(), CONN_LOWER);
+        assert_eq!(binding.connection_revision(), 2);
+        assert_eq!(binding.account_subject(), "acct-secret-subject");
+        assert_eq!(binding.connector(), AccountBridgeConnector::Openai);
+        assert_eq!(binding.model(), "gpt-5");
+        assert_eq!(
+            ProviderRoute::AccountBridgeModel(binding.clone()).telemetry_kind(),
+            "account_bridge_model"
+        );
+        let debug = format!("{binding:?}");
+        assert_eq!(debug, "AccountBridgeRunBinding([redacted])");
+        assert!(!debug.contains("acct-secret-subject"));
+        assert!(!debug.contains("gpt-5"));
+
+        // Mismatched model vs snapshot model_id must fail closed.
+        assert_eq!(
+            AccountBridgeRunBinding::from_verified_v2_snapshot(
+                &lease(),
+                DeploymentId::new("dep"),
+                TenantId::new("ten"),
+                AuthGeneration::new(4),
+                snapshot("gpt-5"),
+                "acct-1".to_owned(),
+                AccountBridgeConnector::Openai,
+                "gpt-4.1".to_owned(),
+            ),
+            Err(AgentContextError::Corrupt {
+                field: "account_bridge_run_binding",
+            })
+        );
+        // Empty or control-char account_subject must fail closed.
+        for bad_subject in ["", "acct\n1"] {
+            assert_eq!(
+                AccountBridgeRunBinding::from_verified_v2_snapshot(
+                    &lease(),
+                    DeploymentId::new("dep"),
+                    TenantId::new("ten"),
+                    AuthGeneration::new(4),
+                    snapshot("gpt-5"),
+                    bad_subject.to_owned(),
+                    AccountBridgeConnector::Openai,
+                    "gpt-5".to_owned(),
+                ),
+                Err(AgentContextError::Corrupt {
+                    field: "account_bridge_run_binding",
+                })
+            );
+        }
+        // Content governance rejects known secret embedded in model name.
+        let secret_model = format!("sk-proj-{}", "a".repeat(48));
+        let secret_binding = AccountBridgeRunBinding::from_verified_v2_snapshot(
+            &lease(),
+            DeploymentId::new("dep"),
+            TenantId::new("ten"),
+            AuthGeneration::new(4),
+            snapshot(&secret_model),
+            "acct-1".to_owned(),
+            AccountBridgeConnector::Openai,
+            secret_model,
+        )
+        .unwrap();
+        let req = ProviderRequest {
+            route: ProviderRoute::AccountBridgeModel(secret_binding),
+            messages: vec![ProviderMessage {
+                role: ProviderMessageRole::User,
+                content: "hello".to_owned(),
+                tool_call_id: None,
+                tool_name: None,
+                tool_calls: vec![],
+            }],
+            tools: vec![],
+            max_output_tokens: None,
+            rate_card: None,
+            cost_cap: None,
+        };
+        assert_eq!(
+            req.validate_business_content(),
+            Err(ProviderPortError::InvalidRequest {
+                field: "content_secret",
+            })
+        );
     }
 }
 

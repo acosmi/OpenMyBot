@@ -10145,3 +10145,7 @@ mod sdk_gateway_v2_tests;
 #[cfg(all(test, feature = "desktop-local-runtime", target_os = "macos"))]
 #[path = "tauri_host/sdk_gateway_login_tests.rs"]
 mod sdk_gateway_login_tests;
+
+#[cfg(all(test, feature = "desktop-local-runtime", target_os = "macos"))]
+#[path = "tauri_host/account_bridge_v2_tests.rs"]
+mod account_bridge_v2_tests;

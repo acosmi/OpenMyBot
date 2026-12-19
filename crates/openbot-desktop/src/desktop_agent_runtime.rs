@@ -25,6 +25,10 @@ use openbot_infra::mcp_catalog::PostgresMcpCatalog;
 use openbot_infra::net::safe_http::{
     CidrAllowlist, EgressPolicy, SafeDialer, SafeHttpBudget, SchemePolicy,
 };
+#[cfg(target_os = "macos")]
+use openbot_infra::provider::account_bridge::{
+    AccountBridgeRuntimeTransport, PostgresAccountBridgeProvider,
+};
 use openbot_infra::provider::context::PostgresAgentContextSource;
 use openbot_infra::provider::credential::PostgresOpenAiCredentialSource;
 use openbot_infra::provider::custom::PostgresCustomModelProvider;
@@ -214,6 +218,11 @@ pub(crate) struct DesktopAgentHostInput {
         Arc<openbot_infra::gateway_authority::PostgresGatewayAccounts>,
         String,
     )>,
+    #[cfg(target_os = "macos")]
+    pub(crate) account_bridge: Option<(
+        Arc<openbot_infra::account_bridge::PostgresAccountBridgeStore>,
+        Arc<crate::account_bridge_adapter::AccountBridgeDesktopAdapter>,
+    )>,
     pub(crate) remote_transport: Arc<SafeRemoteAguiTransport>,
     pub(crate) budgets: DesktopAgentBudgets,
     pub(crate) recovery_gate: openbot_infra::recovery_control::RecoveryReadGate,
@@ -222,6 +231,8 @@ pub(crate) struct DesktopAgentHostInput {
 pub(crate) struct DesktopAgentHost {
     relay: RunRelay,
     agent: Option<BuiltInAgentRuntime>,
+    #[cfg(target_os = "macos")]
+    account_bridge: Option<Arc<crate::account_bridge_adapter::AccountBridgeDesktopAdapter>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,6 +256,10 @@ impl DesktopAgentHost {
                 None => Ok(()),
             }
         });
+        #[cfg(target_os = "macos")]
+        if let Some(bridge) = self.account_bridge.take() {
+            bridge.shutdown().await;
+        }
         relay.map_err(|_| DesktopAgentStopFailure::Relay)?;
         agent.map_err(|_| DesktopAgentStopFailure::Agent)
     }
@@ -272,10 +287,16 @@ pub(crate) fn start_desktop_agent_host(
         sandboxed_components,
         provider,
         sdk_gateway_accounts,
+        #[cfg(target_os = "macos")]
+        account_bridge,
         remote_transport,
         budgets,
         recovery_gate,
     } = input;
+    #[cfg(target_os = "macos")]
+    let account_bridge_owner = account_bridge
+        .as_ref()
+        .map(|(_, adapter)| Arc::clone(adapter));
     let required = package.package.agents.iter().any(|agent| {
         matches!(
             agent.agent_type,
@@ -376,13 +397,32 @@ pub(crate) fn start_desktop_agent_host(
                     &origin,
                     run_deadline,
                     stall_timeout,
-                    recovery_gate,
+                    recovery_gate.clone(),
                 )
                 .map_err(|_| DesktopAgentRuntimeError::Assembly)?
                 .with_model_dataset_binding(Arc::clone(&model_dataset_binding))
                 .map_err(|_| DesktopAgentRuntimeError::Assembly)?,
             );
             router = router.with_sdk_gateway(sdk_provider);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some((store, adapter)) = account_bridge {
+            let bridge_provider: Arc<dyn ProviderAdapter> = Arc::new(
+                PostgresAccountBridgeProvider::new(
+                    pool.clone(),
+                    deployment.clone(),
+                    tenant.clone(),
+                    store,
+                    Arc::clone(&adapter) as Arc<dyn AccountBridgeRuntimeTransport>,
+                    budgets.run_deadline,
+                    budgets.stall_timeout,
+                    recovery_gate,
+                )
+                .map_err(|_| DesktopAgentRuntimeError::Assembly)?
+                .with_model_dataset_binding(Arc::clone(&model_dataset_binding))
+                .map_err(|_| DesktopAgentRuntimeError::Assembly)?,
+            );
+            router = router.with_account_bridge(bridge_provider);
         }
         let provider = Arc::new(
             RetryingProvider::new(Arc::new(router), RetryingProviderConfig::default())
@@ -425,7 +465,12 @@ pub(crate) fn start_desktop_agent_host(
     };
     let relay =
         RunRelay::start_with_database(runtime, consumer, listener_database.for_run_control());
-    Ok(DesktopAgentHost { relay, agent })
+    Ok(DesktopAgentHost {
+        relay,
+        agent,
+        #[cfg(target_os = "macos")]
+        account_bridge: account_bridge_owner,
+    })
 }
 
 #[cfg(test)]

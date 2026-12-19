@@ -19,8 +19,9 @@ use openbot_computer::screen::{
 };
 use openbot_contracts::auth::AuthContext;
 use openbot_infra::application_assembly::{
-    ChannelRoutingProviderInput, DesktopSdkGatewayAssemblyInput, PostgresApplicationAssembly,
-    PostgresApplicationAssemblyInput, assemble_postgres_desktop_application,
+    ChannelRoutingProviderInput, DesktopAccountBridgeAssemblyInput, DesktopSdkGatewayAssemblyInput,
+    DesktopSdkGatewayConfig, PostgresApplicationAssembly, PostgresApplicationAssemblyInput,
+    assemble_postgres_desktop_application,
 };
 use openbot_infra::auth::single_user::desktop_local::{
     CurrentOsUserAppDataRoot, DesktopLocalAuthority, DesktopLocalAuthorityStore,
@@ -1037,12 +1038,17 @@ pub struct DesktopLocalRuntimeConfig {
         target_os = "macos"
     ))]
     capture_request: Option<crate::desktop_release::ReviewedNormalCaptureRequest>,
+    #[cfg(target_os = "macos")]
+    account_bridge: Option<crate::account_bridge_supervisor::VerifiedAccountBridge>,
     #[cfg(test)]
     sdk_gateway_test_override: Option<(String, openbot_infra::net::safe_http::SafeDialer)>,
     #[cfg(test)]
     sdk_gateway_callback_receiver_override: Option<
         Arc<dyn openbot_contracts::request_binding::GatewayAuthorizationCallbackUrlReceiver>,
     >,
+    #[cfg(all(test, target_os = "macos"))]
+    account_bridge_browser_opener_override:
+        Option<Arc<dyn openbot_application::account_bridge::AccountBridgeBrowserOpener>>,
 }
 
 impl DesktopLocalRuntimeConfig {
@@ -1078,11 +1084,35 @@ impl DesktopLocalRuntimeConfig {
                 target_os = "macos"
             ))]
             capture_request: None,
+            #[cfg(target_os = "macos")]
+            account_bridge: None,
             #[cfg(test)]
             sdk_gateway_test_override: None,
             #[cfg(test)]
             sdk_gateway_callback_receiver_override: None,
+            #[cfg(all(test, target_os = "macos"))]
+            account_bridge_browser_opener_override: None,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[must_use]
+    pub(crate) fn with_account_bridge(
+        mut self,
+        bridge: Option<crate::account_bridge_supervisor::VerifiedAccountBridge>,
+    ) -> Self {
+        self.account_bridge = bridge;
+        self
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    #[must_use]
+    pub(crate) fn with_test_account_bridge_browser_opener(
+        mut self,
+        opener: Arc<dyn openbot_application::account_bridge::AccountBridgeBrowserOpener>,
+    ) -> Self {
+        self.account_bridge_browser_opener_override = Some(opener);
+        self
     }
 
     #[cfg(test)]
@@ -1654,6 +1684,8 @@ struct DesktopLocalBackgroundOwner {
     transport: Arc<InProcessTransport>,
     agent_host: Option<DesktopAgentHost>,
     assembly: Option<PostgresApplicationAssembly>,
+    #[cfg(target_os = "macos")]
+    account_bridge: Option<Arc<crate::account_bridge_adapter::AccountBridgeDesktopAdapter>>,
     data_plane: Option<RunningDesktopLocalDataPlane>,
     #[cfg(all(feature = "desktop-launcher", target_os = "macos"))]
     recovery_runtime: Option<openbot_infra::recovery_control::RecoveryRuntimeOwner>,
@@ -2088,6 +2120,8 @@ async fn run_owned_local_closing_job(mut job: DesktopLocalClosingJob) {
         observation.update(|facts| facts.job_entered_at = Some(Instant::now()));
     let agent_host = owner.agent_host.take();
     let assembly = owner.assembly.take();
+    #[cfg(target_os = "macos")]
+    let account_bridge = owner.account_bridge.take();
     let agent_started = agent_host.as_ref().map(DesktopAgentHost::agent_started);
     // The data plane stays in owner, outside all deadline-limited subfutures.
     let non_database = async {
@@ -2126,6 +2160,10 @@ async fn run_owned_local_closing_job(mut job: DesktopLocalClosingJob) {
             },
             owner.lifecycle.wait_local_confirmation_stopped(),
         );
+        #[cfg(target_os = "macos")]
+        let () = if let Some(adapter) = account_bridge {
+            adapter.shutdown().await;
+        };
         (transport.within_deadline, agent, assembly)
     };
     let (non_database, drain) = tokio::join!(
@@ -2216,12 +2254,21 @@ pub(crate) struct PreparedDesktopLocalRuntime {
     )>,
     #[cfg(test)]
     model_dataset_binding: Arc<openbot_infra::model_dataset::PostgresModelDatasetBinding>,
+    #[cfg(all(test, target_os = "macos"))]
+    account_bridge: Option<Arc<crate::account_bridge_adapter::AccountBridgeDesktopAdapter>>,
 }
 
 #[cfg(test)]
 impl PreparedDesktopLocalRuntime {
     pub(crate) fn auth_context(&self) -> &AuthContext {
         &self.auth
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn account_bridge_adapter(
+        &self,
+    ) -> Option<&Arc<crate::account_bridge_adapter::AccountBridgeDesktopAdapter>> {
+        self.account_bridge.as_ref()
     }
 
     pub(crate) fn application(&self) -> &Arc<dyn openbot_application::ApplicationService> {
@@ -3046,10 +3093,14 @@ pub(crate) async fn prepare_desktop_local_runtime(
             target_os = "macos"
         ))]
         mut capture_request,
+        #[cfg(target_os = "macos")]
+        account_bridge,
         #[cfg(test)]
         sdk_gateway_test_override,
         #[cfg(test)]
         mut sdk_gateway_callback_receiver_override,
+        #[cfg(all(test, target_os = "macos"))]
+        account_bridge_browser_opener_override,
     } = config;
     let DesktopLocalReleaseInput {
         ui,
@@ -4229,7 +4280,15 @@ pub(crate) async fn prepare_desktop_local_runtime(
             }
             None => (ui_preferences, None, None),
         };
-    let sdk_gateway_assembly = if sdk_gateway_configured {
+    #[cfg(target_os = "macos")]
+    let account_bridge_adapter = account_bridge.map(|verified| {
+        Arc::new(
+            crate::account_bridge_adapter::AccountBridgeDesktopAdapter::new(Arc::new(
+                crate::account_bridge_supervisor::AccountBridgeSupervisor::new(verified),
+            )),
+        )
+    });
+    let sdk_gateway_config = if sdk_gateway_configured {
         #[cfg(test)]
         let (origin, dialer) = match sdk_gateway_test_override {
             Some((origin, dialer)) => (origin, dialer),
@@ -4247,7 +4306,7 @@ pub(crate) async fn prepare_desktop_local_runtime(
                 openbot_infra::net::safe_http::EgressPolicy::default(),
             ),
         );
-        Some(DesktopSdkGatewayAssemblyInput {
+        Some(DesktopSdkGatewayConfig {
             origin,
             dialer,
             installation_id: data_plane.authority().instance_id().to_owned(),
@@ -4255,7 +4314,35 @@ pub(crate) async fn prepare_desktop_local_runtime(
     } else {
         None
     };
-    let assembly = match assemble_postgres_desktop_application(
+    #[cfg(target_os = "macos")]
+    let account_bridge_assembly = account_bridge_adapter.as_ref().map(|adapter| {
+        #[cfg(test)]
+        let browser_opener: Arc<
+            dyn openbot_application::account_bridge::AccountBridgeBrowserOpener,
+        > = account_bridge_browser_opener_override
+            .unwrap_or_else(|| Arc::new(crate::tauri_host::SystemBrowserOpener));
+        #[cfg(not(test))]
+        let browser_opener: Arc<
+            dyn openbot_application::account_bridge::AccountBridgeBrowserOpener,
+        > = Arc::new(crate::tauri_host::SystemBrowserOpener);
+        DesktopAccountBridgeAssemblyInput {
+            plugin: Arc::clone(adapter)
+                as Arc<dyn openbot_application::account_bridge::AccountBridgePlugin>,
+            browser_opener,
+        }
+    });
+    #[cfg(not(target_os = "macos"))]
+    let account_bridge_assembly: Option<DesktopAccountBridgeAssemblyInput> = None;
+    let sdk_gateway_assembly = if sdk_gateway_config.is_some() || account_bridge_assembly.is_some()
+    {
+        Some(DesktopSdkGatewayAssemblyInput {
+            sdk_gateway: sdk_gateway_config,
+            account_bridge: account_bridge_assembly,
+        })
+    } else {
+        None
+    };
+    let assembly = match Box::pin(assemble_postgres_desktop_application(
         PostgresApplicationAssemblyInput {
             recovery_gate: recovery_gate.clone(),
             pool: pool.clone(),
@@ -4289,7 +4376,7 @@ pub(crate) async fn prepare_desktop_local_runtime(
             delegation_authority: None,
         },
         sdk_gateway_assembly,
-    )
+    ))
     .await
     {
         Ok(assembly) => assembly,
@@ -4404,12 +4491,21 @@ pub(crate) async fn prepare_desktop_local_runtime(
         sandboxed_components: Arc::clone(&assembly.sandboxed_components),
         provider,
         sdk_gateway_accounts: assembly.sdk_gateway_accounts.clone(),
+        #[cfg(target_os = "macos")]
+        account_bridge: assembly
+            .account_bridge_store
+            .clone()
+            .zip(account_bridge_adapter.clone()),
         remote_transport: remote_agent_probe,
         budgets,
         recovery_gate: recovery_gate.clone(),
     }) {
         Ok(host) => host,
         Err(_) => {
+            #[cfg(target_os = "macos")]
+            if let Some(adapter) = account_bridge_adapter.as_ref() {
+                adapter.shutdown().await;
+            }
             return Err(cleanup_assembly(
                 data_plane,
                 assembly,
@@ -4821,11 +4917,15 @@ pub(crate) async fn prepare_desktop_local_runtime(
     } else {
         None
     };
+    #[cfg(all(test, target_os = "macos"))]
+    let account_bridge_for_tests = account_bridge_adapter.clone();
     let owner: Box<dyn RuntimeShutdownOwner> = Box::new(DesktopLocalBackgroundOwner {
         lifecycle: Arc::clone(&lifecycle),
         transport,
         agent_host: Some(agent_host),
         assembly: Some(assembly),
+        #[cfg(target_os = "macos")]
+        account_bridge: account_bridge_adapter,
         data_plane: Some(data_plane),
         #[cfg(all(feature = "desktop-launcher", target_os = "macos"))]
         recovery_runtime,
@@ -4855,6 +4955,8 @@ pub(crate) async fn prepare_desktop_local_runtime(
         sdk_gateway_accounts: sdk_gateway_accounts_for_tests,
         #[cfg(test)]
         model_dataset_binding: model_dataset_binding_for_tests,
+        #[cfg(all(test, target_os = "macos"))]
+        account_bridge: account_bridge_for_tests,
         #[cfg(test)]
         pool: test_pool,
     })
