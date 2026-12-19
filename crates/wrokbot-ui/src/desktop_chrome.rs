@@ -7,7 +7,7 @@ pub(crate) fn start_drag(event: MouseEvent) {
     #[cfg(target_arch = "wasm32")]
     {
         use js_sys::{Function, Object, Promise, Reflect};
-        use openbot_contracts::desktop::DESKTOP_WINDOW_CHROME_COMMAND;
+        use openmybot_contracts::desktop::DESKTOP_WINDOW_CHROME_COMMAND;
         use wasm_bindgen::{JsCast, JsValue};
         if !plain_primary_down(
             event.is_trusted(),

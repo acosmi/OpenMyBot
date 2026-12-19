@@ -8,7 +8,7 @@ use crate::{
     },
 };
 use leptos::prelude::*;
-use openbot_contracts::{
+use openmybot_contracts::{
     ids::ThreadId,
     memory::{MemoryKind, MemoryScope, MemorySensitivity, MemorySource, RememberMemory},
 };

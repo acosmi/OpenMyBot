@@ -3,7 +3,7 @@
 use leptos::prelude::*;
 use leptos_router::hooks::use_location;
 use leptos_router::location::Location;
-use openbot_contracts::auth::{
+use openmybot_contracts::auth::{
     AuthProviderId, AuthenticationCapabilities, MAX_SSO_ROUTING_EMAIL_BYTES,
 };
 

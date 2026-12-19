@@ -2,7 +2,7 @@
 
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
-use openbot_contracts::mcp::{
+use openmybot_contracts::mcp::{
     McpAdminPage, McpAdminSkill, PluginGrantKind, PluginGrantMutation, PluginSkillMutation,
     PluginSkillRevisionRequest, PluginSkills,
 };
@@ -115,7 +115,7 @@ pub(crate) struct SkillChoice {
 
 pub(crate) async fn granted_choices(agent_id: &str) -> Result<Vec<SkillChoice>, ApiError> {
     super::bot_chat_href(agent_id)?;
-    let granted: openbot_contracts::mcp::GrantedPlugins = serde_json::from_value(
+    let granted: openmybot_contracts::mcp::GrantedPlugins = serde_json::from_value(
         super::plugins::request(
             "GET",
             &format!("/api/plugins/for/{}", encode_url_component(agent_id)),
@@ -212,7 +212,7 @@ fn matching_ack(
 /// Generic plugin operations retain their original error and Unknown classifications.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SkillWriteError {
-    Conflict(openbot_contracts::revision::RevisionSnapshot),
+    Conflict(openmybot_contracts::revision::RevisionSnapshot),
     Rejected(ApiError),
     Unknown(ApiError),
 }
@@ -283,7 +283,7 @@ fn decode_existing_reply(
     }
     match status {
         409 => {
-            let snapshot: openbot_contracts::revision::RevisionSnapshot =
+            let snapshot: openmybot_contracts::revision::RevisionSnapshot =
                 serde_json::from_str(body)
                     .map_err(|_| SkillWriteError::Unknown(ApiError::InvalidResponse))?;
             if snapshot.current_revision() <= existing.revision {
@@ -309,15 +309,15 @@ fn decode_existing_reply(
 /// Fresh explicit recovery read uses the real Plugins list and rechecks current scope authority.
 pub(crate) async fn read_existing(existing: &McpAdminSkill) -> Result<McpAdminSkill, ApiError> {
     if existing.owner_user_id.is_none() {
-        let status: openbot_contracts::people::AdminStatus = serde_json::from_value(
+        let status: openmybot_contracts::people::AdminStatus = serde_json::from_value(
             super::plugins::request("GET", "/api/admin/status", None).await?,
         )
         .map_err(|_| ApiError::InvalidResponse)?;
-        if status.status != openbot_contracts::people::AdminState::Ok {
+        if status.status != openmybot_contracts::people::AdminState::Ok {
             return Err(ApiError::Forbidden);
         }
     }
-    let envelope: openbot_contracts::people::CurrentUserResponse =
+    let envelope: openmybot_contracts::people::CurrentUserResponse =
         serde_json::from_value(super::plugins::request("GET", "/api/me", None).await?)
             .map_err(|_| ApiError::InvalidResponse)?;
     let actor = envelope.user;
@@ -325,7 +325,8 @@ pub(crate) async fn read_existing(existing: &McpAdminSkill) -> Result<McpAdminSk
         .owner_user_id
         .as_deref()
         .is_some_and(|owner| owner != actor.id.as_str())
-        || (existing.owner_user_id.is_none() && actor.role != openbot_contracts::auth::Role::Admin)
+        || (existing.owner_user_id.is_none()
+            && actor.role != openmybot_contracts::auth::Role::Admin)
     {
         return Err(ApiError::Forbidden);
     }

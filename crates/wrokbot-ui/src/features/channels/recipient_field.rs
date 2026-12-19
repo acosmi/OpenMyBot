@@ -3,7 +3,7 @@
 use core::fmt::Write as _;
 
 use leptos::prelude::*;
-use openbot_contracts::agent::AgentProfile;
+use openmybot_contracts::agent::AgentProfile;
 use sha2::{Digest, Sha256};
 
 use crate::primitives::{

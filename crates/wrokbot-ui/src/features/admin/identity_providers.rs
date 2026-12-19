@@ -1,7 +1,7 @@
 //! Administrator-managed deployment-owned SAML/OIDC providers.
 
 use leptos::prelude::*;
-use openbot_contracts::identity_provider::{
+use openmybot_contracts::identity_provider::{
     MAX_IDENTITY_PROVIDER_CLIENT_ID_BYTES, MAX_IDENTITY_PROVIDER_CLIENT_SECRET_BYTES,
     MAX_IDENTITY_PROVIDER_METADATA_BYTES, MAX_IDENTITY_PROVIDER_URL_BYTES,
     MAX_SAML_ENTITY_ID_BYTES, RegisterIdentityProviderRequest, RegisteredIdentityProvider,

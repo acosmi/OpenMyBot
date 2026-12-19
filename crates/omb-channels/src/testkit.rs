@@ -1,6 +1,6 @@
 //! Hand-written HTTP/1 fake of the Telegram Bot API on a loopback listener, for tests only.
 use crate::TelegramEndpoint;
-use openbot_infra::net::safe_http::{CidrAllowlist, EgressPolicy, SafeDialer, SchemePolicy};
+use openmybot_infra::net::safe_http::{CidrAllowlist, EgressPolicy, SafeDialer, SchemePolicy};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,

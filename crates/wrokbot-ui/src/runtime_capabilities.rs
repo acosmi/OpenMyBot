@@ -7,12 +7,12 @@
 use std::collections::BTreeSet;
 
 use leptos::prelude::*;
-use openbot_contracts::runtime_capabilities::{
+use openmybot_contracts::runtime_capabilities::{
     RuntimeCapabilitiesResponse, RuntimeCapabilityEntry, RuntimeCapabilityId,
     RuntimeCapabilityReasonCode, RuntimeCapabilityState,
 };
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::sdk_gateway_login::{
+use openmybot_contracts::sdk_gateway_login::{
     SdkGatewayConnectionState, SdkGatewayConnectionSummary,
 };
 
@@ -409,7 +409,7 @@ impl RuntimeCapabilitiesDirectory {
 
 #[cfg(test)]
 mod tests {
-    use openbot_contracts::runtime_capabilities::{
+    use openmybot_contracts::runtime_capabilities::{
         ORDERED_RUNTIME_CAPABILITY_IDS, RuntimeCapabilityHostMode,
     };
 

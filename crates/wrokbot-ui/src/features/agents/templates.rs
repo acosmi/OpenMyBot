@@ -171,7 +171,7 @@ pub(crate) const OFFICIAL_BOT_TEMPLATES: [BotTemplate; 12] = [
 mod tests {
     use std::collections::BTreeSet;
 
-    use openbot_contracts::agent::{
+    use openmybot_contracts::agent::{
         MAX_AGENT_NAME_BYTES, MAX_AGENT_ROLE_DESCRIPTION_BYTES, MAX_AGENT_TITLE_BYTES,
     };
 
@@ -194,9 +194,9 @@ mod tests {
                 template.slug
             );
             for locale in [Locale::zh_CN, Locale::en] {
-                let name = openbot_contracts::text::trim_ecmascript(template.name(locale));
-                let title = openbot_contracts::text::trim_ecmascript(template.title(locale));
-                let role = openbot_contracts::text::trim_ecmascript(template.role(locale));
+                let name = openmybot_contracts::text::trim_ecmascript(template.name(locale));
+                let title = openmybot_contracts::text::trim_ecmascript(template.title(locale));
+                let role = openmybot_contracts::text::trim_ecmascript(template.role(locale));
                 assert!(
                     !name.is_empty()
                         && name.len() <= MAX_AGENT_NAME_BYTES

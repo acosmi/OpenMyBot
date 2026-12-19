@@ -1,8 +1,8 @@
 //! Authenticated account state shared by Zone 1 (`IconRail`) and the mobile Sheet footer.
 
 use leptos::prelude::*;
-use openbot_contracts::people::CurrentUser;
-use openbot_contracts::runtime_capabilities::RuntimeCapabilityId;
+use openmybot_contracts::people::CurrentUser;
+use openmybot_contracts::runtime_capabilities::RuntimeCapabilityId;
 
 #[cfg(target_arch = "wasm32")]
 use crate::api::desktop_transport::is_tauri_host;

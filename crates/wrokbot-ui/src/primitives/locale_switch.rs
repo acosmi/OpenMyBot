@@ -2,7 +2,7 @@
 
 use leptos::prelude::*;
 use leptos::{ev::KeyboardEvent, html};
-use openbot_contracts::ui::UiLocale;
+use openmybot_contracts::ui::UiLocale;
 
 use crate::i18n::{Locale, t, use_i18n};
 use crate::icons::Icon;

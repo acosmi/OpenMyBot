@@ -11,7 +11,7 @@ pub mod testkit;
 pub use feishu::FeishuPlugin;
 pub use telegram::TelegramPlugin;
 
-use openbot_infra::net::safe_http::{SafeDialer, SchemePolicy};
+use openmybot_infra::net::safe_http::{SafeDialer, SchemePolicy};
 use std::time::Duration;
 use time::{OffsetDateTime, UtcOffset, macros::format_description};
 use url::Url;
@@ -92,7 +92,7 @@ mod tests {
     }
     #[test]
     fn production_endpoint_is_https_only() {
-        use openbot_infra::net::safe_http::{EgressPolicy, SafeHttpBudget, SafeHttpRequest};
+        use openmybot_infra::net::safe_http::{EgressPolicy, SafeHttpBudget, SafeHttpRequest};
         let endpoint = TelegramEndpoint::production(SafeDialer::new(EgressPolicy::default()));
         assert_eq!(endpoint.api_base.as_str(), "https://api.telegram.org/");
         // The endpoint's scheme policy admits the HTTPS base and refuses the same URL over HTTP.
@@ -106,7 +106,7 @@ mod tests {
         assert!(request("https://api.telegram.org/").is_ok());
         assert_eq!(
             request("http://api.telegram.org/").err(),
-            Some(openbot_infra::net::safe_http::SafeHttpError::SchemeRejected)
+            Some(openmybot_infra::net::safe_http::SafeHttpError::SchemeRejected)
         );
     }
     #[test]
@@ -121,7 +121,7 @@ mod tests {
     }
     #[tokio::test]
     async fn feishu_production_endpoint_is_https_only() {
-        use openbot_infra::net::safe_http::{
+        use openmybot_infra::net::safe_http::{
             EgressPolicy, SafeHttpBudget, SafeHttpError, SafeHttpRequest,
         };
         let endpoint = FeishuEndpoint::production(SafeDialer::new(EgressPolicy::default()));

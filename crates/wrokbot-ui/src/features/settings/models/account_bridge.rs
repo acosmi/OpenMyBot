@@ -11,13 +11,13 @@
 )]
 
 use leptos::prelude::*;
-use openbot_contracts::account_bridge::{
+use openmybot_contracts::account_bridge::{
     AccountBridgeConnection, AccountBridgeConnectionState, AccountBridgeConnector,
     AccountBridgeLoginAttempt, AccountBridgeLoginAttemptState, AccountBridgeLoginChallenge,
     AccountBridgeModelCatalogEntry, AccountBridgeModelCatalogRefresh,
     AccountBridgeRemoteRevocation, BeginAccountBridgeLogin,
 };
-use openbot_contracts::runtime_capabilities::RuntimeCapabilityId;
+use openmybot_contracts::runtime_capabilities::RuntimeCapabilityId;
 
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::api::ApiError;
@@ -1246,7 +1246,7 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
 
 #[cfg(test)]
 mod tests {
-    use openbot_contracts::model_connections::ModelConnectionSource;
+    use openmybot_contracts::model_connections::ModelConnectionSource;
     use time::OffsetDateTime;
 
     use super::*;

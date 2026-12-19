@@ -7,12 +7,12 @@
 )]
 
 use leptos::prelude::*;
-use openbot_contracts::runtime_capabilities::RuntimeCapabilityId;
-use openbot_contracts::sdk_gateway_login::{
+use openmybot_contracts::runtime_capabilities::RuntimeCapabilityId;
+use openmybot_contracts::sdk_gateway_login::{
     BeginSdkGatewayLogin, SdkGatewayConnectionState, SdkGatewayConnectionSummary, SdkGatewayLogin,
     SdkGatewayLoginState, SdkGatewayVendorRevocation,
 };
-use openbot_contracts::sdk_gateway_model_catalog::{
+use openmybot_contracts::sdk_gateway_model_catalog::{
     SdkGatewayModelCatalogEntry, SdkGatewayModelCatalogRefresh, SdkGatewayModelProtocol,
 };
 

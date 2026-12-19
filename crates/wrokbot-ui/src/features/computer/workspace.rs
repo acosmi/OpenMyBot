@@ -14,7 +14,7 @@ use crate::{
 use leptos::html;
 use leptos::prelude::*;
 use leptos_router::hooks::use_location;
-use openbot_contracts::{ids::ThreadId, screen::ScreenSessionTarget};
+use openmybot_contracts::{ids::ThreadId, screen::ScreenSessionTarget};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkspaceActivity {
@@ -371,7 +371,7 @@ pub(crate) fn WorkbenchPane(is_workbench_route: Signal<bool>) -> impl IntoView {
 
 #[component]
 fn CurrentRunResult(
-    run: openbot_contracts::ids::RunId,
+    run: openmybot_contracts::ids::RunId,
     observation: Signal<Option<RunObservation>>,
     thread: Signal<Option<ThreadId>>,
 ) -> impl IntoView {

@@ -1,6 +1,6 @@
 //! Shared conversation presentation; intent freezing and requests stay with their existing owners.
 use leptos::prelude::*;
-use openbot_contracts::agent::AgentProfile;
+use openmybot_contracts::agent::AgentProfile;
 
 use crate::{
     i18n::{t, t_string, use_i18n},

@@ -118,7 +118,7 @@ impl SecretInputController {
 fn classify(value: &str, maximum: usize, policy: SecretInputPolicy) -> SecretInputStatus {
     let value = match policy {
         SecretInputPolicy::OpaqueToken => value,
-        SecretInputPolicy::Authorization => openbot_contracts::text::trim_ecmascript(value),
+        SecretInputPolicy::Authorization => openmybot_contracts::text::trim_ecmascript(value),
     };
     if value.is_empty() {
         return SecretInputStatus::Empty;

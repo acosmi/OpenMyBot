@@ -15,16 +15,16 @@ from application_assembly_guard import (
 class ApplicationAssemblyGuardTests(unittest.TestCase):
     def setUp(self):
         self.sources = {
-            "src/assembly.rs": "fn make() { OpenBotApplication::new(store) }",
+            "src/assembly.rs": "fn make() { OpenMyBotApplication::new(store) }",
             "src/host.rs": "#[cfg(test)]\nmod tests;",
-            "src/host/tests.rs": "fn fixture() { OpenBotApplication::new(fake) }",
+            "src/host/tests.rs": "fn fixture() { OpenMyBotApplication::new(fake) }",
         }
 
     def test_current_repository_has_one_production_owner(self):
         root = Path(__file__).resolve().parent.parent
         sources = repository_sources(root)
         check_assembly(sources[SERVER], sources[ASSEMBLY])
-        self.assertEqual(production_owners(sources), {"crates/openbot-infra/src/application_assembly.rs"})
+        self.assertEqual(production_owners(sources), {"crates/openmybot-infra/src/application_assembly.rs"})
 
     def test_explicit_test_module_is_excluded(self):
         self.assertEqual(production_owners(self.sources), {"src/assembly.rs"})
@@ -52,8 +52,8 @@ class ApplicationAssemblyGuardTests(unittest.TestCase):
 
     def test_inline_test_module_does_not_hide_later_production(self):
         self.sources["src/inline.rs"] = """
-#[cfg(test)] mod tests { fn fake() { OpenBotApplication::new(fake) } }
-fn actual() { OpenBotApplication::new(store) }
+#[cfg(test)] mod tests { fn fake() { OpenMyBotApplication::new(fake) } }
+fn actual() { OpenMyBotApplication::new(store) }
 """
         self.assertIn("src/inline.rs", production_owners(self.sources))
         self.sources["src/inline.rs"] = self.sources["src/inline.rs"].split("fn actual")[0]
@@ -63,7 +63,7 @@ fn actual() { OpenBotApplication::new(store) }
         for annotation in ["// #[cfg(test)]", 'const NOTE: &str = "#[cfg(test)]";']:
             self.sources["src/host.rs"] = annotation + "\nmod tests;"
             self.assertIn("src/host/tests.rs", production_owners(self.sources))
-        self.sources["src/extra.rs"] = '// OpenBotApplication::new(fake)\nconst X: &str = "OpenBotApplication::new(fake)";'
+        self.sources["src/extra.rs"] = '// OpenMyBotApplication::new(fake)\nconst X: &str = "OpenMyBotApplication::new(fake)";'
         self.assertNotIn("src/extra.rs", production_owners(self.sources))
 
     def test_path_attribute_and_production_alias_are_both_accounted(self):
@@ -83,13 +83,13 @@ fn actual() { OpenBotApplication::new(store) }
 
     def test_nested_test_files_are_excluded_but_production_reference_wins(self):
         self.sources["src/host/tests.rs"] += "\nmod helper;"
-        self.sources["src/host/tests/helper.rs"] = "fn fixture() { OpenBotApplication::new(fake) }"
+        self.sources["src/host/tests/helper.rs"] = "fn fixture() { OpenMyBotApplication::new(fake) }"
         self.assertEqual(production_owners(self.sources), {"src/assembly.rs"})
         self.sources["src/other.rs"] = '#[path = "host/tests/helper.rs"]\nmod actual;'
         self.assertIn("src/host/tests/helper.rs", production_owners(self.sources))
 
     def test_real_extra_constructor_remains_rejected_by_owner_set(self):
-        self.sources["src/product.rs"] = "fn make() { OpenBotApplication :: new(store) }"
+        self.sources["src/product.rs"] = "fn make() { OpenMyBotApplication :: new(store) }"
         self.assertEqual(production_owners(self.sources), {"src/assembly.rs", "src/product.rs"})
 
 
@@ -97,7 +97,7 @@ class AssemblyFlowTests(unittest.TestCase):
     """Syntax-only fixtures: no database, listener, or application is created."""
 
     server = """
-        use openbot_infra::application_assembly::{
+        use openmybot_infra::application_assembly::{
             PostgresApplicationAssemblyInput, assemble_postgres_server_application,
         };
         #[tokio::main]
@@ -135,9 +135,9 @@ class AssemblyFlowTests(unittest.TestCase):
         ) {
             let automation_enabled = automation_authority.is_some();
             let delegation_authority = automation_authority
-                .map(|authority| Arc::new(authority) as Arc<dyn openbot_application::DelegationAuthority>)
+                .map(|authority| Arc::new(authority) as Arc<dyn openmybot_application::DelegationAuthority>)
                 .or(delegation_authority);
-            let application = OpenBotApplication::new(channels);
+            let application = OpenMyBotApplication::new(channels);
             let application: Arc<dyn ApplicationService> = Arc::new(application);
         }
     """
@@ -145,7 +145,7 @@ class AssemblyFlowTests(unittest.TestCase):
     def test_real_calls_survive_layout_comments_and_test_modules(self):
         note = '''
             // assemble_postgres_application(input)
-            #[cfg(test)] mod examples { fn sample() { OpenBotApplication::new(example); } }
+            #[cfg(test)] mod examples { fn sample() { OpenMyBotApplication::new(example); } }
         '''
         check_assembly(self.server + note, self.assembly + note)
 
@@ -193,7 +193,7 @@ class AssemblyFlowTests(unittest.TestCase):
 
     def test_same_owner_duplicate_or_missing_constructor_and_erasure_fail(self):
         for step in (
-            "let application = OpenBotApplication::new(channels);",
+            "let application = OpenMyBotApplication::new(channels);",
             "let application: Arc<dyn ApplicationService> = Arc::new(application);",
         ):
             for replacement in ("", step + " " + step):

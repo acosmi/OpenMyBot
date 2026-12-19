@@ -44,7 +44,7 @@ record() {
 }
 
 # (a) The release graph: normal and build edges of the launcher feature for the release target.
-tree_cmd=(cargo tree -p openbot-desktop --features desktop-launcher --target "$target"
+tree_cmd=(cargo tree -p openmybot-desktop --features desktop-launcher --target "$target"
   -e normal,build --prefix none --locked --offline)
 graph="$out/release-graph.txt"
 graph_json=null
@@ -65,7 +65,7 @@ fi
 # members' workspace dependencies unused; the workspace-wide deny run owns that lint.
 deny_cfg="$out/deny.release-graph.toml"
 sed '/^all-features = true$/d' deny.toml > "$deny_cfg"
-deny_cmd=(cargo deny --log-level warn --manifest-path crates/openbot-desktop/Cargo.toml
+deny_cmd=(cargo deny --log-level warn --manifest-path crates/openmybot-desktop/Cargo.toml
   --target "$target" --features desktop-launcher --exclude-dev --locked --offline
   check --config "$deny_cfg" --allow unused-workspace-dependency
   bans licenses sources advisories)
@@ -223,7 +223,7 @@ record release-signing "$signing_status" null '' \
 
 # (g) Summary. Every check must pass; not_evaluated is a failure of the gate, never a pass.
 jq -s --arg app "$app" --arg target "$target" --argjson release "$release" '{
-    app: $app, target: $target, release: $release, features: ["desktop-launcher"], package: "openbot-desktop",
+    app: $app, target: $target, release: $release, features: ["desktop-launcher"], package: "openmybot-desktop",
     checks: .,
     failed: [.[] | select(.status == "fail") | .name],
     not_evaluated: [.[] | select(.status == "not_evaluated") | .name]

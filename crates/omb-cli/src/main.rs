@@ -21,11 +21,11 @@ async fn main() -> ExitCode {
         Command::Approve { .. } | Command::Deny { .. }
     );
     // Read once at start: a host-driver child's MCP server refuses every tool call.
-    let nested = std::env::var_os("OPENMYBOT_HOST_DRIVER_CHILD").is_some_and(|value| value == "1");
+    let nested = std::env::var_os("OPENBOT_HOST_DRIVER_CHILD").is_some_and(|value| value == "1");
     let result: Result<serde_json::Value, DaemonError> = async {
         let data_directory = DataDirectoryInput {
             explicit: invocation.data_dir,
-            environment: std::env::var_os("OPENMYBOT_DATA_DIR").map(PathBuf::from),
+            environment: std::env::var_os("OPENBOT_DATA_DIR").map(PathBuf::from),
             home: std::env::var_os("HOME").map(PathBuf::from),
         };
         if let Command::Service {

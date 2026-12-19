@@ -1,10 +1,10 @@
 //! Frozen per-run intent and an app-owned unknown-write barrier.
 
 use leptos::prelude::*;
-use openbot_contracts::command::{ChannelDetail, ThreadRunAnchor};
-use openbot_contracts::ids::{BotId, RunId, ThreadId};
-use openbot_contracts::model_connections::RunModelSelection;
-use openbot_contracts::versioned_model_selection::RunModelSelectionV2;
+use openmybot_contracts::command::{ChannelDetail, ThreadRunAnchor};
+use openmybot_contracts::ids::{BotId, RunId, ThreadId};
+use openmybot_contracts::model_connections::RunModelSelection;
+use openmybot_contracts::versioned_model_selection::RunModelSelectionV2;
 
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::api::ApiError;

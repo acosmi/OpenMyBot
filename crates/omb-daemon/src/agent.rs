@@ -1,12 +1,12 @@
 //! The engine's built-in Agent runtime with the run relay, assembled for the OpenMyBot Bot.
 use crate::{DaemonError, engine::Engine};
 use async_trait::async_trait;
-use openbot_agent::{
+use openmybot_agent::{
     AuthorizedAgentToolGateway, BuiltInAgentConfig, BuiltInAgentRuntime, ProviderRouter,
     RetryingProvider, RetryingProviderConfig,
 };
-use openbot_application::{ProviderAdapter, ProviderPortError, ProviderRequest, ProviderSession};
-use openbot_infra::{
+use openmybot_application::{ProviderAdapter, ProviderPortError, ProviderRequest, ProviderSession};
+use openmybot_infra::{
     agent_audit::PostgresAgentAudit,
     agent_tools::{PostgresAgentAuthorizationSource, PostgresAgentToolSequence},
     db::pool::DatabaseConfig,
@@ -104,10 +104,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::delegation::{BOT_ID, fixture::Fixture};
     use omb_hostdriver::{HostDriverConfig, Limits, VersionWindow, WorkspaceRoots};
-    use openbot_application::{
+    use openmybot_application::{
         BeginDelegatedThreadRun, DelegatedUntrustedMaterial, ProviderExtensionKey, ProviderRoute,
     };
-    use openbot_contracts::{
+    use openmybot_contracts::{
         auth::DelegationSource,
         command::{
             AppCommand, AppEvent, AppReply, CancelThreadRun, SubscriptionRequest,

@@ -11,7 +11,7 @@ use crate::revision_editor::Phase;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) enum CasWriteError {
-    Conflict(openbot_contracts::revision::RevisionSnapshot),
+    Conflict(openmybot_contracts::revision::RevisionSnapshot),
     Rejected(ApiError),
     Unknown(ApiError),
 }
@@ -159,7 +159,7 @@ impl ConfigurationWrites {
         expected_revision: i64,
         mode: SandboxCasMode,
     ) -> Option<u64> {
-        if !openbot_contracts::sandboxed::is_sandboxed_component_name(name)
+        if !openmybot_contracts::sandboxed::is_sandboxed_component_name(name)
             || expected_revision <= 0
         {
             return None;
@@ -775,7 +775,7 @@ mod tests {
                 writes.status(ConfigurationKind::Sandbox, name),
                 Some(WriteStatus::Pending)
             );
-            let snapshot = openbot_contracts::revision::RevisionSnapshot::from_public(
+            let snapshot = openmybot_contracts::revision::RevisionSnapshot::from_public(
                 5,
                 time::OffsetDateTime::UNIX_EPOCH,
                 &serde_json::json!({"name":name}),

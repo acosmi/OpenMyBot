@@ -15,8 +15,10 @@ use leptos::ev::KeyboardEvent;
 use leptos::html;
 use leptos::prelude::*;
 use leptos_router::hooks::use_navigate;
-use openbot_contracts::command::{BotThreadSummary, ThreadForegroundRunState, ThreadStatusFilter};
-use openbot_contracts::ids::{BotId, ThreadId};
+use openmybot_contracts::command::{
+    BotThreadSummary, ThreadForegroundRunState, ThreadStatusFilter,
+};
+use openmybot_contracts::ids::{BotId, ThreadId};
 
 use crate::api::bot_chat_href;
 #[cfg(target_arch = "wasm32")]

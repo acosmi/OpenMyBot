@@ -165,7 +165,7 @@ mod tests {
             "\nhttps://example.test",
             "https://user:pass@example.test",
             "/api/private/file",
-            "openbot-attachment://secret",
+            "openmybot-attachment://secret",
             "data:image/png,x",
         ] {
             assert!(

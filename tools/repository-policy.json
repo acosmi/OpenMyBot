@@ -48,7 +48,8 @@
   ],
   "blocked_paths": [
     "apps/wrok-bot-mobile/contracts.md",
-    "crates/openbot-testkit/src/xtask/grok_inventory.rs"
+    "crates/openbot-testkit/src/xtask/grok_inventory.rs",
+    "crates/openmybot-testkit/src/xtask/grok_inventory.rs"
   ],
   "blocked_names": "(^\\.env(?!\\.(example|sample)$)|^(CLAUDE|AGENTS|.*HANDOFF.*)\\.md$|\\.(pem|key|p12|pfx|keystore|jks|mobileprovision|log|sqlite3?|db|bak|zip|tar|tgz|pyc)$|\\.tar\\.gz$|^id_(rsa|ed25519)$|^credentials\\.json$|^\\.DS_Store$)",
   "document_extensions": [
@@ -88,6 +89,7 @@
     "crates/wrokbot-ui/design/markdown/PROVENANCE.md",
     "crates/wrokbot-ui/locales/GLOSSARY.md",
     "crates/openbot-windows-sandbox/SECURITY.md",
+    "crates/openmybot-windows-sandbox/SECURITY.md",
     "fixtures/README.md",
     "fixtures/agui/schema-0.0.57/README.md",
     "fixtures/db/README.md",

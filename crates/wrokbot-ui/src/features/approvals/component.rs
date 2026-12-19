@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use crate::shell::layout::set_shell_title;
 use leptos::prelude::*;
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::command::{AppEvent, SubscriptionRequest};
+use openmybot_contracts::command::{AppEvent, SubscriptionRequest};
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::tool::MAX_PENDING_TOOL_APPROVALS;
-use openbot_contracts::tool::{
+use openmybot_contracts::tool::MAX_PENDING_TOOL_APPROVALS;
+use openmybot_contracts::tool::{
     ToolApprovalClass, ToolApprovalDecision, ToolApprovalEffect, ToolApprovalResolved,
 };
 use time::format_description::well_known::Rfc3339;
@@ -106,7 +106,7 @@ pub(crate) struct ToolApprovalActions {
 }
 
 impl ToolApprovalActions {
-    pub(crate) fn has_for_run(self, run: Option<openbot_contracts::ids::RunId>) -> bool {
+    pub(crate) fn has_for_run(self, run: Option<openmybot_contracts::ids::RunId>) -> bool {
         run.is_some_and(|run| self.cards().iter().any(|card| card.run_id == run))
     }
     pub(crate) fn new() -> Self {
@@ -377,7 +377,7 @@ pub fn ApprovalPage() -> impl IntoView {
 /// The conversation uses precisely the same objects and operation observations as the list page.
 #[component]
 pub(crate) fn InlineToolApprovals(
-    run: Signal<Option<openbot_contracts::ids::RunId>>,
+    run: Signal<Option<openmybot_contracts::ids::RunId>>,
 ) -> impl IntoView {
     let actions = expect_context::<ToolApprovalActions>();
     view! {
@@ -669,7 +669,7 @@ fn install_approval_socket(refresh: ApprovalRefresh) {
     leptos::task::spawn_local_scoped_with_cancellation(async move {
         use futures_util::StreamExt as _;
         use gloo_net::websocket::{Message, futures::WebSocket};
-        use openbot_contracts::tool::ToolApprovalActivityEvent;
+        use openmybot_contracts::tool::ToolApprovalActivityEvent;
 
         let mut retry = FIRST_RETRY_MS;
         loop {
@@ -838,11 +838,11 @@ mod tests {
     use super::*;
 
     fn card() -> ApprovalCardView {
-        ApprovalCardView::from_pending(&openbot_contracts::tool::PendingToolApproval {
+        ApprovalCardView::from_pending(&openmybot_contracts::tool::PendingToolApproval {
             approval_id: "approval-1".into(),
-            call_id: openbot_contracts::ids::ToolCallId::new("call-1"),
-            run_id: openbot_contracts::ids::RunId::new("run-1"),
-            bot_id: openbot_contracts::ids::BotId::new("bot-1"),
+            call_id: openmybot_contracts::ids::ToolCallId::new("call-1"),
+            run_id: openmybot_contracts::ids::RunId::new("run-1"),
+            bot_id: openmybot_contracts::ids::BotId::new("bot-1"),
             tool_name: "mcp__files__write_file".into(),
             target_kind: "mcp_tool".into(),
             target_id: "files/write_file".into(),

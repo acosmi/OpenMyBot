@@ -4,8 +4,8 @@
 use std::collections::HashSet;
 
 use leptos::prelude::*;
-use openbot_contracts::agent::AgentProfile;
-use openbot_contracts::ids::BotId;
+use openmybot_contracts::agent::AgentProfile;
+use openmybot_contracts::ids::BotId;
 
 use crate::features::agents::{use_agent_directory, use_new_bot_modal};
 use crate::features::bot_threads::{BotWorkList, use_bot_work};

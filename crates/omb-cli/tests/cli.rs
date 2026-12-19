@@ -25,7 +25,7 @@ async fn run(args: Vec<String>, stdin: &'static [u8]) -> Output {
     tokio::task::spawn_blocking(move || {
         let mut child = Command::new(env!("CARGO_BIN_EXE_openmybot"))
             .args(&args)
-            .env_remove("OPENMYBOT_DATA_DIR")
+            .env_remove("OPENBOT_DATA_DIR")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1010,7 +1010,7 @@ async fn mcp_tool_calls_without_a_daemon_answer_wrok_not_running() {
 async fn mcp_nested_env_refuses_every_call_without_a_connection() {
     let (root, listener) = data_dir();
     let (counter, accepted) = counting(listener);
-    let mut child = spawn_mcp(Some(&root), &[("OPENMYBOT_HOST_DRIVER_CHILD", "1")], &[]);
+    let mut child = spawn_mcp(Some(&root), &[("OPENBOT_HOST_DRIVER_CHILD", "1")], &[]);
     let unknown = ("wrok_unknown", json!({}));
     for (id, (tool, arguments)) in (1..).zip(five_calls().into_iter().chain([unknown])) {
         child.send(&call(id, tool, Some(arguments)));
@@ -1031,7 +1031,7 @@ async fn mcp_nested_env_refuses_every_call_without_a_connection() {
     for value in ["0", "true", "", "11", " 1"] {
         let mut child = spawn_mcp(
             Some(&missing_dir()),
-            &[("OPENMYBOT_HOST_DRIVER_CHILD", value)],
+            &[("OPENBOT_HOST_DRIVER_CHILD", value)],
             &[],
         );
         child.send(&call(1, "wrok_thread_list", Some(json!({}))));
@@ -1259,7 +1259,7 @@ async fn mcp_process_semantics_exit_codes_stdout_stderr_and_data_dir() {
     let (counter, shadowed_accepts) = counting(listener);
     let mut child = spawn_mcp(
         Some(&flagged),
-        &[("OPENMYBOT_DATA_DIR", shadowed.to_str().unwrap())],
+        &[("OPENBOT_DATA_DIR", shadowed.to_str().unwrap())],
         &[],
     );
     child.send(&call(1, "wrok_thread_list", Some(json!({}))));
@@ -1272,7 +1272,7 @@ async fn mcp_process_semantics_exit_codes_stdout_stderr_and_data_dir() {
     let environment_server = serve(listener, vec![success(json!({"runs": ["env"]}))]);
     let mut child = spawn_mcp(
         None,
-        &[("OPENMYBOT_DATA_DIR", environment.to_str().unwrap())],
+        &[("OPENBOT_DATA_DIR", environment.to_str().unwrap())],
         &[],
     );
     child.send(&call(1, "wrok_thread_list", Some(json!({}))));
@@ -1284,7 +1284,7 @@ async fn mcp_process_semantics_exit_codes_stdout_stderr_and_data_dir() {
     }
     for child in [
         spawn_mcp(None, &[], &["--data-dir", "relative"]),
-        spawn_mcp(None, &[("OPENMYBOT_DATA_DIR", "relative")], &[]),
+        spawn_mcp(None, &[("OPENBOT_DATA_DIR", "relative")], &[]),
     ] {
         let (status, rest, errors) = child.finish(WITHIN).await;
         assert_eq!(status.code(), Some(2));
@@ -1432,8 +1432,8 @@ fn spawn_mcp(data_dir: Option<&Path>, env: &[(&str, &str)], extra: &[&str]) -> M
     }
     let mut child = command
         .args(extra)
-        .env_remove("OPENMYBOT_DATA_DIR")
-        .env_remove("OPENMYBOT_HOST_DRIVER_CHILD")
+        .env_remove("OPENBOT_DATA_DIR")
+        .env_remove("OPENBOT_HOST_DRIVER_CHILD")
         .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

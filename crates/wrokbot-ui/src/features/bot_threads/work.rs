@@ -5,8 +5,8 @@
 //! that makes the list read its first page again after the open conversation changed its work.
 
 use leptos::prelude::*;
-use openbot_contracts::agent::AgentProfile;
-use openbot_contracts::ids::{BotId, ThreadId};
+use openmybot_contracts::agent::AgentProfile;
+use openmybot_contracts::ids::{BotId, ThreadId};
 
 #[cfg(target_arch = "wasm32")]
 use super::remembered::{

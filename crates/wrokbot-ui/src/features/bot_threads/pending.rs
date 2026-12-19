@@ -6,9 +6,9 @@
 //! dispatched by the dispatcher in the meantime.
 
 use leptos::prelude::*;
-use openbot_contracts::command::{PendingInput, PendingInputHeldReason, PendingInputState};
-use openbot_contracts::ids::{RunId, ThreadId};
-use openbot_contracts::versioned_model_selection::ModelSelectionIntentSource;
+use openmybot_contracts::command::{PendingInput, PendingInputHeldReason, PendingInputState};
+use openmybot_contracts::ids::{RunId, ThreadId};
+use openmybot_contracts::versioned_model_selection::ModelSelectionIntentSource;
 
 use crate::api::ApiError;
 #[cfg(target_arch = "wasm32")]
@@ -361,7 +361,7 @@ fn pending_notice_text(locale: Locale, notice: &PendingNotice) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openbot_contracts::versioned_model_selection::{
+    use openmybot_contracts::versioned_model_selection::{
         ModelSelectionIntentSource, RunModelSelectionV2,
     };
     use time::OffsetDateTime;

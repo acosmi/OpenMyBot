@@ -13,7 +13,7 @@ use omb_channel_sdk::{
         VerifyFailure,
     },
 };
-use openbot_infra::net::safe_http::{SafeHttpBudget, SafeHttpRequest};
+use openmybot_infra::net::safe_http::{SafeHttpBudget, SafeHttpRequest};
 use serde_json::Value;
 use std::{collections::BTreeMap, hash::BuildHasher, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -380,8 +380,8 @@ impl ChannelPlugin for TelegramPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openbot_domain::vault::SecretBytes;
-    use openbot_infra::net::safe_http::{EgressPolicy, SafeDialer, SchemePolicy};
+    use openmybot_domain::vault::SecretBytes;
+    use openmybot_infra::net::safe_http::{EgressPolicy, SafeDialer, SchemePolicy};
     use serde_json::json;
 
     const DATE: i64 = 1_793_202_187; // 2026-10-28T15:43:07Z

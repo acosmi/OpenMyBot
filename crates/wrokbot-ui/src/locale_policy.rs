@@ -2,7 +2,7 @@
 
 use crate::i18n::Locale;
 use leptos::prelude::*;
-use openbot_contracts::ui::UiLocale;
+use openmybot_contracts::ui::UiLocale;
 
 /// One host/system fallback captured for this application mount; never a preference write.
 #[derive(Clone, Copy)]

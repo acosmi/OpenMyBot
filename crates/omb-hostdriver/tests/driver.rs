@@ -16,7 +16,7 @@ mod harness {
             insert_host_binding_for, insert_sender_in, set_terminal,
         },
     };
-    pub use openbot_application::{
+    pub use openmybot_application::{
         ProviderAdapter, ProviderEvent, ProviderExtensionKey, ProviderFailure, ProviderMessage,
         ProviderMessageRole, ProviderOutputKind, ProviderPortError, ProviderRequest, ProviderRoute,
         ProviderSession, ProviderUsage, StopOutcome,
@@ -690,7 +690,7 @@ async fn child_runs_in_own_process_group_with_workspace_cwd_and_closed_environme
             "LANG": "en_US.UTF-8",
             "TERM": "dumb",
             "TMPDIR": env.home.join("data/hosts/crabcode/tmp").to_str().unwrap(),
-            "OPENMYBOT_HOST_DRIVER_CHILD": "1",
+            "OPENBOT_HOST_DRIVER_CHILD": "1",
             "FAKE_CRABCODE_SCENARIO": "happy",
             "FAKE_CRABCODE_VERSION": "1.1.16",
             "FAKE_CRABCODE_REPORT": env.report.to_str().unwrap(),

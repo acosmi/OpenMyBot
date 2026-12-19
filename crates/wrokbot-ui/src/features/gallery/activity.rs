@@ -4,12 +4,12 @@
 
 use leptos::prelude::*;
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::components::SHOW_ACTIVITY_REPORT_COMPONENT_NAME;
-use openbot_contracts::components::{
+use openmybot_contracts::components::SHOW_ACTIVITY_REPORT_COMPONENT_NAME;
+use openmybot_contracts::components::{
     BOT_ACTIVITY_FUNCTION_NAME, BotActivityReport, ComponentDecisionRefusal, ComponentFunctionCall,
     ComponentFunctionData, RECENT_REFUSALS_FUNCTION_NAME, RecentRefusalsReport,
 };
-use openbot_contracts::ids::BotId;
+use openmybot_contracts::ids::BotId;
 
 #[cfg(target_arch = "wasm32")]
 use crate::api::call_component_function;
@@ -333,7 +333,7 @@ fn activity_width(actions: u64, most: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openbot_contracts::components::{ComponentFunctionError, RecentRefusalRow};
+    use openmybot_contracts::components::{ComponentFunctionError, RecentRefusalRow};
     use time::OffsetDateTime;
 
     #[test]

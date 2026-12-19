@@ -13,7 +13,7 @@ use crate::{
     },
 };
 use leptos::prelude::*;
-use openbot_contracts::model_connections::*;
+use openmybot_contracts::model_connections::*;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum EditTarget {

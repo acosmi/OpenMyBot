@@ -11,7 +11,7 @@ use crate::{
         bounded,
     },
 };
-use openbot_application::{ProviderEvent, ProviderOutputKind, ProviderUsage};
+use openmybot_application::{ProviderEvent, ProviderOutputKind, ProviderUsage};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 

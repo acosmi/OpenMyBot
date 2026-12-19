@@ -117,7 +117,7 @@ impl ModelActions {
         self,
         id: &str,
         lease: MetadataLease,
-        result: &Result<openbot_contracts::model_connections::ModelConnection, MetadataError>,
+        result: &Result<openmybot_contracts::model_connections::ModelConnection, MetadataError>,
     ) -> bool {
         let Some(mut holds) = self.metadata.try_get_untracked() else {
             return false;
@@ -182,7 +182,7 @@ impl ModelActions {
         change: MetadataChange,
         lease: MetadataLease,
         finished: impl FnOnce(
-            Result<openbot_contracts::model_connections::ModelConnection, MetadataError>,
+            Result<openmybot_contracts::model_connections::ModelConnection, MetadataError>,
         ) + 'static,
     ) {
         let Some(Some(owner)) = self.owner.try_get_value() else {
@@ -221,8 +221,8 @@ impl ModelActions {
 mod tests {
     use super::*;
 
-    fn receipt() -> openbot_contracts::model_connections::ModelConnection {
-        use openbot_contracts::model_connections::{
+    fn receipt() -> openmybot_contracts::model_connections::ModelConnection {
+        use openmybot_contracts::model_connections::{
             CustomModelProtocol, ModelConnection, ModelConnectionSource,
         };
         ModelConnection {
@@ -269,7 +269,7 @@ mod tests {
             let retry = actions.claim_metadata(&row.id, true).unwrap();
             assert!(!actions.finish_metadata(&row.id, original, &Ok(row.clone())));
             assert!(actions.metadata_hold(&row.id).unwrap().pending);
-            let snapshot = openbot_contracts::revision::RevisionSnapshot::from_public(
+            let snapshot = openmybot_contracts::revision::RevisionSnapshot::from_public(
                 row.revision,
                 row.updated_at,
                 &row,

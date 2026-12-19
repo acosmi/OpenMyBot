@@ -8,7 +8,7 @@ use crate::{
     primitives::{Button, ButtonSize, ButtonVariant, timestamp::localized_date_time},
 };
 use leptos::prelude::*;
-use openbot_contracts::screen::ScreenSessionTarget;
+use openmybot_contracts::screen::ScreenSessionTarget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ScreenStatus {
@@ -598,7 +598,7 @@ async fn connect_screen(
         });
     }
     let ticket = response
-        .json::<openbot_contracts::screen::ScreenSessionTicket>()
+        .json::<openmybot_contracts::screen::ScreenSessionTicket>()
         .await
         .map_err(|_| ScreenStatus::Failed)?;
     if state.connection.try_get_untracked() != Some(connection) {
@@ -645,7 +645,8 @@ async fn connect_screen(
             reject();
             return;
         };
-        if buffer.byte_length() as usize > openbot_contracts::engine::MAX_ENGINE_IMAGE_BYTES + 68 {
+        if buffer.byte_length() as usize > openmybot_contracts::engine::MAX_ENGINE_IMAGE_BYTES + 68
+        {
             reject();
             return;
         }
@@ -869,7 +870,7 @@ mod tests {
 #[cfg(feature = "design-gallery")]
 #[component]
 pub(crate) fn ScreenFixturePreview() -> impl IntoView {
-    use openbot_contracts::ids::{ComputerGeneration, ComputerId, TabId};
+    use openmybot_contracts::ids::{ComputerGeneration, ComputerId, TabId};
     let mode = RwSignal::new("valid".to_owned());
     let enabled = RwSignal::new(false);
     let target = Signal::derive(move || {

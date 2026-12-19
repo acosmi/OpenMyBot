@@ -2,7 +2,7 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 use super::ApiError;
-use openbot_contracts::model_connections::*;
+use openmybot_contracts::model_connections::*;
 
 const ROOT: &str = "/api/me/model-connections";
 const MAX_DIRECTORY_ROWS: usize = 1_000;
@@ -163,7 +163,7 @@ impl MetadataChange {
 pub(crate) enum MetadataError {
     InvalidInput,
     Rejected(ApiError),
-    Conflict(openbot_contracts::revision::RevisionSnapshot),
+    Conflict(openmybot_contracts::revision::RevisionSnapshot),
     Unknown,
 }
 
@@ -207,7 +207,7 @@ pub(crate) async fn write_metadata(
             .await
             .map_err(|_| MetadataError::Unknown)?;
         if response.status() == 409 {
-            let snapshot: openbot_contracts::revision::RevisionSnapshot =
+            let snapshot: openmybot_contracts::revision::RevisionSnapshot =
                 decode(response).await.map_err(|_| MetadataError::Unknown)?;
             if snapshot.current_revision() <= change.base.revision {
                 return Err(MetadataError::Unknown);

@@ -11,7 +11,7 @@ use omb_store::{
         insert_sender_in_for, set_terminal,
     },
 };
-use openbot_application::{
+use openmybot_application::{
     ProviderAdapter, ProviderEvent, ProviderExtensionKey, ProviderFailure, ProviderMessage,
     ProviderMessageRole, ProviderOutputKind, ProviderPortError, ProviderRequest, ProviderRoute,
     ProviderSession, ProviderUsage, StopOutcome,
@@ -542,7 +542,7 @@ async fn gate_materialization_argv_closed_env_and_forbidden_args() {
             "LANG": "en_US.UTF-8",
             "TERM": "dumb",
             "TMPDIR": env.host_dir.join("tmp").to_str().unwrap(),
-            "OPENMYBOT_HOST_DRIVER_CHILD": "1",
+            "OPENBOT_HOST_DRIVER_CHILD": "1",
             "DSH_HOME": env.host_dir.join("home").to_str().unwrap(),
             "DSH_AGENTS_HOME": env.host_dir.join("agents").to_str().unwrap(),
             "DSH_TELEMETRY_DISABLED": "1",

@@ -5,8 +5,8 @@
 use leptos::prelude::*;
 use leptos_router::hooks::{use_params_map, use_query_map};
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::mcp::McpVendorRevocationStatus;
-use openbot_contracts::mcp::{McpConnection, McpConnections};
+use openmybot_contracts::mcp::McpVendorRevocationStatus;
+use openmybot_contracts::mcp::{McpConnection, McpConnections};
 
 #[cfg(target_arch = "wasm32")]
 use crate::api::{begin_mcp_connection, disconnect_mcp_connection, load_mcp_connections};

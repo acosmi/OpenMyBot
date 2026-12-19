@@ -3,7 +3,7 @@ use omb_channel_sdk::{
     plugin::SendOutcome,
     protocol::{FailureClass, SendErrorCode},
 };
-use openbot_infra::net::safe_http::SafeHttpError;
+use openmybot_infra::net::safe_http::SafeHttpError;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 

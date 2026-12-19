@@ -51,7 +51,7 @@ rust_emit_sections = ["color", "typography", "spacing", "radius", "border", "foc
 # radius.{sm,md,lg,xl} / motion.ease_{enter,exit} / breakpoint.{md,lg}。必须有一条测试解析
 # app.css 与本文件、断言这几组值逐字相等；否则改了本文件而 app.css 没跟，界面按 app.css 走、
 # 测试按本文件走，两边各自「正确」，全绿且不一致。
-# 解除条件 = crates/wrokbot-ui 里存在该测试并被 `cargo test -p openbot-ui` 跑到。
+# 解除条件 = crates/wrokbot-ui 里存在该测试并被 `cargo test -p wrokbot-ui` 跑到。
 css_theme_drift_gate = "done"
 
 # ---------------------------------------------------------------------------

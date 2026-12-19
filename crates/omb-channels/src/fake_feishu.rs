@@ -5,7 +5,7 @@ use crate::{
     testkit::{Reply, Request},
 };
 use futures_util::{SinkExt, StreamExt};
-use openbot_infra::net::safe_http::{CidrAllowlist, EgressPolicy, SafeDialer, SchemePolicy};
+use openmybot_infra::net::safe_http::{CidrAllowlist, EgressPolicy, SafeDialer, SchemePolicy};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -636,7 +636,7 @@ async fn connect(mut stream: TcpStream, state: Arc<State>) {
 mod tests {
     use super::*;
     use crate::feishu::ack_frame;
-    use openbot_infra::net::safe_http::{
+    use openmybot_infra::net::safe_http::{
         AuthorizationValue, SafeHttpBudget, SafeHttpRequest, SafeStream,
     };
     use std::time::Duration;

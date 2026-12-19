@@ -7,11 +7,11 @@
 use core::fmt::Write as _;
 
 use leptos::prelude::*;
-use openbot_contracts::account_bridge::AccountBridgeModelCatalogEntry;
-use openbot_contracts::custom_model_catalog::CustomModelCatalogEntry;
-use openbot_contracts::ids::BotId;
-use openbot_contracts::sdk_gateway_model_catalog::SdkGatewayModelCatalogEntry;
-use openbot_contracts::versioned_model_selection::{
+use openmybot_contracts::account_bridge::AccountBridgeModelCatalogEntry;
+use openmybot_contracts::custom_model_catalog::CustomModelCatalogEntry;
+use openmybot_contracts::ids::BotId;
+use openmybot_contracts::sdk_gateway_model_catalog::SdkGatewayModelCatalogEntry;
+use openmybot_contracts::versioned_model_selection::{
     ModelSelectionIntentSource, RunModelSelectionV2,
 };
 
@@ -31,7 +31,7 @@ use crate::runtime_capabilities::RuntimeCapabilitiesDirectory;
 #[cfg(target_arch = "wasm32")]
 use crate::runtime_capabilities::allow_catalog_in_picker;
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::runtime_capabilities::RuntimeCapabilityId;
+use openmybot_contracts::runtime_capabilities::RuntimeCapabilityId;
 
 const AGENT_DEFAULT_VALUE: &str = "agent-default";
 
@@ -567,17 +567,17 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
             move |previous: Option<(
                 u64,
                 bool,
-                Option<openbot_contracts::runtime_capabilities::RuntimeCapabilityEntry>,
-                Option<openbot_contracts::runtime_capabilities::RuntimeCapabilityEntry>,
+                Option<openmybot_contracts::runtime_capabilities::RuntimeCapabilityEntry>,
+                Option<openmybot_contracts::runtime_capabilities::RuntimeCapabilityEntry>,
             )>| {
                 let current = (
                     caps.v2_catalog_epoch.get(),
                     caps.model_selection_v2_ready(),
                     caps.entry(
-                        openbot_contracts::runtime_capabilities::RuntimeCapabilityId::ModelSdkGateway,
+                        openmybot_contracts::runtime_capabilities::RuntimeCapabilityId::ModelSdkGateway,
                     ),
                     caps.entry(
-                        openbot_contracts::runtime_capabilities::RuntimeCapabilityId::ModelAccountBridge,
+                        openmybot_contracts::runtime_capabilities::RuntimeCapabilityId::ModelAccountBridge,
                     ),
                 );
                 if previous.is_some_and(|prev| prev != current) {
@@ -811,17 +811,17 @@ fn option_dom_id(prefix: &str, choice: &CatalogChoice) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openbot_contracts::sdk_gateway_model_catalog::SdkGatewayModelProtocol;
+    use openmybot_contracts::sdk_gateway_model_catalog::SdkGatewayModelProtocol;
 
     fn entry() -> CustomModelCatalogEntry {
         CustomModelCatalogEntry {
-            source: openbot_contracts::model_connections::ModelConnectionSource::Custom,
+            source: openmybot_contracts::model_connections::ModelConnectionSource::Custom,
             connection_id: "01991389-7380-7000-8000-000000000004".to_owned(),
             connection_revision: 3,
             model_id: "custom:01991389-7380-7000-8000-000000000004".to_owned(),
             catalog_revision: 7,
             name: "Local".to_owned(),
-            protocol: openbot_contracts::model_connections::CustomModelProtocol::OpenaiResponses,
+            protocol: openmybot_contracts::model_connections::CustomModelProtocol::OpenaiResponses,
             model: "model".to_owned(),
             enabled: true,
         }
@@ -835,7 +835,7 @@ mod tests {
     ) -> SdkGatewayModelCatalogEntry {
         let conn = "01991389-7380-7000-8000-000000000099";
         SdkGatewayModelCatalogEntry {
-            source: openbot_contracts::model_connections::ModelConnectionSource::SdkGateway,
+            source: openmybot_contracts::model_connections::ModelConnectionSource::SdkGateway,
             connection_id: conn.to_owned(),
             connection_revision: 2,
             model_id: format!("sdk_gateway:{conn}:{model}"),
@@ -892,8 +892,8 @@ mod tests {
                 .expect("choosing the menu option selects a model");
             assert_eq!(frozen, expected);
             let body = super::super::submit::v2_body(
-                &openbot_contracts::ids::RunId::new("run"),
-                &openbot_contracts::ids::BotId::new("bot"),
+                &openmybot_contracts::ids::RunId::new("run"),
+                &openmybot_contracts::ids::BotId::new("bot"),
                 "hello",
                 &[],
                 &frozen,
@@ -1076,10 +1076,10 @@ mod tests {
     ) -> AccountBridgeModelCatalogEntry {
         let conn = "01991389-7380-7000-8000-000000000077";
         AccountBridgeModelCatalogEntry {
-            source: openbot_contracts::model_connections::ModelConnectionSource::AccountBridge,
+            source: openmybot_contracts::model_connections::ModelConnectionSource::AccountBridge,
             connection_id: conn.to_owned(),
             connection_revision: 4,
-            connector: openbot_contracts::account_bridge::AccountBridgeConnector::Openai,
+            connector: openmybot_contracts::account_bridge::AccountBridgeConnector::Openai,
             model_id: format!("account_bridge:{conn}:{model}"),
             catalog_revision: 2,
             name: name.to_owned(),
@@ -1147,7 +1147,7 @@ mod tests {
     #[test]
     fn blocked_or_unproven_account_bridge_never_fetches_catalog_in_picker() {
         use crate::runtime_capabilities::allow_catalog_in_picker;
-        use openbot_contracts::runtime_capabilities::{
+        use openmybot_contracts::runtime_capabilities::{
             RuntimeCapabilityEntry, RuntimeCapabilityId, RuntimeCapabilityReasonCode,
         };
 

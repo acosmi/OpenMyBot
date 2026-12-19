@@ -1,6 +1,6 @@
 use leptos::prelude::*;
-use openbot_contracts::agent::AgentProfile;
-use openbot_contracts::mcp::{McpAdminPage, McpConnections};
+use openmybot_contracts::agent::AgentProfile;
+use openmybot_contracts::mcp::{McpAdminPage, McpConnections};
 
 use crate::api::ApiError;
 use crate::api::skills::SkillBinding;

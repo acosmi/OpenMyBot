@@ -14,7 +14,7 @@ use omb_store::{
     Claimed, DeliveryContent, ErrorCode, Finish, RunResultFacts, TerminalKind, claim_delivery,
     finish_delivery, record_terminal, run_result_facts, send_target,
 };
-use openbot_application::{RunTerminalKind, RunTerminalNotice, RunTerminalSubscriber};
+use openmybot_application::{RunTerminalKind, RunTerminalNotice, RunTerminalSubscriber};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{
@@ -364,7 +364,7 @@ pub(crate) fn terminal_kind(kind: RunTerminalKind) -> TerminalKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openbot_contracts::ids::{DeploymentId, RunId, TenantId, ThreadId};
+    use openmybot_contracts::ids::{DeploymentId, RunId, TenantId, ThreadId};
 
     const RUN: &str = "0192f1a2-3b4c-7d5e-8f60-718293a4b5c6";
     fn facts(terminal: TerminalKind, summary: Option<&str>, paths: &[&str]) -> RunResultFacts {

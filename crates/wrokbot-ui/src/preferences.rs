@@ -10,7 +10,7 @@ use crate::{
 };
 use leptos::prelude::*;
 use leptos_i18n::I18nContext;
-use openbot_contracts::{
+use openmybot_contracts::{
     revision::RevisionSnapshot,
     ui::{UiLocale, UiPreferences, UiTheme, UpdateUiPreferences},
 };

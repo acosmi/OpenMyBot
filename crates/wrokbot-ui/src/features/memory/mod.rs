@@ -15,8 +15,8 @@ use std::collections::BTreeSet;
 
 use leptos::prelude::*;
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::memory::CorrectMemory;
-use openbot_contracts::memory::{
+use openmybot_contracts::memory::CorrectMemory;
+use openmybot_contracts::memory::{
     MemoryKind, MemoryMutation, MemoryOrigin, MemoryPage, MemoryRecord, MemoryScope,
     MemorySensitivity, MemoryStatus,
 };
@@ -951,7 +951,7 @@ fn scope_label(i18n: leptos_i18n::I18nContext<crate::i18n::Locale>, scope: &Memo
 
 #[cfg(test)]
 mod tests {
-    use openbot_contracts::memory::MemorySensitivity;
+    use openmybot_contracts::memory::MemorySensitivity;
     use time::OffsetDateTime;
 
     use super::*;
