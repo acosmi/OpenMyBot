@@ -1692,6 +1692,125 @@ pub async fn complete_thread(thread_id: &ThreadId) -> Result<(), ApiError> {
     }
 }
 
+/// One bounded step of thread history deletion (`POST /api/threads/{thread_id}/history/deletions`).
+///
+/// The caller mints one canonical lowercase UUIDv7 `request_id` per deletion intent and reuses
+/// that same `request_id` across `202 Pending` or `202 reconciliation_required` retries.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[inline(never)]
+pub(crate) fn delete_thread_history(
+    thread_id: ThreadId,
+    request_id: String,
+) -> std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<
+                    openmybot_contracts::command::ThreadHistoryDeletionReceipt,
+                    ApiError,
+                >,
+            >,
+    >,
+> {
+    Box::pin(async move {
+        if openmybot_contracts::artifacts::canonical_artifact_uuid_v7(&request_id).as_deref()
+            != Some(request_id.as_str())
+        {
+            return Err(ApiError::NotSubmitted);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            use crate::api::request::{Request, has_no_store, read_body};
+            let path = thread_history_deletions_path(&thread_id)?;
+            let request = Request::post(&path)
+                .json(&openmybot_contracts::command::DeleteThreadHistoryBody {
+                    request_id: request_id.clone(),
+                })
+                .map_err(|_| ApiError::NotSubmitted)?;
+            let response = Request::send(request).await?;
+            let status = response.status();
+            let no_store = has_no_store(&response);
+            if status != 200 && status != 202 {
+                return Err(status_error(status));
+            }
+            let body = read_body(&response).await?;
+            decode_thread_history_deletion(status, no_store, &body, &thread_id, &request_id)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = thread_id;
+            Err(ApiError::Unavailable)
+        }
+    })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(never)]
+fn thread_history_deletions_path(thread_id: &ThreadId) -> Result<String, ApiError> {
+    validate_thread_id(thread_id.as_str())?;
+    Ok(format!(
+        "/api/threads/{}/history/deletions",
+        encode_url_component(thread_id.as_str())
+    ))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(never)]
+fn decode_thread_history_deletion(
+    status: u16,
+    no_store: bool,
+    body: &str,
+    expected_thread: &ThreadId,
+    expected_request_id: &str,
+) -> Result<openmybot_contracts::command::ThreadHistoryDeletionReceipt, ApiError> {
+    use openmybot_contracts::command::{ThreadHistoryDeletionReceipt, ThreadHistoryDeletionState};
+
+    const MAX_RECEIPT_BODY_BYTES: usize = 64 * 1024;
+    match status {
+        200 => {
+            if !no_store || body.len() > MAX_RECEIPT_BODY_BYTES {
+                return Err(ApiError::InvalidResponse);
+            }
+            let receipt = serde_json::from_str::<ThreadHistoryDeletionReceipt>(body)
+                .map_err(|_| ApiError::InvalidResponse)?;
+            if receipt.thread_id != *expected_thread
+                || receipt.request_id != expected_request_id
+                || receipt.state != ThreadHistoryDeletionState::Cleared
+            {
+                return Err(ApiError::InvalidResponse);
+            }
+            Ok(receipt)
+        }
+        202 => {
+            if !no_store || body.len() > MAX_RECEIPT_BODY_BYTES {
+                return Err(ApiError::InvalidResponse);
+            }
+            if let Ok(receipt) = serde_json::from_str::<ThreadHistoryDeletionReceipt>(body) {
+                if receipt.thread_id == *expected_thread
+                    && receipt.request_id == expected_request_id
+                    && receipt.state == ThreadHistoryDeletionState::Pending
+                {
+                    return Ok(receipt);
+                }
+                return Err(ApiError::InvalidResponse);
+            }
+            #[derive(serde::Deserialize)]
+            struct CodeEnvelope {
+                code: String,
+            }
+            if body.len() <= MAX_ERROR_CODE_BODY_BYTES
+                && serde_json::from_str::<CodeEnvelope>(body).is_ok_and(|envelope| {
+                    envelope.code
+                        == openmybot_contracts::error::ErrorCode::RECONCILIATION_REQUIRED.as_str()
+                })
+            {
+                return Err(ApiError::ReconciliationRequired);
+            }
+            Err(ApiError::InvalidResponse)
+        }
+        _ => Err(status_error(status)),
+    }
+}
+
 /// Hard upper bound on catalog pages fetched per reload (20 pages = 2,000 entries max).
 pub const MAX_MODEL_CATALOG_PAGES: usize = 20;
 
@@ -6572,6 +6691,90 @@ mod tests {
         assert_eq!(
             account_bridge_model_catalog_path(Some("zzzz")).unwrap_err(),
             ApiError::InvalidResponse
+        );
+    }
+
+    #[test]
+    fn thread_history_deletion_decoder_distinguishes_cleared_pending_and_reconciliation() {
+        use openmybot_contracts::command::ThreadHistoryDeletionState;
+
+        let thread = ThreadId::new("019a0300-0000-7000-8000-000000000010");
+        let request_id = "019a0300-0000-7000-8000-000000000099";
+
+        assert_eq!(
+            thread_history_deletions_path(&thread).unwrap(),
+            "/api/threads/019a0300-0000-7000-8000-000000000010/history/deletions"
+        );
+        assert_eq!(
+            thread_history_deletions_path(&ThreadId::new("opaque/thread?x=1")).unwrap(),
+            "/api/threads/opaque%2Fthread%3Fx%3D1/history/deletions"
+        );
+
+        let cleared_body = format!(
+            r#"{{"threadId":"{}","requestId":"{}","state":"cleared"}}"#,
+            thread.as_str(),
+            request_id
+        );
+        let cleared =
+            decode_thread_history_deletion(200, true, &cleared_body, &thread, request_id).unwrap();
+        assert_eq!(cleared.state, ThreadHistoryDeletionState::Cleared);
+        assert_eq!(
+            decode_thread_history_deletion(200, false, &cleared_body, &thread, request_id),
+            Err(ApiError::InvalidResponse)
+        );
+        assert_eq!(
+            decode_thread_history_deletion(202, true, &cleared_body, &thread, request_id),
+            Err(ApiError::InvalidResponse)
+        );
+
+        let pending_body = format!(
+            r#"{{"threadId":"{}","requestId":"{}","state":"pending"}}"#,
+            thread.as_str(),
+            request_id
+        );
+        let pending =
+            decode_thread_history_deletion(202, true, &pending_body, &thread, request_id).unwrap();
+        assert_eq!(pending.state, ThreadHistoryDeletionState::Pending);
+        assert_eq!(
+            decode_thread_history_deletion(200, true, &pending_body, &thread, request_id),
+            Err(ApiError::InvalidResponse)
+        );
+
+        // Second 202 shape: CommitUnknown reconciliation_required.
+        assert_eq!(
+            decode_thread_history_deletion(
+                202,
+                true,
+                r#"{"code":"reconciliation_required"}"#,
+                &thread,
+                request_id
+            ),
+            Err(ApiError::ReconciliationRequired)
+        );
+        assert_eq!(
+            decode_thread_history_deletion(202, true, r#"{"code":"other"}"#, &thread, request_id),
+            Err(ApiError::InvalidResponse)
+        );
+        // Mismatched requestId or threadId is rejected.
+        let wrong_req = format!(
+            r#"{{"threadId":"{}","requestId":"019a0300-0000-7000-8000-0000000000aa","state":"cleared"}}"#,
+            thread.as_str()
+        );
+        assert_eq!(
+            decode_thread_history_deletion(200, true, &wrong_req, &thread, request_id),
+            Err(ApiError::InvalidResponse)
+        );
+        assert_eq!(
+            decode_thread_history_deletion(404, true, "", &thread, request_id),
+            Err(ApiError::NotFound)
+        );
+        assert_eq!(
+            decode_thread_history_deletion(409, true, "", &thread, request_id),
+            Err(ApiError::Conflict)
+        );
+        assert_eq!(
+            decode_thread_history_deletion(503, true, "", &thread, request_id),
+            Err(ApiError::Server)
         );
     }
 }

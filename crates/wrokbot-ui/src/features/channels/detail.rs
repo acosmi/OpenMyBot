@@ -7,6 +7,7 @@ use openmybot_contracts::command::ChannelDetail;
 #[cfg(target_arch = "wasm32")]
 use crate::api::load_channel;
 use crate::features::agents::use_agent_directory;
+use crate::features::channels::thread_history_deletion::use_thread_history_deletion;
 use crate::features::layout::{PageShell, PageWidth};
 use crate::i18n::{t, use_i18n};
 use crate::primitives::{Notice, NoticeTone};
@@ -22,7 +23,22 @@ pub fn ChannelDetailPage() -> impl IntoView {
     let channel = RwSignal::new(None::<ChannelDetail>);
     let loading = RwSignal::new(true);
     let failed = RwSignal::new(false);
-    install_detail_loader(params, channel, loading, failed);
+    let reload_generation = RwSignal::new(0_u64);
+    let deletion = use_thread_history_deletion();
+    Effect::new(move |_| {
+        let Some(cleared_thread) = deletion.last_cleared_thread.get() else {
+            return;
+        };
+        let matches_current = channel.with_untracked(|detail| {
+            detail.as_ref().and_then(|detail| detail.thread_id.as_ref()) == Some(&cleared_thread)
+        });
+        if matches_current {
+            // Synchronously unmount ChannelConversation before reloading authoritative thread_id: None.
+            channel.set(None);
+            reload_generation.update(|generation| *generation = generation.wrapping_add(1));
+        }
+    });
+    install_detail_loader(params, reload_generation, channel, loading, failed);
     let directory = use_agent_directory();
     // The conversation signs replies with the assistant's name from the directory, so it waits
     // for the first directory read to finish. A failed read also mounts it, with the generic
@@ -58,12 +74,14 @@ pub fn ChannelDetailPage() -> impl IntoView {
 
 fn install_detail_loader(
     params: Memo<leptos_router::params::ParamsMap>,
+    reload_generation: RwSignal<u64>,
     channel: RwSignal<Option<ChannelDetail>>,
     loading: RwSignal<bool>,
     failed: RwSignal<bool>,
 ) {
     #[cfg(target_arch = "wasm32")]
     Effect::new(move |_| {
+        reload_generation.track();
         let channel_id = params.read().get("channel_id");
         loading.set(true);
         failed.set(false);
@@ -82,5 +100,5 @@ fn install_detail_loader(
         });
     });
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = (params, channel, loading, failed);
+    let _ = (params, reload_generation, channel, loading, failed);
 }

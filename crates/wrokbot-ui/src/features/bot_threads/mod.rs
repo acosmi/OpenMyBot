@@ -222,6 +222,8 @@ fn BotWorkRow(
 ) -> impl IntoView {
     let i18n = use_i18n();
     let work = use_bot_work();
+    let deletion =
+        crate::features::channels::thread_history_deletion::use_thread_history_deletion();
     let sidebar = use_sidebar();
     let navigate = use_navigate();
     let thread = StoredValue::new(row.thread_id.clone());
@@ -428,6 +430,21 @@ fn BotWorkRow(
                                     {move || t!(i18n, bot_work.complete)}
                                 </MenuItem>
                             })}
+                            <MenuItem
+                                disabled=busy
+                                on_select=move |_| {
+                                    let label = row_title.with_value(|title| {
+                                        title_text(i18n.get_locale(), title.as_deref())
+                                    });
+                                    deletion.open_direct_bot(
+                                        activate_agent.get_value(),
+                                        thread.get_value(),
+                                        label,
+                                    );
+                                }
+                            >
+                                {move || t!(i18n, thread_deletion.bot_action)}
+                            </MenuItem>
                         </MenuContent>
                     </Menu>
                 </span>

@@ -19,11 +19,13 @@ use crate::api::desktop_transport::{
 };
 #[cfg(target_arch = "wasm32")]
 use crate::api::list_channels;
+use crate::features::channels::thread_history_deletion::use_thread_history_deletion;
 use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;
 use crate::primitives::{
-    Button, ButtonSize, ButtonVariant, IconSize, IconView, Notice, NoticePresentation, NoticeTone,
-    SidebarGroup, SidebarGroupLabel, SidebarNavList, SidebarRow,
+    Button, ButtonSize, ButtonVariant, IconSize, IconView, Menu, MenuAlign, MenuContent, MenuItem,
+    MenuTrigger, Notice, NoticePresentation, NoticeTone, SidebarGroup, SidebarGroupLabel,
+    SidebarNavList, SidebarRow,
 };
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -42,6 +44,15 @@ pub(super) fn SidebarChannels(search: RwSignal<String>) -> impl IntoView {
     let loading_more = RwSignal::new(false);
     let load_error = RwSignal::new(false);
     let reload_generation = RwSignal::new(0_u64);
+    let deletion = use_thread_history_deletion();
+
+    Effect::new(move |previous: Option<u64>| {
+        let rev = deletion.channel_list_revision.get();
+        if previous.is_some_and(|prev| prev != rev) {
+            reload_generation.update(|generation| *generation = generation.saturating_add(1));
+        }
+        rev
+    });
 
     install_roster_loader(
         reload_generation,
@@ -112,27 +123,100 @@ pub(super) fn SidebarChannels(search: RwSignal<String>) -> impl IntoView {
                 <p class="ob-sidebar-search-empty" role="status">{move || t!(i18n, channels.no_match_title)}</p>
             </Show>
             <SidebarNavList>
-                <For each=move || visible_channels.get() key=|channel| channel.id.clone()
+                <For
+                    each=move || visible_channels.get()
+                    key=|channel| {
+                        (
+                            channel.id.clone(),
+                            channel.thread_id.clone(),
+                            channel.name.clone(),
+                            channel.last_message_at,
+                        )
+                    }
                     children=move |channel| {
                         let href = channel_route_href(channel.id.as_str()).expect("server channel id is route-safe");
                         let row_location = location.clone();
                         let current_href = href.clone();
-                        view! {
-                            <SidebarRow
-                                href
-                                icon=Icon::Hash
-                                label=channel.name
-                                time=channel.last_message_at
-                                current=Signal::derive(move || row_location.pathname.get() == current_href)
-                            />
+                        let current = Signal::derive(move || row_location.pathname.get() == current_href);
+                        if let Some(thread_id) = channel.thread_id {
+                            let channel_id = channel.id.clone();
+                            let channel_name = channel.name.clone();
+                            let menu_id = channel_menu_dom_id(channel.id.as_str());
+                            let menu_open = RwSignal::new(false);
+                            view! {
+                                <SidebarRow
+                                    href
+                                    icon=Icon::Hash
+                                    label=channel.name
+                                    time=channel.last_message_at
+                                    current
+                                    hover_actions=true
+                                    actions=move || {
+                                        let channel_id = channel_id.clone();
+                                        let thread_id = thread_id.clone();
+                                        let channel_name = channel_name.clone();
+                                        view! {
+                                            <Menu id=menu_id.clone() open=menu_open align=MenuAlign::End>
+                                                <MenuTrigger>
+                                                    <IconView icon=Icon::Ellipsis size=IconSize::Inline />
+                                                    <span class="ob-visually-hidden">{move || t!(i18n, common.more_actions)}</span>
+                                                </MenuTrigger>
+                                                <MenuContent>
+                                                    <MenuItem on_select=move |_| {
+                                                        deletion.open_channel(
+                                                            channel_id.clone(),
+                                                            thread_id.clone(),
+                                                            channel_name.clone(),
+                                                        );
+                                                    }>
+                                                        {move || t!(i18n, thread_deletion.channel_action)}
+                                                    </MenuItem>
+                                                </MenuContent>
+                                            </Menu>
+                                        }
+                                    }
+                                />
+                            }
+                            .into_any()
+                        } else {
+                            view! {
+                                <SidebarRow
+                                    href
+                                    icon=Icon::Hash
+                                    label=channel.name
+                                    time=channel.last_message_at
+                                    current
+                                />
+                            }
+                            .into_any()
                         }
-                    } />
+                    }
+                />
             </SidebarNavList>
             <Show when=move || next_cursor.get().is_some() && search.get().trim().is_empty()>
                 <Button variant=ButtonVariant::Ghost size=ButtonSize::Medium loading=loading_more on_activate=load_more>{move || t!(i18n, channels.load_more)}</Button>
             </Show>
         </SidebarGroup>
     }
+}
+
+fn channel_menu_dom_id(channel_id: &str) -> String {
+    let mut hash: u32 = 2_166_136_261;
+    for byte in channel_id.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    let mut sanitized = String::from("ch-hist-");
+    for byte in channel_id.bytes().take(40) {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
+            sanitized.push(char::from(byte));
+        } else {
+            sanitized.push('_');
+        }
+    }
+    sanitized.push('-');
+    sanitized.push_str(&format!("{hash:08x}"));
+    sanitized
 }
 
 fn filter_channels(channels: &[ChannelSummary], query: &str) -> Vec<ChannelSummary> {

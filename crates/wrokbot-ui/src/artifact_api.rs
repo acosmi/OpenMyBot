@@ -303,6 +303,11 @@ struct GoneReply {
     status: ArtifactGoneStatus,
 }
 
+#[inline(never)]
+fn parse_artifact_metadata_json(body: &str) -> Result<ArtifactMetadata, MetadataError> {
+    serde_json::from_str::<ArtifactMetadata>(body).map_err(|_| MetadataError::InvalidResponse)
+}
+
 fn decode_metadata(
     status: u16,
     no_store: bool,
@@ -319,8 +324,7 @@ fn decode_metadata(
             if !has_complete_user_provenance(body) {
                 return Err(MetadataError::InvalidResponse);
             }
-            let metadata = serde_json::from_str::<ArtifactMetadata>(body)
-                .map_err(|_| MetadataError::InvalidResponse)?;
+            let metadata = parse_artifact_metadata_json(body)?;
             if !metadata_matches(&metadata, receipt, actor, anchor) {
                 return Err(MetadataError::InvalidResponse);
             }
@@ -431,6 +435,651 @@ pub(crate) async fn metadata(
         let _ = (path, anchor);
         Err(MetadataError::Unavailable)
     }
+}
+
+/// Preview text cap (256 KiB): full object SHA-256 is still streamed to EOF while only this
+/// bounded UTF-8 prefix is kept in WASM memory for read-only preview.
+pub(crate) const MAX_PREVIEW_TEXT_BYTES: usize =
+    openmybot_contracts::artifacts::MAX_ARTIFACT_TEXT_BYTES;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArtifactReadMode {
+    PreviewText { max_bytes: usize },
+    FullBytes,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ArtifactReadOutput {
+    PreviewText { text: String, truncated: bool },
+    FullChunks(Vec<Vec<u8>>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArtifactReadError {
+    Unauthorized,
+    Forbidden,
+    NotFound,
+    Gone(ArtifactGoneStatus),
+    Unavailable,
+    QuotaExceeded,
+    IntegrityMismatch,
+    InvalidResponse,
+    Network,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArtifactDeleteError {
+    LocalConfirmationRequired,
+    Unauthorized,
+    Forbidden,
+    NotFound,
+    Conflict,
+    Unavailable,
+    InvalidResponse,
+    Network,
+}
+
+/// Match essential media type before `;` case-insensitively (`text/*` or `application/json`).
+pub(crate) fn is_previewable_text_media_type(media_type: &str) -> bool {
+    let essence = media_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    essence.starts_with("text/") || essence == "application/json"
+}
+
+pub(crate) fn source_run_artifacts_path(
+    thread_id: &openmybot_contracts::ids::ThreadId,
+    run_id: &openmybot_contracts::ids::RunId,
+) -> Result<String, ApiError> {
+    if !ThreadIdentity::is_plausible(thread_id) || !is_valid_artifact_identity(run_id.as_str()) {
+        return Err(ApiError::NotSubmitted);
+    }
+    Ok(format!(
+        "/api/artifacts/source-runs/{}/{}",
+        super::encode_url_component(thread_id.as_str()),
+        super::encode_url_component(run_id.as_str()),
+    ))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(never)]
+fn decode_source_run_artifacts(
+    status: u16,
+    no_store: bool,
+    body: &str,
+    expected_thread: &openmybot_contracts::ids::ThreadId,
+    expected_run: &openmybot_contracts::ids::RunId,
+) -> Result<Vec<String>, ApiError> {
+    use openmybot_contracts::artifacts::{MAX_RUN_ARTIFACTS, SourceRunArtifactIds};
+
+    if status != 200 {
+        return Err(super::status_error(status));
+    }
+    if !no_store || body.len() > MAX_METADATA_RESPONSE_BYTES {
+        return Err(ApiError::InvalidResponse);
+    }
+    let page = serde_json::from_str::<SourceRunArtifactIds>(body)
+        .map_err(|_| ApiError::InvalidResponse)?;
+    if page.source_thread_id != *expected_thread
+        || page.source_run_id != *expected_run
+        || page.artifact_ids.len() > MAX_RUN_ARTIFACTS as usize
+    {
+        return Err(ApiError::InvalidResponse);
+    }
+    let mut previous: Option<&str> = None;
+    for id in &page.artifact_ids {
+        if !canonical_id(id) || previous.is_some_and(|prev| prev >= id.as_str()) {
+            return Err(ApiError::InvalidResponse);
+        }
+        previous = Some(id.as_str());
+    }
+    Ok(page.artifact_ids)
+}
+
+/// List bounded artifact IDs materialized from one observed `(thread_id, run_id)`.
+#[inline(never)]
+pub(crate) fn list_source_run_artifacts(
+    thread_id: openmybot_contracts::ids::ThreadId,
+    run_id: openmybot_contracts::ids::RunId,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<String>, ApiError>>>> {
+    Box::pin(async move {
+        let path = source_run_artifacts_path(&thread_id, &run_id)?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            use super::request::{Request, read_body};
+            let response = Request::send(Request::get(&path)).await?;
+            let status = response.status();
+            let no_store = has_no_store(&response);
+            if status != 200 {
+                return Err(super::status_error(status));
+            }
+            let body = read_body(&response).await?;
+            decode_source_run_artifacts(status, no_store, &body, &thread_id, &run_id)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = path;
+            Err(ApiError::Unavailable)
+        }
+    })
+}
+
+fn run_artifact_record_matches(
+    record: &openmybot_contracts::artifacts::ArtifactRecordMetadata,
+    expected_id: &str,
+    expected_thread: &openmybot_contracts::ids::ThreadId,
+    expected_run: &openmybot_contracts::ids::RunId,
+) -> bool {
+    let retention_valid = match record.retention_class {
+        ArtifactRetentionClass::ExplicitSaved => {
+            record.saved_by.is_some() && record.saved_at.is_some()
+        }
+        ArtifactRetentionClass::RunOutput => record.saved_by.is_none() && record.saved_at.is_none(),
+    };
+    canonical_id(&record.artifact_id)
+        && record.artifact_id == expected_id
+        && record.source_thread_id == *expected_thread
+        && record.source_run_id == *expected_run
+        && is_valid_artifact_identity(record.deployment_id.as_str())
+        && is_valid_artifact_identity(record.tenant_id.as_str())
+        && is_valid_artifact_identity(&record.dataset_id)
+        && is_valid_artifact_identity(record.owner_actor_id.as_str())
+        && !record.media_type.trim().is_empty()
+        && record.media_type.len() <= 256
+        && record.byte_length <= MAX_ARTIFACT_BYTES
+        && is_valid_artifact_sha256(&record.sha256)
+        && record.source_call_seq.is_some() == record.source_attempt_seq.is_some()
+        && retention_valid
+}
+
+#[inline(never)]
+fn decode_run_artifact_metadata(
+    status: u16,
+    no_store: bool,
+    body: &str,
+    expected_id: &str,
+    expected_thread: &openmybot_contracts::ids::ThreadId,
+    expected_run: &openmybot_contracts::ids::RunId,
+) -> Result<ArtifactMetadata, MetadataError> {
+    if !no_store || body.len() > MAX_METADATA_RESPONSE_BYTES {
+        return Err(MetadataError::InvalidResponse);
+    }
+    match status {
+        200 => {
+            let metadata = parse_artifact_metadata_json(body)?;
+            let record = match &metadata {
+                ArtifactMetadata::Available(record) | ArtifactMetadata::FailedPartial(record) => {
+                    record
+                }
+                ArtifactMetadata::Deleted(_) | ArtifactMetadata::Expired(_) => {
+                    return Err(MetadataError::InvalidResponse);
+                }
+            };
+            if !run_artifact_record_matches(record, expected_id, expected_thread, expected_run) {
+                return Err(MetadataError::InvalidResponse);
+            }
+            Ok(metadata)
+        }
+        410 => {
+            let gone = serde_json::from_str::<GoneReply>(body)
+                .map_err(|_| MetadataError::InvalidResponse)?;
+            if gone.code != "artifact_gone" {
+                return Err(MetadataError::InvalidResponse);
+            }
+            Err(MetadataError::Gone(gone.status))
+        }
+        401 => Err(MetadataError::Unauthorized),
+        403 => Err(MetadataError::Forbidden),
+        404 => Err(MetadataError::NotFound),
+        503 => Err(MetadataError::Unavailable),
+        _ => Err(MetadataError::InvalidResponse),
+    }
+}
+
+/// Read general run artifact metadata (`Available`, `FailedPartial`, or `410` tombstone) for any
+/// retention class, media type, or visible creator without altering the R424 user-save verifier.
+#[inline(never)]
+pub(crate) fn get_run_artifact_metadata(
+    artifact_id: String,
+    expected_thread: openmybot_contracts::ids::ThreadId,
+    expected_run: openmybot_contracts::ids::RunId,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ArtifactMetadata, MetadataError>>>> {
+    Box::pin(async move {
+        let path = metadata_path(&artifact_id)?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            use super::request::Request;
+            let response = Request::send(Request::get(&path))
+                .await
+                .map_err(|_| MetadataError::Unavailable)?;
+            let status = response.status();
+            let no_store = has_no_store(&response);
+            let body = zeroize::Zeroizing::new(
+                response
+                    .text()
+                    .await
+                    .map_err(|_| MetadataError::InvalidResponse)?,
+            );
+            decode_run_artifact_metadata(
+                status,
+                no_store,
+                &body,
+                &artifact_id,
+                &expected_thread,
+                &expected_run,
+            )
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (path, expected_thread, expected_run);
+            Err(MetadataError::Unavailable)
+        }
+    })
+}
+
+fn artifact_read_handle_path(handle_id: &str, suffix: &str) -> Result<String, ArtifactReadError> {
+    if !openmybot_contracts::artifact_read_protocol::is_canonical_artifact_read_handle(handle_id) {
+        return Err(ArtifactReadError::InvalidResponse);
+    }
+    Ok(format!("/api/artifact-reads/{handle_id}{suffix}"))
+}
+
+#[inline(never)]
+fn validate_chunk_headers(
+    handle: Option<&str>,
+    sequence: Option<&str>,
+    length: Option<&str>,
+    eof: Option<&str>,
+    expected_handle: &str,
+    expected_sequence: u32,
+    actual_bytes_len: usize,
+) -> Result<(usize, bool), ArtifactReadError> {
+    if handle != Some(expected_handle) {
+        return Err(ArtifactReadError::InvalidResponse);
+    }
+    let parsed_sequence = sequence
+        .and_then(|value| value.parse::<u32>().ok())
+        .ok_or(ArtifactReadError::InvalidResponse)?;
+    if parsed_sequence != expected_sequence {
+        return Err(ArtifactReadError::InvalidResponse);
+    }
+    let parsed_length = length
+        .and_then(|value| value.parse::<usize>().ok())
+        .ok_or(ArtifactReadError::InvalidResponse)?;
+    if parsed_length > openmybot_contracts::artifacts::MAX_ARTIFACT_READ_CHUNK_BYTES
+        || parsed_length != actual_bytes_len
+    {
+        return Err(ArtifactReadError::InvalidResponse);
+    }
+    let parsed_eof = match eof {
+        Some("true") => true,
+        Some("false") => false,
+        _ => return Err(ArtifactReadError::InvalidResponse),
+    };
+    if parsed_eof != (parsed_length == 0) {
+        return Err(ArtifactReadError::InvalidResponse);
+    }
+    Ok((parsed_length, parsed_eof))
+}
+
+struct StreamReadAccumulator {
+    hasher: sha2::Sha256,
+    total_bytes: u64,
+    expected_len: u64,
+    mode: ArtifactReadMode,
+    preview_buf: Vec<u8>,
+    truncated: bool,
+    chunks: Vec<Vec<u8>>,
+}
+
+impl StreamReadAccumulator {
+    fn new(expected_len: u64, mode: ArtifactReadMode) -> Self {
+        Self {
+            hasher: <sha2::Sha256 as sha2::Digest>::new(),
+            total_bytes: 0,
+            expected_len,
+            mode,
+            preview_buf: Vec::new(),
+            truncated: false,
+            chunks: Vec::new(),
+        }
+    }
+
+    fn push_chunk(&mut self, bytes: Vec<u8>) -> Result<(), ArtifactReadError> {
+        use sha2::Digest as _;
+        let next_total = self
+            .total_bytes
+            .checked_add(bytes.len() as u64)
+            .ok_or(ArtifactReadError::IntegrityMismatch)?;
+        if next_total > self.expected_len {
+            return Err(ArtifactReadError::IntegrityMismatch);
+        }
+        self.hasher.update(&bytes);
+        self.total_bytes = next_total;
+        match self.mode {
+            ArtifactReadMode::PreviewText { max_bytes } => {
+                let remaining = max_bytes.saturating_sub(self.preview_buf.len());
+                if remaining > 0 {
+                    let take = bytes.len().min(remaining);
+                    self.preview_buf.extend_from_slice(&bytes[..take]);
+                }
+                if bytes.len() > remaining {
+                    self.truncated = true;
+                }
+            }
+            ArtifactReadMode::FullBytes => {
+                if !bytes.is_empty() {
+                    self.chunks.push(bytes);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finalize(self, expected_sha256: &str) -> Result<ArtifactReadOutput, ArtifactReadError> {
+        use sha2::Digest as _;
+        if self.total_bytes != self.expected_len {
+            return Err(ArtifactReadError::IntegrityMismatch);
+        }
+        let actual_sha256 = format!("{:x}", self.hasher.finalize());
+        if actual_sha256 != expected_sha256 {
+            return Err(ArtifactReadError::IntegrityMismatch);
+        }
+        match self.mode {
+            ArtifactReadMode::PreviewText { .. } => Ok(ArtifactReadOutput::PreviewText {
+                text: utf8_preview_from_bounded_bytes(&self.preview_buf, self.truncated),
+                truncated: self.truncated,
+            }),
+            ArtifactReadMode::FullBytes => Ok(ArtifactReadOutput::FullChunks(self.chunks)),
+        }
+    }
+}
+
+/// Convert a bounded preview buffer to valid UTF-8, trimming an incomplete trailing multi-byte
+/// UTF-8 sequence when truncated at the byte cap.
+fn utf8_preview_from_bounded_bytes(bytes: &[u8], truncated: bool) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(error) if truncated && error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()])
+                .unwrap_or_default()
+                .to_owned()
+        }
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct ReaderCloseGuard {
+    handle_id: Option<String>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for ReaderCloseGuard {
+    fn drop(&mut self) {
+        if let Some(handle_id) = self.handle_id.take() {
+            leptos::task::spawn_local(async move {
+                let _ = close_artifact_read(handle_id).await;
+            });
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn close_artifact_read(
+    handle_id: String,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ArtifactReadError>>>> {
+    Box::pin(async move {
+        let path = artifact_read_handle_path(&handle_id, "")?;
+        let _ = super::request::Request::send(super::request::Request::delete(&path)).await;
+        Ok(())
+    })
+}
+
+fn map_read_status_error(status: u16, body: &str) -> ArtifactReadError {
+    match status {
+        401 => ArtifactReadError::Unauthorized,
+        403 => ArtifactReadError::Forbidden,
+        404 => ArtifactReadError::NotFound,
+        410 => serde_json::from_str::<GoneReply>(body)
+            .ok()
+            .filter(|gone| gone.code == "artifact_gone")
+            .map_or(ArtifactReadError::InvalidResponse, |gone| {
+                ArtifactReadError::Gone(gone.status)
+            }),
+        429 => ArtifactReadError::QuotaExceeded,
+        503 => ArtifactReadError::Unavailable,
+        _ => ArtifactReadError::InvalidResponse,
+    }
+}
+
+/// Stream an artifact sequentially through `/api/artifact-reads`, verifying every chunk header,
+/// total byte length, and full-object SHA-256 before returning preview text or download chunks.
+#[inline(never)]
+pub(crate) fn read_artifact_verified(
+    artifact_id: String,
+    mode: ArtifactReadMode,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<ArtifactReadOutput, ArtifactReadError>>>,
+> {
+    Box::pin(async move {
+        if !canonical_id(&artifact_id) {
+            return Err(ArtifactReadError::InvalidResponse);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            use super::request::{Request, read_body};
+            use openmybot_contracts::artifact_read_protocol::{
+                ArtifactReadAcknowledged, ArtifactReadOpened, OpenArtifactRead,
+                is_canonical_artifact_read_handle,
+            };
+
+            #[derive(serde::Serialize)]
+            struct SequenceBody {
+                sequence: u32,
+            }
+
+            let open_req = Request::post("/api/artifact-reads")
+                .json(&OpenArtifactRead {
+                    artifact_id: artifact_id.clone(),
+                })
+                .map_err(|_| ArtifactReadError::InvalidResponse)?;
+            let open_resp = Request::send(open_req)
+                .await
+                .map_err(|_| ArtifactReadError::Network)?;
+            let open_status = open_resp.status();
+            let open_no_store = has_no_store(&open_resp);
+            let open_body = read_body(&open_resp)
+                .await
+                .map_err(|_| ArtifactReadError::InvalidResponse)?;
+            if open_status != 200 {
+                return Err(map_read_status_error(open_status, &open_body));
+            }
+            if !open_no_store || open_body.len() > MAX_METADATA_RESPONSE_BYTES {
+                return Err(ArtifactReadError::InvalidResponse);
+            }
+            let opened = serde_json::from_str::<ArtifactReadOpened>(&open_body)
+                .map_err(|_| ArtifactReadError::InvalidResponse)?;
+            if !is_canonical_artifact_read_handle(&opened.handle_id)
+                || opened.artifact_id != artifact_id
+                || !is_valid_artifact_sha256(&opened.sha256)
+                || opened.byte_length > MAX_ARTIFACT_BYTES
+            {
+                return Err(ArtifactReadError::InvalidResponse);
+            }
+
+            let mut guard = ReaderCloseGuard {
+                handle_id: Some(opened.handle_id.clone()),
+            };
+            let next_path = artifact_read_handle_path(&opened.handle_id, "/next")?;
+            let ack_path = artifact_read_handle_path(&opened.handle_id, "/ack")?;
+            let mut acc = StreamReadAccumulator::new(opened.byte_length, mode);
+            let mut sequence = 0_u32;
+
+            loop {
+                let next_req = Request::post(&next_path)
+                    .json(&SequenceBody { sequence })
+                    .map_err(|_| ArtifactReadError::InvalidResponse)?;
+                let chunk_resp = Request::send(next_req)
+                    .await
+                    .map_err(|_| ArtifactReadError::Network)?;
+                let chunk_status = chunk_resp.status();
+                if chunk_status != 200 {
+                    let err_body = read_body(&chunk_resp).await.unwrap_or_default();
+                    return Err(map_read_status_error(chunk_status, &err_body));
+                }
+                if !has_no_store(&chunk_resp) {
+                    return Err(ArtifactReadError::InvalidResponse);
+                }
+                let headers = chunk_resp.headers();
+                let h_handle = headers.get("x-artifact-read-handle");
+                let h_seq = headers.get("x-artifact-read-sequence");
+                let h_len = headers.get("x-artifact-read-length");
+                let h_eof = headers.get("x-artifact-read-eof");
+                let bytes = chunk_resp
+                    .binary()
+                    .await
+                    .map_err(|_| ArtifactReadError::Network)?;
+                let (_, eof) = validate_chunk_headers(
+                    h_handle.as_deref(),
+                    h_seq.as_deref(),
+                    h_len.as_deref(),
+                    h_eof.as_deref(),
+                    &opened.handle_id,
+                    sequence,
+                    bytes.len(),
+                )?;
+                acc.push_chunk(bytes)?;
+                if eof {
+                    // Server closes the reader automatically at EOF; do not send /ack or DELETE.
+                    guard.handle_id = None;
+                    break;
+                }
+                let ack_req = Request::post(&ack_path)
+                    .json(&SequenceBody { sequence })
+                    .map_err(|_| ArtifactReadError::InvalidResponse)?;
+                let ack_resp = Request::send(ack_req)
+                    .await
+                    .map_err(|_| ArtifactReadError::Network)?;
+                let ack_status = ack_resp.status();
+                let ack_no_store = has_no_store(&ack_resp);
+                let ack_body = read_body(&ack_resp)
+                    .await
+                    .map_err(|_| ArtifactReadError::InvalidResponse)?;
+                if ack_status != 200 {
+                    return Err(map_read_status_error(ack_status, &ack_body));
+                }
+                if !ack_no_store || ack_body.len() > MAX_METADATA_RESPONSE_BYTES {
+                    return Err(ArtifactReadError::InvalidResponse);
+                }
+                let ack = serde_json::from_str::<ArtifactReadAcknowledged>(&ack_body)
+                    .map_err(|_| ArtifactReadError::InvalidResponse)?;
+                if ack.handle_id != opened.handle_id || ack.sequence != sequence {
+                    return Err(ArtifactReadError::InvalidResponse);
+                }
+                sequence = sequence
+                    .checked_add(1)
+                    .ok_or(ArtifactReadError::InvalidResponse)?;
+            }
+
+            acc.finalize(&opened.sha256)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = mode;
+            Err(ArtifactReadError::Unavailable)
+        }
+    })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(never)]
+fn decode_delete_artifact(
+    status: u16,
+    no_store: bool,
+    body: &str,
+    expected_id: &str,
+) -> Result<openmybot_contracts::artifacts::ArtifactDeletionReceipt, ArtifactDeleteError> {
+    use openmybot_contracts::artifacts::{
+        ArtifactDeletionReceipt, ArtifactDeletionState, ArtifactInjectedCopies,
+    };
+
+    match status {
+        200 | 202 => {
+            if !no_store || body.len() > MAX_METADATA_RESPONSE_BYTES {
+                return Err(ArtifactDeleteError::InvalidResponse);
+            }
+            let receipt = serde_json::from_str::<ArtifactDeletionReceipt>(body)
+                .map_err(|_| ArtifactDeleteError::InvalidResponse)?;
+            let expected_state = if status == 200 {
+                ArtifactDeletionState::Deleted
+            } else {
+                ArtifactDeletionState::Pending
+            };
+            if receipt.artifact_id != expected_id
+                || receipt.state != expected_state
+                || receipt.injected_copies
+                    != ArtifactInjectedCopies::RetainedUntilThreadHistoryClear
+            {
+                return Err(ArtifactDeleteError::InvalidResponse);
+            }
+            Ok(receipt)
+        }
+        401 => Err(
+            if super::status_error_with_body(status, body) == ApiError::LocalConfirmationRequired {
+                ArtifactDeleteError::LocalConfirmationRequired
+            } else {
+                ArtifactDeleteError::Unauthorized
+            },
+        ),
+        403 => Err(ArtifactDeleteError::Forbidden),
+        404 => Err(ArtifactDeleteError::NotFound),
+        409 => Err(ArtifactDeleteError::Conflict),
+        503 => Err(ArtifactDeleteError::Unavailable),
+        _ => Err(ArtifactDeleteError::InvalidResponse),
+    }
+}
+
+/// Delete one explicitly saved artifact (`DELETE /api/artifacts/{id}`).
+///
+/// Surfaces `401 identity_sensitive_write_session_not_fresh` as
+/// `ArtifactDeleteError::LocalConfirmationRequired` without auto-replaying.
+#[inline(never)]
+pub(crate) fn delete_artifact(
+    artifact_id: String,
+) -> std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<
+                    openmybot_contracts::artifacts::ArtifactDeletionReceipt,
+                    ArtifactDeleteError,
+                >,
+            >,
+    >,
+> {
+    Box::pin(async move {
+        let path = metadata_path(&artifact_id).map_err(|_| ArtifactDeleteError::InvalidResponse)?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            use super::request::{Request, read_body};
+            let response = Request::send(Request::delete(&path))
+                .await
+                .map_err(|_| ArtifactDeleteError::Network)?;
+            let status = response.status();
+            let no_store = has_no_store(&response);
+            let body = read_body(&response).await.unwrap_or_default();
+            decode_delete_artifact(status, no_store, &body, &artifact_id)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = path;
+            Err(ArtifactDeleteError::Unavailable)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -796,5 +1445,279 @@ mod tests {
         ] {
             assert!(metadata_path(&id).is_err());
         }
+    }
+
+    #[test]
+    fn source_run_artifacts_enforces_encoding_ordering_and_32_cap() {
+        let tid = ThreadId::new("019a7778-abcd-7abc-8abc-0123456789ab");
+        let rid = RunId::new("来源/opaque?run=1");
+        assert_eq!(
+            source_run_artifacts_path(&tid, &rid).unwrap(),
+            "/api/artifacts/source-runs/019a7778-abcd-7abc-8abc-0123456789ab/%E6%9D%A5%E6%BA%90%2Fopaque%3Frun%3D1"
+        );
+        let id1 = "019a7778-abcd-7abc-8abc-0123456789a1";
+        let id2 = "019a7778-abcd-7abc-8abc-0123456789a2";
+        let ok_body = serde_json::json!({
+            "sourceThreadId": tid.as_str(),
+            "sourceRunId": rid.as_str(),
+            "artifactIds": [id1, id2],
+        })
+        .to_string();
+        assert_eq!(
+            decode_source_run_artifacts(200, true, &ok_body, &tid, &rid).unwrap(),
+            vec![id1.to_owned(), id2.to_owned()]
+        );
+        // Unsorted or duplicate rejected.
+        let unsorted = serde_json::json!({
+            "sourceThreadId": tid.as_str(),
+            "sourceRunId": rid.as_str(),
+            "artifactIds": [id2, id1],
+        })
+        .to_string();
+        assert_eq!(
+            decode_source_run_artifacts(200, true, &unsorted, &tid, &rid),
+            Err(ApiError::InvalidResponse)
+        );
+        let dup = serde_json::json!({
+            "sourceThreadId": tid.as_str(),
+            "sourceRunId": rid.as_str(),
+            "artifactIds": [id1, id1],
+        })
+        .to_string();
+        assert_eq!(
+            decode_source_run_artifacts(200, true, &dup, &tid, &rid),
+            Err(ApiError::InvalidResponse)
+        );
+        // > 32 rejected.
+        let too_many: Vec<String> = (0..33)
+            .map(|i| format!("019a7778-abcd-7abc-8abc-0123456789{i:02x}"))
+            .collect();
+        let over_cap = serde_json::json!({
+            "sourceThreadId": tid.as_str(),
+            "sourceRunId": rid.as_str(),
+            "artifactIds": too_many,
+        })
+        .to_string();
+        assert_eq!(
+            decode_source_run_artifacts(200, true, &over_cap, &tid, &rid),
+            Err(ApiError::InvalidResponse)
+        );
+    }
+
+    #[test]
+    fn run_artifact_metadata_accepts_run_output_explicit_saved_failed_partial_and_410() {
+        let tid = ThreadId::new("019a7778-abcd-7abc-8abc-0123456789ab");
+        let rid = RunId::new("run-1");
+        let run_output_json = serde_json::json!({
+            "status": "available",
+            "artifactId": ARTIFACT,
+            "deploymentId": "dep-1",
+            "tenantId": "ten-1",
+            "datasetId": "ds-1",
+            "ownerActorId": "other-actor",
+            "workspace": {"kind": "channel", "id": "chan-1"},
+            "sourceThreadId": tid.as_str(),
+            "sourceRunId": rid.as_str(),
+            "sourceCallSeq": 2,
+            "sourceAttemptSeq": 1,
+            "mediaType": "application/json; charset=utf-8",
+            "byteLength": 128,
+            "sha256": "a".repeat(64),
+            "retentionClass": "run_output",
+            "savedBy": null,
+            "savedAt": null,
+        })
+        .to_string();
+        assert!(matches!(
+            decode_run_artifact_metadata(200, true, &run_output_json, ARTIFACT, &tid, &rid),
+            Ok(ArtifactMetadata::Available(_))
+        ));
+
+        let failed_partial_json = serde_json::json!({
+            "status": "failed_partial",
+            "artifactId": ARTIFACT,
+            "deploymentId": "dep-1",
+            "tenantId": "ten-1",
+            "datasetId": "ds-1",
+            "ownerActorId": "actor",
+            "workspace": {"kind": "thread", "id": tid.as_str()},
+            "sourceThreadId": tid.as_str(),
+            "sourceRunId": rid.as_str(),
+            "sourceCallSeq": null,
+            "sourceAttemptSeq": null,
+            "mediaType": "application/octet-stream",
+            "byteLength": 0,
+            "sha256": "b".repeat(64),
+            "retentionClass": "explicit_saved",
+            "savedBy": "actor",
+            "savedAt": "2026-10-01T00:00:00Z",
+        })
+        .to_string();
+        assert!(matches!(
+            decode_run_artifact_metadata(200, true, &failed_partial_json, ARTIFACT, &tid, &rid),
+            Ok(ArtifactMetadata::FailedPartial(_))
+        ));
+
+        // Unpaired call/attempt seq rejected.
+        let unpaired =
+            run_output_json.replace("\"sourceAttemptSeq\":1", "\"sourceAttemptSeq\":null");
+        assert_eq!(
+            decode_run_artifact_metadata(200, true, &unpaired, ARTIFACT, &tid, &rid),
+            Err(MetadataError::InvalidResponse)
+        );
+        // 410 tombstone parsed cleanly.
+        assert_eq!(
+            decode_run_artifact_metadata(
+                410,
+                true,
+                r#"{"code":"artifact_gone","status":"deleted"}"#,
+                ARTIFACT,
+                &tid,
+                &rid,
+            ),
+            Err(MetadataError::Gone(ArtifactGoneStatus::Deleted))
+        );
+    }
+
+    #[test]
+    fn chunk_headers_streaming_sha256_and_256k_utf8_preview_truncation_are_exact() {
+        use sha2::Digest as _;
+        assert!(is_previewable_text_media_type("text/plain; charset=utf-8"));
+        assert!(is_previewable_text_media_type("TEXT/MARKDOWN"));
+        assert!(is_previewable_text_media_type(
+            "application/JSON; charset=utf-8"
+        ));
+        assert!(!is_previewable_text_media_type("application/octet-stream"));
+        assert!(!is_previewable_text_media_type("image/png"));
+
+        let handle = REQUEST;
+        assert_eq!(
+            validate_chunk_headers(
+                Some(handle),
+                Some("0"),
+                Some("5"),
+                Some("false"),
+                handle,
+                0,
+                5
+            ),
+            Ok((5, false))
+        );
+        assert_eq!(
+            validate_chunk_headers(
+                Some(handle),
+                Some("1"),
+                Some("0"),
+                Some("true"),
+                handle,
+                1,
+                0
+            ),
+            Ok((0, true))
+        );
+        assert_eq!(
+            validate_chunk_headers(
+                Some(handle),
+                Some("1"),
+                Some("3"),
+                Some("true"),
+                handle,
+                1,
+                3
+            ),
+            Err(ArtifactReadError::InvalidResponse)
+        );
+        assert_eq!(
+            validate_chunk_headers(
+                Some(handle),
+                Some("0"),
+                Some("5"),
+                Some("false"),
+                handle,
+                0,
+                4
+            ),
+            Err(ArtifactReadError::InvalidResponse)
+        );
+
+        // Multi-byte UTF-8 character ("中" = 3 bytes) split right across the preview cap.
+        let mut full = vec![b'a'; 7];
+        full.extend_from_slice("中文世界".as_bytes()); // 7 + 12 = 19 bytes; cap at 9 cuts inside "中"
+        let expected_sha = format!("{:x}", sha2::Sha256::digest(&full));
+        let mut acc = StreamReadAccumulator::new(
+            full.len() as u64,
+            ArtifactReadMode::PreviewText { max_bytes: 9 },
+        );
+        acc.push_chunk(full[..8].to_vec()).unwrap();
+        acc.push_chunk(full[8..].to_vec()).unwrap();
+        let output = acc.finalize(&expected_sha).unwrap();
+        assert_eq!(
+            output,
+            ArtifactReadOutput::PreviewText {
+                text: "aaaaaaa".to_owned(),
+                truncated: true,
+            }
+        );
+
+        // Wrong digest rejected even when length matches.
+        let mut bad = StreamReadAccumulator::new(3, ArtifactReadMode::FullBytes);
+        bad.push_chunk(b"abc".to_vec()).unwrap();
+        assert_eq!(
+            bad.finalize(&"0".repeat(64)),
+            Err(ArtifactReadError::IntegrityMismatch)
+        );
+    }
+
+    #[test]
+    fn delete_artifact_decoder_handles_200_202_401_local_confirmation_and_409() {
+        use openmybot_contracts::artifacts::ArtifactDeletionState;
+
+        let ok_deleted = serde_json::json!({
+            "artifactId": ARTIFACT,
+            "state": "deleted",
+            "injectedCopies": "retained_until_thread_history_clear",
+        })
+        .to_string();
+        assert_eq!(
+            decode_delete_artifact(200, true, &ok_deleted, ARTIFACT)
+                .unwrap()
+                .state,
+            ArtifactDeletionState::Deleted
+        );
+
+        let ok_pending = serde_json::json!({
+            "artifactId": ARTIFACT,
+            "state": "pending",
+            "injectedCopies": "retained_until_thread_history_clear",
+        })
+        .to_string();
+        assert_eq!(
+            decode_delete_artifact(202, true, &ok_pending, ARTIFACT)
+                .unwrap()
+                .state,
+            ArtifactDeletionState::Pending
+        );
+
+        assert_eq!(
+            decode_delete_artifact(
+                401,
+                true,
+                r#"{"code":"identity_sensitive_write_session_not_fresh"}"#,
+                ARTIFACT,
+            ),
+            Err(ArtifactDeleteError::LocalConfirmationRequired)
+        );
+        assert_eq!(
+            decode_delete_artifact(401, true, r#"{"code":"unauthenticated"}"#, ARTIFACT),
+            Err(ArtifactDeleteError::Unauthorized)
+        );
+        assert_eq!(
+            decode_delete_artifact(409, true, "", ARTIFACT),
+            Err(ArtifactDeleteError::Conflict)
+        );
+        assert_eq!(
+            decode_delete_artifact(503, true, "", ARTIFACT),
+            Err(ArtifactDeleteError::Unavailable)
+        );
     }
 }

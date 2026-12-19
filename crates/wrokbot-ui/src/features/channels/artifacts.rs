@@ -1672,6 +1672,9 @@ impl Drop for ChannelOriginLease {
 #[derive(Clone, Copy)]
 pub(crate) struct ArtifactActions {
     state: RwSignal<ActionState>,
+    /// Bumped whenever an explicit save transitions into `SavePhase::Registered`, so Zone 4
+    /// run artifacts refresh immediately without polling.
+    pub(crate) catalog_revision: RwSignal<u64>,
     #[cfg(target_arch = "wasm32")]
     local_confirmation: Option<crate::local_confirmation::LocalConfirmationControl>,
 }
@@ -1680,6 +1683,7 @@ impl ArtifactActions {
     pub(crate) fn new() -> Self {
         let actions = Self {
             state: RwSignal::new(ActionState::default()),
+            catalog_revision: RwSignal::new(0),
             #[cfg(target_arch = "wasm32")]
             local_confirmation: use_context::<crate::local_confirmation::LocalConfirmationControl>(
             ),
@@ -2063,9 +2067,24 @@ struct SaveTicket {
 
 impl SaveTicket {
     fn settle(&self, phase: SavePhase) {
-        self.actions
+        let registered = matches!(phase, SavePhase::Registered(_));
+        let transitioned = self
+            .actions
             .state
-            .try_update(|state| state.settle(&self.operation, phase));
+            .try_update(|state| {
+                state.settle(&self.operation, phase);
+                registered
+                    && state
+                        .operation
+                        .as_ref()
+                        .is_some_and(|op| matches!(op.phase, SavePhase::Registered(_)))
+            })
+            .unwrap_or(false);
+        if transitioned {
+            self.actions
+                .catalog_revision
+                .try_update(|rev| *rev = rev.wrapping_add(1));
+        }
     }
 }
 
@@ -2083,9 +2102,24 @@ struct ReceiptReadTicket {
 
 impl ReceiptReadTicket {
     fn finish(&self, receipt: Option<ArtifactRegistrationReceipt>) {
-        self.actions.state.try_update(|state| {
-            state.finish_receipt_read(&self.operation, self.generation, receipt);
-        });
+        let has_receipt = receipt.is_some();
+        let transitioned = self
+            .actions
+            .state
+            .try_update(|state| {
+                state.finish_receipt_read(&self.operation, self.generation, receipt);
+                has_receipt
+                    && state
+                        .operation
+                        .as_ref()
+                        .is_some_and(|op| matches!(op.phase, SavePhase::Registered(_)))
+            })
+            .unwrap_or(false);
+        if transitioned {
+            self.actions
+                .catalog_revision
+                .try_update(|rev| *rev = rev.wrapping_add(1));
+        }
     }
 }
 
