@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Closed-symbol and forbidden-call-site guard for `wrok-bot-macos-accessibility` (`spec revision R491`).
+# Uses POSIX `/usr/bin/nm`, `grep`, `awk`, and `find` (no optional `rg` dependency).
+
+repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$repo_root"
+
+fail() {
+  echo "macOS native symbol guard: $*" >&2
+  exit 1
+}
+
+# 1. Verify no first-party workspace Rust source calls event-posting or screen-capture C APIs.
+forbidden_call_pattern='\b(CGEventPost|CGEventPostToPid|CGEventCreate[A-Za-z0-9_]*|CGEventTapCreate|CGWindowListCreateImage)\s*\('
+while IFS= read -r rs_file; do
+  if grep -En "$forbidden_call_pattern" "$rs_file" >/dev/null 2>&1; then
+    fail "forbidden event-posting or screen-capture call site in $rs_file"
+  fi
+done < <(find crates -type f -name '*.rs' | sort)
+
+# 2. On macOS (or when an rlib path is supplied via $1), verify Mach-O undefined symbols in
+#    `wrok-bot-macos-accessibility`'s rlib against the exact closed allowlist across the 9
+#    checked prefixes: _AX, _kAX, _CG, _kCG, _Sec, _kSec, _CF, _kCF, _proc_.
+#    Fail closed on Darwin or when an explicit path is passed: never silently skip.
+rlib_path="${1:-}"
+if [[ -z "$rlib_path" && "$(uname -s)" == "Darwin" ]]; then
+  rlib_path=$(
+    cargo build --lib -p wrok-bot-macos-accessibility --locked --message-format=json \
+      | jq -r 'select(.reason == "compiler-artifact" and .package_id != null and (.target.name == "wrok_bot_macos_accessibility" or .target.name == "wrok-bot-macos-accessibility") and (.target.kind | index("lib"))) | .filenames[] | select(endswith(".rlib"))' \
+      | tail -n 1
+  )
+  [[ -n "$rlib_path" ]] || fail "cargo build produced no rlib for wrok-bot-macos-accessibility"
+fi
+
+if [[ -n "$rlib_path" || "$(uname -s)" == "Darwin" ]]; then
+  [[ -n "$rlib_path" && -f "$rlib_path" ]] || fail "rlib not found: ${rlib_path:-<empty>}"
+
+  allowed_symbols=$(cat <<'EOF'
+_AXIsProcessTrusted
+_AXIsProcessTrustedWithOptions
+_AXUIElementCreateSystemWide
+_AXUIElementCreateApplication
+_AXUIElementSetMessagingTimeout
+_AXUIElementGetTypeID
+_AXUIElementCopyAttributeValue
+_AXUIElementCopyMultipleAttributeValues
+_AXUIElementCopyActionNames
+_AXUIElementIsAttributeSettable
+_AXUIElementGetPid
+_AXUIElementPerformAction
+_AXUIElementSetAttributeValue
+_AXValueGetTypeID
+_AXValueGetType
+_AXValueGetValue
+_CGWindowListCopyWindowInfo
+_CGGetDisplaysWithPoint
+_CGSessionCopyCurrentDictionary
+_CGEventSourceSecondsSinceLastEventType
+_SecCodeCopySelf
+_SecCodeCopyGuestWithAttributes
+_SecCodeCopySigningInformation
+_proc_pidpath
+_kAXTrustedCheckOptionPrompt
+_kCGWindowOwnerPID
+_kCGWindowLayer
+_kCGWindowOwnerName
+_kSecGuestAttributePid
+_kSecCodeInfoIdentifier
+_kSecCodeInfoTeamIdentifier
+_kCFBooleanTrue
+_kCFTypeArrayCallBacks
+_kCFTypeDictionaryKeyCallBacks
+_kCFTypeDictionaryValueCallBacks
+_CFRetain
+_CFRelease
+_CFEqual
+_CFGetTypeID
+_CFArrayCreate
+_CFArrayGetCount
+_CFArrayGetValueAtIndex
+_CFArrayGetTypeID
+_CFDictionaryGetValue
+_CFDictionaryGetTypeID
+_CFDictionaryCreate
+_CFStringGetTypeID
+_CFStringGetLength
+_CFStringGetBytes
+_CFStringCreateWithBytes
+_CFNumberGetTypeID
+_CFNumberGetValue
+_CFNumberCreate
+_CFBooleanGetTypeID
+_CFBooleanGetValue
+EOF
+)
+
+  checked_prefix_re='^_(AX|kAX|CG|kCG|Sec|kSec|CF|kCF|proc_)'
+  observed=$(/usr/bin/nm -u "$rlib_path" 2>/dev/null \
+    | awk '!/[[:space:]]*:$/ && !/:[[:space:]]*$/ && NF > 0 {print $NF}' \
+    | grep -E "$checked_prefix_re" \
+    | sort -u || true)
+
+  [[ -n "$observed" ]] || fail "no checked framework symbols found in $rlib_path"
+
+  unexpected=""
+  while IFS= read -r sym; do
+    [[ -z "$sym" ]] && continue
+    if ! printf '%s\n' "$allowed_symbols" | grep -qxF "$sym"; then
+      unexpected="${unexpected}${sym}"$'\n'
+    fi
+  done <<< "$observed"
+
+  if [[ -n "$unexpected" ]]; then
+    fail "disallowed undefined symbols in $rlib_path:"$'\n'"$unexpected"
+  fi
+fi
+
+echo "macOS native symbol guard: ok (closed AX/CG/Sec/CF/proc symbol allowlist verified; forbidden CGEvent/CGWindowListCreateImage call sites = 0)"

@@ -85,6 +85,11 @@ keychain_consumers=$(
 credential_consumers=$(rg -l 'Cred(ReadW|WriteW|Free|DeleteW)' crates --glob '*.rs' | sort || true)
 [[ "$credential_consumers" == "crates/openbot-windows-sandbox/src/windows.rs" ]] || fail "Credential Manager FFI consumer set drift: ${credential_consumers:-none}"
 
+seccode_link_consumers=$(rg -l 'link\(name\s*=\s*"Security"' crates --glob '*.rs' | sort || true)
+[[ "$seccode_link_consumers" == "crates/wrok-bot-macos-accessibility/src/ffi.rs" ]] || fail "hand-written Security.framework link consumer set drift: ${seccode_link_consumers:-none}"
+outside_seccode=$(rg -l 'SecCodeCopy(Self|GuestWithAttributes|SigningInformation)' crates --glob '*.rs' --glob '!**/wrok-bot-macos-accessibility/**' | sort || true)
+[[ -z "$outside_seccode" ]] || fail "SecCodeCopy* FFI leaked outside wrok-bot-macos-accessibility: $outside_seccode"
+
 application_key_label_consumers=$(rg -l 'openbot:(audit-checkpoint|mcp-oauth-state):v1' crates --glob '*.rs' | sort || true)
 [[ "$application_key_label_consumers" == "crates/openbot-domain/src/vault/derivation.rs" ]] || fail "application key derivation labels drift: ${application_key_label_consumers:-none}"
 
