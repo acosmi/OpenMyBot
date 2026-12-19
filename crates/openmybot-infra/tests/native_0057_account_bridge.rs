@@ -273,11 +273,14 @@ async fn native_0057_upgrades_from_0056_preserves_rows_and_matches_frozen_oracle
     })
     .await;
 
-    // Fresh install matches identical 0057 frozen oracles.
+    // Fresh install through 0057 matches identical 0057 frozen oracles.
     harness::with_temp_database(&admin, "bridge57fresh", |config| async move {
         let pool = pool::connect(&config).await.map_err(|e| e.to_string())?;
         let mut client = pool.get().await.map_err(|e| e.to_string())?;
-        fresh::apply(&mut client).await.map_err(|e| e.to_string())?;
+        baseline::apply(&client).await.map_err(|e| e.to_string())?;
+        native::apply_through(&mut client, native::NATIVE_0057_VERSION)
+            .await
+            .map_err(|e| e.to_string())?;
         custom_model_v2_schema::verify(&client)
             .await
             .map_err(|e| e.to_string())?;
@@ -293,6 +296,11 @@ async fn native_0057_upgrades_from_0056_preserves_rows_and_matches_frozen_oracle
                 .map_err(|e| e.to_string())?["schema"],
             expected_snapshot_oracle["schema"]
         );
+        drop(client);
+        let fresh57 = desktop_vault_canary::verify_pre_upgrade_layout(&pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(fresh57.native_version(), native::NATIVE_0057_VERSION);
         pool.close();
         Ok(())
     })
