@@ -38,6 +38,7 @@ impl DesktopTauriProtocol {
 #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
 mod local {
     use super::super::{DesktopTauriProtocol, WindowBindingRegistry};
+    use crate::account_bridge_adapter::AccountBridgeDesktopAdapter;
     use crate::local_confirmation_service::LocalCapabilityStatusObservation;
     use openbot_application::runtime_capabilities::{
         CapabilityDeadline, RuntimeCapabilitiesCollectionError as Error,
@@ -47,7 +48,7 @@ mod local {
     use openbot_contracts::auth::AuthContext;
     use openbot_contracts::request_binding::RequestBindingIssuer;
     use openbot_domain::runtime_capabilities::{
-        Evidence, LocalConfirmationFact, WindowBindingClaim,
+        BridgeSourceFact, Evidence, LocalConfirmationFact, WindowBindingClaim,
     };
     use openbot_infra::auth::single_user::desktop_local::DesktopLocalAuthority;
     use openbot_infra::db::pool::DatabasePool as Pool;
@@ -66,6 +67,7 @@ mod local {
         pool: Pool,
         installation: DesktopLocalAuthority,
         sdk_gateway_release: Evidence,
+        account_bridge: Option<Weak<AccountBridgeDesktopAdapter>>,
         host: Arc<OnceLock<Host>>,
         facts: OnceLock<Weak<PostgresRuntimeCapabilityFacts>>,
         revision: Arc<RuntimeCapabilityRevisionOwner>,
@@ -76,17 +78,19 @@ mod local {
             pool: Pool,
             installation: DesktopLocalAuthority,
         ) -> Result<Arc<Self>, Error> {
-            Self::new_with_sdk_gateway_release(pool, installation, Evidence::Missing)
+            Self::new_with_releases(pool, installation, Evidence::Missing, None)
         }
-        pub(crate) fn new_with_sdk_gateway_release(
+        pub(crate) fn new_with_releases(
             pool: Pool,
             installation: DesktopLocalAuthority,
             sdk_gateway_release: Evidence,
+            account_bridge: Option<Weak<AccountBridgeDesktopAdapter>>,
         ) -> Result<Arc<Self>, Error> {
             Ok(Arc::new(Self {
                 pool,
                 installation,
                 sdk_gateway_release,
+                account_bridge,
                 host: Arc::new(OnceLock::new()),
                 facts: OnceLock::new(),
                 revision: Arc::new(RuntimeCapabilityRevisionOwner::new()?),
@@ -124,6 +128,7 @@ mod local {
     struct LocalCollector {
         installation: DesktopLocalAuthority,
         sdk_gateway_release: Evidence,
+        account_bridge: Option<Weak<AccountBridgeDesktopAdapter>>,
         host: Arc<OnceLock<Host>>,
         facts: Arc<PostgresRuntimeCapabilityFacts>,
         revision: Arc<RuntimeCapabilityRevisionOwner>,
@@ -143,6 +148,7 @@ mod local {
             Ok(Arc::new(LocalCollector {
                 installation: self.installation.clone(),
                 sdk_gateway_release: self.sdk_gateway_release,
+                account_bridge: self.account_bridge.clone(),
                 host: self.host.clone(),
                 facts,
                 revision: self.revision.clone(),
@@ -155,6 +161,7 @@ mod local {
         scope: RuntimeCapabilityHostScope,
         local: Option<LocalCapabilityStatusObservation>,
         expected_confirmation: LocalConfirmationFact,
+        account_bridge: Option<(Weak<AccountBridgeDesktopAdapter>, BridgeSourceFact)>,
     }
     impl WindowWitness {
         fn check(
@@ -223,6 +230,12 @@ mod local {
             if self.local.is_some() && current != self.expected_confirmation {
                 return Err(Error::Unavailable);
             }
+            if let Some((weak, expected)) = &self.account_bridge {
+                let adapter = weak.upgrade().ok_or(Error::Unavailable)?;
+                if adapter.observe_memory_source_fact() != *expected {
+                    return Err(Error::Unavailable);
+                }
+            }
             Ok(())
         }
     }
@@ -290,7 +303,36 @@ mod local {
                 scope,
                 local,
                 expected_confirmation: prior,
+                account_bridge: None,
             })
+        }
+
+        async fn observe_account_bridge(
+            &self,
+            deadline: CapabilityDeadline,
+        ) -> Result<
+            (
+                Evidence,
+                BridgeSourceFact,
+                Option<(Weak<AccountBridgeDesktopAdapter>, BridgeSourceFact)>,
+            ),
+            Error,
+        > {
+            deadline.check()?;
+            let Some(weak) = &self.account_bridge else {
+                return Ok((Evidence::Missing, BridgeSourceFact::Unknown, None));
+            };
+            let fact = match weak.upgrade() {
+                Some(adapter) if adapter.needs_disk_digest_check() => {
+                    tokio::task::spawn_blocking(move || adapter.observe_source_fact())
+                        .await
+                        .map_err(|_| Error::Unavailable)?
+                }
+                Some(adapter) => adapter.observe_memory_source_fact(),
+                None => BridgeSourceFact::Unknown,
+            };
+            deadline.check()?;
+            Ok((Evidence::Present, fact, Some((weak.clone(), fact))))
         }
     }
     impl RuntimeCapabilitiesCollector for LocalCollector {
@@ -305,10 +347,14 @@ mod local {
                     .facts
                     .observe_desktop_local(auth, &self.installation, &witness.scope, deadline)
                     .await?;
+                let (bridge_release, bridge_source, bridge_witness) =
+                    self.observe_account_bridge(deadline).await?;
                 witness.expected_confirmation = witness.check(auth, deadline)?;
+                witness.account_bridge = bridge_witness;
                 snapshot = snapshot
                     .with_local_confirmation(witness.expected_confirmation)
-                    .with_sdk_gateway(self.sdk_gateway_release);
+                    .with_sdk_gateway(self.sdk_gateway_release)
+                    .with_account_bridge(bridge_release, bridge_source);
                 let scope = witness.scope.clone();
                 snapshot
                     .with_host_tail(Arc::new(witness))
@@ -336,10 +382,14 @@ mod local {
                 if !observed.scope().matches_auth(auth) {
                     return Err(Error::NotCurrent);
                 }
+                let (bridge_release, bridge_source, bridge_witness) =
+                    self.observe_account_bridge(deadline).await?;
                 witness.expected_confirmation = witness.check(auth, deadline)?;
+                witness.account_bridge = bridge_witness;
                 snapshot = snapshot
                     .with_local_confirmation(witness.expected_confirmation)
-                    .with_sdk_gateway(self.sdk_gateway_release);
+                    .with_sdk_gateway(self.sdk_gateway_release)
+                    .with_account_bridge(bridge_release, bridge_source);
                 Ok(snapshot.with_host_tail(Arc::new(witness)).apply(observed))
             })
         }

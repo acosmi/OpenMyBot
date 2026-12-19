@@ -1049,6 +1049,8 @@ pub struct DesktopLocalRuntimeConfig {
     #[cfg(all(test, target_os = "macos"))]
     account_bridge_browser_opener_override:
         Option<Arc<dyn openbot_application::account_bridge::AccountBridgeBrowserOpener>>,
+    #[cfg(all(test, target_os = "macos"))]
+    account_bridge_proven_override: bool,
 }
 
 impl DesktopLocalRuntimeConfig {
@@ -1092,6 +1094,8 @@ impl DesktopLocalRuntimeConfig {
             sdk_gateway_callback_receiver_override: None,
             #[cfg(all(test, target_os = "macos"))]
             account_bridge_browser_opener_override: None,
+            #[cfg(all(test, target_os = "macos"))]
+            account_bridge_proven_override: false,
         }
     }
 
@@ -1112,6 +1116,13 @@ impl DesktopLocalRuntimeConfig {
         opener: Arc<dyn openbot_application::account_bridge::AccountBridgeBrowserOpener>,
     ) -> Self {
         self.account_bridge_browser_opener_override = Some(opener);
+        self
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    #[must_use]
+    pub(crate) fn with_test_account_bridge_proven(mut self, proven: bool) -> Self {
+        self.account_bridge_proven_override = proven;
         self
     }
 
@@ -3101,6 +3112,8 @@ pub(crate) async fn prepare_desktop_local_runtime(
         mut sdk_gateway_callback_receiver_override,
         #[cfg(all(test, target_os = "macos"))]
         account_bridge_browser_opener_override,
+        #[cfg(all(test, target_os = "macos"))]
+        account_bridge_proven_override,
     } = config;
     let DesktopLocalReleaseInput {
         ui,
@@ -4181,10 +4194,25 @@ pub(crate) async fn prepare_desktop_local_runtime(
         openbot_domain::runtime_capabilities::Evidence::Missing
     };
     #[cfg(target_os = "macos")]
-    let capability_factory = match crate::tauri_host::runtime_capabilities::DesktopRuntimeCapabilityFactory::new_with_sdk_gateway_release(
+    let account_bridge_adapter = account_bridge.map(|verified| {
+        let supervisor =
+            Arc::new(crate::account_bridge_supervisor::AccountBridgeSupervisor::new(verified));
+        #[cfg(test)]
+        let adapter =
+            crate::account_bridge_adapter::AccountBridgeDesktopAdapter::new_with_provenance(
+                supervisor,
+                account_bridge_proven_override,
+            );
+        #[cfg(not(test))]
+        let adapter = crate::account_bridge_adapter::AccountBridgeDesktopAdapter::new(supervisor);
+        Arc::new(adapter)
+    });
+    #[cfg(target_os = "macos")]
+    let capability_factory = match crate::tauri_host::runtime_capabilities::DesktopRuntimeCapabilityFactory::new_with_releases(
         pool.clone(),
         data_plane.authority().clone(),
         sdk_gateway_release,
+        account_bridge_adapter.as_ref().map(Arc::downgrade),
     ) {
         Ok(factory) => factory,
         Err(_) => {
@@ -4280,14 +4308,6 @@ pub(crate) async fn prepare_desktop_local_runtime(
             }
             None => (ui_preferences, None, None),
         };
-    #[cfg(target_os = "macos")]
-    let account_bridge_adapter = account_bridge.map(|verified| {
-        Arc::new(
-            crate::account_bridge_adapter::AccountBridgeDesktopAdapter::new(Arc::new(
-                crate::account_bridge_supervisor::AccountBridgeSupervisor::new(verified),
-            )),
-        )
-    });
     let sdk_gateway_config = if sdk_gateway_configured {
         #[cfg(test)]
         let (origin, dialer) = match sdk_gateway_test_override {

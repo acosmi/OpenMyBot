@@ -1191,6 +1191,12 @@ fn add_first_level_blockers(
     if !blockers.is_empty() {
         return;
     }
+    if id == CapabilityId::ModelAccountBridge {
+        push_bridge_source(blockers, facts.account_bridge_source);
+        if !blockers.is_empty() {
+            return;
+        }
+    }
     if id.is_acting() {
         push_policy(blockers, facts.acting_policy);
     }
@@ -1226,15 +1232,10 @@ fn add_first_level_blockers(
     }
     // Reaching this level means every model key and configuration above is present.
     match id {
-        CapabilityId::AgentTools | CapabilityId::ModelCustomV1 | CapabilityId::ModelSdkGateway => {
-            push_provider(blockers, model.provider)
-        }
-        CapabilityId::ModelAccountBridge => {
-            push_bridge_source(blockers, facts.account_bridge_source);
-            if facts.account_bridge_source == BridgeSourceFact::Available {
-                push_provider(blockers, model.provider);
-            }
-        }
+        CapabilityId::AgentTools
+        | CapabilityId::ModelCustomV1
+        | CapabilityId::ModelSdkGateway
+        | CapabilityId::ModelAccountBridge => push_provider(blockers, model.provider),
         CapabilityId::BrowserControl => push_source(
             blockers,
             facts.computer_source,

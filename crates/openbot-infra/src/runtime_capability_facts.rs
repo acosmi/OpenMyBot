@@ -232,6 +232,10 @@ pub struct RuntimeCapabilityJointSnapshot {
     facts: RuntimeCapabilityFacts,
     custom_v2_config: ConfigFact,
     sdk_v2_config: ConfigFact,
+    bridge_v2_config: ConfigFact,
+    sdk_release: Evidence,
+    bridge_release: Evidence,
+    bridge_source: BridgeSourceFact,
     tail: Arc<dyn RuntimeCapabilityTailWitness>,
 }
 impl RuntimeCapabilityJointSnapshot {
@@ -243,22 +247,49 @@ impl RuntimeCapabilityJointSnapshot {
     /// Attach Desktop Local SDK Gateway support, level-1 release dependency evidence, and v2 selection inventory facts (`spec revision R489`).
     #[must_use]
     pub fn with_sdk_gateway(mut self, release_dependency: Evidence) -> Self {
+        self.sdk_release = release_dependency;
         self.facts.implementations.model_sdk_gateway = Presence::Present {
             independent_api: Evidence::Present,
             release_dependency,
         };
         self.facts.sdk_gateway_config = ConfigFact::Present;
         self.facts.implementations.model_selection_v2 = supported();
-        self.facts.selection_v2_config = match release_dependency {
-            Evidence::Present => {
-                combine_selection_v2_config(self.custom_v2_config, self.sdk_v2_config)
-            }
-            Evidence::Missing => self.custom_v2_config,
-            Evidence::Unknown => {
-                combine_selection_v2_config(self.custom_v2_config, ConfigFact::Unknown)
-            }
-        };
+        self.recompute_selection_v2_config();
         self
+    }
+    /// Attach Desktop Local account bridge support, level-1 release dependency evidence, and source health (`spec revision R486`).
+    #[must_use]
+    pub fn with_account_bridge(
+        mut self,
+        release_dependency: Evidence,
+        source_fact: BridgeSourceFact,
+    ) -> Self {
+        self.bridge_release = release_dependency;
+        self.bridge_source = source_fact;
+        self.facts.implementations.model_account_bridge = Presence::Present {
+            independent_api: Evidence::Present,
+            release_dependency,
+        };
+        self.facts.account_bridge_source = source_fact;
+        self.facts.implementations.model_selection_v2 = supported();
+        self.recompute_selection_v2_config();
+        self
+    }
+    fn recompute_selection_v2_config(&mut self) {
+        let effective_sdk_v2 = match self.sdk_release {
+            Evidence::Present => self.sdk_v2_config,
+            Evidence::Missing => ConfigFact::Missing,
+            Evidence::Unknown => ConfigFact::Unknown,
+        };
+        let effective_bridge_v2 = match (self.bridge_release, self.bridge_source) {
+            (Evidence::Present, BridgeSourceFact::Available) => self.bridge_v2_config,
+            (Evidence::Unknown, _) => ConfigFact::Unknown,
+            _ => ConfigFact::Missing,
+        };
+        self.facts.selection_v2_config = combine_selection_v2_config(
+            combine_selection_v2_config(self.custom_v2_config, effective_sdk_v2),
+            effective_bridge_v2,
+        );
     }
     pub fn apply(self, observation: RuntimeCapabilityObservation) -> RuntimeCapabilityObservation {
         observation
@@ -535,6 +566,10 @@ impl PostgresRuntimeCapabilityFacts {
                     facts: parsed.facts,
                     custom_v2_config: parsed.custom_v2_config,
                     sdk_v2_config: parsed.sdk_v2_config,
+                    bridge_v2_config: parsed.bridge_v2_config,
+                    sdk_release: Evidence::Missing,
+                    bridge_release: Evidence::Missing,
+                    bridge_source: BridgeSourceFact::Unknown,
                     tail,
                 })
             }.await;
@@ -560,6 +595,9 @@ impl PostgresRuntimeCapabilityFacts {
             .try_get("custom_models")
             .map_err(|_| Error::Unavailable)?;
         let sdk: Value = row.try_get("sdk_models").map_err(|_| Error::Unavailable)?;
+        let account_bridge: Value = row
+            .try_get("account_bridge_models")
+            .map_err(|_| Error::Unavailable)?;
         let current_generation: i64 = row
             .try_get("current_generation")
             .map_err(|_| Error::Unavailable)?;
@@ -593,6 +631,8 @@ impl PostgresRuntimeCapabilityFacts {
                     &sdk_gateway_origin,
                     &unconfirmed.sdk_connections,
                 );
+                let (bridge_config, bridge_key, bridge_provider, bridge_v2_config) =
+                    observe_account_bridge(&account_bridge, current_generation);
                 let sso_config = sso.as_ref().map_or(
                     if server_sso {
                         ConfigFact::Unknown
@@ -609,6 +649,9 @@ impl PostgresRuntimeCapabilityFacts {
                 facts.custom_model.key = custom_key;
                 facts.sdk_model.key = sdk_key;
                 facts.sdk_model.provider = sdk_provider;
+                facts.account_bridge_config = bridge_config;
+                facts.bridge_model.key = bridge_key;
+                facts.bridge_model.provider = bridge_provider;
                 facts.sso_config = sso_config;
                 if server_sso || sso.is_some() {
                     facts.implementations.dynamic_sso = supported();
@@ -617,6 +660,7 @@ impl PostgresRuntimeCapabilityFacts {
                     facts,
                     custom_v2_config,
                     sdk_v2_config,
+                    bridge_v2_config,
                 })
             })();
             let _ = sender.send(result);
@@ -629,6 +673,7 @@ struct ParsedSnapshot {
     facts: RuntimeCapabilityFacts,
     custom_v2_config: ConfigFact,
     sdk_v2_config: ConfigFact,
+    bridge_v2_config: ConfigFact,
 }
 
 const fn combine_selection_v2_config(custom: ConfigFact, sdk: ConfigFact) -> ConfigFact {
@@ -1226,6 +1271,114 @@ fn observe_sdk(
     (key, provider, v2_config)
 }
 
+fn observe_account_bridge(
+    value: &Value,
+    current_generation: i64,
+) -> (ConfigFact, ModelKeyFact, ProviderFact, ConfigFact) {
+    let unknown = (
+        ConfigFact::Unknown,
+        ModelKeyFact::Unknown,
+        ProviderFact::Unknown,
+        ConfigFact::Unknown,
+    );
+    let Some(rows) = value.as_array() else {
+        return unknown;
+    };
+    if rows.len() > 256 {
+        return unknown;
+    }
+    if rows.is_empty() {
+        return (
+            ConfigFact::Missing,
+            ModelKeyFact::Absent,
+            ProviderFact::Unknown,
+            ConfigFact::Missing,
+        );
+    }
+    let mut all_missing = true;
+    let mut any_operable_fresh_catalog = false;
+    let mut any_operable_active_catalog = false;
+    let mut any_needs_login = false;
+    for row in rows {
+        if row.get("bounded").and_then(Value::as_bool) != Some(true) {
+            return unknown;
+        }
+        let (
+            Some(state),
+            Some(connector_id),
+            Some(auth_gen),
+            Some(has_pending_op),
+            Some(pending_expired),
+            Some(has_active_catalog),
+            Some(has_fresh_catalog),
+        ) = (
+            row.get("state").and_then(Value::as_str),
+            row.get("connector_id").and_then(Value::as_str),
+            row.get("auth_generation").and_then(Value::as_i64),
+            row.get("has_pending_op").and_then(Value::as_bool),
+            row.get("pending_expired").and_then(Value::as_bool),
+            row.get("has_active_catalog").and_then(Value::as_bool),
+            row.get("has_fresh_catalog").and_then(Value::as_bool),
+        )
+        else {
+            return unknown;
+        };
+        match state {
+            "missing" => {}
+            "auth_required" => {
+                all_missing = false;
+                any_needs_login = true;
+            }
+            "rotation_pending" => {
+                all_missing = false;
+                if !has_pending_op {
+                    return unknown;
+                }
+                if auth_gen != current_generation || pending_expired {
+                    any_needs_login = true;
+                }
+            }
+            "ready" => {
+                all_missing = false;
+                let known_connector = matches!(
+                    connector_id,
+                    "openai" | "anthropic" | "xai" | "qwen" | "kimi" | "zai"
+                );
+                let operable = auth_gen == current_generation && known_connector && !has_pending_op;
+                if operable {
+                    if has_active_catalog {
+                        any_operable_active_catalog = true;
+                    }
+                    if has_fresh_catalog {
+                        any_operable_fresh_catalog = true;
+                    }
+                } else {
+                    any_needs_login = true;
+                }
+            }
+            _ => return unknown,
+        }
+    }
+    let (config, key) = if all_missing {
+        (ConfigFact::Missing, ModelKeyFact::Absent)
+    } else {
+        (ConfigFact::Present, ModelKeyFact::Present)
+    };
+    let provider = if any_operable_fresh_catalog {
+        ProviderFact::Available
+    } else if any_needs_login {
+        ProviderFact::Expired
+    } else {
+        ProviderFact::Unknown
+    };
+    let v2_config = if any_operable_active_catalog {
+        ConfigFact::Present
+    } else {
+        ConfigFact::Missing
+    };
+    (config, key, provider, v2_config)
+}
+
 fn supported() -> Presence {
     Presence::Present {
         independent_api: Evidence::Present,
@@ -1334,6 +1487,24 @@ sdk_bounded AS MATERIALIZED (SELECT bounds.bounded,scan.id,scan.auth_generation,
   FROM sdk_scan scan
   CROSS JOIN LATERAL (SELECT scan.state IS NOT NULL AND scan.issuer IS NOT NULL AND scan.bytes<=1048576 AND totals.total<=1048576 AND totals.count<=256 AS bounded
     FROM (SELECT sum(bytes) AS total,count(*) AS count FROM sdk_scan) totals) bounds),
+bridge_scan AS MATERIALIZED (SELECT ac.id,ac.auth_generation,
+  CASE WHEN octet_length(ac.state)<=32 THEN ac.state END AS state,
+  CASE WHEN octet_length(ac.connector_id)<=32 THEN ac.connector_id END AS connector_id,
+  op.id IS NOT NULL AS has_pending_op,
+  coalesce(op.created_at < statement_timestamp() - interval '60 seconds',false) AS pending_expired,
+  EXISTS(SELECT 1 FROM public.account_bridge_model_catalogs cat WHERE cat.connection_id=ac.id AND cat.deployment_id=ac.deployment_id AND cat.tenant_id=ac.tenant_id AND cat.owner_user_id=ac.owner_user_id AND NOT cat.retired) AS has_active_catalog,
+  EXISTS(SELECT 1 FROM public.account_bridge_model_catalogs cat WHERE cat.connection_id=ac.id AND cat.deployment_id=ac.deployment_id AND cat.tenant_id=ac.tenant_id AND cat.owner_user_id=ac.owner_user_id AND NOT cat.retired AND cat.refreshed_at >= statement_timestamp() - interval '24 hours') AS has_fresh_catalog,
+  64::bigint+coalesce(octet_length(ac.state),0)::bigint+coalesce(octet_length(ac.connector_id),0)::bigint AS bytes
+  FROM public.account_bridge_connections ac
+  LEFT JOIN public.account_bridge_operations op ON op.id=ac.pending_operation_id AND op.connection_id=ac.id AND op.deployment_id=ac.deployment_id AND op.tenant_id=ac.tenant_id AND op.owner_user_id=ac.owner_user_id
+  WHERE ac.deployment_id=$2 AND ac.tenant_id=$3 AND ac.owner_user_id=$1 AND ac.enabled=true AND ac.deleted_at IS NULL ORDER BY ac.id LIMIT 257),
+bridge_bounded AS MATERIALIZED (SELECT bounds.bounded,scan.id,scan.auth_generation,
+  CASE WHEN bounds.bounded THEN scan.state END AS state,
+  CASE WHEN bounds.bounded THEN scan.connector_id END AS connector_id,
+  scan.has_pending_op,scan.pending_expired,scan.has_active_catalog,scan.has_fresh_catalog
+  FROM bridge_scan scan
+  CROSS JOIN LATERAL (SELECT scan.state IS NOT NULL AND scan.connector_id IS NOT NULL AND scan.bytes<=1048576 AND totals.total<=1048576 AND totals.count<=256 AS bounded
+    FROM (SELECT sum(bytes) AS total,count(*) AS count FROM bridge_scan) totals) bounds),
 sso_scan AS MATERIALIZED (SELECT CASE WHEN octet_length(id)<=512 THEN id END AS id,
   coalesce(octet_length(oidc_config),0)<=65536 AND coalesce(octet_length(saml_config),0)<=65536 AS cipher_bounded,
   coalesce(octet_length(id),0)::bigint+coalesce(octet_length(issuer),0)::bigint+coalesce(octet_length(provider_id),0)::bigint+
@@ -1357,6 +1528,8 @@ SELECT u.id AS user_id,CASE WHEN octet_length(u.email)<=512 THEN u.email END AS 
     ELSE jsonb_build_object('bounded',false) END) FROM custom_bounded),'[]'::jsonb) AS custom_models,
   coalesce((SELECT jsonb_agg(CASE WHEN bounded THEN jsonb_build_object('bounded',true,'id',id,'auth_generation',auth_generation,'state',state,'issuer',issuer,'has_pending_op',has_pending_op,'pending_expired',pending_expired,'has_active_catalog',has_active_catalog,'has_fresh_catalog',has_fresh_catalog)
     ELSE jsonb_build_object('bounded',false) END) FROM sdk_bounded),'[]'::jsonb) AS sdk_models,
+  coalesce((SELECT jsonb_agg(CASE WHEN bounded THEN jsonb_build_object('bounded',true,'id',id,'auth_generation',auth_generation,'state',state,'connector_id',connector_id,'has_pending_op',has_pending_op,'pending_expired',pending_expired,'has_active_catalog',has_active_catalog,'has_fresh_catalog',has_fresh_catalog)
+    ELSE jsonb_build_object('bounded',false) END) FROM bridge_bounded),'[]'::jsonb) AS account_bridge_models,
   coalesce((SELECT jsonb_agg(jsonb_build_object('id',id,'encrypted_value',CASE WHEN octet_length(encrypted_value)<=65536 THEN encrypted_value END)) FROM
     (SELECT id,encrypted_value FROM public.credentials WHERE kind='model' AND provider='openai' AND key_id=$4 AND revoked_at IS NULL ORDER BY created_at DESC,id DESC LIMIT 1) credential),'[]'::jsonb) AS default_credentials,
   coalesce((SELECT jsonb_agg(CASE WHEN bounded THEN jsonb_build_object('bounded',true,'provider_id',provider_id,'issuer',issuer,'domain',domain,'organization_id',organization_id,'oidc_config',oidc_config,'saml_config',saml_config)
@@ -2009,5 +2182,313 @@ mod consumers {
                 RuntimeCapabilityReasonCode::CurrentChecksAvailable
             )
         );
+    }
+
+    struct NoopTail;
+    impl RuntimeCapabilityTailWitness for NoopTail {
+        fn verify_current(
+            &self,
+            _auth: &AuthContext,
+            _deadline: CapabilityDeadline,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn observe_account_bridge_covers_missing_overflow_auth_required_rotation_pending_and_freshness()
+    {
+        use serde_json::json;
+
+        let unknown = (
+            ConfigFact::Unknown,
+            ModelKeyFact::Unknown,
+            ProviderFact::Unknown,
+            ConfigFact::Unknown,
+        );
+        let missing = (
+            ConfigFact::Missing,
+            ModelKeyFact::Absent,
+            ProviderFact::Unknown,
+            ConfigFact::Missing,
+        );
+
+        assert_eq!(observe_account_bridge(&json!([]), 1), missing);
+        assert_eq!(
+            observe_account_bridge(
+                &json!([{
+                    "bounded": true,
+                    "state": "missing",
+                    "connector_id": "openai",
+                    "auth_generation": 1,
+                    "has_pending_op": false,
+                    "pending_expired": false,
+                    "has_active_catalog": false,
+                    "has_fresh_catalog": false
+                }]),
+                1
+            ),
+            missing
+        );
+        assert_eq!(
+            observe_account_bridge(&json!([{"bounded": false}]), 1),
+            unknown
+        );
+        assert_eq!(
+            observe_account_bridge(
+                &json!([{
+                    "bounded": true,
+                    "state": "rotation_pending",
+                    "connector_id": "openai",
+                    "auth_generation": 1,
+                    "has_pending_op": false,
+                    "pending_expired": false,
+                    "has_active_catalog": false,
+                    "has_fresh_catalog": false
+                }]),
+                1
+            ),
+            unknown
+        );
+
+        // auth_required -> Level 3 Present/Present, Level 4 Expired, v2 Missing.
+        assert_eq!(
+            observe_account_bridge(
+                &json!([{
+                    "bounded": true,
+                    "state": "auth_required",
+                    "connector_id": "openai",
+                    "auth_generation": 1,
+                    "has_pending_op": false,
+                    "pending_expired": false,
+                    "has_active_catalog": true,
+                    "has_fresh_catalog": true
+                }]),
+                1
+            ),
+            (
+                ConfigFact::Present,
+                ModelKeyFact::Present,
+                ProviderFact::Expired,
+                ConfigFact::Missing
+            )
+        );
+
+        // rotation_pending < 60s current gen -> Unknown; >= 60s or lagged gen -> Expired.
+        assert_eq!(
+            observe_account_bridge(
+                &json!([{
+                    "bounded": true,
+                    "state": "rotation_pending",
+                    "connector_id": "anthropic",
+                    "auth_generation": 2,
+                    "has_pending_op": true,
+                    "pending_expired": false,
+                    "has_active_catalog": false,
+                    "has_fresh_catalog": false
+                }]),
+                2
+            ),
+            (
+                ConfigFact::Present,
+                ModelKeyFact::Present,
+                ProviderFact::Unknown,
+                ConfigFact::Missing
+            )
+        );
+        assert_eq!(
+            observe_account_bridge(
+                &json!([{
+                    "bounded": true,
+                    "state": "rotation_pending",
+                    "connector_id": "anthropic",
+                    "auth_generation": 1,
+                    "has_pending_op": true,
+                    "pending_expired": false,
+                    "has_active_catalog": false,
+                    "has_fresh_catalog": false
+                }]),
+                2
+            ),
+            (
+                ConfigFact::Present,
+                ModelKeyFact::Present,
+                ProviderFact::Expired,
+                ConfigFact::Missing
+            )
+        );
+        assert_eq!(
+            observe_account_bridge(
+                &json!([{
+                    "bounded": true,
+                    "state": "rotation_pending",
+                    "connector_id": "anthropic",
+                    "auth_generation": 2,
+                    "has_pending_op": true,
+                    "pending_expired": true,
+                    "has_active_catalog": false,
+                    "has_fresh_catalog": false
+                }]),
+                2
+            ),
+            (
+                ConfigFact::Present,
+                ModelKeyFact::Present,
+                ProviderFact::Expired,
+                ConfigFact::Missing
+            )
+        );
+
+        // ready with active stale (>24h) catalog -> ProviderFact::Unknown, v2 Present.
+        assert_eq!(
+            observe_account_bridge(
+                &json!([{
+                    "bounded": true,
+                    "state": "ready",
+                    "connector_id": "qwen",
+                    "auth_generation": 3,
+                    "has_pending_op": false,
+                    "pending_expired": false,
+                    "has_active_catalog": true,
+                    "has_fresh_catalog": false
+                }]),
+                3
+            ),
+            (
+                ConfigFact::Present,
+                ModelKeyFact::Present,
+                ProviderFact::Unknown,
+                ConfigFact::Present
+            )
+        );
+
+        // ready with fresh (<24h) catalog -> Available, v2 Present.
+        assert_eq!(
+            observe_account_bridge(
+                &json!([{
+                    "bounded": true,
+                    "state": "ready",
+                    "connector_id": "zai",
+                    "auth_generation": 3,
+                    "has_pending_op": false,
+                    "pending_expired": false,
+                    "has_active_catalog": true,
+                    "has_fresh_catalog": true
+                }]),
+                3
+            ),
+            (
+                ConfigFact::Present,
+                ModelKeyFact::Present,
+                ProviderFact::Available,
+                ConfigFact::Present
+            )
+        );
+
+        // ready with lagged auth_generation or disallowed connector (google) -> Expired, v2 Missing.
+        assert_eq!(
+            observe_account_bridge(
+                &json!([{
+                    "bounded": true,
+                    "state": "ready",
+                    "connector_id": "openai",
+                    "auth_generation": 2,
+                    "has_pending_op": false,
+                    "pending_expired": false,
+                    "has_active_catalog": true,
+                    "has_fresh_catalog": true
+                }]),
+                3
+            ),
+            (
+                ConfigFact::Present,
+                ModelKeyFact::Present,
+                ProviderFact::Expired,
+                ConfigFact::Missing
+            )
+        );
+        assert_eq!(
+            observe_account_bridge(
+                &json!([{
+                    "bounded": true,
+                    "state": "ready",
+                    "connector_id": "google",
+                    "auth_generation": 3,
+                    "has_pending_op": false,
+                    "pending_expired": false,
+                    "has_active_catalog": true,
+                    "has_fresh_catalog": true
+                }]),
+                3
+            ),
+            (
+                ConfigFact::Present,
+                ModelKeyFact::Present,
+                ProviderFact::Expired,
+                ConfigFact::Missing
+            )
+        );
+    }
+
+    #[test]
+    fn selection_v2_three_source_recompute_is_order_independent_and_isolates_unproven_bridge() {
+        let make = |custom, sdk, bridge| RuntimeCapabilityJointSnapshot {
+            facts: base_facts(),
+            custom_v2_config: custom,
+            sdk_v2_config: sdk,
+            bridge_v2_config: bridge,
+            sdk_release: Evidence::Missing,
+            bridge_release: Evidence::Missing,
+            bridge_source: BridgeSourceFact::Unknown,
+            tail: Arc::new(NoopTail),
+        };
+
+        // Unproven (default) or Blocked bridge never pollutes selection_v2_config with Unknown or Present.
+        for source in [BridgeSourceFact::Unknown, BridgeSourceFact::Blocked] {
+            let a = make(
+                ConfigFact::Missing,
+                ConfigFact::Missing,
+                ConfigFact::Present,
+            )
+            .with_sdk_gateway(Evidence::Present)
+            .with_account_bridge(Evidence::Present, source);
+            let b = make(
+                ConfigFact::Missing,
+                ConfigFact::Missing,
+                ConfigFact::Present,
+            )
+            .with_account_bridge(Evidence::Present, source)
+            .with_sdk_gateway(Evidence::Present);
+            assert_eq!(a.facts.selection_v2_config, ConfigFact::Missing);
+            assert_eq!(b.facts.selection_v2_config, ConfigFact::Missing);
+        }
+
+        // Available bridge catalog alone drives selection_v2_config = Present regardless of call order.
+        let a = make(
+            ConfigFact::Missing,
+            ConfigFact::Missing,
+            ConfigFact::Present,
+        )
+        .with_sdk_gateway(Evidence::Missing)
+        .with_account_bridge(Evidence::Present, BridgeSourceFact::Available);
+        let b = make(
+            ConfigFact::Missing,
+            ConfigFact::Missing,
+            ConfigFact::Present,
+        )
+        .with_account_bridge(Evidence::Present, BridgeSourceFact::Available)
+        .with_sdk_gateway(Evidence::Missing);
+        assert_eq!(a.facts.selection_v2_config, ConfigFact::Present);
+        assert_eq!(b.facts.selection_v2_config, ConfigFact::Present);
+
+        // Missing bridge release ignores bridge_v2_config even if source were Available.
+        let c = make(
+            ConfigFact::Missing,
+            ConfigFact::Missing,
+            ConfigFact::Present,
+        )
+        .with_sdk_gateway(Evidence::Missing)
+        .with_account_bridge(Evidence::Missing, BridgeSourceFact::Available);
+        assert_eq!(c.facts.selection_v2_config, ConfigFact::Missing);
     }
 }

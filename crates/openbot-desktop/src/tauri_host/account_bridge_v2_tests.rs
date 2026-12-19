@@ -42,6 +42,10 @@ use openbot_contracts::command::{
 };
 use openbot_contracts::engine::ENGINE_RELEASE_EPOCH;
 use openbot_contracts::ids::thread::ThreadIdentity;
+use openbot_contracts::runtime_capabilities::{
+    RuntimeCapabilitiesResponse, RuntimeCapabilityEntry, RuntimeCapabilityId,
+    RuntimeCapabilityReasonCode, RuntimeCapabilityState,
+};
 use openbot_domain::vault::SecretBytes;
 use openbot_infra::auth::single_user::desktop_local::CurrentOsUserAppDataRoot;
 use openbot_infra::provider::account_bridge::AccountBridgeRuntimeTransport as _;
@@ -144,6 +148,24 @@ fn fake_bridge_entry() {
         match mode.as_str() {
             "normal" => {
                 let _ = openbot_account_bridge::fake_plugin::run(&mut input, &mut output, None).await;
+                0
+            }
+            "hello-mismatch" => {
+                if let Ok(Some(raw)) = read_frame(&mut input).await
+                    && let Ok(HostFrame::Hello {
+                        protocol,
+                        connectors,
+                        ..
+                    }) = decode::<HostFrame>(&raw)
+                {
+                    let payload = encode(&PluginFrame::HelloOk {
+                        protocol,
+                        plugin_version: "7.2.71-wrok.999".to_owned(),
+                        connectors,
+                    })
+                    .unwrap();
+                    let _ = write_frame(&mut output, &payload).await;
+                }
                 0
             }
             "crash-first-infer-then-ok" => {
@@ -569,6 +591,33 @@ fn json_request(method: Method, uri: &str, body: Vec<u8>) -> Request<Vec<u8>> {
         .unwrap()
 }
 
+async fn read_capabilities(
+    protocol: &DesktopTauriProtocol,
+) -> Result<RuntimeCapabilitiesResponse, String> {
+    let response = protocol
+        .handle("main", empty_get("/api/me/capabilities"))
+        .await;
+    checked_eq!(response.status(), StatusCode::OK);
+    checked_eq!(
+        response
+            .headers()
+            .get(CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    serde_json::from_slice(response.body()).map_err(|e| format!("parse capabilities DTO: {e}"))
+}
+
+fn cap_entry(
+    caps: &RuntimeCapabilitiesResponse,
+    id: RuntimeCapabilityId,
+) -> Result<&RuntimeCapabilityEntry, String> {
+    caps.capabilities()
+        .iter()
+        .find(|entry| entry.id() == id)
+        .ok_or_else(|| format!("missing capability {id:?}"))
+}
+
 struct AbLocalFixture {
     root: OwnedRoot,
     _assets_root: OwnedRoot,
@@ -582,6 +631,16 @@ impl AbLocalFixture {
         label: &str,
         account_bridge: Option<VerifiedAccountBridge>,
         browser_opener: Option<Arc<dyn AccountBridgeBrowserOpener>>,
+    ) -> Result<Self, String> {
+        Self::new_with_proven(bundle, label, account_bridge, browser_opener, false).await
+    }
+
+    async fn new_with_proven(
+        bundle: &OwnedBundle,
+        label: &str,
+        account_bridge: Option<VerifiedAccountBridge>,
+        browser_opener: Option<Arc<dyn AccountBridgeBrowserOpener>>,
+        proven: bool,
     ) -> Result<Self, String> {
         let mut root = OwnedRoot::new(label)?;
         let assets_root = OwnedRoot::new(&format!("{label}-assets"))?;
@@ -636,14 +695,17 @@ impl AbLocalFixture {
         if let Some(opener) = browser_opener {
             config = config.with_test_account_bridge_browser_opener(opener);
         }
+        if proven {
+            config = config.with_test_account_bridge_proven(true);
+        }
         #[cfg(all(feature = "desktop-launcher", target_os = "macos"))]
         let config = config.with_recovery_bootstrap(test_recovery_bootstrap());
         root.1 = false;
-        let prepared = prepare_desktop_local_runtime(
+        let prepared = Box::pin(prepare_desktop_local_runtime(
             CurrentOsUserAppDataRoot::from_current_os_user_app_data(&root.0)
                 .map_err(|e| e.to_string())?,
             config,
-        )
+        ))
         .await
         .map_err(|e| e.to_string())?;
         let populated = async {
@@ -1226,6 +1288,22 @@ async fn prepared_local_without_account_bridge_v3_boots_cleanly_and_fails_closed
             .await;
         checked_eq!(list_res.status(), StatusCode::SERVICE_UNAVAILABLE);
 
+        // Without an account_bridge release segment (v1-v3), capabilities project level-1
+        // release_dependency_missing and keep model_selection_v2 unconfigured.
+        let caps = read_capabilities(protocol).await?;
+        let bridge_cap = cap_entry(&caps, RuntimeCapabilityId::ModelAccountBridge)?;
+        checked_eq!(bridge_cap.state(), RuntimeCapabilityState::Unavailable);
+        checked_eq!(
+            bridge_cap.reason_code(),
+            RuntimeCapabilityReasonCode::ReleaseDependencyMissing
+        );
+        let sel_cap = cap_entry(&caps, RuntimeCapabilityId::ModelSelectionV2)?;
+        checked_eq!(sel_cap.state(), RuntimeCapabilityState::Unconfigured);
+        checked_eq!(
+            sel_cap.reason_code(),
+            RuntimeCapabilityReasonCode::ConfigurationMissing
+        );
+
         let thread = ThreadIdentity::new(prepared.auth_context().deployment())
             .mint_from_entropy([0x73; 16]);
         let run_res = protocol
@@ -1260,4 +1338,664 @@ async fn prepared_local_without_account_bridge_v3_boots_cleanly_and_fails_closed
     let closed = fixture.finish().await;
     result.expect("v3 absent account_bridge fail-closed checks");
     closed.expect("clean PG sidecar shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Root-owned pinned PG17 bundle; explicit include-ignored only"]
+async fn prepared_local_account_bridge_capabilities_unproven_default_and_blocked_by_digest_or_hello()
+ {
+    let bundle = OwnedBundle::materialize().expect("owned pinned PG bundle");
+
+    // (A) Production default (a2_2_proven = false): reports account_bridge_source_unproven
+    //     both with 0 connections and even after real login + fresh catalog refresh, and never
+    //     spawns a plugin child during GET /api/me/capabilities.
+    Box::pin(async {
+        let bridge_root_a = OwnedRoot::new("ab-cap-unproven").expect("bridge root a");
+        let pid_file_a = bridge_root_a.0.join("plugin.pids");
+        let verified_a = write_verified_fake_bridge(&bridge_root_a.0, "normal", &pid_file_a, None)
+            .expect("verified fake bridge a");
+        let opener_a = Arc::new(RecordingBrowserOpener::default());
+        let fixture_a =
+            AbLocalFixture::new(&bundle, "ab-cap-unproven", Some(verified_a), Some(opener_a))
+                .await
+                .expect("Prepared Local startup default unproven");
+
+        let res_a: Result<(), String> = async {
+            let prepared = fixture_a.prepared();
+            let protocol = prepared.protocol();
+            let adapter = prepared
+                .account_bridge_adapter()
+                .ok_or("account bridge adapter missing")?;
+
+            // 0 connections -> account_bridge_source_unproven (source gate precedes zero-connection),
+            // model_selection_v2 stays configuration_missing (unproven bridge never pollutes v2),
+            // and zero subprocesses spawned!
+            let caps = read_capabilities(protocol).await?;
+            let bridge_cap = cap_entry(&caps, RuntimeCapabilityId::ModelAccountBridge)?;
+            checked_eq!(bridge_cap.state(), RuntimeCapabilityState::Unavailable);
+            checked_eq!(
+                bridge_cap.reason_code(),
+                RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven
+            );
+            let sel_cap = cap_entry(&caps, RuntimeCapabilityId::ModelSelectionV2)?;
+            checked_eq!(sel_cap.state(), RuntimeCapabilityState::Unconfigured);
+            checked_eq!(
+                sel_cap.reason_code(),
+                RuntimeCapabilityReasonCode::ConfigurationMissing
+            );
+            checked!(adapter.supervisor().current_generation().await.is_none());
+            checked!(!pid_file_a.exists());
+
+            // Complete real login + catalog refresh -> still unproven under production default.
+            let begin_res = protocol
+                .handle(
+                    "main",
+                    json_request(
+                        Method::POST,
+                        "/api/me/account-bridge-logins",
+                        serde_json::to_vec(
+                            &json!({ "connector": "openai", "name": "Unproven Acc" }),
+                        )
+                        .map_err(|e| e.to_string())?,
+                    ),
+                )
+                .await;
+            checked_eq!(begin_res.status(), StatusCode::CREATED);
+            let attempt: AccountBridgeLoginAttempt =
+                serde_json::from_slice(begin_res.body()).map_err(|e| e.to_string())?;
+            let poll_res = protocol
+                .handle(
+                    "main",
+                    empty_get(&format!(
+                        "/api/me/account-bridge-logins/{}",
+                        attempt.attempt_id
+                    )),
+                )
+                .await;
+            checked_eq!(poll_res.status(), StatusCode::OK);
+            let completed: AccountBridgeLoginAttempt =
+                serde_json::from_slice(poll_res.body()).map_err(|e| e.to_string())?;
+            let conn = completed.connection.ok_or("missing connection")?;
+            let refresh_res = protocol
+                .handle(
+                    "main",
+                    json_request(
+                        Method::POST,
+                        &format!(
+                            "/api/me/account-bridge-connections/{}/model-catalog/refresh",
+                            conn.id
+                        ),
+                        serde_json::to_vec(&json!({ "expectedConnectionRevision": conn.revision }))
+                            .map_err(|e| e.to_string())?,
+                    ),
+                )
+                .await;
+            checked_eq!(refresh_res.status(), StatusCode::OK);
+
+            let caps_after = read_capabilities(protocol).await?;
+            let bridge_after = cap_entry(&caps_after, RuntimeCapabilityId::ModelAccountBridge)?;
+            checked_eq!(bridge_after.state(), RuntimeCapabilityState::Unavailable);
+            checked_eq!(
+                bridge_after.reason_code(),
+                RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven
+            );
+            let sel_after = cap_entry(&caps_after, RuntimeCapabilityId::ModelSelectionV2)?;
+            checked_eq!(sel_after.state(), RuntimeCapabilityState::Unconfigured);
+            checked_eq!(
+                sel_after.reason_code(),
+                RuntimeCapabilityReasonCode::ConfigurationMissing
+            );
+            Ok(())
+        }
+        .await;
+        let closed_a = fixture_a.finish().await;
+        res_a.expect("unproven default capability checks");
+        closed_a.expect("clean shutdown a");
+    })
+    .await;
+
+    // (B) Tamper 1 byte on disk before first launch under production default (a2_2_proven = false):
+    //     blocked/digest check runs BEFORE !a2_2_proven and without spawning any subprocess!
+    Box::pin(async {
+        let bridge_root_b = OwnedRoot::new("ab-cap-digest-tamper").expect("bridge root b");
+        let pid_file_b = bridge_root_b.0.join("plugin.pids");
+        let verified_b = write_verified_fake_bridge(&bridge_root_b.0, "normal", &pid_file_b, None)
+            .expect("verified fake bridge b");
+        let fixture_b =
+            AbLocalFixture::new(&bundle, "ab-cap-digest-tamper", Some(verified_b), None)
+                .await
+                .expect("Prepared Local startup digest tamper");
+
+        let res_b: Result<(), String> = async {
+            let prepared = fixture_b.prepared();
+            let protocol = prepared.protocol();
+            let bin_path = bridge_root_b
+                .0
+                .join(ACCOUNT_BRIDGE_ROOT)
+                .join("wrok-account-bridge");
+            let mut bytes = fs::read(&bin_path).map_err(|e| e.to_string())?;
+            bytes.push(b'\n');
+            fs::write(&bin_path, &bytes).map_err(|e| e.to_string())?;
+
+            let caps = read_capabilities(protocol).await?;
+            let bridge_cap = cap_entry(&caps, RuntimeCapabilityId::ModelAccountBridge)?;
+            checked_eq!(bridge_cap.state(), RuntimeCapabilityState::Unconfigured);
+            checked_eq!(
+                bridge_cap.reason_code(),
+                RuntimeCapabilityReasonCode::AccountBridgeSourceBlocked
+            );
+            checked!(!pid_file_b.exists());
+            Ok(())
+        }
+        .await;
+        let closed_b = fixture_b.finish().await;
+        res_b.expect("disk digest tamper blocked check");
+        closed_b.expect("clean shutdown b");
+    })
+    .await;
+
+    // (C) Hello pluginVersion mismatch flips hello_state to Blocked -> account_bridge_source_blocked.
+    Box::pin(async {
+        let bridge_root_c = OwnedRoot::new("ab-cap-hello-bad").expect("bridge root c");
+        let pid_file_c = bridge_root_c.0.join("plugin.pids");
+        let verified_c =
+            write_verified_fake_bridge(&bridge_root_c.0, "hello-mismatch", &pid_file_c, None)
+                .expect("verified fake bridge c");
+        let opener_c = Arc::new(RecordingBrowserOpener::default());
+        let fixture_c = AbLocalFixture::new_with_proven(
+            &bundle,
+            "ab-cap-hello-bad",
+            Some(verified_c),
+            Some(opener_c),
+            true,
+        )
+        .await
+        .expect("Prepared Local startup hello mismatch");
+
+        let res_c: Result<(), String> = async {
+            let prepared = fixture_c.prepared();
+            let protocol = prepared.protocol();
+
+            // Before first spawn: healthy disk digest + proven + 0 connections -> unconfigured
+            // (proving zero chicken-and-egg deadlock and zero spawn during GET).
+            let caps_before = read_capabilities(protocol).await?;
+            let bridge_before = cap_entry(&caps_before, RuntimeCapabilityId::ModelAccountBridge)?;
+            checked_eq!(bridge_before.state(), RuntimeCapabilityState::Unconfigured);
+            checked_eq!(
+                bridge_before.reason_code(),
+                RuntimeCapabilityReasonCode::ModelKeyMissing
+            );
+            checked!(!pid_file_c.exists());
+
+            // First real action triggers hello handshake -> version mismatch -> 503 + Blocked.
+            let begin_res = protocol
+                .handle(
+                    "main",
+                    json_request(
+                        Method::POST,
+                        "/api/me/account-bridge-logins",
+                        serde_json::to_vec(&json!({ "connector": "openai", "name": "Bad Hello" }))
+                            .map_err(|e| e.to_string())?,
+                    ),
+                )
+                .await;
+            checked_eq!(begin_res.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+            let caps_after = read_capabilities(protocol).await?;
+            let bridge_after = cap_entry(&caps_after, RuntimeCapabilityId::ModelAccountBridge)?;
+            checked_eq!(bridge_after.state(), RuntimeCapabilityState::Unconfigured);
+            checked_eq!(
+                bridge_after.reason_code(),
+                RuntimeCapabilityReasonCode::AccountBridgeSourceBlocked
+            );
+            Ok(())
+        }
+        .await;
+        let closed_c = fixture_c.finish().await;
+        res_c.expect("hello mismatch blocked check");
+        closed_c.expect("clean shutdown c");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Root-owned pinned PG17 bundle; explicit include-ignored only"]
+async fn prepared_local_account_bridge_capabilities_unconfigured_ready_expiry_crash_and_disconnect()
+{
+    let bundle = OwnedBundle::materialize().expect("owned pinned PG bundle");
+    let bridge_root = OwnedRoot::new("ab-cap-ready").expect("bridge root");
+    let pid_file = bridge_root.0.join("plugin.pids");
+    let crash_marker = bridge_root.0.join("crashed-once.marker");
+    let verified = write_verified_fake_bridge(
+        &bridge_root.0,
+        "crash-first-infer-then-ok",
+        &pid_file,
+        Some(&crash_marker),
+    )
+    .expect("verified fake bridge");
+    let opener = Arc::new(RecordingBrowserOpener::default());
+    let fixture = AbLocalFixture::new_with_proven(
+        &bundle,
+        "ab-cap-ready",
+        Some(verified),
+        Some(opener),
+        true,
+    )
+    .await
+    .expect("Prepared Local startup proven");
+
+    let res: Result<(), String> = async {
+        let prepared = fixture.prepared();
+        let protocol = prepared.protocol();
+
+        // 1) 0 connections -> unconfigured + model_key_missing, model_selection_v2 unconfigured,
+        //    zero child processes spawned on GET.
+        let caps0 = read_capabilities(protocol).await?;
+        checked_eq!(
+            cap_entry(&caps0, RuntimeCapabilityId::ModelAccountBridge)?.state(),
+            RuntimeCapabilityState::Unconfigured
+        );
+        checked_eq!(
+            cap_entry(&caps0, RuntimeCapabilityId::ModelAccountBridge)?.reason_code(),
+            RuntimeCapabilityReasonCode::ModelKeyMissing
+        );
+        checked_eq!(
+            cap_entry(&caps0, RuntimeCapabilityId::ModelSelectionV2)?.state(),
+            RuntimeCapabilityState::Unconfigured
+        );
+        checked!(!pid_file.exists());
+
+        // 2) Complete real login (no catalog refresh yet) -> provider_unproven, v2 unconfigured.
+        let begin_res = protocol
+            .handle(
+                "main",
+                json_request(
+                    Method::POST,
+                    "/api/me/account-bridge-logins",
+                    serde_json::to_vec(&json!({ "connector": "openai", "name": "Ready Acc" }))
+                        .map_err(|e| e.to_string())?,
+                ),
+            )
+            .await;
+        checked_eq!(begin_res.status(), StatusCode::CREATED);
+        let attempt: AccountBridgeLoginAttempt =
+            serde_json::from_slice(begin_res.body()).map_err(|e| e.to_string())?;
+        let poll_res = protocol
+            .handle(
+                "main",
+                empty_get(&format!(
+                    "/api/me/account-bridge-logins/{}",
+                    attempt.attempt_id
+                )),
+            )
+            .await;
+        checked_eq!(poll_res.status(), StatusCode::OK);
+        let completed: AccountBridgeLoginAttempt =
+            serde_json::from_slice(poll_res.body()).map_err(|e| e.to_string())?;
+        let conn_id = completed.connection_id.ok_or("missing connection_id")?;
+        let conn_uuid = uuid::Uuid::parse_str(&conn_id).map_err(|e| e.to_string())?;
+
+        let caps_no_cat = read_capabilities(protocol).await?;
+        checked_eq!(
+            cap_entry(&caps_no_cat, RuntimeCapabilityId::ModelAccountBridge)?.state(),
+            RuntimeCapabilityState::Unavailable
+        );
+        checked_eq!(
+            cap_entry(&caps_no_cat, RuntimeCapabilityId::ModelAccountBridge)?.reason_code(),
+            RuntimeCapabilityReasonCode::ProviderUnproven
+        );
+        checked_eq!(
+            cap_entry(&caps_no_cat, RuntimeCapabilityId::ModelSelectionV2)?.state(),
+            RuntimeCapabilityState::Unconfigured
+        );
+
+        // 3) Refresh catalog -> BOTH model_account_bridge and model_selection_v2 become Ready!
+        let refresh_res = protocol
+            .handle(
+                "main",
+                json_request(
+                    Method::POST,
+                    &format!("/api/me/account-bridge-connections/{conn_id}/model-catalog/refresh"),
+                    serde_json::to_vec(&json!({ "expectedConnectionRevision": 1 }))
+                        .map_err(|e| e.to_string())?,
+                ),
+            )
+            .await;
+        checked_eq!(refresh_res.status(), StatusCode::OK);
+        let _: AccountBridgeModelCatalogRefresh =
+            serde_json::from_slice(refresh_res.body()).map_err(|e| e.to_string())?;
+        let catalog_res = protocol
+            .handle("main", empty_get("/api/me/account-bridge-model-catalog"))
+            .await;
+        checked_eq!(catalog_res.status(), StatusCode::OK);
+        let page: AccountBridgeModelCatalogPage =
+            serde_json::from_slice(catalog_res.body()).map_err(|e| e.to_string())?;
+        let first_model = page.models.first().ok_or("empty bridge catalog")?;
+
+        let caps_ready = read_capabilities(protocol).await?;
+        checked_eq!(
+            cap_entry(&caps_ready, RuntimeCapabilityId::ModelAccountBridge)?.state(),
+            RuntimeCapabilityState::Ready
+        );
+        checked_eq!(
+            cap_entry(&caps_ready, RuntimeCapabilityId::ModelAccountBridge)?.reason_code(),
+            RuntimeCapabilityReasonCode::CurrentChecksAvailable
+        );
+        checked_eq!(
+            cap_entry(&caps_ready, RuntimeCapabilityId::ModelSelectionV2)?.state(),
+            RuntimeCapabilityState::Ready
+        );
+        checked_eq!(
+            cap_entry(&caps_ready, RuntimeCapabilityId::ModelSelectionV2)?.reason_code(),
+            RuntimeCapabilityReasonCode::CurrentChecksAvailable
+        );
+
+        // 4) Runtime subprocess crash during infer MUST NOT poison hello_state to Blocked.
+        let thread = ThreadIdentity::new(prepared.auth_context().deployment())
+            .mint_from_entropy([0x79; 16]);
+        let run_res = protocol
+            .handle(
+                "main",
+                json_request(
+                    Method::POST,
+                    &format!("/api/threads/{}/runs", thread.as_str()),
+                    serde_json::to_vec(&json!({
+                        "runId": "ab-cap-crash-run",
+                        "botId": "desktop-assistant",
+                        "anchor": { "kind": "direct_bot" },
+                        "message": "Trigger gen-1 runtime crash.",
+                        "modelSelection": {
+                            "schemaVersion": 2,
+                            "source": "account_bridge",
+                            "connectionId": conn_id,
+                            "expectedConnectionRevision": 1,
+                            "modelId": first_model.model_id,
+                            "expectedCatalogRevision": first_model.catalog_revision
+                        }
+                    }))
+                    .map_err(|e| e.to_string())?,
+                ),
+            )
+            .await;
+        checked_eq!(run_res.status(), StatusCode::CREATED);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let client = prepared.pool().get().await.map_err(|e| e.to_string())?;
+            let status: String = client
+                .query_one(
+                    "SELECT status FROM public.runs WHERE run_id = 'ab-cap-crash-run'",
+                    &[],
+                )
+                .await
+                .map_err(|e| e.to_string())?
+                .get(0);
+            if status != "running" {
+                checked_eq!(status, "reconciliation_required");
+                break;
+            }
+            require(
+                tokio::time::Instant::now() < deadline,
+                "crash run did not finish",
+            )?;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let caps_after_crash = read_capabilities(protocol).await?;
+        checked_eq!(
+            cap_entry(&caps_after_crash, RuntimeCapabilityId::ModelAccountBridge)?.state(),
+            RuntimeCapabilityState::Ready
+        );
+
+        // 5) Stale catalog (> 24h) -> provider_unproven while active catalog keeps v2 Ready;
+        //    re-refreshing (on gen-2 respawn) returns model_account_bridge to Ready!
+        {
+            let client = prepared.pool().get().await.map_err(|e| e.to_string())?;
+            client
+                .execute(
+                    "UPDATE public.account_bridge_model_catalogs \
+                     SET refreshed_at = statement_timestamp() - interval '25 hours' \
+                     WHERE connection_id = $1",
+                    &[&conn_uuid],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let caps_stale = read_capabilities(protocol).await?;
+        checked_eq!(
+            cap_entry(&caps_stale, RuntimeCapabilityId::ModelAccountBridge)?.state(),
+            RuntimeCapabilityState::Unavailable
+        );
+        checked_eq!(
+            cap_entry(&caps_stale, RuntimeCapabilityId::ModelAccountBridge)?.reason_code(),
+            RuntimeCapabilityReasonCode::ProviderUnproven
+        );
+        checked_eq!(
+            cap_entry(&caps_stale, RuntimeCapabilityId::ModelSelectionV2)?.state(),
+            RuntimeCapabilityState::Ready
+        );
+        let refresh2 = protocol
+            .handle(
+                "main",
+                json_request(
+                    Method::POST,
+                    &format!("/api/me/account-bridge-connections/{conn_id}/model-catalog/refresh"),
+                    serde_json::to_vec(&json!({ "expectedConnectionRevision": 1 }))
+                        .map_err(|e| e.to_string())?,
+                ),
+            )
+            .await;
+        checked_eq!(refresh2.status(), StatusCode::OK);
+        let caps_fresh2 = read_capabilities(protocol).await?;
+        checked_eq!(
+            cap_entry(&caps_fresh2, RuntimeCapabilityId::ModelAccountBridge)?.state(),
+            RuntimeCapabilityState::Ready
+        );
+
+        // 6) Mismatched auth_generation (restore axis) -> provider_expired & v2 unconfigured.
+        {
+            let client = prepared.pool().get().await.map_err(|e| e.to_string())?;
+            client
+                .execute(
+                    "UPDATE public.account_bridge_connections \
+                     SET auth_generation = auth_generation + 1 \
+                     WHERE id = $1",
+                    &[&conn_uuid],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let caps_lagged = read_capabilities(protocol).await?;
+        checked_eq!(
+            cap_entry(&caps_lagged, RuntimeCapabilityId::ModelAccountBridge)?.state(),
+            RuntimeCapabilityState::Unavailable
+        );
+        checked_eq!(
+            cap_entry(&caps_lagged, RuntimeCapabilityId::ModelAccountBridge)?.reason_code(),
+            RuntimeCapabilityReasonCode::ProviderExpired
+        );
+        checked_eq!(
+            cap_entry(&caps_lagged, RuntimeCapabilityId::ModelSelectionV2)?.state(),
+            RuntimeCapabilityState::Unconfigured
+        );
+        {
+            let client = prepared.pool().get().await.map_err(|e| e.to_string())?;
+            client
+                .execute(
+                    "UPDATE public.account_bridge_connections \
+                     SET auth_generation = auth_generation - 1 \
+                     WHERE id = $1",
+                    &[&conn_uuid],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+
+        // 7) rotation_pending < 60s -> provider_unproven; > 60s -> provider_expired;
+        //    auth_required -> provider_expired.
+        let op_id = uuid::Uuid::now_v7();
+        let saved_secret_id: uuid::Uuid;
+        {
+            let client = prepared.pool().get().await.map_err(|e| e.to_string())?;
+            let row = client
+                .query_one(
+                    "SELECT deployment_id, tenant_id, owner_user_id, revision, \
+                            credential_generation, auth_generation, current_secret_id \
+                     FROM public.account_bridge_connections WHERE id = $1",
+                    &[&conn_uuid],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let dep: String = row.get(0);
+            let ten: String = row.get(1);
+            let owner: String = row.get(2);
+            let rev: i64 = row.get(3);
+            let cred_gen: i64 = row.get(4);
+            let auth_gen: i64 = row.get(5);
+            saved_secret_id = row.get(6);
+            client
+                .execute(
+                    "INSERT INTO public.account_bridge_operations \
+                     (id, connection_id, deployment_id, tenant_id, owner_user_id, \
+                      expected_revision, auth_generation, from_generation, to_generation, \
+                      state, candidate_secret_id, token_admitted_at, \
+                      created_at, updated_at, completed_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', NULL, NULL, \
+                             statement_timestamp(), statement_timestamp(), NULL)",
+                    &[
+                        &op_id,
+                        &conn_uuid,
+                        &dep,
+                        &ten,
+                        &owner,
+                        &rev,
+                        &auth_gen,
+                        &cred_gen,
+                        &(cred_gen + 1),
+                    ],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            client
+                .execute(
+                    "UPDATE public.account_bridge_connections \
+                     SET state = 'rotation_pending', pending_operation_id = $1 \
+                     WHERE id = $2",
+                    &[&op_id, &conn_uuid],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let caps_rot_fresh = read_capabilities(protocol).await?;
+        checked_eq!(
+            cap_entry(&caps_rot_fresh, RuntimeCapabilityId::ModelAccountBridge)?.state(),
+            RuntimeCapabilityState::Unavailable
+        );
+        checked_eq!(
+            cap_entry(&caps_rot_fresh, RuntimeCapabilityId::ModelAccountBridge)?.reason_code(),
+            RuntimeCapabilityReasonCode::ProviderUnproven
+        );
+        {
+            let client = prepared.pool().get().await.map_err(|e| e.to_string())?;
+            client
+                .execute(
+                    "UPDATE public.account_bridge_operations \
+                     SET created_at = statement_timestamp() - interval '90 seconds' \
+                     WHERE id = $1",
+                    &[&op_id],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let caps_rot_expired = read_capabilities(protocol).await?;
+        checked_eq!(
+            cap_entry(&caps_rot_expired, RuntimeCapabilityId::ModelAccountBridge)?.state(),
+            RuntimeCapabilityState::Unavailable
+        );
+        checked_eq!(
+            cap_entry(&caps_rot_expired, RuntimeCapabilityId::ModelAccountBridge)?.reason_code(),
+            RuntimeCapabilityReasonCode::ProviderExpired
+        );
+        // Check auth_required -> provider_expired & v2 unconfigured, then restore ready before disconnect.
+        {
+            let client = prepared.pool().get().await.map_err(|e| e.to_string())?;
+            client
+                .execute(
+                    "UPDATE public.account_bridge_connections \
+                     SET state = 'auth_required', current_secret_id = NULL, pending_operation_id = NULL \
+                     WHERE id = $1",
+                    &[&conn_uuid],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            client
+                .execute(
+                    "UPDATE public.account_bridge_operations \
+                     SET state = 'cleared', completed_at = statement_timestamp() \
+                     WHERE id = $1",
+                    &[&op_id],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let caps_auth_req = read_capabilities(protocol).await?;
+        checked_eq!(
+            cap_entry(&caps_auth_req, RuntimeCapabilityId::ModelAccountBridge)?.state(),
+            RuntimeCapabilityState::Unavailable
+        );
+        checked_eq!(
+            cap_entry(&caps_auth_req, RuntimeCapabilityId::ModelAccountBridge)?.reason_code(),
+            RuntimeCapabilityReasonCode::ProviderExpired
+        );
+        checked_eq!(
+            cap_entry(&caps_auth_req, RuntimeCapabilityId::ModelSelectionV2)?.state(),
+            RuntimeCapabilityState::Unconfigured
+        );
+        {
+            let client = prepared.pool().get().await.map_err(|e| e.to_string())?;
+            client
+                .execute(
+                    "UPDATE public.account_bridge_connections \
+                     SET state = 'ready', current_secret_id = $1 \
+                     WHERE id = $2",
+                    &[&saved_secret_id, &conn_uuid],
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+
+        // 8) Local disconnect (state = 'missing') -> back to unconfigured + model_key_missing.
+        let disc_res = protocol
+            .handle(
+                "main",
+                json_request(
+                    Method::DELETE,
+                    &format!("/api/me/account-bridge-connections/{conn_id}"),
+                    serde_json::to_vec(&json!({ "expectedConnectionRevision": 1 }))
+                        .map_err(|e| e.to_string())?,
+                ),
+            )
+            .await;
+        checked_eq!(disc_res.status(), StatusCode::OK);
+        let caps_disc = read_capabilities(protocol).await?;
+        checked_eq!(
+            cap_entry(&caps_disc, RuntimeCapabilityId::ModelAccountBridge)?.state(),
+            RuntimeCapabilityState::Unconfigured
+        );
+        checked_eq!(
+            cap_entry(&caps_disc, RuntimeCapabilityId::ModelAccountBridge)?.reason_code(),
+            RuntimeCapabilityReasonCode::ModelKeyMissing
+        );
+        checked_eq!(
+            cap_entry(&caps_disc, RuntimeCapabilityId::ModelSelectionV2)?.state(),
+            RuntimeCapabilityState::Unconfigured
+        );
+        Ok(())
+    }
+    .await;
+
+    let closed = fixture.finish().await;
+    res.expect("unconfigured/ready/expiry/crash/disconnect capability checks");
+    closed.expect("clean shutdown");
+    for pid in read_recorded_pids(&pid_file).expect("recorded PIDs") {
+        assert!(!pid_is_alive(pid), "plugin PID {pid} leaked after shutdown");
+    }
 }
