@@ -68,6 +68,7 @@ use openmybot_contracts::native_control::{
     GrantNativeTargetRequest, RequestNativeOsPermissionRequest,
 };
 use openmybot_contracts::people::CurrentUserResponse;
+use openmybot_contracts::policy::{ActionPolicyDocument, ActionPolicyMode, ActionPolicyResponse};
 use openmybot_contracts::reconciliation::{
     MAX_RUN_RECONCILIATION_RESPONSE_BYTES, RunReconciliationQuery,
 };
@@ -84,6 +85,10 @@ use openmybot_contracts::request_binding::{
     RememberPreferenceSessionFacts, RequestBindingIssuer, RequestBindingOwnerLease,
     RequestBindingOwnerObservation, SourceRunArtifactIdsCurrentCheck,
     SourceRunArtifactIdsCurrentTarget, VerifiedHostRequestBinding,
+};
+use openmybot_contracts::screen::{
+    MAX_SCREEN_INPUT_BODY_BYTES, ScreenControlBody, ScreenControlRequest, ScreenInputBody,
+    ScreenInputRequest, ScreenSessionRequest, ScreenSessionTarget, ScreenViewerBindingRequest,
 };
 
 use openmybot_contracts::request_binding::{
@@ -142,6 +147,43 @@ pub const DESKTOP_TAURI_COMMANDS: [&str; 3] = [
     DESKTOP_STRUCTURED_CLOSE_COMMAND,
     DESKTOP_WINDOW_CHROME_COMMAND,
 ];
+
+/// Derive the exact host-minted WebView origin for a validated custom protocol scheme, matching
+/// [`crate::tauri_lifecycle::DesktopWindowLifecycle`].
+pub fn desktop_main_webview_origin(scheme: &str) -> Result<String, TauriHostError> {
+    if !valid_scheme(scheme) {
+        return Err(TauriHostError::InvalidScheme);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Ok(format!("http://{scheme}.localhost"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(format!("{scheme}://localhost"))
+    }
+}
+
+/// Host callback invoked synchronously when a bound native window unbinds so its active human
+/// screen leases are ended immediately (`spec revision R487`).
+pub type DesktopScreenUnbindHook = Arc<dyn Fn(&str, u64) + Send + Sync>;
+
+struct DesktopScreenHostAttachment {
+    origin: String,
+    ws_url: String,
+    csp_header: http::HeaderValue,
+    on_window_unbound: Option<DesktopScreenUnbindHook>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DesktopPolicyBody {
+    mode: ActionPolicyMode,
+    #[serde(default)]
+    deny: Option<Vec<String>>,
+    #[serde(default)]
+    allow: Option<Vec<String>>,
+}
 
 /// Host registration/open error without leaking filesystem content.
 #[derive(Debug, thiserror::Error)]
@@ -1506,6 +1548,7 @@ pub struct DesktopTauriProtocol {
         Option<Arc<crate::local_confirmation_authority::PostgresLocalConfirmationAuthority>>,
     os_locale: UiLocale,
     first_frame_projection: Option<crate::DesktopUiPreferenceStore>,
+    screen_attachment: OnceLock<DesktopScreenHostAttachment>,
     #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
     local_confirmation: OnceLock<LocalConfirmationHost>,
 }
@@ -1643,9 +1686,86 @@ impl DesktopTauriProtocol {
             local_capability_authority: None,
             os_locale: detect_os_locale(),
             first_frame_projection: None,
+            screen_attachment: OnceLock::new(),
             #[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
             local_confirmation: OnceLock::new(),
         }
+    }
+
+    /// Attach the bound Desktop loopback screen endpoint (`127.0.0.1:<port>`) and optional
+    /// window-unbind lease hook before any window is bound or UI document is served.
+    pub fn attach_screen_transport_endpoint(
+        &self,
+        scheme: &str,
+        port: u16,
+        on_window_unbound: Option<DesktopScreenUnbindHook>,
+    ) -> Result<(), TauriHostError> {
+        if port == 0 {
+            return Err(TauriHostError::InvalidScheme);
+        }
+        let origin = desktop_main_webview_origin(scheme)?;
+        let windows = self
+            .windows
+            .read()
+            .map_err(|_| TauriHostError::AuthorityUnavailable)?;
+        if !windows.is_empty() {
+            return Err(TauriHostError::ProtocolAlreadyReady);
+        }
+        drop(windows);
+        let csp_str = format!(
+            "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; \
+             connect-src 'self' ws://127.0.0.1:{port}; img-src 'self' data: blob:; font-src 'self'; \
+             object-src 'none'; base-uri 'none'; form-action 'self'; frame-src 'self'; \
+             frame-ancestors 'none'; worker-src 'none'; manifest-src 'none'; media-src 'none'"
+        );
+        let csp_header = http::HeaderValue::from_str(&csp_str)
+            .map_err(|_| TauriHostError::AuthorityUnavailable)?;
+        self.screen_attachment
+            .set(DesktopScreenHostAttachment {
+                origin,
+                ws_url: format!("ws://127.0.0.1:{port}/api/screen"),
+                csp_header,
+                on_window_unbound,
+            })
+            .map_err(|_| TauriHostError::ProtocolAlreadyReady)
+    }
+
+    fn current_csp(&self) -> http::HeaderValue {
+        self.screen_attachment
+            .get()
+            .map(|attachment| attachment.csp_header.clone())
+            .unwrap_or_else(|| CSP.parse().expect("static CSP"))
+    }
+
+    #[cfg(all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    ))]
+    pub(crate) fn screen_window_authority(
+        &self,
+        label: &str,
+    ) -> Result<Option<(AuthContext, u64, CancellationToken)>, TauriHostError> {
+        self.authority(label).map(|entry| {
+            entry.map(|authority| (authority.auth, authority.binding_id, authority.closed))
+        })
+    }
+
+    #[cfg(all(
+        feature = "desktop-local-runtime",
+        any(target_os = "macos", target_os = "windows")
+    ))]
+    pub(crate) fn screen_window_binding_current(
+        &self,
+        label: &str,
+        binding_id: u64,
+        closed: &CancellationToken,
+    ) -> bool {
+        !closed.is_cancelled()
+            && matches!(
+                self.authority(label),
+                Ok(Some(current))
+                    if current.binding_id == binding_id && !current.closed.is_cancelled()
+            )
     }
 
     /// Bind a host-selected, value-only cache for first paint when the authoritative row is absent.
@@ -1766,9 +1886,9 @@ impl DesktopTauriProtocol {
         Ok(self.with_current_identity_source(source))
     }
 
-    /// Bind one host-created webview label to verified local session authority.
+    /// Attach a verified recovery read gate for Desktop Local runtime admission before binding any window.
     #[cfg(all(feature = "desktop-local-runtime", unix))]
-    pub(crate) fn with_recovery_read_gate(
+    pub fn with_recovery_read_gate(
         self,
         gate: openmybot_infra::recovery_control::RecoveryReadGate,
         pool: &openmybot_infra::db::pool::DatabasePool,
@@ -1920,9 +2040,17 @@ impl DesktopTauriProtocol {
             ) {
                 reads.close_binding(binding.identity());
             }
+            let unbound_binding_id = authority.binding_id;
             drop(authority);
             self.structured_events
                 .close_window(&WindowLabel::new(label.to_owned()));
+            if let Some(hook) = self
+                .screen_attachment
+                .get()
+                .and_then(|attachment| attachment.on_window_unbound.as_ref())
+            {
+                hook(label, unbound_binding_id);
+            }
             return Ok(true);
         }
         Ok(false)
@@ -2143,6 +2271,12 @@ impl DesktopTauriProtocol {
         if path == "/api/native" || path.starts_with("/api/native/") {
             return Box::pin(self.native_control(label, request, authority)).await;
         }
+        if path == "/api/screen" || path.starts_with("/api/screen/") {
+            return Box::pin(self.screen_routes(label, request, authority)).await;
+        }
+        if path == "/api/computers" || path.starts_with("/api/computers/") {
+            return Box::pin(self.computers_policy(label, request, authority)).await;
+        }
         if path == "/api/memories" || path.starts_with("/api/memories/") {
             return self.memories(label, request, authority).await;
         }
@@ -2210,6 +2344,13 @@ impl DesktopTauriProtocol {
         }
         if path == "/api/threads/mint" {
             return self.thread_mint(request, authority).await;
+        }
+        if let Some(raw_thread_id) = path
+            .strip_prefix("/api/threads/")
+            .and_then(|rest| rest.strip_suffix("/computer"))
+            .filter(|id| !id.is_empty() && !id.contains('/'))
+        {
+            return Box::pin(self.thread_computer(label, request, authority, raw_thread_id)).await;
         }
         if let Some(route) = thread_route(&path) {
             if let ThreadRoute::Reconciliation {
@@ -2344,7 +2485,13 @@ impl DesktopTauriProtocol {
                     values = (projection.theme, projection.locale);
                 }
             }
-            return index_response(&self.index, values.0, values.1, self.os_locale);
+            return index_response(
+                &self.index,
+                values.0,
+                values.1,
+                self.os_locale,
+                self.current_csp(),
+            );
         }
         self.asset(&path)
     }
@@ -4483,6 +4630,275 @@ impl DesktopTauriProtocol {
         }
     }
 
+    async fn screen_routes(
+        &self,
+        label: &str,
+        mut request: Request<Vec<u8>>,
+        authority: WindowAuthority,
+    ) -> Response<Vec<u8>> {
+        if let Err(error) = self.native_control_binding_current(label, &authority) {
+            request.body_mut().fill(0);
+            return error_response(error);
+        }
+        if !(authority.auth.has_role(Role::User) || authority.auth.has_role(Role::Admin)) {
+            request.body_mut().fill(0);
+            return error_response(AppError::NotVisible);
+        }
+
+        enum ScreenRoute {
+            Sessions,
+            Control,
+            Input,
+        }
+
+        let route = match request.uri().path() {
+            "/api/screen/sessions" => ScreenRoute::Sessions,
+            "/api/screen/control" => ScreenRoute::Control,
+            "/api/screen/input" => ScreenRoute::Input,
+            _ => {
+                request.body_mut().fill(0);
+                return empty_response(StatusCode::NOT_FOUND);
+            }
+        };
+        if request.method() != Method::POST {
+            request.body_mut().fill(0);
+            return empty_response(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        if request.uri().query().is_some() {
+            request.body_mut().fill(0);
+            return error_response(AppError::MalformedPayload { field: "query" });
+        }
+
+        enum ParsedScreenPayload {
+            Sessions(ScreenSessionTarget),
+            Control(ScreenControlBody),
+            Input(ScreenInputBody),
+        }
+
+        let payload = match route {
+            ScreenRoute::Sessions => {
+                match parse_sensitive_body::<ScreenSessionTarget>(&mut request, API_BODY_MAX_BYTES)
+                {
+                    Ok(body) => ParsedScreenPayload::Sessions(body),
+                    Err(error) => return sensitive_body_error_response(error),
+                }
+            }
+            ScreenRoute::Control => {
+                match parse_sensitive_body::<ScreenControlBody>(&mut request, API_BODY_MAX_BYTES) {
+                    Ok(body) => ParsedScreenPayload::Control(body),
+                    Err(error) => return sensitive_body_error_response(error),
+                }
+            }
+            ScreenRoute::Input => {
+                match parse_sensitive_body::<ScreenInputBody>(
+                    &mut request,
+                    MAX_SCREEN_INPUT_BODY_BYTES,
+                ) {
+                    Ok(body) => ParsedScreenPayload::Input(body),
+                    Err(error) => return sensitive_body_error_response(error),
+                }
+            }
+        };
+
+        let Some(attachment) = self.screen_attachment.get() else {
+            return error_response(AppError::DependencyUnavailable {
+                dependency: "screen_sessions",
+            });
+        };
+        let binding = ScreenViewerBindingRequest::Desktop {
+            origin: attachment.origin.clone(),
+            window_label: label.to_owned(),
+            window_binding: authority.binding_id,
+        };
+        let write = matches!(
+            payload,
+            ParsedScreenPayload::Control(_) | ParsedScreenPayload::Input(_)
+        );
+        let command = match payload {
+            ParsedScreenPayload::Sessions(target) => {
+                AppCommand::IssueScreenSession(ScreenSessionRequest { target, binding })
+            }
+            ParsedScreenPayload::Control(body) => {
+                AppCommand::ControlScreenSession(ScreenControlRequest {
+                    target: body.target,
+                    action: body.action,
+                    binding,
+                })
+            }
+            ParsedScreenPayload::Input(body) => {
+                AppCommand::ApplyScreenInput(ScreenInputRequest::from_body(body, binding))
+            }
+        };
+
+        if let Err(error) = self.native_control_binding_current(label, &authority) {
+            return error_response(error);
+        }
+        let result = self
+            .transport
+            .execute(authority.auth.clone(), command)
+            .await;
+        if let Err(error) = self.native_control_binding_current(label, &authority) {
+            return if write
+                && (result.is_ok()
+                    || matches!(
+                        result,
+                        Err(AppError::ReconciliationRequired { accepted: true })
+                    ))
+            {
+                error_response(AppError::ReconciliationRequired { accepted: true })
+            } else {
+                error_response(error)
+            };
+        }
+
+        match result {
+            Ok(AppReply::ScreenSession(ticket)) => {
+                json_response(&ticket.with_ws_url(attachment.ws_url.clone()))
+            }
+            Ok(AppReply::ScreenControl(state)) => json_response(&state),
+            Ok(AppReply::ScreenInputAccepted(accepted)) => json_response(&accepted),
+            Ok(_) => dependency_response(),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn thread_computer(
+        &self,
+        label: &str,
+        mut request: Request<Vec<u8>>,
+        authority: WindowAuthority,
+        raw_thread_id: &str,
+    ) -> Response<Vec<u8>> {
+        if let Err(error) = self.native_control_binding_current(label, &authority) {
+            request.body_mut().fill(0);
+            return error_response(error);
+        }
+        if !(authority.auth.has_role(Role::User) || authority.auth.has_role(Role::Admin)) {
+            request.body_mut().fill(0);
+            return error_response(AppError::NotVisible);
+        }
+        if request.method() != Method::GET {
+            request.body_mut().fill(0);
+            return empty_response(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        if request.uri().query().is_some() {
+            request.body_mut().fill(0);
+            return error_response(AppError::MalformedPayload { field: "query" });
+        }
+        if !request.body().is_empty() {
+            request.body_mut().fill(0);
+            return error_response(AppError::MalformedPayload { field: "body" });
+        }
+        let Some(decoded) = percent_decode_segment(raw_thread_id) else {
+            return error_response(AppError::MalformedPayload { field: "thread_id" });
+        };
+
+        let result = self
+            .transport
+            .execute(
+                authority.auth.clone(),
+                AppCommand::GetThreadComputer {
+                    thread_id: ThreadId::new(decoded),
+                },
+            )
+            .await;
+        if let Err(error) = self.native_control_binding_current(label, &authority) {
+            return error_response(error);
+        }
+
+        match result {
+            Ok(AppReply::ThreadComputer(view)) => json_response(&view),
+            Ok(_) => dependency_response(),
+            Err(error) => error_response(error),
+        }
+    }
+
+    async fn computers_policy(
+        &self,
+        label: &str,
+        mut request: Request<Vec<u8>>,
+        authority: WindowAuthority,
+    ) -> Response<Vec<u8>> {
+        if request.uri().path() != "/api/computers/policy" {
+            request.body_mut().fill(0);
+            return empty_response(StatusCode::NOT_FOUND);
+        }
+        let method = request.method().clone();
+        if method != Method::GET && method != Method::PUT {
+            request.body_mut().fill(0);
+            return empty_response(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        if !authority.auth.has_role(Role::Admin) {
+            request.body_mut().fill(0);
+            return error_response(AppError::ForbiddenRole {
+                required: Role::Admin,
+            });
+        }
+        let write = method == Method::PUT;
+        if write && !authority.is_fresh() {
+            request.body_mut().fill(0);
+            return error_response(AppError::SensitiveWriteRefused {
+                reason: SensitiveWriteReason::SessionNotFresh,
+            });
+        }
+        if request.uri().query().is_some() {
+            request.body_mut().fill(0);
+            return error_response(AppError::MalformedPayload { field: "query" });
+        }
+
+        let command = if write {
+            let body = match parse_sensitive_body::<DesktopPolicyBody>(
+                &mut request,
+                CHANNEL_THREAD_BODY_MAX_BYTES,
+            ) {
+                Ok(body) => body,
+                Err(error) => return sensitive_body_error_response(error),
+            };
+            AppCommand::SetActionPolicy {
+                policy: ActionPolicyDocument {
+                    mode: body.mode,
+                    deny: body.deny.unwrap_or_default(),
+                    allow: body.allow.unwrap_or_default(),
+                },
+            }
+        } else {
+            if !request.body().is_empty() {
+                request.body_mut().fill(0);
+                return error_response(AppError::MalformedPayload { field: "body" });
+            }
+            AppCommand::GetActionPolicy
+        };
+
+        if let Err(error) = self.native_control_binding_current(label, &authority) {
+            return error_response(error);
+        }
+        let result = self
+            .transport
+            .execute(authority.auth.clone(), command)
+            .await;
+        if let Err(error) = self.native_control_binding_current(label, &authority) {
+            return if write
+                && (result.is_ok()
+                    || matches!(
+                        result,
+                        Err(AppError::ReconciliationRequired { accepted: true })
+                    ))
+            {
+                error_response(AppError::ReconciliationRequired { accepted: true })
+            } else {
+                error_response(error)
+            };
+        }
+
+        match result {
+            Ok(AppReply::ActionPolicy { policy }) => {
+                json_response(&ActionPolicyResponse { policy })
+            }
+            Ok(_) => dependency_response(),
+            Err(error) => error_response(error),
+        }
+    }
+
     fn native_control_binding_current(
         &self,
         label: &str,
@@ -4510,7 +4926,11 @@ impl DesktopTauriProtocol {
             StaticAssets::Verified(files) => {
                 return match files.get(relative) {
                     Some(body) if body.len() as u64 <= static_asset_max_bytes(relative) => {
-                        static_response(content_type(Path::new(relative)), body.to_vec())
+                        static_response(
+                            content_type(Path::new(relative)),
+                            body.to_vec(),
+                            self.current_csp(),
+                        )
                     }
                     _ => empty_response(StatusCode::NOT_FOUND),
                 };
@@ -4538,7 +4958,7 @@ impl DesktopTauriProtocol {
         if body.len() as u64 > static_asset_max_bytes(relative) {
             return empty_response(StatusCode::NOT_FOUND);
         }
-        static_response(content_type(&canonical), body)
+        static_response(content_type(&canonical), body, self.current_csp())
     }
 }
 
@@ -4729,6 +5149,7 @@ fn index_response(
     theme: Option<UiTheme>,
     locale: Option<UiLocale>,
     os_locale: UiLocale,
+    csp: http::HeaderValue,
 ) -> Response<Vec<u8>> {
     let theme = theme.unwrap_or(UiTheme::System);
     let locale = locale.unwrap_or(os_locale);
@@ -4737,9 +5158,7 @@ fn index_response(
         .replacen(HTML_ROOT_MARKER, &replacement, 1)
         .into_bytes();
     let mut response = response(StatusCode::OK, "text/html; charset=utf-8", body, true);
-    response
-        .headers_mut()
-        .insert(CONTENT_SECURITY_POLICY, CSP.parse().expect("static CSP"));
+    response.headers_mut().insert(CONTENT_SECURITY_POLICY, csp);
     response
 }
 
@@ -4893,11 +5312,9 @@ fn response(
     response
 }
 
-fn static_response(mime: &'static str, body: Vec<u8>) -> Response<Vec<u8>> {
+fn static_response(mime: &'static str, body: Vec<u8>, csp: http::HeaderValue) -> Response<Vec<u8>> {
     let mut response = response(StatusCode::OK, mime, body, false);
-    response
-        .headers_mut()
-        .insert(CONTENT_SECURITY_POLICY, CSP.parse().expect("static CSP"));
+    response.headers_mut().insert(CONTENT_SECURITY_POLICY, csp);
     response.headers_mut().insert(
         http::header::X_CONTENT_TYPE_OPTIONS,
         "nosniff".parse().expect("static nosniff"),
@@ -7962,6 +8379,7 @@ mod tests {
                     Some(theme),
                     Some(locale),
                     UiLocale::En,
+                    CSP.parse().expect("static CSP"),
                 );
                 let body = String::from_utf8(response.into_body()).unwrap();
                 assert_eq!(
@@ -10816,6 +11234,743 @@ mod tests {
             assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(reply.headers()[CACHE_CONTROL], "no-store");
         }
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn desktop_screen_policy_routes_and_csp_match_r487_contract() {
+        use openmybot_application::{AppEventStream, ApplicationService};
+        use openmybot_contracts::auth::AuthContextBuilder;
+        use openmybot_contracts::ids::{ComputerGeneration, ComputerId, TabId};
+        use openmybot_contracts::screen::{
+            ScreenControlAction, ScreenControlMode, ScreenControlState, ScreenInputAccepted,
+            ScreenSessionTicket, ThreadComputerView,
+        };
+        use openmybot_contracts::ui::UiPreferences;
+
+        #[derive(Default)]
+        struct State {
+            lease_owner: Option<(String, u64)>,
+            active_target: Option<ScreenSessionTarget>,
+            policy: Option<ActionPolicyDocument>,
+            last_binding: Option<ScreenViewerBindingRequest>,
+            input_batches: usize,
+        }
+
+        struct FakeScreenPolicyApp {
+            state: Mutex<State>,
+        }
+
+        #[async_trait]
+        impl ApplicationService for FakeScreenPolicyApp {
+            async fn execute(
+                &self,
+                auth: AuthContext,
+                command: AppCommand,
+            ) -> Result<AppReply, AppError> {
+                match command {
+                    AppCommand::GetUiPreferences => {
+                        Ok(AppReply::UiPreferences(UiPreferences::default()))
+                    }
+                    AppCommand::IssueScreenSession(req) => {
+                        let mut st = self.state.lock().unwrap();
+                        st.last_binding = Some(req.binding);
+                        if st.active_target.as_ref() != Some(&req.target) {
+                            return Err(AppError::NotVisible);
+                        }
+                        Ok(AppReply::ScreenSession(ScreenSessionTicket::new(
+                            "openbot.screen.v1",
+                            "obot_screen_0123456789abcdef0123456789abcdef",
+                            1_788_499_230_000,
+                        )))
+                    }
+                    AppCommand::ControlScreenSession(req) => {
+                        let mut st = self.state.lock().unwrap();
+                        if st.active_target.as_ref() != Some(&req.target) {
+                            return Err(AppError::NotVisible);
+                        }
+                        let ScreenViewerBindingRequest::Desktop {
+                            window_label,
+                            window_binding,
+                            ..
+                        } = &req.binding
+                        else {
+                            return Err(AppError::MalformedPayload { field: "binding" });
+                        };
+                        let caller = (window_label.clone(), *window_binding);
+                        st.last_binding = Some(req.binding);
+                        match req.action {
+                            ScreenControlAction::Take => {
+                                st.lease_owner = Some(caller);
+                                Ok(AppReply::ScreenControl(ScreenControlState {
+                                    control: ScreenControlMode::Human,
+                                }))
+                            }
+                            ScreenControlAction::Release => {
+                                if st.lease_owner.as_ref() != Some(&caller) {
+                                    return Err(AppError::RequestConflict {
+                                        resource: "screen_control",
+                                    });
+                                }
+                                st.lease_owner = None;
+                                Ok(AppReply::ScreenControl(ScreenControlState {
+                                    control: ScreenControlMode::Bot,
+                                }))
+                            }
+                            ScreenControlAction::Stop => {
+                                // Stop does not require holding a lease.
+                                st.lease_owner = None;
+                                st.active_target = None;
+                                Ok(AppReply::ScreenControl(ScreenControlState {
+                                    control: ScreenControlMode::None,
+                                }))
+                            }
+                        }
+                    }
+                    AppCommand::ApplyScreenInput(req) => {
+                        let mut st = self.state.lock().unwrap();
+                        let ScreenViewerBindingRequest::Desktop {
+                            window_label,
+                            window_binding,
+                            ..
+                        } = req.binding()
+                        else {
+                            return Err(AppError::MalformedPayload { field: "binding" });
+                        };
+                        let caller = (window_label.clone(), *window_binding);
+                        if st.lease_owner.as_ref() != Some(&caller) {
+                            return Err(AppError::RequestConflict {
+                                resource: "screen_control",
+                            });
+                        }
+                        st.input_batches += req.events().len();
+                        Ok(AppReply::ScreenInputAccepted(ScreenInputAccepted {
+                            accepted: true,
+                        }))
+                    }
+                    AppCommand::GetThreadComputer { thread_id } => {
+                        let st = self.state.lock().unwrap();
+                        if thread_id.as_str() == "thr-missing" {
+                            return Err(AppError::NotVisible);
+                        }
+                        let control = if st.active_target.is_none() {
+                            ScreenControlMode::None
+                        } else if st.lease_owner.is_some() {
+                            ScreenControlMode::Human
+                        } else {
+                            ScreenControlMode::Bot
+                        };
+                        Ok(AppReply::ThreadComputer(ThreadComputerView {
+                            target: st.active_target.clone(),
+                            url: st
+                                .active_target
+                                .as_ref()
+                                .map(|_| "https://example.com/".to_owned()),
+                            title: st.active_target.as_ref().map(|_| "Example".to_owned()),
+                            control,
+                        }))
+                    }
+                    AppCommand::GetActionPolicy => {
+                        if !auth.has_role(Role::Admin) {
+                            return Err(AppError::ForbiddenRole {
+                                required: Role::Admin,
+                            });
+                        }
+                        Ok(AppReply::ActionPolicy {
+                            policy: self.state.lock().unwrap().policy.clone(),
+                        })
+                    }
+                    AppCommand::SetActionPolicy { policy } => {
+                        if !auth.has_role(Role::Admin) {
+                            return Err(AppError::ForbiddenRole {
+                                required: Role::Admin,
+                            });
+                        }
+                        self.state.lock().unwrap().policy = Some(policy.clone());
+                        Ok(AppReply::ActionPolicy {
+                            policy: Some(policy),
+                        })
+                    }
+                    _ => Err(AppError::NotVisible),
+                }
+            }
+
+            async fn subscribe(
+                &self,
+                _auth: AuthContext,
+                _request: SubscriptionRequest,
+            ) -> Result<AppEventStream, AppError> {
+                Err(AppError::NotVisible)
+            }
+        }
+
+        // Tauri command list & capability file remain strictly unchanged.
+        assert_eq!(
+            DESKTOP_TAURI_COMMANDS,
+            [
+                DESKTOP_STRUCTURED_OPEN_COMMAND,
+                DESKTOP_STRUCTURED_CLOSE_COMMAND,
+                DESKTOP_WINDOW_CHROME_COMMAND,
+            ]
+        );
+        let cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/desktop-main.json")).unwrap();
+        assert_eq!(cap["windows"], serde_json::json!(["main"]));
+
+        let target = ScreenSessionTarget {
+            computer_id: ComputerId::new("comp-79"),
+            computer_generation: ComputerGeneration::new(2),
+            tab_id: TabId::new("tab-1"),
+        };
+        let app = Arc::new(FakeScreenPolicyApp {
+            state: Mutex::new(State {
+                active_target: Some(target.clone()),
+                ..State::default()
+            }),
+        });
+        let root = protocol_root();
+        let protocol = Arc::new(
+            DesktopTauriProtocol::open(&root, Arc::new(InProcessTransport::new(app.clone())))
+                .unwrap(),
+        );
+
+        // Port 0 and invalid scheme fail closed.
+        assert!(matches!(
+            protocol.attach_screen_transport_endpoint("wrokbot", 0, None),
+            Err(TauriHostError::InvalidScheme)
+        ));
+        assert!(matches!(
+            protocol.attach_screen_transport_endpoint("https", 45_123, None),
+            Err(TauriHostError::InvalidScheme)
+        ));
+
+        let unbound_records = Arc::new(Mutex::new(Vec::<(String, u64)>::new()));
+        let rec = Arc::clone(&unbound_records);
+        protocol
+            .attach_screen_transport_endpoint(
+                "wrokbot",
+                45_123,
+                Some(Arc::new(move |label, binding_id| {
+                    rec.lock().unwrap().push((label.to_owned(), binding_id));
+                })),
+            )
+            .unwrap();
+        // Double attach fails closed.
+        assert!(matches!(
+            protocol.attach_screen_transport_endpoint("wrokbot", 45_124, None),
+            Err(TauriHostError::ProtocolAlreadyReady)
+        ));
+
+        let admin_auth = AuthContextBuilder::from_verified_session(
+            DeploymentId::new("dep-1"),
+            TenantId::new("ten-1"),
+            ActorId::new("owner-1"),
+            AuthGeneration::new(1),
+            true,
+        )
+        .with_role(Role::Admin)
+        .build();
+        let user_auth = AuthContextBuilder::from_verified_session(
+            DeploymentId::new("dep-1"),
+            TenantId::new("ten-1"),
+            ActorId::new("user-1"),
+            AuthGeneration::new(1),
+            false,
+        )
+        .with_role(Role::User)
+        .build();
+        let roleless_auth = AuthContextBuilder::from_verified_session(
+            DeploymentId::new("dep-1"),
+            TenantId::new("ten-1"),
+            ActorId::new("none-1"),
+            AuthGeneration::new(1),
+            false,
+        )
+        .build();
+
+        protocol
+            .bind_window("main", admin_auth.clone(), Some(Duration::from_secs(60)))
+            .unwrap();
+        protocol
+            .bind_window("stale-admin", admin_auth, None)
+            .unwrap();
+        protocol
+            .bind_window("plain-user", user_auth, Some(Duration::from_secs(60)))
+            .unwrap();
+        protocol
+            .bind_window("roleless", roleless_auth, Some(Duration::from_secs(60)))
+            .unwrap();
+
+        let expected_csp = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; \
+             connect-src 'self' ws://127.0.0.1:45123; img-src 'self' data: blob:; font-src 'self'; \
+             object-src 'none'; base-uri 'none'; form-action 'self'; frame-src 'self'; \
+             frame-ancestors 'none'; worker-src 'none'; manifest-src 'none'; media-src 'none'";
+        let idx = protocol
+            .handle(
+                "main",
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/")
+                    .body(Vec::new())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(idx.status(), StatusCode::OK);
+        assert_eq!(idx.headers()[CONTENT_SECURITY_POLICY], expected_csp);
+        let asset = protocol
+            .handle(
+                "main",
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/openmybot-bootstrap.mjs")
+                    .body(Vec::new())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(asset.status(), StatusCode::OK);
+        assert_eq!(asset.headers()[CONTENT_SECURITY_POLICY], expected_csp);
+
+        // POST /api/screen/sessions injects host-minted Desktop binding and wsUrl.
+        let target_body = serde_json::to_vec(&target).unwrap();
+        let issued = protocol
+            .handle(
+                "main",
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/screen/sessions")
+                    .body(target_body.clone())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(issued.status(), StatusCode::OK);
+        assert_eq!(issued.headers()[CACHE_CONTROL], "no-store");
+        let ticket: ScreenSessionTicket = serde_json::from_slice(issued.body()).unwrap();
+        assert_eq!(ticket.ws_url(), Some("ws://127.0.0.1:45123/api/screen"));
+        assert_eq!(
+            app.state.lock().unwrap().last_binding,
+            Some(ScreenViewerBindingRequest::Desktop {
+                origin: desktop_main_webview_origin("wrokbot").unwrap(),
+                window_label: "main".to_owned(),
+                window_binding: 1,
+            })
+        );
+
+        // release without holding lease -> 409; input without lease -> 409.
+        let release_unleased = protocol
+            .handle(
+                "main",
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/screen/control")
+                    .body(
+                        serde_json::to_vec(&serde_json::json!({
+                            "target": target,
+                            "action": "release"
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(release_unleased.status(), StatusCode::CONFLICT);
+        assert_eq!(release_unleased.headers()[CACHE_CONTROL], "no-store");
+
+        let input_unleased = protocol
+            .handle(
+                "main",
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/screen/input")
+                    .body(
+                        serde_json::to_vec(&serde_json::json!({
+                            "target": target,
+                            "events": [{ "kind": "text", "text": "hello" }]
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(input_unleased.status(), StatusCode::CONFLICT);
+
+        // take -> human (works even without fresh session!), input accepted, >16 KiB -> 413,
+        // empty batch -> 400, release -> bot, stop without lease -> 200 none.
+        let taken = protocol
+            .handle(
+                "stale-admin",
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/screen/control")
+                    .body(
+                        serde_json::to_vec(&serde_json::json!({
+                            "target": target,
+                            "action": "take"
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(taken.status(), StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<ScreenControlState>(taken.body())
+                .unwrap()
+                .control,
+            ScreenControlMode::Human
+        );
+
+        let input_ok = protocol
+            .handle(
+                "stale-admin",
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/screen/input")
+                    .body(
+                        serde_json::to_vec(&serde_json::json!({
+                            "target": target,
+                            "events": [{ "kind": "text", "text": "hello" }]
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(input_ok.status(), StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<ScreenInputAccepted>(input_ok.body()).unwrap(),
+            ScreenInputAccepted { accepted: true }
+        );
+
+        let oversized_input = protocol
+            .handle(
+                "stale-admin",
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/screen/input")
+                    .body(vec![b' '; MAX_SCREEN_INPUT_BODY_BYTES + 1])
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(oversized_input.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let empty_input = protocol
+            .handle(
+                "stale-admin",
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/screen/input")
+                    .body(
+                        serde_json::to_vec(&serde_json::json!({
+                            "target": target,
+                            "events": []
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(empty_input.status(), StatusCode::BAD_REQUEST);
+
+        // GET /api/threads/{thread_id}/computer
+        let view_resp = protocol
+            .handle(
+                "main",
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/threads/thr-1/computer")
+                    .body(Vec::new())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(view_resp.status(), StatusCode::OK);
+        assert_eq!(view_resp.headers()[CACHE_CONTROL], "no-store");
+        let view: ThreadComputerView = serde_json::from_slice(view_resp.body()).unwrap();
+        assert_eq!(view.control, ScreenControlMode::Human);
+        assert_eq!(view.target, Some(target.clone()));
+
+        // Thread computer negatives: non-GET 405, query 400, body 400, bad %ZZ 400, roleless 404.
+        assert_eq!(
+            protocol
+                .handle(
+                    "main",
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/threads/thr-1/computer")
+                        .body(Vec::new())
+                        .unwrap(),
+                )
+                .await
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            protocol
+                .handle(
+                    "main",
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/api/threads/thr-1/computer?x=1")
+                        .body(Vec::new())
+                        .unwrap(),
+                )
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            protocol
+                .handle(
+                    "main",
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/api/threads/thr-1/computer")
+                        .body(b"x".to_vec())
+                        .unwrap(),
+                )
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            protocol
+                .handle(
+                    "main",
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/api/threads/%ZZ/computer")
+                        .body(Vec::new())
+                        .unwrap(),
+                )
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            protocol
+                .handle(
+                    "roleless",
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/api/threads/thr-1/computer")
+                        .body(Vec::new())
+                        .unwrap(),
+                )
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // release by holder succeeds, then stop by non-holder succeeds without holding a lease.
+        let released = protocol
+            .handle(
+                "stale-admin",
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/screen/control")
+                    .body(
+                        serde_json::to_vec(&serde_json::json!({
+                            "target": target,
+                            "action": "release"
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(released.status(), StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<ScreenControlState>(released.body())
+                .unwrap()
+                .control,
+            ScreenControlMode::Bot
+        );
+
+        let stopped = protocol
+            .handle(
+                "main",
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/screen/control")
+                    .body(
+                        serde_json::to_vec(&serde_json::json!({
+                            "target": target,
+                            "action": "stop"
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(stopped.status(), StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<ScreenControlState>(stopped.body())
+                .unwrap()
+                .control,
+            ScreenControlMode::None
+        );
+
+        // Screen route negatives: unknown path 404, non-POST 405, query 400.
+        assert_eq!(
+            protocol
+                .handle(
+                    "main",
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/screen/unknown")
+                        .body(Vec::new())
+                        .unwrap(),
+                )
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            protocol
+                .handle(
+                    "main",
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/api/screen/sessions")
+                        .body(Vec::new())
+                        .unwrap(),
+                )
+                .await
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            protocol
+                .handle(
+                    "main",
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/screen/sessions?x=1")
+                        .body(target_body)
+                        .unwrap(),
+                )
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Policy routes: GET/PUT /api/computers/policy.
+        assert_eq!(
+            protocol
+                .handle(
+                    "main",
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/api/computers/policy/status")
+                        .body(Vec::new())
+                        .unwrap(),
+                )
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            protocol
+                .handle(
+                    "main",
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/computers/policy")
+                        .body(Vec::new())
+                        .unwrap(),
+                )
+                .await
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            protocol
+                .handle(
+                    "plain-user",
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri("/api/computers/policy")
+                        .body(Vec::new())
+                        .unwrap(),
+                )
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let stale_put = protocol
+            .handle(
+                "stale-admin",
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/computers/policy")
+                    .body(br#"{"mode":"enforce","allow":["true"]}"#.to_vec())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(stale_put.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(stale_put.body()).unwrap()["code"],
+            "identity_sensitive_write_session_not_fresh"
+        );
+        // Unknown key -> 400; missing/null deny/allow default to empty vecs.
+        assert_eq!(
+            protocol
+                .handle(
+                    "main",
+                    Request::builder()
+                        .method(Method::PUT)
+                        .uri("/api/computers/policy")
+                        .body(br#"{"mode":"enforce","unknown":1}"#.to_vec())
+                        .unwrap(),
+                )
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let saved = protocol
+            .handle(
+                "main",
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/computers/policy")
+                    .body(br#"{"mode":"dry-run","deny":null,"allow":["true"]}"#.to_vec())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        assert_eq!(saved.headers()[CACHE_CONTROL], "no-store");
+        let saved_doc: ActionPolicyResponse = serde_json::from_slice(saved.body()).unwrap();
+        assert_eq!(
+            saved_doc.policy,
+            Some(ActionPolicyDocument {
+                mode: ActionPolicyMode::DryRun,
+                deny: Vec::new(),
+                allow: vec!["true".to_owned()],
+            })
+        );
+        let got = protocol
+            .handle(
+                "main",
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/computers/policy")
+                    .body(Vec::new())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(got.status(), StatusCode::OK);
+        assert_eq!(got.headers()[CACHE_CONTROL], "no-store");
+        assert_eq!(
+            serde_json::from_slice::<ActionPolicyResponse>(got.body()).unwrap(),
+            saved_doc
+        );
+
+        // Unbinding main window triggers the screen lease-release hook with exact (label, binding_id).
+        assert!(protocol.unbind_window("main").unwrap());
+        assert_eq!(
+            unbound_records.lock().unwrap().as_slice(),
+            &[("main".to_owned(), 1)]
+        );
 
         fs::remove_dir_all(root).unwrap();
     }
