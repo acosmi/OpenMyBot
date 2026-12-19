@@ -176,7 +176,7 @@ pub(crate) async fn register_client(
             .await
             .map_err(|_| ApiError::Network)?;
         if response.status() != 200 {
-            return Err(super::status_error(response.status()));
+            return Err(super::response_error(&response).await);
         }
         let body = response
             .text()
@@ -287,7 +287,7 @@ pub(crate) async fn request(
         // 202 is an unknown commit, never a success receipt. Only an acknowledged write refreshes;
         // an ordinary list read cannot release the authenticated owner's unknown-effect latch.
         if response.status() != 200 {
-            return Err(super::status_error(response.status()));
+            return Err(super::response_error(&response).await);
         }
         let text = response
             .text()

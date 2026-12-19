@@ -2,18 +2,23 @@
 
 use leptos::prelude::*;
 use openbot_contracts::people::CurrentUser;
+use openbot_contracts::runtime_capabilities::RuntimeCapabilityId;
 
+#[cfg(target_arch = "wasm32")]
+use crate::api::desktop_transport::is_tauri_host;
 #[cfg(target_arch = "wasm32")]
 use crate::api::{
     load_current_user, load_session_status, require_admin_status, sign_out_current_session,
 };
 use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;
+use crate::local_confirmation::{LocalConfirmationControl, account_menu_shows_local_confirmation};
 use crate::preferences::PreferenceSaveStatus;
 use crate::primitives::{
     Avatar, AvatarSize, Button, ButtonSize, ButtonVariant, IconSize, IconView, LocaleSwitch,
     Notice, NoticePresentation, NoticeTone, ThemeToggle,
 };
+use crate::runtime_capabilities::RuntimeCapabilitiesDirectory;
 
 /// Mount-scoped account and admin visibility projection owned by `AppLayout`.
 #[derive(Clone, Copy)]
@@ -94,6 +99,18 @@ pub(crate) fn use_shell_account() -> ShellAccount {
 pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView {
     let i18n = use_i18n();
     let account = use_shell_account();
+    let caps = use_context::<RuntimeCapabilitiesDirectory>();
+    let local_confirmation = use_context::<LocalConfirmationControl>();
+    let show_local_confirmation = Signal::derive(move || {
+        #[cfg(target_arch = "wasm32")]
+        let desktop = is_tauri_host();
+        #[cfg(not(target_arch = "wasm32"))]
+        let desktop = false;
+        account_menu_shows_local_confirmation(
+            desktop,
+            caps.and_then(|dir| dir.entry(RuntimeCapabilityId::LocalConfirmation)),
+        )
+    });
     let locale_id = if compact_rail {
         "rail-locale-switch"
     } else {
@@ -151,6 +168,20 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
                     <LocaleSwitch id=locale_id />
                     <PreferenceSaveStatus id_prefix=pref_prefix />
                 </div>
+                <Show when=move || show_local_confirmation.get()>
+                    <Button
+                        variant=ButtonVariant::Chip
+                        size=ButtonSize::Medium
+                        on_activate=move |_| {
+                            if let Some(control) = local_confirmation {
+                                control.prompt();
+                            }
+                        }
+                    >
+                        <IconView icon=Icon::ShieldCheck size=IconSize::Inline />
+                        <span>{move || t!(i18n, local_confirmation.account_action)}</span>
+                    </Button>
+                </Show>
                 <Show when=move || account.revocable.get()>
                     <Button
                         variant=ButtonVariant::DangerText

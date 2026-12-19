@@ -39,6 +39,7 @@ pub fn PluginDialogs(
     let cidrs = RwSignal::new(String::new());
     let client_id = RwSignal::new(String::new());
     let client_secret = SecretInputController::new(16 * 1024, SecretInputPolicy::OpaqueToken);
+    crate::local_confirmation::clear_secret_on_local_confirmation(client_secret);
     let issuer = RwSignal::new(String::new());
     let resource_metadata = RwSignal::new(String::new());
     let invalid = RwSignal::new(false);

@@ -248,11 +248,12 @@ pub(crate) async fn save_existing(
             return decode_existing_reply(409, &body, &mutation, &existing);
         }
         if response.status() != 200 {
-            let error = super::status_error(response.status());
+            let error = super::response_error(&response).await;
             return Err(match error {
-                ApiError::Unauthorized | ApiError::Forbidden | ApiError::NotFound => {
-                    SkillWriteError::Rejected(error)
-                }
+                ApiError::Unauthorized
+                | ApiError::LocalConfirmationRequired
+                | ApiError::Forbidden
+                | ApiError::NotFound => SkillWriteError::Rejected(error),
                 _ => SkillWriteError::Unknown(error),
             });
         }

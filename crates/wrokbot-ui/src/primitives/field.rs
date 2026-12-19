@@ -116,6 +116,7 @@ pub fn Field(
             </div>
         </Provider>
     }
+    .into_any()
 }
 
 fn assert_valid_control_id(id: &str) {

@@ -25,6 +25,12 @@ use crate::shell::app_sidebar::use_shell_account;
 const GOOGLE_DRIVE_SERVER_ID: &str = "google-drive";
 const CONNECT_BUTTON_ID: &str = "connected-account-connect";
 
+/// Desktop local mode has no personal OAuth disconnect route; only Server exposes it.
+#[must_use]
+const fn personal_oauth_disconnect_allowed(is_tauri: bool) -> bool {
+    !is_tauri
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ReviewedAccount {
     server_id: String,
@@ -230,6 +236,11 @@ pub fn ConnectedAccountDetailPage() -> impl IntoView {
             .as_ref()
             .is_some_and(|page| page.redirect_uri.is_some())
     });
+    #[cfg(target_arch = "wasm32")]
+    let desktop_host = crate::api::desktop_transport::is_tauri_host();
+    #[cfg(not(target_arch = "wasm32"))]
+    let desktop_host = false;
+    let disconnect_allowed = personal_oauth_disconnect_allowed(desktop_host);
     let retry = move |_| {
         reload_generation.update(|generation| *generation = generation.saturating_add(1));
     };
@@ -322,7 +333,11 @@ pub fn ConnectedAccountDetailPage() -> impl IntoView {
                                     </Button>
                                     <Show when=move || !oauth_available.get()>
                                         <p class="ob-connected-account-unavailable">
-                                            {move || t!(i18n, settings.connect_unavailable)}
+                                            {move || if desktop_host {
+                                                t_string!(i18n, settings.desktop_oauth_note).to_owned()
+                                            } else {
+                                                t_string!(i18n, settings.connect_unavailable).to_owned()
+                                            }}
                                         </p>
                                     </Show>
                                 </div>
@@ -336,26 +351,33 @@ pub fn ConnectedAccountDetailPage() -> impl IntoView {
                                         <Badge tone=BadgeTone::Success>
                                             {move || t!(i18n, settings.connected)}
                                         </Badge>
-                                        <div class="ob-connected-account-menu">
-                                            <Menu id="connected-account-actions" open=menu_open align=MenuAlign::End>
-                                                <MenuTrigger disabled=Signal::derive(move || action_pending.get() || write_lock.get())>
-                                                    <IconView icon=Icon::Ellipsis size=IconSize::Inline />
-                                                    <span class="ob-visually-hidden">
-                                                        {move || t!(i18n, common.more_actions)}
-                                                    </span>
-                                                </MenuTrigger>
-                                                <MenuContent>
-                                                    <MenuItem
-                                                        id="connected-account-disconnect"
-                                                        disabled=Signal::derive(move || action_pending.get() || write_lock.get())
-                                                        on_select=disconnect
-                                                    >
-                                                        {move || t!(i18n, settings.disconnect)}
-                                                    </MenuItem>
-                                                </MenuContent>
-                                            </Menu>
-                                        </div>
+                                        {disconnect_allowed.then(|| view! {
+                                            <div class="ob-connected-account-menu">
+                                                <Menu id="connected-account-actions" open=menu_open align=MenuAlign::End>
+                                                    <MenuTrigger disabled=Signal::derive(move || action_pending.get() || write_lock.get())>
+                                                        <IconView icon=Icon::Ellipsis size=IconSize::Inline />
+                                                        <span class="ob-visually-hidden">
+                                                            {move || t!(i18n, common.more_actions)}
+                                                        </span>
+                                                    </MenuTrigger>
+                                                    <MenuContent>
+                                                        <MenuItem
+                                                            id="connected-account-disconnect"
+                                                            disabled=Signal::derive(move || action_pending.get() || write_lock.get())
+                                                            on_select=disconnect
+                                                        >
+                                                            {move || t!(i18n, settings.disconnect)}
+                                                        </MenuItem>
+                                                    </MenuContent>
+                                                </Menu>
+                                            </div>
+                                        })}
                                     </div>
+                                    {(!disconnect_allowed).then(|| view! {
+                                        <p class="ob-connected-account-unavailable">
+                                            {move || t!(i18n, settings.desktop_oauth_note)}
+                                        </p>
+                                    })}
                                     <dl class="ob-connected-account-facts">
                                         <div>
                                             <dt>{move || t!(i18n, settings.scope)}</dt>
@@ -635,5 +657,7 @@ mod tests {
             resolve_callback_notice(Some("unreviewed-custom"), &accounts),
             None
         );
+        assert!(personal_oauth_disconnect_allowed(false));
+        assert!(!personal_oauth_disconnect_allowed(true));
     }
 }

@@ -21,7 +21,10 @@ const MAX_METADATA_RESPONSE_BYTES: usize = 64 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SaveError {
     NotSubmitted,
-    // Every dispatched failure, including a refusal, leaves the original operation unresolved.
+    /// Pre-commit 401 (`identity_sensitive_write_session_not_fresh`): nothing was committed;
+    /// callers may keep the original `request_id` and ask for local confirmation.
+    LocalConfirmationRequired,
+    // Every other dispatched failure leaves the original operation unresolved.
     Unknown(ApiError),
 }
 
@@ -99,7 +102,13 @@ fn decode_save(
     actor: &ActorId,
 ) -> Result<ArtifactRegistrationReceipt, SaveError> {
     if status != 200 {
-        return Err(SaveError::Unknown(super::status_error(status)));
+        return Err(
+            if super::status_error_with_body(status, body) == ApiError::LocalConfirmationRequired {
+                SaveError::LocalConfirmationRequired
+            } else {
+                SaveError::Unknown(super::status_error(status))
+            },
+        );
     }
     if !no_store || body.len() > MAX_METADATA_RESPONSE_BYTES || !has_complete_user_provenance(body)
     {
@@ -370,7 +379,12 @@ pub(crate) async fn save(
         let status = response.status();
         let no_store = has_no_store(&response);
         if status != 200 {
-            return Err(SaveError::Unknown(super::status_error(status)));
+            let error = super::response_error(&response).await;
+            return Err(if error == ApiError::LocalConfirmationRequired {
+                SaveError::LocalConfirmationRequired
+            } else {
+                SaveError::Unknown(error)
+            });
         }
         let body = zeroize::Zeroizing::new(
             response
@@ -493,6 +507,26 @@ mod tests {
                 Err(SaveError::Unknown(_))
             ));
         }
+        assert_eq!(
+            decode_save(
+                401,
+                true,
+                r#"{"code":"identity_sensitive_write_session_not_fresh"}"#,
+                &input,
+                &ActorId::new("actor"),
+            ),
+            Err(SaveError::LocalConfirmationRequired)
+        );
+        assert!(matches!(
+            decode_save(
+                403,
+                true,
+                r#"{"code":"identity_sensitive_write_session_not_fresh"}"#,
+                &input,
+                &ActorId::new("actor"),
+            ),
+            Err(SaveError::Unknown(ApiError::Forbidden))
+        ));
         assert!(decode_save(200, false, &body, &input, &ActorId::new("actor")).is_err());
     }
 

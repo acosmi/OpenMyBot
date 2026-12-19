@@ -121,6 +121,7 @@ pub fn AppLayout(children: Children) -> impl IntoView {
                 </div>
             </div>
             <crate::features::agents::NewBotModal />
+            <crate::local_confirmation::LocalConfirmationDialog />
         </SidebarProvider>
     }
 }

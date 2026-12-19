@@ -105,7 +105,7 @@ pub(crate) fn modal_root_with_inline(
     };
     install_modal_lifecycle(context.clone());
     install_outside_focus_keys(context.clone());
-    view! { <Provider value=context>{children()}</Provider> }
+    view! { <Provider value=context>{children()}</Provider> }.into_any()
 }
 
 pub(crate) fn modal_trigger(
@@ -149,6 +149,7 @@ pub(crate) fn modal_trigger(
             {children()}
         </button>
     }
+    .into_any()
 }
 
 pub(crate) fn modal_content(
@@ -222,6 +223,7 @@ pub(crate) fn modal_content(
                 </div>
         </div>
     }
+    .into_any()
 }
 
 #[component]

@@ -181,6 +181,8 @@ pub enum ApiError {
     Network,
     /// The current session is absent or expired.
     Unauthorized,
+    /// The desktop window needs fresh local system confirmation before this sensitive write (401).
+    LocalConfirmationRequired,
     /// The actor is not allowed to access the approval.
     Forbidden,
     /// The authenticated actor cannot see the requested resource.
@@ -500,7 +502,7 @@ async fn component_governance_response(
     expected_name: &str,
 ) -> Result<ComponentRecord, ApiError> {
     if response.status() != 200 {
-        return Err(status_error(response.status()));
+        return Err(response_error(&response).await);
     }
     let receipt = crate::api::request::Request::decode::<ComponentGovernanceReceipt>(&response)
         .await
@@ -604,11 +606,14 @@ pub(crate) async fn save_sandboxed_component_draft_cas(
                 return Err(CasWriteError::Conflict(snapshot));
             }
             if response.status() != 200 {
-                let error = status_error(response.status());
+                let error = response_error(&response).await;
                 return Err(
                     if matches!(
                         error,
-                        ApiError::Unauthorized | ApiError::Forbidden | ApiError::NotFound
+                        ApiError::Unauthorized
+                            | ApiError::LocalConfirmationRequired
+                            | ApiError::Forbidden
+                            | ApiError::NotFound
                     ) {
                         CasWriteError::Rejected(error)
                     } else {
@@ -647,7 +652,7 @@ async fn save_sandboxed_component_draft_write(
         )
         .await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let saved = crate::api::request::Request::decode::<SandboxedComponentResponse>(&response)
             .await
@@ -701,7 +706,7 @@ async fn publish_sandboxed_component_write(
         )
         .await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let published =
             crate::api::request::Request::decode::<SandboxedComponentResponse>(&response)
@@ -805,7 +810,7 @@ async fn delete_sandboxed_component_write(
         )
         .await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let deleted = crate::api::request::Request::decode::<SandboxedComponentDeleted>(&response)
             .await
@@ -1120,7 +1125,7 @@ async fn begin_mcp_connection_write(server_id: &str) -> Result<McpOAuthAuthoriza
         let path = mcp_connect_path(server_id).map_err(not_submitted)?;
         let response = Request::send(Request::post(&path)).await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let authorization =
             crate::api::request::Request::decode::<McpOAuthAuthorization>(&response)
@@ -1159,7 +1164,7 @@ async fn disconnect_mcp_connection_write(
         let path = mcp_disconnect_path(server_id).map_err(not_submitted)?;
         let response = Request::send(Request::delete(&path)).await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let receipt = crate::api::request::Request::decode::<McpConnectionDisconnected>(&response)
             .await
@@ -1349,10 +1354,7 @@ pub async fn begin_thread_run_with_skills_and_model(
         let response = Request::send(request).await?;
         let status = response.status();
         if !matches!(status, 200 | 201) {
-            return Err(command_error(
-                status,
-                &response.text().await.unwrap_or_default(),
-            ));
+            return Err(command_response_error(&response).await);
         }
         let started = crate::api::request::Request::decode::<ThreadRunStarted>(&response)
             .await
@@ -1417,10 +1419,7 @@ pub async fn begin_thread_run_v2(
         let response = Request::send(request).await?;
         let status = response.status();
         if !matches!(status, 200 | 201) {
-            return Err(command_error(
-                status,
-                &response.text().await.unwrap_or_default(),
-            ));
+            return Err(command_response_error(&response).await);
         }
         let started = crate::api::request::Request::decode::<ThreadRunStarted>(&response)
             .await
@@ -1551,10 +1550,7 @@ pub async fn submit_thread_input(
         let response = Request::send(request).await?;
         let status = response.status();
         if status != 200 {
-            return Err(command_error(
-                status,
-                &response.text().await.unwrap_or_default(),
-            ));
+            return Err(command_response_error(&response).await);
         }
         let outcome = crate::api::request::Request::decode::<ThreadInputOutcome>(&response)
             .await
@@ -1679,10 +1675,7 @@ pub async fn complete_thread(thread_id: &ThreadId) -> Result<(), ApiError> {
         let response = Request::send(Request::post(&path)).await?;
         let status = response.status();
         if status != 200 {
-            return Err(command_error(
-                status,
-                &response.text().await.unwrap_or_default(),
-            ));
+            return Err(command_response_error(&response).await);
         }
         let completed = crate::api::request::Request::decode::<ThreadCompleted>(&response)
             .await
@@ -1893,10 +1886,7 @@ pub async fn begin_sdk_gateway_login(name: &str) -> Result<SdkGatewayLogin, ApiE
         let response = Request::send(request).await?;
         let status = response.status();
         if status != 201 {
-            return Err(command_error(
-                status,
-                &response.text().await.unwrap_or_default(),
-            ));
+            return Err(command_response_error(&response).await);
         }
         let login = crate::api::request::Request::decode::<SdkGatewayLogin>(&response)
             .await
@@ -1955,10 +1945,7 @@ pub async fn cancel_sdk_gateway_login(login_id: &str) -> Result<SdkGatewayLogin,
         let response = Request::send(Request::post(&path)).await?;
         let status = response.status();
         if status != 200 {
-            return Err(command_error(
-                status,
-                &response.text().await.unwrap_or_default(),
-            ));
+            return Err(command_response_error(&response).await);
         }
         let login = crate::api::request::Request::decode::<SdkGatewayLogin>(&response)
             .await
@@ -1996,10 +1983,7 @@ pub async fn refresh_sdk_gateway_model_catalog(
         let response = Request::send(request).await?;
         let status = response.status();
         if status != 200 {
-            return Err(command_error(
-                status,
-                &response.text().await.unwrap_or_default(),
-            ));
+            return Err(command_response_error(&response).await);
         }
         let receipt =
             crate::api::request::Request::decode::<SdkGatewayModelCatalogRefresh>(&response)
@@ -2036,10 +2020,7 @@ pub async fn disconnect_sdk_gateway_connection(
         let response = Request::send(request).await?;
         let status = response.status();
         if status != 200 {
-            return Err(command_error(
-                status,
-                &response.text().await.unwrap_or_default(),
-            ));
+            return Err(command_response_error(&response).await);
         }
         let disconnected =
             crate::api::request::Request::decode::<SdkGatewayDisconnected>(&response)
@@ -2103,10 +2084,7 @@ pub async fn begin_account_bridge_login(
         let response = Request::send(request).await?;
         let status = response.status();
         if status != 201 {
-            return Err(command_error(
-                status,
-                &response.text().await.unwrap_or_default(),
-            ));
+            return Err(command_response_error(&response).await);
         }
         let attempt = crate::api::request::Request::decode::<AccountBridgeLoginAttempt>(&response)
             .await
@@ -2169,10 +2147,7 @@ pub async fn cancel_account_bridge_login(
         let response = Request::send(Request::post(&path)).await?;
         let status = response.status();
         if status != 200 {
-            return Err(command_error(
-                status,
-                &response.text().await.unwrap_or_default(),
-            ));
+            return Err(command_response_error(&response).await);
         }
         let attempt = crate::api::request::Request::decode::<AccountBridgeLoginAttempt>(&response)
             .await
@@ -2210,10 +2185,7 @@ pub async fn refresh_account_bridge_model_catalog(
         let response = Request::send(request).await?;
         let status = response.status();
         if status != 200 {
-            return Err(command_error(
-                status,
-                &response.text().await.unwrap_or_default(),
-            ));
+            return Err(command_response_error(&response).await);
         }
         let receipt =
             crate::api::request::Request::decode::<AccountBridgeModelCatalogRefresh>(&response)
@@ -2253,10 +2225,7 @@ pub async fn disconnect_account_bridge_connection(
         let response = Request::send(request).await?;
         let status = response.status();
         if status != 200 {
-            return Err(command_error(
-                status,
-                &response.text().await.unwrap_or_default(),
-            ));
+            return Err(command_response_error(&response).await);
         }
         let disconnected =
             crate::api::request::Request::decode::<AccountBridgeConnectionDisconnected>(&response)
@@ -2461,10 +2430,7 @@ async fn pending_input_receipt(
     let response = Request::send(Request::post(path)).await?;
     let status = response.status();
     if status != 200 {
-        return Err(command_error(
-            status,
-            &response.text().await.unwrap_or_default(),
-        ));
+        return Err(command_response_error(&response).await);
     }
     let receipt = crate::api::request::Request::decode::<PendingInputReceipt>(&response)
         .await
@@ -2483,7 +2449,11 @@ async fn pending_input_receipt(
 /// pre-commit refusal (`RunCostBudgetUnpriced`, `AnchorUnsupported`, or `BadRequest`), never
 /// an unknown-write `Server` failure.
 #[cfg(any(target_arch = "wasm32", test))]
+#[inline(never)]
 fn command_error(status: u16, body: &str) -> ApiError {
+    if status == 401 && is_sensitive_write_session_not_fresh(body) {
+        return ApiError::LocalConfirmationRequired;
+    }
     #[derive(serde::Deserialize)]
     struct Refusal {
         code: String,
@@ -2859,7 +2829,7 @@ async fn issue_agent_callback_token_write(agent_id: &str) -> Result<CallbackToke
         use crate::api::request::Request;
         let response = Request::send(Request::post(&path)).await?;
         if response.status() != 201 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         crate::api::request::Request::decode::<CallbackTokenIssued>(&response)
             .await
@@ -2899,7 +2869,7 @@ pub async fn test_agent_connection(
         drop(request);
         let response = Request::send(outgoing).await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let verdict = crate::api::request::Request::decode::<AgentConnectionVerdict>(&response)
             .await
@@ -2956,7 +2926,7 @@ async fn agent_profile_response(
     expected_status: u16,
 ) -> Result<AgentProfile, ApiError> {
     if response.status() != expected_status {
-        return Err(status_error(response.status()));
+        return Err(response_error(&response).await);
     }
     crate::api::request::Request::decode::<AgentProfileResponse>(&response)
         .await
@@ -3079,7 +3049,7 @@ async fn agent_empty_mutation(path: &str, method: &'static str) -> Result<(), Ap
         };
         let response = Request::send(builder).await?;
         if response.status() != 204 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         Ok(())
     }
@@ -3614,7 +3584,7 @@ async fn save_action_policy_write(
         )
         .await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let response = crate::api::request::Request::decode::<ActionPolicyResponse>(&response)
             .await
@@ -3696,7 +3666,7 @@ async fn register_identity_provider_write(
         drop(request);
         let response = Request::send(outgoing).await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let provider =
             crate::api::request::Request::decode::<RegisteredIdentityProvider>(&response)
@@ -3737,7 +3707,7 @@ async fn remove_identity_provider_write(provider_id: &str) -> Result<(), ApiErro
 
         let response = Request::send(Request::delete(&path)).await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let receipt = crate::api::request::Request::decode::<IdentityProviderRemoved>(&response)
             .await
@@ -3817,7 +3787,7 @@ async fn change_person_role_write(
         )
         .await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let response = crate::api::request::Request::decode::<PersonResponse>(&response)
             .await
@@ -3858,7 +3828,7 @@ async fn change_person_access_write(user_id: &str, revoked: bool) -> Result<Pers
         )
         .await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let response = crate::api::request::Request::decode::<PersonResponse>(&response)
             .await
@@ -3940,7 +3910,7 @@ pub async fn decide_tool_approval(
             .map_err(|_| ApiError::InvalidResponse)?;
         let response = Request::send(request).await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let receipt = crate::api::request::Request::decode::<ToolApprovalResolved>(&response)
             .await
@@ -5386,6 +5356,62 @@ fn encode_url_component(value: &str) -> String {
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
+const MAX_ERROR_CODE_BODY_BYTES: usize = 4 * 1024;
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(never)]
+pub(crate) fn is_sensitive_write_session_not_fresh(body: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct RefusalCode {
+        code: String,
+    }
+    body.len() <= MAX_ERROR_CODE_BODY_BYTES
+        && serde_json::from_str::<RefusalCode>(body).is_ok_and(|envelope| {
+            envelope.code
+                == openbot_contracts::error::ErrorCode::SENSITIVE_WRITE_SESSION_NOT_FRESH.as_str()
+        })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(never)]
+pub(crate) fn status_error_with_body(status: u16, body: &str) -> ApiError {
+    if status == 401 && is_sensitive_write_session_not_fresh(body) {
+        return ApiError::LocalConfirmationRequired;
+    }
+    status_error(status)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+pub(crate) fn response_error<'a>(
+    response: &'a gloo_net::http::Response,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ApiError> + 'a>> {
+    Box::pin(async move {
+        let status = response.status();
+        if status == 401 {
+            let body = crate::api::request::read_body(response)
+                .await
+                .unwrap_or_default();
+            return status_error_with_body(status, &body);
+        }
+        status_error(status)
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn command_response_error<'a>(
+    response: &'a gloo_net::http::Response,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ApiError> + 'a>> {
+    Box::pin(async move {
+        let body = crate::api::request::read_body(response)
+            .await
+            .unwrap_or_default();
+        command_error(response.status(), &body)
+    })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
 fn status_error(status: u16) -> ApiError {
     match status {
         202 => ApiError::ReconciliationRequired,
@@ -6411,6 +6437,37 @@ mod tests {
         assert_eq!(command_error(202, ""), ApiError::ReconciliationRequired);
         // Generic read status_error retains existing behavior for read routes.
         assert_eq!(status_error(400), ApiError::Server);
+    }
+
+    #[test]
+    fn sensitive_write_session_not_fresh_only_matches_bounded_401_exact_code() {
+        let exact = r#"{"code":"identity_sensitive_write_session_not_fresh"}"#;
+        assert_eq!(
+            status_error_with_body(401, exact),
+            ApiError::LocalConfirmationRequired
+        );
+        assert_eq!(
+            command_error(401, exact),
+            ApiError::LocalConfirmationRequired
+        );
+        // Never match 403 or fabricated codes.
+        assert_eq!(status_error_with_body(403, exact), ApiError::Forbidden);
+        assert_eq!(command_error(403, exact), ApiError::Forbidden);
+        assert_eq!(
+            status_error_with_body(401, r#"{"code":"sensitive_write_refused"}"#),
+            ApiError::Unauthorized
+        );
+        assert_eq!(
+            status_error_with_body(401, "not-json"),
+            ApiError::Unauthorized
+        );
+        // Reject oversized 401 bodies (> 4 KiB) back to plain Unauthorized.
+        let padded = format!(
+            r#"{{"code":"identity_sensitive_write_session_not_fresh","pad":"{}"}}"#,
+            "x".repeat(MAX_ERROR_CODE_BODY_BYTES + 16)
+        );
+        assert_eq!(status_error_with_body(401, &padded), ApiError::Unauthorized);
+        assert_eq!(command_error(401, &padded), ApiError::Unauthorized);
     }
 
     #[test]

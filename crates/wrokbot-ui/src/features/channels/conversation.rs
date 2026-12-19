@@ -2887,6 +2887,10 @@ fn install_conversation_sync(
                 let cursor = artifact_source.bootstrap_cursor(cursor);
                 if is_tauri_host() {
                     let expected_thread = thread.clone();
+                    let reload_requested = std::rc::Rc::new(std::cell::Cell::new(false));
+                    let reload_on_event = std::rc::Rc::clone(&reload_requested);
+                    let reload_on_terminal = std::rc::Rc::clone(&reload_requested);
+                    let reload_on_error = std::rc::Rc::clone(&reload_requested);
                     let handlers = DesktopStructuredHandlers::new(
                         move |event| match apply_thread_stream_event(
                             event,
@@ -2895,14 +2899,25 @@ fn install_conversation_sync(
                             artifact_source,
                         ) {
                             ThreadStreamOutcome::Keep => true,
-                            ThreadStreamOutcome::Reload => false,
+                            ThreadStreamOutcome::Reload => {
+                                reload_on_event.set(true);
+                                false
+                            }
                             ThreadStreamOutcome::Error => {
                                 stream_error.set(true);
                                 false
                             }
                         },
-                        move |_| stream_error.set(true),
-                        move || stream_error.set(true),
+                        move |_| {
+                            if !reload_on_terminal.get() {
+                                stream_error.set(true);
+                            }
+                        },
+                        move || {
+                            if !reload_on_error.get() {
+                                stream_error.set(true);
+                            }
+                        },
                     );
                     match open_desktop_structured(
                         SubscriptionRequest::ThreadEvents {
@@ -2921,13 +2936,18 @@ fn install_conversation_sync(
                             }
                             desktop_connection.set_value(Some(opened));
                             _ = wasm_bindgen_futures::JsFuture::from(finished).await;
+                            desktop_connection.set_value(None);
                         }
                         Err(()) => stream_error.set(true),
                     }
                     if generation.get_untracked() == current_generation
                         && thread_id.get_untracked().as_ref() == Some(&thread)
                     {
-                        thread_reconnect_delay().await;
+                        if desktop_stream_finish_action(reload_requested.get())
+                            == DesktopStreamFinishAction::ReconnectAfterDelay
+                        {
+                            thread_reconnect_delay().await;
+                        }
                         if generation.get_untracked() == current_generation {
                             generation.update(|value| *value = value.saturating_add(1));
                         }
@@ -4319,5 +4339,33 @@ mod tests {
         );
         assert_eq!(state.cursor, Some(1));
         assert_eq!(state.streaming_text, "existing output new actual output");
+    }
+
+    #[test]
+    fn desktop_ipc_reload_outcome_reloads_immediately_without_reconnect_delay() {
+        assert_eq!(
+            desktop_stream_finish_action(true),
+            DesktopStreamFinishAction::ReloadImmediately
+        );
+        assert_eq!(
+            desktop_stream_finish_action(false),
+            DesktopStreamFinishAction::ReconnectAfterDelay
+        );
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DesktopStreamFinishAction {
+    ReloadImmediately,
+    ReconnectAfterDelay,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+const fn desktop_stream_finish_action(reload_requested: bool) -> DesktopStreamFinishAction {
+    if reload_requested {
+        DesktopStreamFinishAction::ReloadImmediately
+    } else {
+        DesktopStreamFinishAction::ReconnectAfterDelay
     }
 }

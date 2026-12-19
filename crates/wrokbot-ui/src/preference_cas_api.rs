@@ -168,7 +168,7 @@ pub(crate) async fn save(
         if status != 200 && status != 409 {
             return Err(match status {
                 400 | 422 => CasError::InvalidInput,
-                401 => CasError::Rejected(ApiError::Unauthorized),
+                401 => CasError::Rejected(super::response_error(&response).await),
                 403 => CasError::Rejected(ApiError::Forbidden),
                 404 => CasError::Rejected(ApiError::NotFound),
                 _ => CasError::Unknown,

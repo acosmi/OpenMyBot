@@ -47,6 +47,7 @@ pub fn App() -> impl IntoView {
 /// Authenticated-mount-owned projections cannot survive a session boundary or accept its late reads.
 #[component]
 fn AuthenticatedWorkspace() -> impl IntoView {
+    provide_context(crate::local_confirmation::LocalConfirmationControl::new());
     provide_context(crate::configuration_writes::ConfigurationWrites::new());
     provide_context(crate::features::channels::run_observation::ObservedRunDirectory::new());
     provide_context(crate::features::approvals::ToolApprovalActions::new());

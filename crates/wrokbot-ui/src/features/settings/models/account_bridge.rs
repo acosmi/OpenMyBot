@@ -166,6 +166,8 @@ pub(crate) enum BridgeFeedback {
     Disconnected(AccountBridgeRemoteRevocation),
     /// Catalog refresh succeeded with server-reported active and retired counts.
     CatalogRefreshed(AccountBridgeModelCatalogRefresh),
+    /// Sign-in completed while the window was unfocused; prompt local confirmation before catalog refresh.
+    LoginCompletedNeedsRefreshConfirmation,
     /// `202 ReconciliationRequired`: authority changed mid-write; reload without replay.
     WriteReconcileRequired,
     /// `403 Forbidden` or `401 Unauthorized`: fresh window session required; reload without replay.
@@ -182,7 +184,9 @@ pub(crate) enum BridgeFeedback {
 pub(crate) const fn write_error_feedback(error: ApiError) -> BridgeFeedback {
     match error {
         ApiError::ReconciliationRequired => BridgeFeedback::WriteReconcileRequired,
-        ApiError::Forbidden | ApiError::Unauthorized => BridgeFeedback::WriteFreshAuthRequired,
+        ApiError::Forbidden | ApiError::Unauthorized | ApiError::LocalConfirmationRequired => {
+            BridgeFeedback::WriteFreshAuthRequired
+        }
         ApiError::Conflict | ApiError::NotFound => BridgeFeedback::WriteConflict,
         ApiError::NotSubmitted
         | ApiError::Network
@@ -195,6 +199,30 @@ pub(crate) const fn write_error_feedback(error: ApiError) -> BridgeFeedback {
         | ApiError::AnchorUnsupported
         | ApiError::RunCostBudgetUnpriced
         | ApiError::BadRequest => BridgeFeedback::WriteFailed,
+    }
+}
+
+/// Only clear an in-flight login attempt when the host confirmed cancellation or reported `404`.
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) fn should_clear_active_attempt_on_cancel(
+    result: &Result<AccountBridgeLoginAttempt, ApiError>,
+) -> bool {
+    matches!(result, Ok(_) | Err(ApiError::NotFound))
+}
+
+/// Preserve the post-login success message when external OAuth unfocused the desktop window.
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) fn post_login_refresh_feedback(
+    result: Result<AccountBridgeModelCatalogRefresh, ApiError>,
+) -> BridgeFeedback {
+    match result {
+        Ok(receipt) => BridgeFeedback::CatalogRefreshed(receipt),
+        Err(ApiError::LocalConfirmationRequired) => {
+            BridgeFeedback::LoginCompletedNeedsRefreshConfirmation
+        }
+        Err(error) => write_error_feedback(error),
     }
 }
 
@@ -234,7 +262,8 @@ fn feedback_tone(feedback: &BridgeFeedback) -> NoticeTone {
             | AccountBridgeRemoteRevocation::NotSupported
             | AccountBridgeRemoteRevocation::NotAttempted,
         )
-        | BridgeFeedback::CatalogRefreshed(_) => NoticeTone::Status,
+        | BridgeFeedback::CatalogRefreshed(_)
+        | BridgeFeedback::LoginCompletedNeedsRefreshConfirmation => NoticeTone::Status,
         BridgeFeedback::LoginState(AccountBridgeLoginAttemptState::Expired)
         | BridgeFeedback::Disconnected(AccountBridgeRemoteRevocation::Failed) => {
             NoticeTone::Caution
@@ -289,6 +318,9 @@ fn feedback_text(locale: Locale, feedback: &BridgeFeedback) -> String {
             retired = receipt.retired_count
         )
         .to_owned(),
+        BridgeFeedback::LoginCompletedNeedsRefreshConfirmation => {
+            td_string!(locale, models.bridge_login_completed_confirm_refresh).to_owned()
+        }
         BridgeFeedback::WriteReconcileRequired => {
             td_string!(locale, models.bridge_write_reconcile).to_owned()
         }
@@ -372,6 +404,8 @@ pub(super) fn AccountBridgeSection() -> impl IntoView {
 fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
     let i18n = use_i18n();
     let caps = expect_context::<RuntimeCapabilitiesDirectory>();
+    #[cfg(target_arch = "wasm32")]
+    let local_confirmation = use_context::<crate::local_confirmation::LocalConfirmationControl>();
 
     let connections = RwSignal::new(Vec::<AccountBridgeConnection>::new());
     let connections_status = RwSignal::new(ReadStatus::Idle);
@@ -461,14 +495,12 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
                         && row.enabled
                         && !row.needs_login
                 }) {
-                    match refresh_account_bridge_model_catalog(&conn.id, conn.revision).await {
-                        Ok(receipt) => {
-                            feedback.set(Some(BridgeFeedback::CatalogRefreshed(receipt)));
-                        }
-                        Err(error) => {
-                            feedback.set(Some(write_error_feedback(error)));
-                        }
+                    let refresh_result =
+                        refresh_account_bridge_model_catalog(&conn.id, conn.revision).await;
+                    if let Err(error) = &refresh_result {
+                        crate::local_confirmation::prompt_if_required(local_confirmation, *error);
                     }
+                    feedback.set(Some(post_login_refresh_feedback(refresh_result)));
                 }
             }
             caps.bump_v2_catalog();
@@ -476,6 +508,35 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
             reload_all.run(());
         });
     });
+
+    #[cfg(target_arch = "wasm32")]
+    #[inline(never)]
+    fn schedule_poll(
+        attempt_id: String,
+        expected_epoch: u64,
+        poll_epoch: RwSignal<u64>,
+        active_attempt: RwSignal<Option<AccountBridgeLoginAttempt>>,
+        relogin_prior: RwSignal<Option<ReloginPrior>>,
+        feedback: RwSignal<Option<BridgeFeedback>>,
+        caps: RuntimeCapabilitiesDirectory,
+        reload_all: UnsyncCallback<()>,
+        finalize_completed: UnsyncCallback<String>,
+    ) {
+        schedule_timeout(LOGIN_POLL_INTERVAL_MS, move || {
+            spawn_poll_step(
+                attempt_id,
+                expected_epoch,
+                false,
+                poll_epoch,
+                active_attempt,
+                relogin_prior,
+                feedback,
+                caps,
+                reload_all,
+                finalize_completed,
+            );
+        });
+    }
 
     #[cfg(target_arch = "wasm32")]
     fn spawn_poll_step(
@@ -621,24 +682,22 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
                             }
                         } else {
                             active_attempt.set(Some(attempt));
-                            schedule_timeout(LOGIN_POLL_INTERVAL_MS, move || {
-                                spawn_poll_step(
-                                    attempt_id,
-                                    next_epoch,
-                                    false,
-                                    poll_epoch,
-                                    active_attempt,
-                                    relogin_prior,
-                                    feedback,
-                                    caps,
-                                    reload_all,
-                                    finalize_completed,
-                                );
-                            });
+                            schedule_poll(
+                                attempt_id,
+                                next_epoch,
+                                poll_epoch,
+                                active_attempt,
+                                relogin_prior,
+                                feedback,
+                                caps,
+                                reload_all,
+                                finalize_completed,
+                            );
                         }
                     }
                     Err(error) => {
                         relogin_prior.set(None);
+                        crate::local_confirmation::prompt_if_required(local_confirmation, error);
                         feedback.set(Some(write_error_feedback(error)));
                         caps.reload();
                         reload_all.run(());
@@ -664,13 +723,16 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
         }
         write_busy.set(true);
         // Stop any scheduled poll callback before cancelling.
-        poll_epoch.update(|epoch| *epoch = epoch.saturating_add(1));
+        let cancel_epoch = poll_epoch.get_untracked().saturating_add(1);
+        poll_epoch.set(cancel_epoch);
         #[cfg(target_arch = "wasm32")]
         leptos::task::spawn_local_scoped_with_cancellation(async move {
             let result = cancel_account_bridge_login(&current.attempt_id).await;
             write_busy.set(false);
-            active_attempt.set(None);
-            relogin_prior.set(None);
+            if should_clear_active_attempt_on_cancel(&result) {
+                active_attempt.set(None);
+                relogin_prior.set(None);
+            }
             match result {
                 Ok(attempt) => {
                     feedback.set(Some(BridgeFeedback::LoginState(attempt.state)));
@@ -682,7 +744,21 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
                     }
                 }
                 Err(error) => {
+                    crate::local_confirmation::prompt_if_required(local_confirmation, error);
                     feedback.set(Some(write_error_feedback(error)));
+                    if error != ApiError::NotFound && !is_terminal_attempt_state(current.state) {
+                        schedule_poll(
+                            current.attempt_id,
+                            cancel_epoch,
+                            poll_epoch,
+                            active_attempt,
+                            relogin_prior,
+                            feedback,
+                            caps,
+                            reload_all,
+                            finalize_completed,
+                        );
+                    }
                 }
             }
             caps.reload();
@@ -714,6 +790,7 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
                     caps.bump_v2_catalog();
                 }
                 Err(error) => {
+                    crate::local_confirmation::prompt_if_required(local_confirmation, error);
                     feedback.set(Some(write_error_feedback(error)));
                 }
             }
@@ -748,6 +825,7 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
                         caps.bump_v2_catalog();
                     }
                     Err(error) => {
+                        crate::local_confirmation::prompt_if_required(local_confirmation, error);
                         feedback.set(Some(write_error_feedback(error)));
                     }
                 }
@@ -1375,6 +1453,27 @@ mod tests {
             write_error_feedback(ApiError::Unauthorized),
             BridgeFeedback::WriteFreshAuthRequired
         );
+        assert_eq!(
+            write_error_feedback(ApiError::LocalConfirmationRequired),
+            BridgeFeedback::WriteFreshAuthRequired
+        );
+        assert_eq!(
+            post_login_refresh_feedback(Err(ApiError::LocalConfirmationRequired)),
+            BridgeFeedback::LoginCompletedNeedsRefreshConfirmation
+        );
+        assert_eq!(
+            feedback_tone(&BridgeFeedback::LoginCompletedNeedsRefreshConfirmation),
+            NoticeTone::Status
+        );
+        assert!(should_clear_active_attempt_on_cancel(&Err(
+            ApiError::NotFound
+        )));
+        assert!(!should_clear_active_attempt_on_cancel(&Err(
+            ApiError::LocalConfirmationRequired
+        )));
+        assert!(!should_clear_active_attempt_on_cancel(&Err(
+            ApiError::Network
+        )));
         assert_eq!(
             write_error_feedback(ApiError::Conflict),
             BridgeFeedback::WriteConflict

@@ -336,6 +336,7 @@ impl SkillEditor {
                 }
                 Err(api::SkillWriteError::Rejected(error)) => {
                     core.finish_failure(token, FailureClass::Definite);
+                    self.actions.prompt_local_confirmation(error);
                     if matches!(
                         error,
                         crate::api::ApiError::Unauthorized
