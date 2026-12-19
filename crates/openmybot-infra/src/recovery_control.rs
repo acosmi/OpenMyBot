@@ -1963,10 +1963,10 @@ pub(crate) mod tests {
             limits.max_path_depth = 128;
             limits.max_relative_path_bytes = 8192;
             // A bound candidate pays its oracle trees once (about 65 MB), each
-            // layout check (about 27-34 MB) and each clear transaction's
-            // observation (about 22 MB); the heaviest 52->57 restore upgrade
-            // test settles about 280 MB in all.
-            limits.max_metadata_bytes = 320 << 20;
+            // layout check (about 31-36 MB) and each clear transaction's
+            // observation (about 22 MB); the heaviest 52->58 upgrade settles
+            // 310,186,050 B (~296 MiB) before clear/publication (~337 MB total).
+            limits.max_metadata_bytes = 384 << 20;
             let mut capacity = restore_capacity();
             capacity.max_open_files = limits.max_open_files;
             capacity.max_metadata_bytes = limits.max_metadata_bytes;
