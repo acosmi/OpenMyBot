@@ -118,7 +118,8 @@ EOF
 fi
 
 # 3. Verify production dependency-tree isolation: Server (all targets) and Windows/Linux Desktop
-#    (--all-features) must never pull in `wrok-bot-macos-accessibility`.
+#    (--all-features) must never pull in `wrok-bot-macos-accessibility`, while macOS Desktop with
+#    `desktop-local-runtime` must include it.
 if [[ -z "${1:-}" ]]; then
   server_tree=$(cargo tree -p openmybot-server --all-features --target all -e no-dev --locked)
   if grep -Fq 'wrok-bot-macos-accessibility v' <<<"$server_tree"; then
@@ -131,6 +132,13 @@ if [[ -z "${1:-}" ]]; then
       fail "wrok-bot-macos-accessibility leaked into openmybot-desktop ($target) production dependency tree"
     fi
   done
+
+  for mac_target in aarch64-apple-darwin x86_64-apple-darwin; do
+    mac_tree=$(cargo tree -p openmybot-desktop --features desktop-local-runtime --target "$mac_target" -e no-dev --locked)
+    if ! grep -Fq 'wrok-bot-macos-accessibility v' <<<"$mac_tree"; then
+      fail "openmybot-desktop ($mac_target, desktop-local-runtime) production dependency tree missing wrok-bot-macos-accessibility"
+    fi
+  done
 fi
 
-echo "macOS native symbol guard: ok (closed AX/CG/Sec/CF/proc symbol allowlist, Server/Windows/Linux dep-tree isolation, forbidden CGEvent/CGWindowListCreateImage call sites = 0)"
+echo "macOS native symbol guard: ok (closed AX/CG/Sec/CF/proc symbol allowlist, macOS desktop-local-runtime positive + Server/Windows/Linux negative dep-tree isolation, forbidden CGEvent/CGWindowListCreateImage call sites = 0)"

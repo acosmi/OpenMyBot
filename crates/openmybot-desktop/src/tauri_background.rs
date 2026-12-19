@@ -1051,6 +1051,8 @@ pub struct DesktopLocalRuntimeConfig {
         Option<Arc<dyn openmybot_application::account_bridge::AccountBridgeBrowserOpener>>,
     #[cfg(all(test, target_os = "macos"))]
     account_bridge_proven_override: bool,
+    #[cfg(all(test, target_os = "macos"))]
+    native_test_config: Option<crate::desktop_native::DesktopNativeTestConfig>,
 }
 
 impl DesktopLocalRuntimeConfig {
@@ -1096,6 +1098,8 @@ impl DesktopLocalRuntimeConfig {
             account_bridge_browser_opener_override: None,
             #[cfg(all(test, target_os = "macos"))]
             account_bridge_proven_override: false,
+            #[cfg(all(test, target_os = "macos"))]
+            native_test_config: None,
         }
     }
 
@@ -1123,6 +1127,26 @@ impl DesktopLocalRuntimeConfig {
     #[must_use]
     pub(crate) fn with_test_account_bridge_proven(mut self, proven: bool) -> Self {
         self.account_bridge_proven_override = proven;
+        self
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    #[must_use]
+    pub(crate) fn with_test_native_lock_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.native_test_config =
+            Some(crate::desktop_native::DesktopNativeTestConfig::LockDir(dir));
+        self
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    #[must_use]
+    pub(crate) fn with_test_native_computer(
+        mut self,
+        port: Arc<dyn openmybot_application::native::NativeComputer>,
+        expose_tools: bool,
+    ) -> Self {
+        self.native_test_config =
+            Some(crate::desktop_native::DesktopNativeTestConfig::Custom { port, expose_tools });
         self
     }
 
@@ -2267,12 +2291,18 @@ pub(crate) struct PreparedDesktopLocalRuntime {
     model_dataset_binding: Arc<openmybot_infra::model_dataset::PostgresModelDatasetBinding>,
     #[cfg(all(test, target_os = "macos"))]
     account_bridge: Option<Arc<crate::account_bridge_adapter::AccountBridgeDesktopAdapter>>,
+    #[cfg(test)]
+    native_tools_exposed: bool,
 }
 
 #[cfg(test)]
 impl PreparedDesktopLocalRuntime {
     pub(crate) fn auth_context(&self) -> &AuthContext {
         &self.auth
+    }
+
+    pub(crate) fn native_tools_exposed(&self) -> bool {
+        self.native_tools_exposed
     }
 
     #[cfg(target_os = "macos")]
@@ -3114,6 +3144,8 @@ pub(crate) async fn prepare_desktop_local_runtime(
         account_bridge_browser_opener_override,
         #[cfg(all(test, target_os = "macos"))]
         account_bridge_proven_override,
+        #[cfg(all(test, target_os = "macos"))]
+        native_test_config,
     } = config;
     let DesktopLocalReleaseInput {
         ui,
@@ -4356,12 +4388,41 @@ pub(crate) async fn prepare_desktop_local_runtime(
     });
     #[cfg(not(target_os = "macos"))]
     let account_bridge_assembly: Option<DesktopAccountBridgeAssemblyInput> = None;
-    let sdk_gateway_assembly = if sdk_gateway_config.is_some() || account_bridge_assembly.is_some()
+    #[cfg(target_os = "macos")]
+    let native_computer_assembly = match crate::desktop_native::assemble_desktop_native(
+        data_plane.authority().instance_id(),
+        #[cfg(test)]
+        native_test_config,
+    ) {
+        Ok(native) => Some(native),
+        Err(_) => {
+            if let Some(adapter) = account_bridge_adapter.as_ref() {
+                adapter.shutdown().await;
+            }
+            return Err(cleanup_data_plane(
+                data_plane,
+                DesktopLocalRuntimeError::Application,
+                #[cfg(all(feature = "desktop-launcher", target_os = "macos"))]
+                recovery_runtime.take(),
+            )
+            .await);
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let native_computer_assembly: Option<
+        openmybot_infra::application_assembly::DesktopNativeAssemblyInput,
+    > = None;
+    let expose_native_tools = native_computer_assembly
+        .as_ref()
+        .is_some_and(|native| native.expose_tools);
+    let sdk_gateway_assembly = if sdk_gateway_config.is_some()
+        || account_bridge_assembly.is_some()
+        || native_computer_assembly.is_some()
     {
         Some(DesktopSdkGatewayAssemblyInput {
             sdk_gateway: sdk_gateway_config,
             account_bridge: account_bridge_assembly,
-            native_computer: None,
+            native_computer: native_computer_assembly,
         })
     } else {
         None
@@ -4523,6 +4584,7 @@ pub(crate) async fn prepare_desktop_local_runtime(
         remote_transport: remote_agent_probe,
         budgets,
         recovery_gate: recovery_gate.clone(),
+        expose_native_tools,
     }) {
         Ok(host) => host,
         Err(_) => {
@@ -4981,6 +5043,8 @@ pub(crate) async fn prepare_desktop_local_runtime(
         model_dataset_binding: model_dataset_binding_for_tests,
         #[cfg(all(test, target_os = "macos"))]
         account_bridge: account_bridge_for_tests,
+        #[cfg(test)]
+        native_tools_exposed: expose_native_tools,
         #[cfg(test)]
         pool: test_pool,
     })
