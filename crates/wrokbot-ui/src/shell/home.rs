@@ -14,6 +14,7 @@ use crate::api::channel_new_href;
 #[cfg(target_arch = "wasm32")]
 use crate::api::{channel_route_href, mint_run_id, route_channel_message};
 use crate::features::agents::{AgentDirectory, use_agent_directory};
+use crate::features::bot_threads::model::ModelComposerV2;
 use crate::features::channels::composer::controls::{
     ComposerAction, ComposerControls, ComposerModel, choice_notices,
 };
@@ -37,6 +38,7 @@ use crate::primitives::{
     Avatar, AvatarSize, NoticeTone, Select, SelectContent, SelectItem, SelectTrigger, Textarea,
     bot_mascot_src, use_sidebar,
 };
+use crate::runtime_capabilities::RuntimeCapabilitiesDirectory;
 use crate::shell::layout::set_shell_title;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,22 +75,23 @@ pub fn HomePage() -> impl IntoView {
         Signal::derive(move || selected_mention.get().map(|s| s.agent_id)),
         "home-message",
     );
-    let model_composer = ModelComposer::new(
-        Signal::derive(move || {
-            let agent_id = frozen_model_agent
-                .get()
-                .or_else(|| selected_mention.get().map(|selection| selection.agent_id));
-            let Some(agent_id) = agent_id else {
-                return false;
-            };
-            supports_explicit_model(&agents.get(), &agent_id)
-        }),
-        Signal::derive(move || {
-            frozen_model_agent
-                .get()
-                .or_else(|| selected_mention.get().map(|selection| selection.agent_id))
-        }),
-    );
+    let supports_explicit = Signal::derive(move || {
+        let agent_id = frozen_model_agent
+            .get()
+            .or_else(|| selected_mention.get().map(|selection| selection.agent_id));
+        let Some(agent_id) = agent_id else {
+            return false;
+        };
+        supports_explicit_model(&agents.get(), &agent_id)
+    });
+    let model_agent = Signal::derive(move || {
+        frozen_model_agent
+            .get()
+            .or_else(|| selected_mention.get().map(|selection| selection.agent_id))
+    });
+    let model_composer = ModelComposer::new(supports_explicit, model_agent);
+    let model_composer_v2 = ModelComposerV2::new_for_channel(supports_explicit, model_agent);
+    let caps = use_context::<RuntimeCapabilitiesDirectory>();
     let submitting = RwSignal::new(false);
     let notice = RwSignal::new(None::<SubmissionNotice>);
     let uncertain_create = RwSignal::new(false);
@@ -96,6 +99,15 @@ pub fn HomePage() -> impl IntoView {
     let submission_blocked = RwSignal::new(false);
     let resumable = RwSignal::new(None::<StartAttempt>);
     let submissions = expect_context::<RunSubmissionActions>();
+    let use_v2 = Signal::derive(move || {
+        if let Some(attempt) = resumable.get() {
+            return attempt.model_selection_v2.is_some();
+        }
+        if let Some(intent) = submissions.create_unknown(SubmissionSource::Home) {
+            return intent.model_selection_v2.is_some();
+        }
+        caps.is_some_and(RuntimeCapabilitiesDirectory::model_selection_v2_ready)
+    });
 
     Effect::new(move |_| {
         if let Some(intent) = submissions.create_unknown(SubmissionSource::Home) {
@@ -103,7 +115,15 @@ pub fn HomePage() -> impl IntoView {
             frozen_model_agent.set(Some(intent.agent_id.clone()));
             draft.set(intent.message);
             skill_composer.selected.set(intent.selected_skill_slugs);
-            model_composer.restore_selection(intent.model_selection, Some(intent.agent_id.clone()));
+            if intent.model_selection_v2.is_some() {
+                model_composer.clear();
+                model_composer_v2
+                    .restore_selection(intent.model_selection_v2, Some(intent.agent_id.clone()));
+            } else {
+                model_composer_v2.clear();
+                model_composer
+                    .restore_selection(intent.model_selection, Some(intent.agent_id.clone()));
+            }
             if let Some(agent) = agents
                 .get()
                 .into_iter()
@@ -125,10 +145,19 @@ pub fn HomePage() -> impl IntoView {
             skill_composer
                 .selected
                 .set(intent.selected_skill_slugs.clone());
-            model_composer.restore_selection(
-                intent.model_selection.clone(),
-                Some(intent.agent_id.clone()),
-            );
+            if intent.model_selection_v2.is_some() {
+                model_composer.clear();
+                model_composer_v2.restore_selection(
+                    intent.model_selection_v2.clone(),
+                    Some(intent.agent_id.clone()),
+                );
+            } else {
+                model_composer_v2.clear();
+                model_composer.restore_selection(
+                    intent.model_selection.clone(),
+                    Some(intent.agent_id.clone()),
+                );
+            }
             if let Some(agent) = agents
                 .get()
                 .into_iter()
@@ -147,6 +176,7 @@ pub fn HomePage() -> impl IntoView {
                 channel: Some(channel),
                 selected_skill_slugs: intent.selected_skill_slugs,
                 model_selection: intent.model_selection,
+                model_selection_v2: intent.model_selection_v2,
             }));
             begin_unknown.set(true);
             notice.set(None);
@@ -262,15 +292,29 @@ pub fn HomePage() -> impl IntoView {
             if !home_has_task(&message, selected_mention.get_untracked().as_ref()) {
                 return;
             }
-            if let Some(model_notice) = model_notice(model_composer.selection_status()) {
-                notice.set(Some(model_notice));
-                return;
-            }
-            let model_selection = match model_composer.freeze() {
-                Ok(selection) => selection,
-                Err(_) => {
-                    notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
+            let (model_selection, model_selection_v2) = if use_v2.get_untracked() {
+                if let Some(model_notice) = model_notice(model_composer_v2.selection_status()) {
+                    notice.set(Some(model_notice));
                     return;
+                }
+                match model_composer_v2.freeze_channel() {
+                    Ok(selection_v2) => (None, selection_v2),
+                    Err(_) => {
+                        notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
+                        return;
+                    }
+                }
+            } else {
+                if let Some(model_notice) = model_notice(model_composer.selection_status()) {
+                    notice.set(Some(model_notice));
+                    return;
+                }
+                match model_composer.freeze() {
+                    Ok(selection) => (selection, None),
+                    Err(_) => {
+                        notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
+                        return;
+                    }
                 }
             };
             let explicit = selected_agent_id(&message, selected_mention.get_untracked().as_ref());
@@ -278,6 +322,7 @@ pub fn HomePage() -> impl IntoView {
                 message,
                 skill_composer.selected.get_untracked(),
                 model_selection,
+                model_selection_v2,
                 explicit,
                 agents.get_untracked(),
             ))
@@ -296,8 +341,14 @@ pub fn HomePage() -> impl IntoView {
                 let attempt = match prior_attempt {
                     Some(attempt) => attempt,
                     None => {
-                        let (message, selected_skill_slugs, model_selection, explicit, roster) =
-                            fresh.expect("fresh attempt");
+                        let (
+                            message,
+                            selected_skill_slugs,
+                            model_selection,
+                            model_selection_v2,
+                            explicit,
+                            roster,
+                        ) = fresh.expect("fresh attempt");
                         let recipient =
                             resolve_home_recipient(&message, explicit.as_ref(), &roster).await;
                         let agent_id = match recipient {
@@ -308,7 +359,8 @@ pub fn HomePage() -> impl IntoView {
                                 return;
                             }
                         };
-                        if model_selection.is_some() && !supports_explicit_model(&roster, &agent_id)
+                        if (model_selection.is_some() || model_selection_v2.is_some())
+                            && !supports_explicit_model(&roster, &agent_id)
                         {
                             notice.set(Some(SubmissionNotice::ModelAgentConflict));
                             submitting.set(false);
@@ -322,6 +374,7 @@ pub fn HomePage() -> impl IntoView {
                             channel: None,
                             selected_skill_slugs,
                             model_selection,
+                            model_selection_v2,
                         };
                         // Route selection and run identity are now fixed. Retries never reroute.
                         resumable.set(Some(attempt.clone()));
@@ -361,6 +414,7 @@ pub fn HomePage() -> impl IntoView {
                                 let rejected = definite_notice(error);
                                 if rejected == SubmissionNotice::Conflict {
                                     model_composer.directory_reload();
+                                    model_composer_v2.reload();
                                 }
                                 notice.set(Some(rejected));
                             }
@@ -392,7 +446,18 @@ pub fn HomePage() -> impl IntoView {
         let sidebar = use_sidebar();
         UnsyncCallback::new(move |_| sidebar.show_history())
     };
-    let model = ComposerModel::Run(model_composer);
+    let model = ComposerModel::Channel {
+        v1: model_composer,
+        v2: model_composer_v2,
+        use_v2,
+    };
+    let active_model_status = Signal::derive(move || {
+        if use_v2.get() {
+            model_composer_v2.selection_status()
+        } else {
+            model_composer.selection_status()
+        }
+    });
     let notices = Signal::derive(move || {
         let mut notices = Vec::new();
         if uncertain_create.get() {
@@ -421,7 +486,7 @@ pub fn HomePage() -> impl IntoView {
         notices.extend(submission_slot_notice(
             i18n,
             notice.get(),
-            model_composer.selection_status(),
+            active_model_status.get(),
             show_channels,
         ));
         if load_error.get() {

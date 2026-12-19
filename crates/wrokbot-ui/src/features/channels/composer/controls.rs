@@ -16,9 +16,16 @@ use crate::primitives::{Button, ButtonSize, ButtonVariant, IconSize, IconView, N
 /// Which model choice the entry submits with.
 #[derive(Clone, Copy)]
 pub(crate) enum ComposerModel {
-    /// Channel entries: the v1 run model selection.
+    /// Channel entries using only the v1 run model selection (design gallery only).
+    #[cfg(feature = "design-gallery")]
     Run(ModelComposer),
-    /// The direct assistant: the v2 custom catalog selection of `SubmitThreadInput`.
+    /// Channel entries that switch dynamically from v1 to multi-source v2 when `use_v2` is true.
+    Channel {
+        v1: ModelComposer,
+        v2: ModelComposerV2,
+        use_v2: Signal<bool>,
+    },
+    /// The direct assistant: explicit v2 catalog selection of `SubmitThreadInput`.
     Direct(ModelComposerV2),
 }
 
@@ -40,7 +47,15 @@ pub(crate) fn choice_notices(
     locked: bool,
 ) -> Vec<SlotNotice> {
     let mut notices = match model {
+        #[cfg(feature = "design-gallery")]
         ComposerModel::Run(model) => model.status_notices(i18n, locked),
+        ComposerModel::Channel { v1, v2, use_v2 } => {
+            if use_v2.get() {
+                v2.status_notices(i18n, locked)
+            } else {
+                v1.status_notices(i18n, locked)
+            }
+        }
         ComposerModel::Direct(model) => (!model.supports_explicit.get())
             .then(|| {
                 SlotNotice::new(
@@ -113,7 +128,17 @@ pub(crate) fn ComposerControls(
         <div class="ob-chat-controls">
             {children.map(|assistant| assistant())}
             {match model {
+                #[cfg(feature = "design-gallery")]
                 ComposerModel::Run(model) => view! { <ModelPicker state=model disabled/> }.into_any(),
+                ComposerModel::Channel { v1, v2, use_v2 } => view! {
+                    <Show
+                        when=move || use_v2.get()
+                        fallback=move || view! { <ModelPicker state=v1 disabled/> }
+                    >
+                        <ModelPickerV2 state=v2 disabled/>
+                    </Show>
+                }
+                .into_any(),
                 ComposerModel::Direct(model) => view! { <ModelPickerV2 state=model disabled/> }.into_any(),
             }}
             <SkillPicker state=skills disabled/>

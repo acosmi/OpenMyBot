@@ -1,6 +1,7 @@
 //! Model-service settings. Personal custom inventory uses the authoritative management API.
 mod form;
 mod revision;
+mod sdk_gateway;
 mod state;
 use crate::api::model_connections::WriteError;
 use crate::features::channels::composer::models::{DirectoryStatus, ModelDirectory};
@@ -56,8 +57,13 @@ pub fn ModelServicesPage() -> impl IntoView {
             >
                 <CustomConnections editor/>
             </PageSection>
+            <PageSection
+                heading_id="model-sdk-gateway"
+                title=move || t_string!(i18n, models.gateway).to_owned()
+            >
+                <sdk_gateway::SdkGatewaySection />
+            </PageSection>
             <div class="ob-readonly-capability-bar" role="status">
-                <span>{move || t!(i18n, models.gateway_pending)}</span>
                 <span>{move || t!(i18n, models.bridge_pending)}</span>
                 <span>{move || t!(i18n, models.local_pending)}</span>
             </div>

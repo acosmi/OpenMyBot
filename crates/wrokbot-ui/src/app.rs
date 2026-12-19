@@ -57,6 +57,7 @@ fn AuthenticatedWorkspace() -> impl IntoView {
     provide_context(crate::features::channels::artifacts::ArtifactActions::new());
     let model_actions = crate::features::settings::models::ModelActions::new();
     provide_context(model_actions);
+    provide_context(crate::runtime_capabilities::RuntimeCapabilitiesDirectory::new(model_actions));
     provide_context(
         crate::features::channels::composer::models::ModelDirectory::new(model_actions),
     );

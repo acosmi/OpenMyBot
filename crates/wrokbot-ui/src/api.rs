@@ -98,7 +98,9 @@ use openbot_contracts::components::{
     ComponentRecords, GrantedCompiledComponents, MAX_COMPONENT_DESCRIPTION_BYTES,
     PendingComponentHumanDecisions, compiled_component_manifest, component_data_function_manifest,
 };
-use openbot_contracts::custom_model_catalog::CustomModelCatalogPage;
+#[cfg(any(target_arch = "wasm32", test))]
+use openbot_contracts::custom_model_catalog::CustomModelCatalogPageRequest;
+use openbot_contracts::custom_model_catalog::{CustomModelCatalogEntry, CustomModelCatalogPage};
 #[cfg(target_arch = "wasm32")]
 use openbot_contracts::identity_provider::{IdentityProviderRemoved, IdentityProvidersResponse};
 use openbot_contracts::identity_provider::{
@@ -131,6 +133,7 @@ use openbot_contracts::remote_interrupt::{
     PendingRemoteInterrupts, RemoteInterruptAnswer, RemoteInterruptResolved,
     is_remote_interrupt_request_id,
 };
+use openbot_contracts::runtime_capabilities::RuntimeCapabilitiesResponse;
 #[cfg(target_arch = "wasm32")]
 use openbot_contracts::sandboxed::SandboxedComponentDeleted;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -139,8 +142,24 @@ use openbot_contracts::sandboxed::{
     PublishedSandboxedComponents, SandboxedComponentResponse, SandboxedComponents,
     SaveSandboxedComponentRequest, is_sandboxed_component_name,
 };
+#[cfg(target_arch = "wasm32")]
+use openbot_contracts::sdk_gateway_login::{
+    BeginSdkGatewayLogin, DisconnectSdkGatewayConnectionBody,
+};
+use openbot_contracts::sdk_gateway_login::{
+    SdkGatewayConnectionList, SdkGatewayDisconnected, SdkGatewayLogin,
+    valid_sdk_gateway_connection_name, valid_sdk_gateway_uuid,
+};
+#[cfg(target_arch = "wasm32")]
+use openbot_contracts::sdk_gateway_model_catalog::RefreshSdkGatewayModelCatalogBody;
+#[cfg(any(target_arch = "wasm32", test))]
+use openbot_contracts::sdk_gateway_model_catalog::valid_sdk_gateway_catalog_cursor;
+use openbot_contracts::sdk_gateway_model_catalog::{
+    SdkGatewayModelCatalogEntry, SdkGatewayModelCatalogPage, SdkGatewayModelCatalogRefresh,
+};
 use openbot_contracts::tool::{PendingToolApprovals, ToolApprovalDecision, ToolApprovalResolved};
 use openbot_contracts::ui::{SessionStatus, UiPreferences, UpdateUiPreferences};
+use openbot_contracts::versioned_model_selection::RunModelSelectionV2;
 
 /// Stable, payload-free failure categories suitable for localized presentation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +199,10 @@ pub enum ApiError {
     PendingInputState,
     /// The conversation anchor does not support this command (400).
     AnchorUnsupported,
+    /// The selected model has no published unit price while a per-run cost budget is active (400).
+    RunCostBudgetUnpriced,
+    /// The host rejected the command payload deterministically before commit (400).
+    BadRequest,
 }
 
 // Only pure preflight call sites use this classification. HTTP receipts never do.
@@ -1315,7 +1338,78 @@ pub async fn begin_thread_run_with_skills_and_model(
         let response = Request::send(request).await?;
         let status = response.status();
         if !matches!(status, 200 | 201) {
-            return Err(status_error(status));
+            return Err(command_error(
+                status,
+                &response.text().await.unwrap_or_default(),
+            ));
+        }
+        let started = crate::api::request::Request::decode::<ThreadRunStarted>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)?;
+        if started.thread_id != *thread_id
+            || started.run_id != *run_id
+            || started.replayed != (status == 200)
+        {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(started)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (
+            thread_id,
+            agent_id,
+            run_id,
+            anchor,
+            message,
+            selected_skill_slugs,
+            model_selection,
+        );
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Begin a channel run with ordered skills and one explicitly frozen v2 model selection on the
+/// unified `POST /api/threads/{thread_id}/runs` route (`spec revision R489`).
+pub async fn begin_thread_run_v2(
+    thread_id: &ThreadId,
+    agent_id: &BotId,
+    run_id: &RunId,
+    anchor: ThreadRunAnchor,
+    message: &str,
+    selected_skill_slugs: &[String],
+    model_selection: &RunModelSelectionV2,
+) -> Result<ThreadRunStarted, ApiError> {
+    if !openbot_contracts::command::valid_selected_skill_slugs(selected_skill_slugs) {
+        return Err(ApiError::InvalidResponse);
+    }
+    validate_agent_id(agent_id.as_str())?;
+    if let ThreadRunAnchor::Channel { channel_id } = &anchor {
+        validate_channel_id(channel_id.as_str())?;
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = thread_run_path(thread_id.as_str())?;
+        let request = Request::post(&path)
+            .json(&BeginThreadRunV2Body {
+                model_selection: model_selection.clone(),
+                run_id: run_id.clone(),
+                bot_id: agent_id.clone(),
+                anchor,
+                message: message.to_owned(),
+                selected_skill_slugs: selected_skill_slugs.to_vec(),
+                artifact_refs: Vec::new(),
+            })
+            .map_err(|_| ApiError::InvalidResponse)?;
+        let response = Request::send(request).await?;
+        let status = response.status();
+        if !matches!(status, 200 | 201) {
+            return Err(command_error(
+                status,
+                &response.text().await.unwrap_or_default(),
+            ));
         }
         let started = crate::api::request::Request::decode::<ThreadRunStarted>(&response)
             .await
@@ -1594,14 +1688,45 @@ pub async fn complete_thread(thread_id: &ThreadId) -> Result<(), ApiError> {
     }
 }
 
-/// Read the first page of the owner's custom model catalog; each entry carries the frozen v2
-/// selection values. Decoding the page already checks every entry, the order and the cursor.
-pub async fn list_custom_model_catalog() -> Result<CustomModelCatalogPage, ApiError> {
+/// Hard upper bound on catalog pages fetched per reload (20 pages = 2,000 entries max).
+pub const MAX_MODEL_CATALOG_PAGES: usize = 20;
+
+/// Read the authenticated actor's closed runtime-capability projection (`GET /api/me/capabilities`).
+pub async fn load_runtime_capabilities() -> Result<RuntimeCapabilitiesResponse, ApiError> {
     #[cfg(target_arch = "wasm32")]
     {
         use crate::api::request::Request;
 
-        let response = Request::send(Request::get("/api/me/custom-model-catalog")).await?;
+        let response = Request::send(Request::get("/api/me/capabilities")).await?;
+        if response.status() != 200 {
+            return Err(status_error(response.status()));
+        }
+        crate::api::request::Request::decode::<RuntimeCapabilitiesResponse>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Read the first page of the owner's custom model catalog; each entry carries the frozen v2
+/// selection values. Decoding the page already checks every entry, the order and the cursor.
+pub async fn list_custom_model_catalog() -> Result<CustomModelCatalogPage, ApiError> {
+    list_custom_model_catalog_page(None).await
+}
+
+/// Read one page of the owner's custom model catalog.
+pub async fn list_custom_model_catalog_page(
+    cursor: Option<&str>,
+) -> Result<CustomModelCatalogPage, ApiError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = custom_model_catalog_path(cursor)?;
+        let response = Request::send(Request::get(&path)).await?;
         if response.status() != 200 {
             return Err(status_error(response.status()));
         }
@@ -1611,8 +1736,379 @@ pub async fn list_custom_model_catalog() -> Result<CustomModelCatalogPage, ApiEr
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let _ = cursor;
         Err(ApiError::Unavailable)
     }
+}
+
+/// Read up to `MAX_MODEL_CATALOG_PAGES` pages of the owner's custom model catalog with cycle guard.
+pub async fn list_all_custom_model_catalog() -> Result<Vec<CustomModelCatalogEntry>, ApiError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::collections::BTreeSet;
+
+        let mut entries = Vec::new();
+        let mut cursor = None::<String>;
+        let mut seen = BTreeSet::new();
+        let mut last_model_id = None::<String>;
+        for _ in 0..MAX_MODEL_CATALOG_PAGES {
+            let page = list_custom_model_catalog_page(cursor.as_deref()).await?;
+            if let (Some(prev), Some(first)) = (last_model_id.as_deref(), page.models.first())
+                && first.model_id.as_bytes() <= prev.as_bytes()
+            {
+                return Err(ApiError::InvalidResponse);
+            }
+            if let Some(last) = page.models.last() {
+                last_model_id = Some(last.model_id.clone());
+            }
+            entries.extend(page.models);
+            let Some(next) = page.next_cursor else {
+                return Ok(entries);
+            };
+            if !seen.insert(next.clone()) {
+                return Err(ApiError::InvalidResponse);
+            }
+            cursor = Some(next);
+        }
+        Ok(entries)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Read one page of the actor's persisted SDK gateway model catalog (`spec revision R489`).
+pub async fn list_sdk_gateway_model_catalog_page(
+    cursor: Option<&str>,
+) -> Result<SdkGatewayModelCatalogPage, ApiError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = sdk_gateway_model_catalog_path(cursor)?;
+        let response = Request::send(Request::get(&path)).await?;
+        if response.status() != 200 {
+            return Err(status_error(response.status()));
+        }
+        crate::api::request::Request::decode::<SdkGatewayModelCatalogPage>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = cursor;
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Read up to `MAX_MODEL_CATALOG_PAGES` pages of the actor's SDK gateway model catalog with cycle guard.
+pub async fn list_all_sdk_gateway_model_catalog()
+-> Result<Vec<SdkGatewayModelCatalogEntry>, ApiError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::collections::BTreeSet;
+
+        let mut entries = Vec::new();
+        let mut cursor = None::<String>;
+        let mut seen = BTreeSet::new();
+        let mut last_model_id = None::<String>;
+        for _ in 0..MAX_MODEL_CATALOG_PAGES {
+            let page = list_sdk_gateway_model_catalog_page(cursor.as_deref()).await?;
+            if let (Some(prev), Some(first)) = (last_model_id.as_deref(), page.models.first())
+                && first.model_id.as_bytes() <= prev.as_bytes()
+            {
+                return Err(ApiError::InvalidResponse);
+            }
+            if let Some(last) = page.models.last() {
+                last_model_id = Some(last.model_id.clone());
+            }
+            entries.extend(page.models);
+            let Some(next) = page.next_cursor else {
+                return Ok(entries);
+            };
+            if !seen.insert(next.clone()) {
+                return Err(ApiError::InvalidResponse);
+            }
+            cursor = Some(next);
+        }
+        Ok(entries)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Read the actor's bounded list of non-deleted SDK gateway connections (`spec revision R490`).
+pub async fn list_sdk_gateway_connections() -> Result<SdkGatewayConnectionList, ApiError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let response = Request::send(Request::get("/api/me/sdk-gateway-connections")).await?;
+        if response.status() != 200 {
+            return Err(status_error(response.status()));
+        }
+        let list = crate::api::request::Request::decode::<SdkGatewayConnectionList>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)?;
+        if !list.is_valid() {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(list)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Begin one host-memory SDK gateway OAuth login task (`POST /api/me/sdk-gateway-logins`).
+pub async fn begin_sdk_gateway_login(name: &str) -> Result<SdkGatewayLogin, ApiError> {
+    let trimmed = name.trim();
+    if !valid_sdk_gateway_connection_name(trimmed) {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let request = Request::post("/api/me/sdk-gateway-logins")
+            .json(&BeginSdkGatewayLogin {
+                name: trimmed.to_owned(),
+            })
+            .map_err(|_| ApiError::NotSubmitted)?;
+        let response = Request::send(request).await?;
+        let status = response.status();
+        if status != 201 {
+            return Err(command_error(
+                status,
+                &response.text().await.unwrap_or_default(),
+            ));
+        }
+        let login = crate::api::request::Request::decode::<SdkGatewayLogin>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)?;
+        if !login.is_valid() {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(login)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = trimmed;
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Poll one host-memory SDK gateway login task (`GET /api/me/sdk-gateway-logins/{login_id}`).
+pub async fn get_sdk_gateway_login(login_id: &str) -> Result<SdkGatewayLogin, ApiError> {
+    if !valid_sdk_gateway_uuid(login_id) {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = sdk_gateway_login_path(login_id)?;
+        let response = Request::send(Request::get(&path)).await?;
+        if response.status() != 200 {
+            return Err(status_error(response.status()));
+        }
+        let login = crate::api::request::Request::decode::<SdkGatewayLogin>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)?;
+        if !login.is_valid() || login.login_id != login_id {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(login)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = login_id;
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Cancel one in-flight SDK gateway login task (`POST /api/me/sdk-gateway-logins/{login_id}/cancel`).
+pub async fn cancel_sdk_gateway_login(login_id: &str) -> Result<SdkGatewayLogin, ApiError> {
+    if !valid_sdk_gateway_uuid(login_id) {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = sdk_gateway_login_cancel_path(login_id)?;
+        let response = Request::send(Request::post(&path)).await?;
+        let status = response.status();
+        if status != 200 {
+            return Err(command_error(
+                status,
+                &response.text().await.unwrap_or_default(),
+            ));
+        }
+        let login = crate::api::request::Request::decode::<SdkGatewayLogin>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)?;
+        if !login.is_valid() || login.login_id != login_id {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(login)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = login_id;
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Refresh one ready SDK gateway connection's persisted model catalog (`spec revision R489`).
+pub async fn refresh_sdk_gateway_model_catalog(
+    connection_id: &str,
+    expected_connection_revision: i64,
+) -> Result<SdkGatewayModelCatalogRefresh, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) || expected_connection_revision <= 0 {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = sdk_gateway_catalog_refresh_path(connection_id)?;
+        let request = Request::post(&path)
+            .json(&RefreshSdkGatewayModelCatalogBody {
+                expected_connection_revision,
+            })
+            .map_err(|_| ApiError::NotSubmitted)?;
+        let response = Request::send(request).await?;
+        let status = response.status();
+        if status != 200 {
+            return Err(command_error(
+                status,
+                &response.text().await.unwrap_or_default(),
+            ));
+        }
+        let receipt =
+            crate::api::request::Request::decode::<SdkGatewayModelCatalogRefresh>(&response)
+                .await
+                .map_err(|_| ApiError::InvalidResponse)?;
+        if !receipt.is_valid() || !receipt.connection_id.eq_ignore_ascii_case(connection_id) {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(receipt)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (connection_id, expected_connection_revision);
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Disconnect one SDK gateway connection locally (`POST /api/me/sdk-gateway-connections/{id}/disconnect`).
+pub async fn disconnect_sdk_gateway_connection(
+    connection_id: &str,
+    expected_revision: i64,
+) -> Result<SdkGatewayDisconnected, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) || expected_revision <= 0 {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = sdk_gateway_disconnect_path(connection_id)?;
+        let request = Request::post(&path)
+            .json(&DisconnectSdkGatewayConnectionBody { expected_revision })
+            .map_err(|_| ApiError::NotSubmitted)?;
+        let response = Request::send(request).await?;
+        let status = response.status();
+        if status != 200 {
+            return Err(command_error(
+                status,
+                &response.text().await.unwrap_or_default(),
+            ));
+        }
+        let disconnected =
+            crate::api::request::Request::decode::<SdkGatewayDisconnected>(&response)
+                .await
+                .map_err(|_| ApiError::InvalidResponse)?;
+        if !disconnected.is_valid()
+            || !disconnected
+                .connection_id
+                .eq_ignore_ascii_case(connection_id)
+        {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(disconnected)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (connection_id, expected_revision);
+        Err(ApiError::Unavailable)
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn custom_model_catalog_path(cursor: Option<&str>) -> Result<String, ApiError> {
+    let request = CustomModelCatalogPageRequest {
+        cursor: cursor.map(str::to_owned),
+    };
+    if !request.is_valid() {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(match request.cursor {
+        Some(cursor) => format!("/api/me/custom-model-catalog?cursor={cursor}"),
+        None => "/api/me/custom-model-catalog".to_owned(),
+    })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn sdk_gateway_model_catalog_path(cursor: Option<&str>) -> Result<String, ApiError> {
+    if cursor.is_some_and(|hex| !valid_sdk_gateway_catalog_cursor(hex)) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(match cursor {
+        Some(hex) => format!("/api/me/sdk-gateway-model-catalog?cursor={hex}"),
+        None => "/api/me/sdk-gateway-model-catalog".to_owned(),
+    })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn sdk_gateway_login_path(login_id: &str) -> Result<String, ApiError> {
+    if !valid_sdk_gateway_uuid(login_id) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(format!("/api/me/sdk-gateway-logins/{login_id}"))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn sdk_gateway_login_cancel_path(login_id: &str) -> Result<String, ApiError> {
+    if !valid_sdk_gateway_uuid(login_id) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(format!("/api/me/sdk-gateway-logins/{login_id}/cancel"))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn sdk_gateway_catalog_refresh_path(connection_id: &str) -> Result<String, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(format!(
+        "/api/me/sdk-gateway-connections/{connection_id}/model-catalog/refresh"
+    ))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn sdk_gateway_disconnect_path(connection_id: &str) -> Result<String, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(format!(
+        "/api/me/sdk-gateway-connections/{connection_id}/disconnect"
+    ))
 }
 
 /// Send one withdraw or release and accept only the receipt for the same input and state.
@@ -1641,16 +2137,20 @@ async fn pending_input_receipt(
     Ok(())
 }
 
-/// Classify one R484 command refusal from its status and body.
+/// Classify one command refusal from its status and body.
 ///
 /// Only the stable codes that carry a fact the UI must show get their own error. A
 /// `thread_not_idle` body that does not decode into both facts is an invalid reply, never an
-/// idle foreground or an empty count; every other refusal keeps the generic classification.
+/// idle foreground or an empty count. Every HTTP `400` on command writes is a deterministic
+/// pre-commit refusal (`RunCostBudgetUnpriced`, `AnchorUnsupported`, or `BadRequest`), never
+/// an unknown-write `Server` failure.
 #[cfg(any(target_arch = "wasm32", test))]
 fn command_error(status: u16, body: &str) -> ApiError {
     #[derive(serde::Deserialize)]
     struct Refusal {
         code: String,
+        #[serde(default)]
+        field: Option<String>,
     }
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -1658,11 +2158,15 @@ fn command_error(status: u16, body: &str) -> ApiError {
         foreground: Option<ThreadForegroundRunState>,
         pending_inputs: u32,
     }
-    let Ok(Refusal { code }) = serde_json::from_str(body) else {
-        return status_error(status);
+    let Ok(Refusal { code, field }) = serde_json::from_str(body) else {
+        return if status == 400 {
+            ApiError::BadRequest
+        } else {
+            status_error(status)
+        };
     };
-    match (status, code.as_str()) {
-        (409, "thread_not_idle") => {
+    match (status, code.as_str(), field.as_deref()) {
+        (409, "thread_not_idle", _) => {
             serde_json::from_str::<NotIdle>(body).map_or(ApiError::InvalidResponse, |reply| {
                 ApiError::ThreadNotIdle {
                     foreground: reply.foreground,
@@ -1670,9 +2174,15 @@ fn command_error(status: u16, body: &str) -> ApiError {
                 }
             })
         }
-        (409, "pending_input_state") => ApiError::PendingInputState,
-        (429, "pending_input_limit") => ApiError::PendingInputLimit,
-        (400, "anchor_unsupported") => ApiError::AnchorUnsupported,
+        (409, "pending_input_state", _) => ApiError::PendingInputState,
+        (429, "pending_input_limit", _) => ApiError::PendingInputLimit,
+        (400, "anchor_unsupported", _) => ApiError::AnchorUnsupported,
+        (
+            400,
+            "malformed_payload",
+            Some("custom_model_unpriced" | "sdk_gateway_unpriced" | "account_bridge_unpriced"),
+        ) => ApiError::RunCostBudgetUnpriced,
+        (400, _, _) => ApiError::BadRequest,
         _ => status_error(status),
     }
 }
@@ -5532,5 +6042,94 @@ mod tests {
         );
         assert_eq!(command_error(429, ""), ApiError::Server);
         assert_eq!(status_error(429), ApiError::Server);
+    }
+
+    #[test]
+    fn command_error_classifies_all_400_refusals_deterministically_without_mutating_status_error() {
+        for field in [
+            "custom_model_unpriced",
+            "sdk_gateway_unpriced",
+            "account_bridge_unpriced",
+        ] {
+            let body = format!(r#"{{"code":"malformed_payload","field":"{field}"}}"#);
+            assert_eq!(
+                command_error(400, &body),
+                ApiError::RunCostBudgetUnpriced,
+                "{field}"
+            );
+        }
+        assert_eq!(
+            command_error(
+                400,
+                r#"{"code":"malformed_payload","field":"model_selection"}"#
+            ),
+            ApiError::BadRequest
+        );
+        assert_eq!(
+            command_error(400, r#"{"code":"invalid_input"}"#),
+            ApiError::BadRequest
+        );
+        assert_eq!(command_error(400, "not-json"), ApiError::BadRequest);
+        assert_eq!(command_error(202, ""), ApiError::ReconciliationRequired);
+        // Generic read status_error retains existing behavior for read routes.
+        assert_eq!(status_error(400), ApiError::Server);
+    }
+
+    #[test]
+    fn sdk_gateway_and_catalog_paths_validate_strict_uuids_and_cursors() {
+        let uuid = "01234567-89ab-4def-8123-456789abcdef";
+        assert_eq!(
+            sdk_gateway_login_path(uuid).unwrap(),
+            format!("/api/me/sdk-gateway-logins/{uuid}")
+        );
+        assert_eq!(
+            sdk_gateway_login_cancel_path(uuid).unwrap(),
+            format!("/api/me/sdk-gateway-logins/{uuid}/cancel")
+        );
+        assert_eq!(
+            sdk_gateway_catalog_refresh_path(uuid).unwrap(),
+            format!("/api/me/sdk-gateway-connections/{uuid}/model-catalog/refresh")
+        );
+        assert_eq!(
+            sdk_gateway_disconnect_path(uuid).unwrap(),
+            format!("/api/me/sdk-gateway-connections/{uuid}/disconnect")
+        );
+        assert_eq!(
+            custom_model_catalog_path(None).unwrap(),
+            "/api/me/custom-model-catalog"
+        );
+        assert_eq!(
+            custom_model_catalog_path(Some(uuid)).unwrap(),
+            format!("/api/me/custom-model-catalog?cursor={uuid}")
+        );
+        let hex_cursor =
+            openbot_contracts::sdk_gateway_model_catalog::encode_sdk_gateway_catalog_cursor(
+                &format!("sdk_gateway:{uuid}:gpt-5"),
+            );
+        assert_eq!(
+            sdk_gateway_model_catalog_path(None).unwrap(),
+            "/api/me/sdk-gateway-model-catalog"
+        );
+        assert_eq!(
+            sdk_gateway_model_catalog_path(Some(&hex_cursor)).unwrap(),
+            format!("/api/me/sdk-gateway-model-catalog?cursor={hex_cursor}")
+        );
+
+        assert_eq!(
+            sdk_gateway_login_path("not-a-uuid").unwrap_err(),
+            ApiError::InvalidResponse
+        );
+        assert_eq!(
+            sdk_gateway_disconnect_path("../escape").unwrap_err(),
+            ApiError::InvalidResponse
+        );
+        assert_eq!(
+            custom_model_catalog_path(Some("UPPER-NOT-CANONICAL")).unwrap_err(),
+            ApiError::InvalidResponse
+        );
+        assert_eq!(
+            sdk_gateway_model_catalog_path(Some("zzzz")).unwrap_err(),
+            ApiError::InvalidResponse
+        );
     }
 }

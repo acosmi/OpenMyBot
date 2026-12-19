@@ -55,6 +55,7 @@ mod locale_policy;
 pub mod preferences;
 pub mod primitives;
 mod revision_editor;
+pub(crate) mod runtime_capabilities;
 pub mod shell;
 
 /// Generated, strongly typed icon allowlist. The source is `design/icons.toml` plus bundled SVGs.
