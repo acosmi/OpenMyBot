@@ -4795,6 +4795,9 @@ dependencies = [
  "thiserror 2.0.20",
  "time",
  "tokio",
+ "tracing",
+ "wrok-bot-macos-accessibility",
+ "wrok-bot-macos-process",
 ]
 
 [[package]]
