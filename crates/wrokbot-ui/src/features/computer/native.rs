@@ -370,6 +370,35 @@ impl NativeSectionState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InteractiveSurface {
+    ReconciliationRequired,
+    Unavailable,
+    Ready,
+}
+
+/// Update `now_ms` for one 1-second tick without broadcasting `state.observed`; only transitions
+/// `zero_reread_fired` via `update_untracked` on the single tick where the countdown reaches zero.
+fn advance_countdown_tick(state: NativeSectionState, now: i64) -> bool {
+    state.now_ms.set(now);
+    let should_reread = state.observed.with_untracked(|slot| {
+        slot.as_ref().is_some_and(|obs| {
+            obs.response.target.as_ref().is_some_and(|target| {
+                remaining_seconds_at(target.remaining_seconds, obs.observed_at_ms, now) == 0
+                    && !obs.zero_reread_fired
+            })
+        })
+    });
+    if should_reread {
+        state.observed.update_untracked(|slot| {
+            if let Some(obs) = slot.as_mut() {
+                obs.zero_reread_fired = true;
+            }
+        });
+    }
+    should_reread
+}
+
 /// Independent macOS Desktop native accessibility control section mounted under Zone 4's
 /// `Browser / Computer` tab (`spec revision R491`).
 #[component]
@@ -384,7 +413,7 @@ pub(crate) fn NativeComputerSection(
     let shell_account = use_context::<ShellAccount>();
     let state = NativeSectionState::new();
 
-    let policy = Signal::derive(move || {
+    let policy = Memo::new(move |_| {
         let (status, entry) = match capabilities {
             Some(directory) => (
                 directory.status.get(),
@@ -394,6 +423,26 @@ pub(crate) fn NativeComputerSection(
         };
         native_surface_policy(is_tauri_host(), status, entry)
     });
+    let current_control_mode = Memo::new(move |_| {
+        state
+            .observed
+            .with(|obs| obs.as_ref().map(|o| o.response.control))
+    });
+    let has_granted_target = Memo::new(move |_| {
+        state
+            .observed
+            .with(|obs| obs.as_ref().is_some_and(|o| o.response.target.is_some()))
+    });
+    let has_observed_state = Memo::new(move |_| state.observed.with(Option::is_some));
+    let interactive_surface = Memo::new(move |_| match current_control_mode.get() {
+        Some(NativeControlMode::ReconciliationRequired) => {
+            InteractiveSurface::ReconciliationRequired
+        }
+        Some(NativeControlMode::Unavailable) => InteractiveSurface::Unavailable,
+        _ => InteractiveSurface::Ready,
+    });
+    #[cfg(target_arch = "wasm32")]
+    let run_phase = Memo::new(move |_| observation.with(|obs| obs.as_ref().map(|o| o.phase)));
 
     let is_admin =
         Signal::derive(move || shell_account.is_some_and(|account| account.admin_visible.get()));
@@ -615,37 +664,20 @@ pub(crate) fn NativeComputerSection(
     }
 
     // Trigger 1: 1-second local countdown tick ONLY while panel is active and a target is granted.
-    // Triggers one authoritative reread when the local countdown reaches 0.
+    // Subscribes solely to stable Memos so 1s ticks and same-target refreshes never restart the
+    // coroutine or invalidate structural DOM / keyboard focus.
     #[cfg(target_arch = "wasm32")]
     {
         Effect::new(move |_| {
             let is_active = active.get();
-            let has_target = state
-                .observed
-                .with(|obs| obs.as_ref().is_some_and(|o| o.response.target.is_some()));
+            let has_target = has_granted_target.get();
             if !is_active || !has_target || policy.get() != NativeSurfacePolicy::Interactive {
                 return;
             }
             leptos::task::spawn_local_scoped_with_cancellation(async move {
                 loop {
                     sleep_ms(COUNTDOWN_TICK_INTERVAL_MS).await;
-                    let now = now_epoch_ms();
-                    state.now_ms.set(now);
-                    let mut should_reread = false;
-                    state.observed.update(|slot| {
-                        if let Some(obs) = slot.as_mut()
-                            && let Some(target) = &obs.response.target
-                            && remaining_seconds_at(
-                                target.remaining_seconds,
-                                obs.observed_at_ms,
-                                now,
-                            ) == 0
-                            && !obs.zero_reread_fired
-                        {
-                            obs.zero_reread_fired = true;
-                            should_reread = true;
-                        }
-                    });
+                    let should_reread = advance_countdown_tick(state, now_epoch_ms());
                     if should_reread && let Some(tid) = thread.get_untracked() {
                         reload_state(tid, false);
                     }
@@ -655,16 +687,16 @@ pub(crate) fn NativeComputerSection(
     }
 
     // Trigger 5: serial post-response lightweight reread ONLY while active + (Acting or Running).
+    // Subscribes solely to Memo-backed control mode and run phase so 1s ticks and same-mode
+    // snapshots never starve the 2.5s poll loop.
     #[cfg(target_arch = "wasm32")]
     {
         Effect::new(move |_| {
             let is_active = active.get();
             let current_policy = policy.get();
             let current_thread = thread.get();
-            let control = state
-                .observed
-                .with(|obs| obs.as_ref().map(|o| o.response.control));
-            let phase = observation.with(|obs| obs.as_ref().map(|o| o.phase));
+            let control = current_control_mode.get();
+            let phase = run_phase.get();
             if !should_poll_native_state(
                 is_active,
                 current_policy,
@@ -891,12 +923,6 @@ pub(crate) fn NativeComputerSection(
         }
     };
 
-    let current_control_mode = Signal::derive(move || {
-        state
-            .observed
-            .with(|obs| obs.as_ref().map(|o| o.response.control))
-    });
-
     let notice_text = move |kind: NativeNoticeKind| -> String {
         match kind {
             NativeNoticeKind::LocalConfirmationNeeded => {
@@ -941,11 +967,12 @@ pub(crate) fn NativeComputerSection(
                     </div>
                     <div class="ob-compact-row-actions">
                         {move || match current_control_mode.get() {
-                            Some(mode) if matches!(
-                                policy.get(),
-                                NativeSurfacePolicy::Interactive
-                                    | NativeSurfacePolicy::SourceUnprovenReadOnly
-                            ) => {
+                            Some(mode)
+                                if policy.get() == NativeSurfacePolicy::Interactive
+                                    || (policy.get()
+                                        == NativeSurfacePolicy::SourceUnprovenReadOnly
+                                        && mode == NativeControlMode::ReconciliationRequired) =>
+                            {
                                 let (tone, label) = control_mode_badge(i18n.get_locale(), mode);
                                 view! {
                                     <Badge tone=tone>{label}</Badge>
@@ -1045,224 +1072,228 @@ pub(crate) fn NativeComputerSection(
                                 </p>
                             }
                         >
-                            {move || {
-                                let mode = current_control_mode.get();
-                                if mode == Some(NativeControlMode::ReconciliationRequired) {
-                                    return view! {
-                                        <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>
-                                            <span data-native-reconciliation-notice="">
-                                                {move || t!(i18n, computer.native_reconciliation_body)}
-                                            </span>
-                                        </Notice>
-                                    }
-                                    .into_any();
+                            {move || match interactive_surface.get() {
+                                InteractiveSurface::ReconciliationRequired => view! {
+                                    <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>
+                                        <span data-native-reconciliation-notice="">
+                                            {move || t!(i18n, computer.native_reconciliation_body)}
+                                        </span>
+                                    </Notice>
                                 }
-                                if mode == Some(NativeControlMode::Unavailable) {
-                                    return view! {
-                                        <div class="ob-readonly-capability-bar" role="status">
-                                            <span>{move || t!(i18n, computer.native_reason_unavailable)}</span>
-                                        </div>
-                                    }
-                                    .into_any();
+                                .into_any(),
+                                InteractiveSurface::Unavailable => view! {
+                                    <div class="ob-readonly-capability-bar" role="status">
+                                        <span>{move || t!(i18n, computer.native_reason_unavailable)}</span>
+                                    </div>
                                 }
-                                let granted = state.observed.with(|obs| {
-                                    obs.as_ref().and_then(|o| {
-                                        o.response
-                                            .target
-                                            .clone()
-                                            .map(|t| (t, o.observed_at_ms))
-                                    })
-                                });
-                                let acting = mode == Some(NativeControlMode::Acting);
-                                let busy = Signal::derive(move || state.mutation_pending.get());
-                                let choose_disabled = Signal::derive(move || {
-                                    state.mutation_pending.get()
-                                        || current_control_mode.get() == Some(NativeControlMode::Acting)
-                                });
-                                let authorize_disabled = Signal::derive(move || {
-                                    state.mutation_pending.get()
-                                        || state.candidates_loading.get()
-                                        || state.selected_candidate.get().is_none()
-                                        || current_control_mode.get() == Some(NativeControlMode::Acting)
-                                });
-                                view! {
-                                    <Show when=move || state.state_loading.get() && state.observed.get().is_none()>
-                                        <p class="ob-computer-empty-hint" role="status">
-                                            {move || t!(i18n, common.loading)}
-                                        </p>
-                                    </Show>
-                                    {match granted {
-                                        Some((target, observed_at_ms)) => {
-                                            let app_name = target.app_name;
-                                            let window_title = target.window_title;
-                                            let observed_remaining = target.remaining_seconds;
-                                            view! {
+                                .into_any(),
+                                InteractiveSurface::Ready => {
+                                    let busy = Signal::derive(move || state.mutation_pending.get());
+                                    let choose_disabled = Signal::derive(move || {
+                                        state.mutation_pending.get()
+                                            || current_control_mode.get() == Some(NativeControlMode::Acting)
+                                    });
+                                    let authorize_disabled = Signal::derive(move || {
+                                        state.mutation_pending.get()
+                                            || state.candidates_loading.get()
+                                            || state.selected_candidate.get().is_none()
+                                            || current_control_mode.get() == Some(NativeControlMode::Acting)
+                                    });
+                                    view! {
+                                        <Show when=move || state.state_loading.get() && !has_observed_state.get()>
+                                            <p class="ob-computer-empty-hint" role="status">
+                                                {move || t!(i18n, common.loading)}
+                                            </p>
+                                        </Show>
+                                        <Show
+                                            when=move || has_granted_target.get()
+                                            fallback=move || view! {
                                                 <div class="ob-compact-row">
                                                     <div class="ob-compact-row-main">
-                                                        <span class="text-sm font-medium text-fg" data-native-target-app="">{app_name}</span>
-                                                        <span class="ob-computer-empty-hint" data-native-target-title="">{window_title}</span>
-                                                        <span class="ob-compact-row-meta">
-                                                            <IconView icon=Icon::Clock size=IconSize::Inline />
-                                                            <span>{move || t!(i18n, computer.native_remaining_label)}</span>
-                                                            <time data-native-remaining-countdown="">
-                                                                {move || {
-                                                                    let secs = remaining_seconds_at(
-                                                                        observed_remaining,
-                                                                        observed_at_ms,
-                                                                        state.now_ms.get(),
-                                                                    );
-                                                                    format_countdown_mm_ss(secs)
-                                                                }}
-                                                            </time>
-                                                            <span>"·"</span>
-                                                            <span>{move || t!(i18n, computer.native_untrusted_short)}</span>
+                                                        <span class="ob-computer-empty-hint">
+                                                            {move || t!(i18n, computer.native_no_target_granted)}
                                                         </span>
                                                     </div>
                                                     <div class="ob-compact-row-actions">
                                                         <Button
                                                             id=NATIVE_PRIMARY_ACTION_ID
-                                                            variant=ButtonVariant::Ghost
+                                                            variant=ButtonVariant::Primary
                                                             size=ButtonSize::Small
                                                             disabled=choose_disabled
                                                             on_activate=open_picker
                                                         >
-                                                            {move || t!(i18n, computer.native_change_window)}
-                                                        </Button>
-                                                        <Button
-                                                            id=NATIVE_REVOKE_ACTION_ID
-                                                            variant=ButtonVariant::DangerText
-                                                            size=ButtonSize::Small
-                                                            loading=busy
-                                                            disabled=busy
-                                                            on_activate=revoke_current
-                                                        >
-                                                            <IconView icon=Icon::X size=IconSize::Inline />
-                                                            {move || t!(i18n, computer.native_revoke)}
+                                                            <IconView icon=Icon::Monitor size=IconSize::Inline />
+                                                            {move || t!(i18n, computer.native_choose_window)}
                                                         </Button>
                                                     </div>
                                                 </div>
                                             }
-                                            .into_any()
-                                        }
-                                        None => view! {
+                                        >
                                             <div class="ob-compact-row">
                                                 <div class="ob-compact-row-main">
-                                                    <span class="ob-computer-empty-hint">
-                                                        {move || t!(i18n, computer.native_no_target_granted)}
+                                                    <span class="text-sm font-medium text-fg" data-native-target-app="">
+                                                        {move || state.observed.with(|obs| {
+                                                            obs.as_ref()
+                                                                .and_then(|o| o.response.target.as_ref())
+                                                                .map(|t| t.app_name.clone())
+                                                                .unwrap_or_default()
+                                                        })}
+                                                    </span>
+                                                    <span class="ob-computer-empty-hint" data-native-target-title="">
+                                                        {move || state.observed.with(|obs| {
+                                                            obs.as_ref()
+                                                                .and_then(|o| o.response.target.as_ref())
+                                                                .map(|t| t.window_title.clone())
+                                                                .unwrap_or_default()
+                                                        })}
+                                                    </span>
+                                                    <span class="ob-compact-row-meta">
+                                                        <IconView icon=Icon::Clock size=IconSize::Inline />
+                                                        <span>{move || t!(i18n, computer.native_remaining_label)}</span>
+                                                        <time data-native-remaining-countdown="">
+                                                            {move || {
+                                                                let now = state.now_ms.get();
+                                                                let secs = state.observed.with(|obs| {
+                                                                    obs.as_ref()
+                                                                        .and_then(|o| {
+                                                                            o.response.target.as_ref().map(|t| {
+                                                                                remaining_seconds_at(
+                                                                                    t.remaining_seconds,
+                                                                                    o.observed_at_ms,
+                                                                                    now,
+                                                                                )
+                                                                            })
+                                                                        })
+                                                                        .unwrap_or(0)
+                                                                });
+                                                                format_countdown_mm_ss(secs)
+                                                            }}
+                                                        </time>
+                                                        <span>"·"</span>
+                                                        <span>{move || t!(i18n, computer.native_untrusted_short)}</span>
                                                     </span>
                                                 </div>
                                                 <div class="ob-compact-row-actions">
                                                     <Button
                                                         id=NATIVE_PRIMARY_ACTION_ID
-                                                        variant=ButtonVariant::Primary
+                                                        variant=ButtonVariant::Ghost
                                                         size=ButtonSize::Small
                                                         disabled=choose_disabled
                                                         on_activate=open_picker
                                                     >
-                                                        <IconView icon=Icon::Monitor size=IconSize::Inline />
-                                                        {move || t!(i18n, computer.native_choose_window)}
+                                                        {move || t!(i18n, computer.native_change_window)}
+                                                    </Button>
+                                                    <Button
+                                                        id=NATIVE_REVOKE_ACTION_ID
+                                                        variant=ButtonVariant::DangerText
+                                                        size=ButtonSize::Small
+                                                        loading=busy
+                                                        disabled=busy
+                                                        on_activate=revoke_current
+                                                    >
+                                                        <IconView icon=Icon::X size=IconSize::Inline />
+                                                        {move || t!(i18n, computer.native_revoke)}
                                                     </Button>
                                                 </div>
                                             </div>
-                                        }
-                                        .into_any(),
-                                    }}
+                                        </Show>
 
-                                    <Show when=move || acting>
-                                        <p class="ob-computer-empty-hint" role="status">
-                                            {move || t!(i18n, computer.native_acting_hint)}
-                                        </p>
-                                    </Show>
-
-                                    <Show when=move || state.picker_open.get()>
-                                        <div class="ob-compact-row-main" data-native-candidate-picker="">
-                                            <p class="ob-computer-empty-hint">
-                                                {move || t!(i18n, computer.native_candidates_untrusted_notice)}
+                                        <Show when=move || current_control_mode.get() == Some(NativeControlMode::Acting)>
+                                            <p class="ob-computer-empty-hint" role="status">
+                                                {move || t!(i18n, computer.native_acting_hint)}
                                             </p>
-                                            <Show when=move || state.candidates_loading.get()>
-                                                <p class="ob-computer-empty-hint" role="status">
-                                                    {move || t!(i18n, common.loading)}
-                                                </p>
-                                            </Show>
-                                            {move || match state.candidates.get() {
-                                                Some(list) if list.candidates.is_empty() => view! {
-                                                    <p class="ob-computer-empty-hint" role="status">
-                                                        {move || t!(i18n, computer.native_candidates_empty)}
-                                                    </p>
-                                                }
-                                                .into_any(),
-                                                Some(list) => {
-                                                    let truncated = list.truncated;
-                                                    let rows: Vec<NativeTargetCandidate> = list.candidates;
-                                                    view! {
-                                                        <Show when=move || truncated>
-                                                            <p class="ob-computer-empty-hint" role="status">
-                                                                {move || t!(i18n, computer.native_candidates_truncated)}
-                                                            </p>
-                                                        </Show>
-                                                        <ul class="ob-native-list">
-                                                            {rows.into_iter().map(|candidate| {
-                                                                let id = candidate.candidate_id;
-                                                                let select_id = id.clone();
-                                                                let pressed_id = id.clone();
-                                                                let app_name = candidate.app_name;
-                                                                let window_title = candidate.window_title;
-                                                                view! {
-                                                                    <li>
-                                                                        <button
-                                                                            type="button"
-                                                                            class="ob-native-option"
-                                                                            aria-pressed=move || (state.selected_candidate.get().as_deref() == Some(pressed_id.as_str())).to_string()
-                                                                            on:click=move |_| state.selected_candidate.set(Some(select_id.clone()))
-                                                                        >
-                                                                            <span class="text-sm font-medium text-fg">{app_name}</span>
-                                                                            <span class="ob-computer-empty-hint">{window_title}</span>
-                                                                        </button>
-                                                                    </li>
-                                                                }
-                                                            }).collect::<Vec<_>>()}
-                                                        </ul>
-                                                    }
-                                                    .into_any()
-                                                }
-                                                None => ().into_any(),
-                                            }}
-                                            <div class="ob-compact-row-actions">
-                                                <Button
-                                                    variant=ButtonVariant::Primary
-                                                    size=ButtonSize::Small
-                                                    loading=busy
-                                                    disabled=authorize_disabled
-                                                    on_activate=authorize_selected
-                                                >
-                                                    <IconView icon=Icon::Lock size=IconSize::Inline />
-                                                    {move || t!(i18n, computer.native_authorize_window)}
-                                                </Button>
-                                                <Button
-                                                    variant=ButtonVariant::Ghost
-                                                    size=ButtonSize::Small
-                                                    disabled=state.candidates_loading
-                                                    on_activate=move |_| load_candidates()
-                                                >
-                                                    <IconView icon=Icon::RefreshCw size=IconSize::Inline />
-                                                    {move || t!(i18n, computer.native_refresh_candidates)}
-                                                </Button>
-                                                <Button
-                                                    variant=ButtonVariant::Ghost
-                                                    size=ButtonSize::Small
-                                                    on_activate=close_picker
-                                                >
-                                                    {move || t!(i18n, common.cancel)}
-                                                </Button>
-                                            </div>
-                                        </div>
-                                    </Show>
+                                        </Show>
 
-                                    <p class="ob-computer-empty-hint">
-                                        {move || t!(i18n, computer.native_boundary_note)}
-                                    </p>
+                                        <Show when=move || state.picker_open.get()>
+                                            <div class="ob-compact-row-main" data-native-candidate-picker="">
+                                                <p class="ob-computer-empty-hint">
+                                                    {move || t!(i18n, computer.native_candidates_untrusted_notice)}
+                                                </p>
+                                                <Show when=move || state.candidates_loading.get()>
+                                                    <p class="ob-computer-empty-hint" role="status">
+                                                        {move || t!(i18n, common.loading)}
+                                                    </p>
+                                                </Show>
+                                                {move || match state.candidates.get() {
+                                                    Some(list) if list.candidates.is_empty() => view! {
+                                                        <p class="ob-computer-empty-hint" role="status">
+                                                            {move || t!(i18n, computer.native_candidates_empty)}
+                                                        </p>
+                                                    }
+                                                    .into_any(),
+                                                    Some(list) => {
+                                                        let truncated = list.truncated;
+                                                        let rows: Vec<NativeTargetCandidate> = list.candidates;
+                                                        view! {
+                                                            <Show when=move || truncated>
+                                                                <p class="ob-computer-empty-hint" role="status">
+                                                                    {move || t!(i18n, computer.native_candidates_truncated)}
+                                                                </p>
+                                                            </Show>
+                                                            <ul class="ob-native-list">
+                                                                {rows.into_iter().map(|candidate| {
+                                                                    let id = candidate.candidate_id;
+                                                                    let select_id = id.clone();
+                                                                    let pressed_id = id.clone();
+                                                                    let app_name = candidate.app_name;
+                                                                    let window_title = candidate.window_title;
+                                                                    view! {
+                                                                        <li>
+                                                                            <button
+                                                                                type="button"
+                                                                                class="ob-native-option"
+                                                                                aria-pressed=move || (state.selected_candidate.get().as_deref() == Some(pressed_id.as_str())).to_string()
+                                                                                on:click=move |_| state.selected_candidate.set(Some(select_id.clone()))
+                                                                            >
+                                                                                <span class="text-sm font-medium text-fg">{app_name}</span>
+                                                                                <span class="ob-computer-empty-hint">{window_title}</span>
+                                                                            </button>
+                                                                        </li>
+                                                                    }
+                                                                }).collect::<Vec<_>>()}
+                                                            </ul>
+                                                        }
+                                                        .into_any()
+                                                    }
+                                                    None => ().into_any(),
+                                                }}
+                                                <div class="ob-compact-row-actions">
+                                                    <Button
+                                                        variant=ButtonVariant::Primary
+                                                        size=ButtonSize::Small
+                                                        loading=busy
+                                                        disabled=authorize_disabled
+                                                        on_activate=authorize_selected
+                                                    >
+                                                        <IconView icon=Icon::Lock size=IconSize::Inline />
+                                                        {move || t!(i18n, computer.native_authorize_window)}
+                                                    </Button>
+                                                    <Button
+                                                        variant=ButtonVariant::Ghost
+                                                        size=ButtonSize::Small
+                                                        disabled=state.candidates_loading
+                                                        on_activate=move |_| load_candidates()
+                                                    >
+                                                        <IconView icon=Icon::RefreshCw size=IconSize::Inline />
+                                                        {move || t!(i18n, computer.native_refresh_candidates)}
+                                                    </Button>
+                                                    <Button
+                                                        variant=ButtonVariant::Ghost
+                                                        size=ButtonSize::Small
+                                                        on_activate=close_picker
+                                                    >
+                                                        {move || t!(i18n, common.cancel)}
+                                                    </Button>
+                                                </div>
+                                            </div>
+                                        </Show>
+
+                                        <p class="ob-computer-empty-hint">
+                                            {move || t!(i18n, computer.native_boundary_note)}
+                                        </p>
+                                    }
+                                    .into_any()
                                 }
-                                .into_any()
                             }}
                         </Show>
                     }
@@ -1660,6 +1691,118 @@ mod tests {
             assert!(state.observed.get_untracked().is_none());
             assert!(state.notice.get_untracked().is_none());
             assert_eq!(state.state_epoch.get_untracked(), 3);
+        });
+    }
+
+    #[test]
+    fn countdown_ticks_and_same_target_refreshes_keep_structural_memos_stable() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let owner = Owner::new();
+        owner.with(|| {
+            let state = NativeSectionState::new();
+            state.state_epoch.set(1);
+            let mode_memo = Memo::new(move |_| {
+                state
+                    .observed
+                    .with(|obs| obs.as_ref().map(|o| o.response.control))
+            });
+            let target_memo = Memo::new(move |_| {
+                state
+                    .observed
+                    .with(|obs| obs.as_ref().is_some_and(|o| o.response.target.is_some()))
+            });
+            let observed_recomputes = Arc::new(AtomicU32::new(0));
+            let mode_notifications = Arc::new(AtomicU32::new(0));
+            let target_notifications = Arc::new(AtomicU32::new(0));
+
+            let obs_hits = Arc::clone(&observed_recomputes);
+            let obs_watch = Memo::new(move |_| {
+                obs_hits.fetch_add(1, Ordering::Relaxed);
+                state
+                    .observed
+                    .with(|o| o.as_ref().map(|x| x.observed_at_ms))
+            });
+            let mode_hits = Arc::clone(&mode_notifications);
+            let mode_derived = Memo::new(move |_| {
+                mode_hits.fetch_add(1, Ordering::Relaxed);
+                mode_memo.get()
+            });
+            let target_hits = Arc::clone(&target_notifications);
+            let target_derived = Memo::new(move |_| {
+                target_hits.fetch_add(1, Ordering::Relaxed);
+                target_memo.get()
+            });
+
+            let make_response =
+                |remaining: u32, mode: NativeControlMode| NativeControlStateResponse {
+                    schema_version: NATIVE_CONTROL_SCHEMA_VERSION,
+                    permissions: NativeOsPermissions {
+                        accessibility: NativeAccessibilityPermissionState::Granted,
+                    },
+                    target: Some(NativeGrantedTarget {
+                        target_id: "nt-1".to_owned(),
+                        app_name: "TextEdit".to_owned(),
+                        window_title: "Notes.txt".to_owned(),
+                        remaining_seconds: remaining,
+                    }),
+                    control: mode,
+                };
+
+            assert!(state.apply_state_snapshot(
+                1,
+                make_response(3, NativeControlMode::Acting),
+                10_000,
+            ));
+            assert_eq!(
+                mode_derived.get_untracked(),
+                Some(NativeControlMode::Acting)
+            );
+            assert!(target_derived.get_untracked());
+            let _ = obs_watch.get_untracked();
+
+            let obs_before = observed_recomputes.load(Ordering::Relaxed);
+            let mode_before = mode_notifications.load(Ordering::Relaxed);
+            let target_before = target_notifications.load(Ordering::Relaxed);
+
+            // 1s ticks before expiry must not notify `state.observed` OR structural Memos.
+            assert!(!advance_countdown_tick(state, 11_000));
+            assert!(!advance_countdown_tick(state, 12_000));
+            let _ = obs_watch.get_untracked();
+            assert_eq!(
+                mode_derived.get_untracked(),
+                Some(NativeControlMode::Acting)
+            );
+            assert!(target_derived.get_untracked());
+            assert_eq!(observed_recomputes.load(Ordering::Relaxed), obs_before);
+            assert_eq!(mode_notifications.load(Ordering::Relaxed), mode_before);
+            assert_eq!(target_notifications.load(Ordering::Relaxed), target_before);
+
+            // Crossing 0 triggers zero_reread_fired once via update_untracked (still zero signal notify).
+            assert!(advance_countdown_tick(state, 13_000));
+            assert!(!advance_countdown_tick(state, 14_000));
+            let _ = obs_watch.get_untracked();
+            assert_eq!(observed_recomputes.load(Ordering::Relaxed), obs_before);
+            assert_eq!(mode_notifications.load(Ordering::Relaxed), mode_before);
+            assert_eq!(target_notifications.load(Ordering::Relaxed), target_before);
+
+            // Same-target, same-mode background reload_state refreshes observed_at_ms without
+            // notifying downstream structural Memos (`mode_derived`, `target_derived`).
+            assert!(state.apply_state_snapshot(
+                1,
+                make_response(890, NativeControlMode::Acting),
+                15_000,
+            ));
+            let _ = obs_watch.get_untracked();
+            assert_eq!(
+                mode_derived.get_untracked(),
+                Some(NativeControlMode::Acting)
+            );
+            assert!(target_derived.get_untracked());
+            assert_eq!(observed_recomputes.load(Ordering::Relaxed), obs_before + 1);
+            assert_eq!(mode_notifications.load(Ordering::Relaxed), mode_before);
+            assert_eq!(target_notifications.load(Ordering::Relaxed), target_before);
         });
     }
 }
