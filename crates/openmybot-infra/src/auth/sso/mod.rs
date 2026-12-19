@@ -13,7 +13,8 @@ pub(crate) use ephemeral::{
 };
 
 pub use config::{
-    RegisterIdentityProviderInput, RegisteredIdentityProvider, SsoConfigError, SsoProtocol,
+    IdentityProviderEditContext, OidcEditContext, RegisterIdentityProviderInput,
+    RegisteredIdentityProvider, SamlEditContext, SsoConfigError, SsoProtocol,
 };
 pub use saml::SamlStart;
 pub use service::{DynamicSsoError, DynamicSsoService, DynamicSsoStart, SsoRouteReceipt};

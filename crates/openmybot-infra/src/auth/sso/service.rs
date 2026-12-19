@@ -12,8 +12,8 @@ use url::Url;
 use uuid::Uuid;
 
 use super::config::{
-    DecodedSecretConfig, RegisterIdentityProviderInput, RegisteredIdentityProvider,
-    RegistrationPlan, SsoConfigError, SsoProtocol, validated_issuer,
+    DecodedSecretConfig, IdentityProviderEditContext, RegisterIdentityProviderInput,
+    RegisteredIdentityProvider, RegistrationPlan, SsoConfigError, SsoProtocol, validated_issuer,
 };
 use super::ephemeral::{PostgresSamlAttemptStore, PostgresSsoRouteTicketStore, SsoEphemeralError};
 use super::saml::{SamlError, SamlRuntime, SamlStart};
@@ -281,6 +281,17 @@ impl DynamicSsoService {
         self.store.list().await.map_err(Into::into)
     }
 
+    /// Pure read-only non-secret edit-prefill projection for one deployment-owned provider.
+    pub async fn get_edit_context(
+        &self,
+        provider: &ProviderId,
+    ) -> Result<IdentityProviderEditContext, DynamicSsoError> {
+        self.store
+            .get_edit_context(provider)
+            .await
+            .map_err(Into::into)
+    }
+
     /// Tenant Package audience 校验所需的非 secret provider/mapping 投影。
     pub async fn group_audience_inputs(
         &self,
@@ -334,9 +345,12 @@ impl DynamicSsoService {
         actor: &ActorId,
         now: OffsetDateTime,
     ) -> Result<RegisteredIdentityProvider, DynamicSsoError> {
-        let plan = RegistrationPlan::parse(input)?;
+        let (plan, expected_version) = RegistrationPlan::parse_update(input)?;
         self.preflight(&plan, actor, now).await?;
-        self.store.update(&plan, actor).await.map_err(Into::into)
+        self.store
+            .update(&plan, actor, expected_version.as_deref())
+            .await
+            .map_err(Into::into)
     }
 
     pub async fn remove(

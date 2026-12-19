@@ -908,3 +908,233 @@ fn sign_oidc_rs256(claims: &serde_json::Value) -> Result<String, String> {
     .map_err(|_| "RS256 signing failed".to_owned())?;
     Ok(format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature)))
 }
+
+#[tokio::test]
+#[ignore = "需要真实 PostgreSQL + xmlsec1：设 OPENBOT_TEST_DATABASE_URL 后加 --include-ignored"]
+async fn edit_context_is_pure_readonly_and_update_enforces_expected_version() {
+    let admin = admin_config("edit_context_is_pure_readonly_and_update_enforces_expected_version");
+    with_temp_database(&admin, "dynamic_sso_edit_cas", |config| async move {
+        let pool = pool::connect(&config)
+            .await
+            .map_err(|error| error.to_string())?;
+        let outcome = async {
+            provision(&pool).await?;
+            let service = service(&pool);
+            let now = OffsetDateTime::from_unix_timestamp(NOW).unwrap();
+            let actor = ActorId::new("admin");
+
+            // Register rejects expectedVersion.
+            let mut bad_register = registration("acme-saml", "example.com");
+            bad_register.expected_version =
+                Some("019a7778-abcd-7abc-8abc-0123456789ab".to_owned());
+            if service.register(bad_register, &actor, now).await.is_ok() {
+                return Err("register accepted expectedVersion".to_owned());
+            }
+
+            service
+                .register(registration("acme-saml", "example.com"), &actor, now)
+                .await
+                .map_err(|error| error.to_string())?;
+
+            // Complete one SAML login so linked account & session exist before CAS conflict checks.
+            let (request_id, relay_state) = start(&service, "person@example.com", now).await?;
+            let saml_response = response(&request_id, "assertion-cas-1");
+            service
+                .saml_callback(
+                    &openmybot_infra::auth::oidc::ProviderId::parse("acme-saml").unwrap(),
+                    &relay_state,
+                    &saml_response,
+                    now,
+                    "203.0.113.9",
+                    Some("test-agent"),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            if scalar(
+                &pool,
+                "SELECT count(*)::bigint FROM public.accounts WHERE provider_id='acme-saml'",
+            )
+            .await?
+                != 1
+            {
+                return Err("expected 1 linked account after SAML login".to_owned());
+            }
+
+            // Force a non-canonical domain string in DB to prove get_edit_context never writes back.
+            let client = pool.get().await.map_err(|error| error.to_string())?;
+            client
+                .execute(
+                    "UPDATE public.sso_providers SET domain='Example.COM' WHERE provider_id='acme-saml'",
+                    &[],
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            let initial_id: String = client
+                .query_one(
+                    "SELECT id FROM public.sso_providers WHERE provider_id='acme-saml'",
+                    &[],
+                )
+                .await
+                .map_err(|error| error.to_string())?
+                .try_get(0)
+                .map_err(|error| error.to_string())?;
+            drop(client);
+
+            let provider_id = openmybot_infra::auth::oidc::ProviderId::parse("acme-saml").unwrap();
+            let context = service
+                .get_edit_context(&provider_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            if context.version != initial_id
+                || context.domain != "example.com"
+                || context.protocol != openmybot_infra::auth::sso::SsoProtocol::Saml
+                || context.oidc.is_some()
+            {
+                return Err(format!("unexpected edit context header: {context:?}"));
+            }
+            let Some(saml) = &context.saml else {
+                return Err("missing saml edit context".to_owned());
+            };
+            if saml.entry_point != "https://idp.example/sso"
+                || saml.email_attribute != "email"
+                || saml.group_attribute.as_deref() != Some("groups")
+                || saml.group_normalization.as_deref() != Some("trim_lowercase")
+            {
+                return Err(format!("unexpected saml edit context: {saml:?}"));
+            }
+            let serialized = serde_json::to_string(&context).map_err(|error| error.to_string())?;
+            for forbidden in [
+                "X509Certificate",
+                "EntityDescriptor",
+                "clientSecret",
+                "idpMetadata",
+                "metadata",
+            ] {
+                if serialized.contains(forbidden) {
+                    return Err(format!("edit context leaked {forbidden}: {serialized}"));
+                }
+            }
+            // Confirm zero write-back occurred on the non-canonical DB row.
+            let db_domain: String = pool
+                .get()
+                .await
+                .map_err(|error| error.to_string())?
+                .query_one(
+                    "SELECT domain FROM public.sso_providers WHERE provider_id='acme-saml'",
+                    &[],
+                )
+                .await
+                .map_err(|error| error.to_string())?
+                .try_get(0)
+                .map_err(|error| error.to_string())?;
+            if db_domain != "Example.COM" {
+                return Err(format!(
+                    "get_edit_context mutated domain column to {db_domain}"
+                ));
+            }
+
+            // Blank expectedVersion is rejected as ShapeRejected.
+            let mut blank_update = registration("acme-saml", "example.com");
+            blank_update.expected_version = Some("   ".to_owned());
+            if service.update(blank_update, &actor, now).await.is_ok() {
+                return Err("update accepted blank expectedVersion".to_owned());
+            }
+
+            // Stale expectedVersion returns conflict with ZERO account revocation and ZERO audit.
+            let mut stale_update = registration("acme-saml", "example.com");
+            stale_update.expected_version =
+                Some("019a7778-abcd-7abc-8abc-000000000000".to_owned());
+            let stale_err = service
+                .update(stale_update, &actor, now)
+                .await
+                .err()
+                .ok_or("stale expectedVersion unexpectedly succeeded")?;
+            if !stale_err.conflict() {
+                return Err(format!("stale expectedVersion error not conflict: {stale_err}"));
+            }
+            if scalar(
+                &pool,
+                "SELECT count(*)::bigint FROM public.accounts WHERE provider_id='acme-saml'",
+            )
+            .await?
+                != 1
+            {
+                return Err("stale expectedVersion revoked linked accounts".to_owned());
+            }
+            if scalar(
+                &pool,
+                "SELECT count(*)::bigint FROM public.sessions WHERE user_id <> 'admin'",
+            )
+            .await?
+                != 1
+            {
+                return Err("stale expectedVersion revoked linked sessions".to_owned());
+            }
+            if scalar(
+                &pool,
+                "SELECT count(*)::bigint FROM public.audit_events WHERE event_type='configuration.changed'",
+            )
+            .await?
+                != 0
+            {
+                return Err("stale expectedVersion wrote configuration.changed audit".to_owned());
+            }
+
+            // Matching expectedVersion succeeds, rotates version, revokes linked accounts, writes audit.
+            let matching_update: RegisterIdentityProviderInput =
+                serde_json::from_value(serde_json::json!({
+                    "providerId": "acme-saml",
+                    "issuer": "urn:example:idp:directory",
+                    "domain": "example.com",
+                    "expectedVersion": initial_id,
+                    "samlConfig": {
+                        "entryPoint": "https://idp.example/sso",
+                        "idpMetadata": {"metadata": metadata()},
+                        "emailAttribute": "mail"
+                    }
+                }))
+                .unwrap();
+            service
+                .update(matching_update, &actor, now)
+                .await
+                .map_err(|error| error.to_string())?;
+            let after = service
+                .get_edit_context(&provider_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            if after.version == initial_id {
+                return Err("update did not rotate provider version".to_owned());
+            }
+            let after_saml = after.saml.as_ref().ok_or("missing saml after update")?;
+            if after_saml.email_attribute != "mail"
+                || after_saml.group_attribute.is_some()
+                || after_saml.group_normalization.is_some()
+            {
+                return Err(format!("unexpected saml edit context after update: {after_saml:?}"));
+            }
+            if scalar(
+                &pool,
+                "SELECT count(*)::bigint FROM public.accounts WHERE provider_id='acme-saml'",
+            )
+            .await?
+                != 0
+            {
+                return Err("successful update failed to revoke linked accounts".to_owned());
+            }
+            if scalar(
+                &pool,
+                "SELECT count(*)::bigint FROM public.audit_events WHERE event_type='configuration.changed'",
+            )
+            .await?
+                != 1
+            {
+                return Err("successful update did not write configuration.changed audit".to_owned());
+            }
+            Ok(())
+        }
+        .await;
+        pool.close();
+        outcome
+    })
+    .await;
+}

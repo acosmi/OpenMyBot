@@ -2,12 +2,16 @@
 
 use std::collections::BTreeSet;
 
-use openmybot_contracts::identity_provider::{
-    MAX_IDENTITY_PROVIDER_CLIENT_ID_BYTES, MAX_IDENTITY_PROVIDER_CLIENT_SECRET_BYTES,
-    MAX_IDENTITY_PROVIDER_DOMAINS, MAX_IDENTITY_PROVIDER_METADATA_BYTES,
-    MAX_IDENTITY_PROVIDER_URL_BYTES, MAX_SAML_ENTITY_ID_BYTES,
+pub use openmybot_contracts::identity_provider::{
+    IdentityProviderEditContext, OidcEditContext, RegisteredIdentityProvider, SamlEditContext,
+    SsoProtocol,
 };
-pub use openmybot_contracts::identity_provider::{RegisteredIdentityProvider, SsoProtocol};
+use openmybot_contracts::identity_provider::{
+    MAX_IDENTITY_PROVIDER_ATTRIBUTE_NAME_BYTES, MAX_IDENTITY_PROVIDER_CLIENT_ID_BYTES,
+    MAX_IDENTITY_PROVIDER_CLIENT_SECRET_BYTES, MAX_IDENTITY_PROVIDER_DOMAINS,
+    MAX_IDENTITY_PROVIDER_METADATA_BYTES, MAX_IDENTITY_PROVIDER_URL_BYTES,
+    MAX_SAML_ENTITY_ID_BYTES,
+};
 use openmybot_domain::identity::groups::{
     GroupClaimPath, GroupNormalization, IdentityProviderId, IdpGroupMapping,
 };
@@ -19,7 +23,7 @@ use crate::auth::oidc::provider::parse_issuer;
 use crate::auth::oidc::{EmailDomain, ProviderId};
 
 const STORAGE_VERSION: u8 = 2;
-const MAX_ATTRIBUTE_NAME_BYTES: usize = 1024;
+const MAX_ATTRIBUTE_NAME_BYTES: usize = MAX_IDENTITY_PROVIDER_ATTRIBUTE_NAME_BYTES;
 
 /// 动态 SSO 配置错误；不携带 secret、metadata 或管理员输入。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -113,6 +117,8 @@ pub struct RegisterIdentityProviderInput {
     pub domain: String,
     #[serde(default)]
     pub organization_id: Option<String>,
+    #[serde(default)]
+    pub expected_version: Option<String>,
     #[serde(default)]
     pub oidc_config: Option<OidcRegistrationInput>,
     #[serde(default)]
@@ -208,6 +214,26 @@ pub(crate) enum RegistrationPlan {
 
 impl RegistrationPlan {
     pub(crate) fn parse(input: RegisterIdentityProviderInput) -> Result<Self, SsoConfigError> {
+        if input.expected_version.is_some() {
+            return Err(SsoConfigError::ShapeRejected);
+        }
+        Self::parse_common(input)
+    }
+
+    pub(crate) fn parse_update(
+        mut input: RegisterIdentityProviderInput,
+    ) -> Result<(Self, Option<String>), SsoConfigError> {
+        let expected_version = input.expected_version.take();
+        if expected_version
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+        {
+            return Err(SsoConfigError::ShapeRejected);
+        }
+        Ok((Self::parse_common(input)?, expected_version))
+    }
+
+    fn parse_common(input: RegisterIdentityProviderInput) -> Result<Self, SsoConfigError> {
         if input
             .organization_id
             .as_deref()
@@ -841,5 +867,33 @@ mod tests {
         let saml = config.mapping(&provider_id).unwrap().unwrap();
         assert_eq!(saml.provider().as_str(), "acme-saml");
         assert_eq!(saml.normalization(), GroupNormalization::TrimLowercase);
+    }
+
+    #[test]
+    fn expected_version_is_rejected_on_register_and_blank_updates_but_parsed_on_update() {
+        let mut with_version = oidc_body();
+        with_version.expected_version = Some("019a7778-abcd-7abc-8abc-0123456789ab".to_owned());
+        assert_eq!(
+            RegistrationPlan::parse(with_version).unwrap_err(),
+            SsoConfigError::ShapeRejected
+        );
+
+        let mut blank_update = oidc_body();
+        blank_update.expected_version = Some("   ".to_owned());
+        assert_eq!(
+            RegistrationPlan::parse_update(blank_update).unwrap_err(),
+            SsoConfigError::ShapeRejected
+        );
+
+        let mut valid_update = oidc_body();
+        valid_update.expected_version = Some("019a7778-abcd-7abc-8abc-0123456789ab".to_owned());
+        let (_, version) = RegistrationPlan::parse_update(valid_update).unwrap();
+        assert_eq!(
+            version.as_deref(),
+            Some("019a7778-abcd-7abc-8abc-0123456789ab")
+        );
+
+        let (_, compat_none) = RegistrationPlan::parse_update(oidc_body()).unwrap();
+        assert_eq!(compat_none, None);
     }
 }

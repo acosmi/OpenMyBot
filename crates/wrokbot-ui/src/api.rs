@@ -112,15 +112,18 @@ use openmybot_contracts::components::{
 #[cfg(any(target_arch = "wasm32", test))]
 use openmybot_contracts::custom_model_catalog::CustomModelCatalogPageRequest;
 use openmybot_contracts::custom_model_catalog::{CustomModelCatalogEntry, CustomModelCatalogPage};
-#[cfg(target_arch = "wasm32")]
-use openmybot_contracts::identity_provider::{IdentityProviderRemoved, IdentityProvidersResponse};
 use openmybot_contracts::identity_provider::{
-    MAX_IDENTITY_PROVIDER_DOMAINS, MAX_IDENTITY_PROVIDER_ID_BYTES, RegisterIdentityProviderRequest,
+    IdentityProviderEditContext, MAX_IDENTITY_PROVIDER_DOMAINS, MAX_IDENTITY_PROVIDER_ID_BYTES,
+    MAX_IDENTITY_PROVIDER_VERSION_BYTES, RegisterIdentityProviderRequest,
     RegisteredIdentityProvider,
 };
+#[cfg(target_arch = "wasm32")]
+use openmybot_contracts::identity_provider::{IdentityProviderRemoved, IdentityProvidersResponse};
 #[cfg(any(target_arch = "wasm32", test))]
 use openmybot_contracts::identity_provider::{
-    MAX_IDENTITY_PROVIDER_URL_BYTES, MAX_IDENTITY_PROVIDERS,
+    MAX_IDENTITY_PROVIDER_ATTRIBUTE_NAME_BYTES, MAX_IDENTITY_PROVIDER_CLIENT_ID_BYTES,
+    MAX_IDENTITY_PROVIDER_METADATA_BYTES, MAX_IDENTITY_PROVIDER_URL_BYTES, MAX_IDENTITY_PROVIDERS,
+    SsoProtocol,
 };
 use openmybot_contracts::ids::{BotId, ChannelId, RunId, ThreadId};
 use openmybot_contracts::mcp::{McpConnectionDisconnected, McpConnections, McpOAuthAuthorization};
@@ -3810,6 +3813,118 @@ async fn register_identity_provider_write(
     }
 }
 
+/// Load the pure read-only non-secret edit context for one deployment-owned dynamic provider.
+pub async fn load_identity_provider_edit_context(
+    provider_id: &str,
+) -> Result<IdentityProviderEditContext, ApiError> {
+    let path = identity_provider_item_path(provider_id).map_err(not_submitted)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let response = Request::send(Request::get(&path)).await?;
+        if response.status() != 200 {
+            return Err(status_error(response.status()));
+        }
+        let context =
+            crate::api::request::Request::decode::<IdentityProviderEditContext>(&response)
+                .await
+                .map_err(|_| ApiError::InvalidResponse)?;
+        validate_identity_provider_edit_context(&context, provider_id)?;
+        Ok(context)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = path;
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Update one SAML/OIDC provider with CAS `expectedVersion` and bind the public receipt.
+pub async fn update_identity_provider(
+    request: RegisterIdentityProviderRequest,
+) -> Result<RegisteredIdentityProvider, ApiError> {
+    crate::configuration_writes::track_definite_conflict(
+        crate::configuration_writes::ConfigurationKind::IdentityProviders,
+        request.provider_id().to_owned(),
+        update_identity_provider_write(request),
+    )
+    .await
+}
+
+async fn update_identity_provider_write(
+    request: RegisterIdentityProviderRequest,
+) -> Result<RegisteredIdentityProvider, ApiError> {
+    let expected_domain =
+        canonical_identity_provider_domains(request.domain()).map_err(not_submitted)?;
+    if !valid_identity_provider_id(request.provider_id())
+        || !request.expected_version().is_some_and(|version| {
+            !version.trim().is_empty()
+                && version.len() <= MAX_IDENTITY_PROVIDER_VERSION_BYTES
+                && !version.chars().any(char::is_control)
+        })
+    {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let builder = Request::post("/api/auth/sso/update-provider");
+        let expected = (
+            request.provider_id().to_owned(),
+            request.issuer().to_owned(),
+            request.protocol(),
+        );
+        let outgoing = secret_json(builder, &request).map_err(not_submitted)?;
+        drop(request);
+        let response = Request::send(outgoing).await?;
+        if response.status() != 200 {
+            return Err(identity_provider_update_response_error(&response).await);
+        }
+        let provider =
+            crate::api::request::Request::decode::<RegisteredIdentityProvider>(&response)
+                .await
+                .map_err(|_| ApiError::InvalidResponse)?;
+        validate_identity_provider(&provider)?;
+        if provider.provider_id != expected.0
+            || provider.issuer != expected.1
+            || provider.domain != expected_domain
+            || provider.protocol != expected.2
+        {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(provider)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (request, expected_domain);
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Load read-only SAML SP metadata XML for one registered SAML provider as plain text.
+pub async fn load_saml_sp_metadata(provider_id: &str) -> Result<String, ApiError> {
+    let path = saml_sp_metadata_path(provider_id).map_err(not_submitted)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let response = Request::send(Request::get(&path)).await?;
+        if response.status() != 200 {
+            return Err(status_error(response.status()));
+        }
+        let xml = crate::api::request::read_body(&response).await?;
+        validate_saml_sp_metadata_xml(&xml)?;
+        Ok(xml.to_string())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = path;
+        Err(ApiError::Unavailable)
+    }
+}
+
 /// Remove one provider by a validated path segment and require an exact positive receipt.
 pub async fn remove_identity_provider(provider_id: &str) -> Result<(), ApiError> {
     crate::configuration_writes::track(
@@ -3845,12 +3960,26 @@ async fn remove_identity_provider_write(provider_id: &str) -> Result<(), ApiErro
     }
 }
 
-fn identity_provider_remove_path(provider_id: &str) -> Result<String, ApiError> {
+fn identity_provider_item_path(provider_id: &str) -> Result<String, ApiError> {
     if !valid_identity_provider_id(provider_id) {
         return Err(ApiError::InvalidResponse);
     }
     Ok(format!(
         "/api/admin/identity-providers/{}",
+        encode_url_component(provider_id)
+    ))
+}
+
+fn identity_provider_remove_path(provider_id: &str) -> Result<String, ApiError> {
+    identity_provider_item_path(provider_id)
+}
+
+fn saml_sp_metadata_path(provider_id: &str) -> Result<String, ApiError> {
+    if !valid_identity_provider_id(provider_id) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(format!(
+        "/api/auth/sso/saml2/sp/metadata/{}",
         encode_url_component(provider_id)
     ))
 }
@@ -5069,6 +5198,99 @@ fn validate_identity_provider(provider: &RegisteredIdentityProvider) -> Result<(
     Ok(())
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+fn validate_identity_provider_edit_context(
+    context: &IdentityProviderEditContext,
+    expected_provider_id: &str,
+) -> Result<(), ApiError> {
+    if context.provider_id != expected_provider_id
+        || !valid_identity_provider_id(&context.provider_id)
+        || context.issuer.is_empty()
+        || context.issuer.len() > MAX_IDENTITY_PROVIDER_URL_BYTES
+        || context.issuer.chars().any(char::is_control)
+        || canonical_identity_provider_domains(&context.domain)? != context.domain
+        || context.registered_by.as_deref().is_some_and(|actor| {
+            actor.is_empty() || actor.len() > 512 || actor.chars().any(char::is_control)
+        })
+        || context.version.trim().is_empty()
+        || context.version.len() > MAX_IDENTITY_PROVIDER_VERSION_BYTES
+        || context.version.chars().any(char::is_control)
+    {
+        return Err(ApiError::InvalidResponse);
+    }
+    match (context.protocol, &context.oidc, &context.saml) {
+        (SsoProtocol::Oidc, Some(oidc), None) => {
+            if oidc.client_id.is_empty()
+                || oidc.client_id.len() > MAX_IDENTITY_PROVIDER_CLIENT_ID_BYTES
+                || oidc.client_id.chars().any(char::is_control)
+            {
+                return Err(ApiError::InvalidResponse);
+            }
+            if let Some(path) = &oidc.group_claim_path
+                && !valid_identity_provider_group_claim_path(path)
+            {
+                return Err(ApiError::InvalidResponse);
+            }
+            match (&oidc.group_claim_path, &oidc.group_normalization) {
+                (None, Some(_)) => return Err(ApiError::InvalidResponse),
+                (_, Some(norm)) if !matches!(norm.as_str(), "exact" | "trim_lowercase") => {
+                    return Err(ApiError::InvalidResponse);
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        (SsoProtocol::Saml, None, Some(saml)) => {
+            if saml.entry_point.is_empty()
+                || saml.entry_point.len() > MAX_IDENTITY_PROVIDER_URL_BYTES
+                || saml.entry_point.chars().any(char::is_control)
+                || saml.email_attribute.is_empty()
+                || saml.email_attribute.len() > MAX_IDENTITY_PROVIDER_ATTRIBUTE_NAME_BYTES
+                || saml.email_attribute.chars().any(char::is_control)
+            {
+                return Err(ApiError::InvalidResponse);
+            }
+            if let Some(attr) = &saml.group_attribute
+                && (attr.is_empty()
+                    || attr.len() > MAX_IDENTITY_PROVIDER_ATTRIBUTE_NAME_BYTES
+                    || attr.chars().any(char::is_control))
+            {
+                return Err(ApiError::InvalidResponse);
+            }
+            match (&saml.group_attribute, &saml.group_normalization) {
+                (None, Some(_)) => return Err(ApiError::InvalidResponse),
+                (_, Some(norm)) if !matches!(norm.as_str(), "exact" | "trim_lowercase") => {
+                    return Err(ApiError::InvalidResponse);
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        _ => Err(ApiError::InvalidResponse),
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn validate_saml_sp_metadata_xml(xml: &str) -> Result<(), ApiError> {
+    let trimmed = xml.trim();
+    if trimmed.is_empty()
+        || xml.len() > MAX_IDENTITY_PROVIDER_METADATA_BYTES
+        || !trimmed.starts_with('<')
+        || !trimmed.contains("EntityDescriptor")
+    {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(())
+}
+
+pub(crate) fn valid_identity_provider_group_claim_path(value: &str) -> bool {
+    !value.is_empty()
+        && value.len()
+            <= openmybot_contracts::identity_provider::MAX_IDENTITY_PROVIDER_ATTRIBUTE_NAME_BYTES
+        && !value.chars().any(char::is_control)
+        && value.split('.').all(|segment| !segment.is_empty())
+}
+
 pub(crate) fn valid_identity_provider_id(value: &str) -> bool {
     if value.is_empty() || value.len() > MAX_IDENTITY_PROVIDER_ID_BYTES {
         return false;
@@ -5491,6 +5713,52 @@ pub(crate) fn is_sensitive_write_session_not_fresh(body: &str) -> bool {
             envelope.code
                 == openmybot_contracts::error::ErrorCode::SENSITIVE_WRITE_SESSION_NOT_FRESH.as_str()
         })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(never)]
+fn is_authentication_configuration_conflict(body: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ConflictCode {
+        code: String,
+    }
+    body.len() <= MAX_ERROR_CODE_BODY_BYTES
+        && serde_json::from_str::<ConflictCode>(body)
+            .is_ok_and(|envelope| envelope.code == "authentication_configuration_conflict")
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(never)]
+pub(crate) fn identity_provider_update_status_error(status: u16, body: &str) -> ApiError {
+    if status == 401 {
+        return status_error_with_body(status, body);
+    }
+    if status == 409 {
+        return if is_authentication_configuration_conflict(body) {
+            ApiError::Conflict
+        } else {
+            ApiError::Server
+        };
+    }
+    status_error(status)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn identity_provider_update_response_error<'a>(
+    response: &'a gloo_net::http::Response,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ApiError> + 'a>> {
+    Box::pin(async move {
+        let status = response.status();
+        if matches!(status, 401 | 409) {
+            let body = crate::api::request::read_body(response)
+                .await
+                .unwrap_or_default();
+            return identity_provider_update_status_error(status, &body);
+        }
+        status_error(status)
+    })
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -6294,6 +6562,106 @@ mod tests {
         assert_eq!(
             validate_identity_providers(&[first, duplicate_domain]).unwrap_err(),
             ApiError::InvalidResponse
+        );
+    }
+
+    #[test]
+    fn identity_provider_edit_context_sp_metadata_and_update_errors_are_closed() {
+        assert_eq!(
+            identity_provider_item_path("acme-saml").unwrap(),
+            "/api/admin/identity-providers/acme-saml"
+        );
+        assert_eq!(
+            saml_sp_metadata_path("acme-saml").unwrap(),
+            "/api/auth/sso/saml2/sp/metadata/acme-saml"
+        );
+        assert_eq!(
+            saml_sp_metadata_path("Acme/saml").unwrap_err(),
+            ApiError::InvalidResponse
+        );
+
+        let valid_saml = IdentityProviderEditContext {
+            provider_id: "acme-saml".to_owned(),
+            protocol: SsoProtocol::Saml,
+            issuer: "urn:acme:idp".to_owned(),
+            domain: "acme.example".to_owned(),
+            registered_by: Some("admin".to_owned()),
+            version: "019a7778-abcd-7abc-8abc-0123456789ab".to_owned(),
+            oidc: None,
+            saml: Some(openmybot_contracts::identity_provider::SamlEditContext {
+                entry_point: "https://idp.acme.example/sso".to_owned(),
+                email_attribute: "email".to_owned(),
+                group_attribute: Some("groups".to_owned()),
+                group_normalization: Some("trim_lowercase".to_owned()),
+            }),
+        };
+        assert!(validate_identity_provider_edit_context(&valid_saml, "acme-saml").is_ok());
+        assert_eq!(
+            validate_identity_provider_edit_context(&valid_saml, "other-saml").unwrap_err(),
+            ApiError::InvalidResponse
+        );
+
+        let mut bad_norm = IdentityProviderEditContext {
+            provider_id: "acme-oidc".to_owned(),
+            protocol: SsoProtocol::Oidc,
+            issuer: "https://idp.acme.example".to_owned(),
+            domain: "acme.example".to_owned(),
+            registered_by: None,
+            version: "019a7778-abcd-7abc-8abc-0123456789ac".to_owned(),
+            oidc: Some(openmybot_contracts::identity_provider::OidcEditContext {
+                client_id: "client-1".to_owned(),
+                group_claim_path: None,
+                group_normalization: Some("exact".to_owned()),
+            }),
+            saml: None,
+        };
+        assert_eq!(
+            validate_identity_provider_edit_context(&bad_norm, "acme-oidc").unwrap_err(),
+            ApiError::InvalidResponse
+        );
+        bad_norm.oidc.as_mut().unwrap().group_normalization = None;
+        assert!(validate_identity_provider_edit_context(&bad_norm, "acme-oidc").is_ok());
+
+        assert!(
+            validate_saml_sp_metadata_xml(
+                r#"<?xml version="1.0"?><md:EntityDescriptor entityID="https://app.example"/>"#
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            validate_saml_sp_metadata_xml("<html>502 Bad Gateway</html>").unwrap_err(),
+            ApiError::InvalidResponse
+        );
+
+        assert_eq!(
+            identity_provider_update_status_error(
+                401,
+                r#"{"code":"identity_sensitive_write_session_not_fresh"}"#
+            ),
+            ApiError::LocalConfirmationRequired
+        );
+        assert_eq!(
+            identity_provider_update_status_error(401, r#"{"code":"unauthenticated"}"#),
+            ApiError::Unauthorized
+        );
+        assert_eq!(
+            identity_provider_update_status_error(
+                409,
+                r#"{"code":"authentication_configuration_conflict"}"#
+            ),
+            ApiError::Conflict
+        );
+        assert_eq!(
+            identity_provider_update_status_error(409, "<html>proxy conflict</html>"),
+            ApiError::Server
+        );
+        assert_eq!(
+            identity_provider_update_status_error(404, r#"{"code":"authentication_failed"}"#),
+            ApiError::NotFound
+        );
+        assert_eq!(
+            identity_provider_update_status_error(403, ""),
+            ApiError::Forbidden
         );
     }
 

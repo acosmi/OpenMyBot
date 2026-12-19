@@ -907,7 +907,7 @@ pub fn router(state: ServerState) -> Router {
         .route("/api/admin/identity-providers", get(auth_sso::list))
         .route(
             "/api/admin/identity-providers/{provider_id}",
-            delete(auth_sso::remove_admin),
+            get(auth_sso::get_edit_context).delete(auth_sso::remove_admin),
         )
         .route("/api/admin/people", get(admin::people_list))
         .route(

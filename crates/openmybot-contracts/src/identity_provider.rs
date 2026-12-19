@@ -22,6 +22,10 @@ pub const MAX_IDENTITY_PROVIDER_METADATA_BYTES: usize = 512 * 1024;
 pub const MAX_IDENTITY_PROVIDER_URL_BYTES: usize = 4 * 1024;
 /// Maximum SAML entity identifier length accepted by the Server.
 pub const MAX_SAML_ENTITY_ID_BYTES: usize = 1024;
+/// Maximum SAML attribute or dotted group-claim path length accepted by the Server.
+pub const MAX_IDENTITY_PROVIDER_ATTRIBUTE_NAME_BYTES: usize = 1024;
+/// Maximum provider version token length accepted by the Server.
+pub const MAX_IDENTITY_PROVIDER_VERSION_BYTES: usize = 64;
 
 /// Protocol spoken by one deployment-owned identity provider.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -67,7 +71,63 @@ pub struct IdentityProviderRemoved {
     pub removed: bool,
 }
 
-/// Serialize-only browser registration body.
+/// Non-secret OIDC configuration projected for administrator edit prefill.
+///
+/// This type constructively omits client secrets.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OidcEditContext {
+    /// Public OIDC client identifier.
+    pub client_id: String,
+    /// Optional dotted claim path used to read directory groups.
+    pub group_claim_path: Option<String>,
+    /// Group value normalization (`"exact"` or `"trim_lowercase"`), present iff `group_claim_path` is set.
+    pub group_normalization: Option<String>,
+}
+
+/// Non-secret SAML configuration projected for administrator edit prefill.
+///
+/// This type constructively omits IdP metadata XML and signing certificates.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SamlEditContext {
+    /// SAML IdP single sign-on URL.
+    pub entry_point: String,
+    /// Assertion attribute carrying the user's email address.
+    pub email_attribute: String,
+    /// Optional assertion attribute carrying directory groups.
+    pub group_attribute: Option<String>,
+    /// Group value normalization (`"exact"` or `"trim_lowercase"`), present iff `group_attribute` is set.
+    pub group_normalization: Option<String>,
+}
+
+/// Non-secret administrator edit-prefill projection for one deployment-owned provider.
+///
+/// Constructively omits client secrets, SAML IdP metadata XML, and certificates.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IdentityProviderEditContext {
+    /// Stable deployment-local provider identifier.
+    pub provider_id: String,
+    /// Provider protocol.
+    pub protocol: SsoProtocol,
+    /// OIDC issuer or SAML entity identifier.
+    pub issuer: String,
+    /// Canonical comma-separated email routing domains.
+    pub domain: String,
+    /// Actor who originally registered it, or `None` after that actor was removed.
+    pub registered_by: Option<String>,
+    /// Authoritative provider incarnation version token (`sso_providers.id`) for CAS updates.
+    pub version: String,
+    /// Protocol-exclusive non-secret OIDC fields when `protocol == SsoProtocol::Oidc`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<OidcEditContext>,
+    /// Protocol-exclusive non-secret SAML fields when `protocol == SsoProtocol::Saml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saml: Option<SamlEditContext>,
+}
+
+/// Serialize-only browser registration/update body.
 ///
 /// It intentionally does not implement `Clone`, `Debug`, or `Deserialize`: the OIDC variant owns a
 /// plaintext secret only until the same-origin request has been serialized. The Server receives the
@@ -78,6 +138,8 @@ pub struct RegisterIdentityProviderRequest {
     provider_id: String,
     issuer: String,
     domain: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     oidc_config: Option<OidcRegistrationRequest>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -91,6 +153,10 @@ struct OidcRegistrationRequest {
     #[serde(serialize_with = "crate::secret_text::serialize")]
     client_secret: zeroize::Zeroizing<String>,
     discovery_endpoint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group_claim_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group_normalization: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -98,6 +164,12 @@ struct OidcRegistrationRequest {
 struct SamlRegistrationRequest {
     entry_point: String,
     idp_metadata: SamlMetadataRequest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    email_attribute: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group_attribute: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group_normalization: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -119,10 +191,14 @@ impl RegisterIdentityProviderRequest {
             provider_id,
             issuer,
             domain,
+            expected_version: None,
             oidc_config: None,
             saml_config: Some(SamlRegistrationRequest {
                 entry_point,
                 idp_metadata: SamlMetadataRequest { metadata },
+                email_attribute: None,
+                group_attribute: None,
+                group_normalization: None,
             }),
         }
     }
@@ -165,13 +241,53 @@ impl RegisterIdentityProviderRequest {
             provider_id,
             issuer,
             domain,
+            expected_version: None,
             oidc_config: Some(OidcRegistrationRequest {
                 client_id,
                 client_secret,
                 discovery_endpoint,
+                group_claim_path: None,
+                group_normalization: None,
             }),
             saml_config: None,
         }
+    }
+
+    /// Attach an authoritative version token for CAS updates (`POST /api/auth/sso/update-provider`).
+    #[must_use]
+    pub fn with_expected_version(mut self, expected_version: String) -> Self {
+        self.expected_version = Some(expected_version);
+        self
+    }
+
+    /// Attach optional OIDC group claim path and normalization settings.
+    #[must_use]
+    pub fn with_oidc_group_mapping(
+        mut self,
+        group_claim_path: Option<String>,
+        group_normalization: Option<String>,
+    ) -> Self {
+        if let Some(oidc) = self.oidc_config.as_mut() {
+            oidc.group_claim_path = group_claim_path;
+            oidc.group_normalization = group_normalization;
+        }
+        self
+    }
+
+    /// Attach optional SAML email/group attribute and normalization settings.
+    #[must_use]
+    pub fn with_saml_attributes(
+        mut self,
+        email_attribute: Option<String>,
+        group_attribute: Option<String>,
+        group_normalization: Option<String>,
+    ) -> Self {
+        if let Some(saml) = self.saml_config.as_mut() {
+            saml.email_attribute = email_attribute;
+            saml.group_attribute = group_attribute;
+            saml.group_normalization = group_normalization;
+        }
+        self
     }
 
     /// Non-secret provider identifier used to bind the response receipt.
@@ -190,6 +306,12 @@ impl RegisterIdentityProviderRequest {
     #[must_use]
     pub fn domain(&self) -> &str {
         &self.domain
+    }
+
+    /// Optional CAS version token bound to an update request.
+    #[must_use]
+    pub fn expected_version(&self) -> Option<&str> {
+        self.expected_version.as_deref()
     }
 
     /// Protocol selected by the exclusive request shape.
@@ -294,5 +416,145 @@ mod tests {
         for forbidden in ["secret", "metadata", "certificate", "entryPoint"] {
             assert!(!text.contains(forbidden), "{forbidden}");
         }
+    }
+
+    #[test]
+    fn edit_context_projection_is_protocol_exclusive_and_never_carries_secrets() {
+        let oidc = IdentityProviderEditContext {
+            provider_id: "acme-oidc".to_owned(),
+            protocol: SsoProtocol::Oidc,
+            issuer: "https://idp.acme.example".to_owned(),
+            domain: "acme.example".to_owned(),
+            registered_by: Some("admin-1".to_owned()),
+            version: "019a7778-abcd-7abc-8abc-0123456789ab".to_owned(),
+            oidc: Some(OidcEditContext {
+                client_id: "public-client-id".to_owned(),
+                group_claim_path: Some("resource_access.roles".to_owned()),
+                group_normalization: Some("trim_lowercase".to_owned()),
+            }),
+            saml: None,
+        };
+        let oidc_value = serde_json::to_value(&oidc).unwrap();
+        assert_eq!(
+            serde_json::from_value::<IdentityProviderEditContext>(oidc_value.clone()).unwrap(),
+            oidc
+        );
+        assert!(oidc_value.get("saml").is_none());
+        let oidc_text = oidc_value.to_string().to_ascii_lowercase();
+        for forbidden in [
+            "secret",
+            "clientsecret",
+            "metadata",
+            "idpmetadata",
+            "certificate",
+        ] {
+            assert!(!oidc_text.contains(forbidden), "{forbidden}");
+        }
+
+        let saml = IdentityProviderEditContext {
+            provider_id: "acme-saml".to_owned(),
+            protocol: SsoProtocol::Saml,
+            issuer: "urn:acme:idp".to_owned(),
+            domain: "acme.example".to_owned(),
+            registered_by: None,
+            version: "019a7778-abcd-7abc-8abc-0123456789ac".to_owned(),
+            oidc: None,
+            saml: Some(SamlEditContext {
+                entry_point: "https://idp.acme.example/sso".to_owned(),
+                email_attribute: "email".to_owned(),
+                group_attribute: Some("groups".to_owned()),
+                group_normalization: Some("exact".to_owned()),
+            }),
+        };
+        let saml_value = serde_json::to_value(&saml).unwrap();
+        assert_eq!(
+            serde_json::from_value::<IdentityProviderEditContext>(saml_value.clone()).unwrap(),
+            saml
+        );
+        assert!(saml_value.get("oidc").is_none());
+        let saml_text = saml_value.to_string().to_ascii_lowercase();
+        for forbidden in [
+            "secret",
+            "clientsecret",
+            "metadata",
+            "idpmetadata",
+            "certificate",
+        ] {
+            assert!(!saml_text.contains(forbidden), "{forbidden}");
+        }
+
+        let mut with_secret = oidc_value;
+        with_secret["oidc"]["clientSecret"] = serde_json::json!("leaked");
+        assert!(serde_json::from_value::<IdentityProviderEditContext>(with_secret).is_err());
+
+        let mut with_metadata = saml_value;
+        with_metadata["saml"]["metadata"] = serde_json::json!("<EntityDescriptor/>");
+        assert!(serde_json::from_value::<IdentityProviderEditContext>(with_metadata).is_err());
+    }
+
+    #[test]
+    fn update_and_mapping_builders_serialize_expected_version_and_optional_fields() {
+        let oidc = RegisterIdentityProviderRequest::oidc(
+            "acme-oidc".to_owned(),
+            "acme.example".to_owned(),
+            "https://idp.acme.example".to_owned(),
+            "client-1".to_owned(),
+            "secret-1".to_owned(),
+        )
+        .with_expected_version("019a7778-abcd-7abc-8abc-0123456789ab".to_owned())
+        .with_oidc_group_mapping(
+            Some("resource_access.roles".to_owned()),
+            Some("trim_lowercase".to_owned()),
+        );
+        assert_eq!(
+            oidc.expected_version(),
+            Some("019a7778-abcd-7abc-8abc-0123456789ab")
+        );
+        assert_eq!(
+            serde_json::to_value(oidc).unwrap(),
+            serde_json::json!({
+                "providerId": "acme-oidc",
+                "issuer": "https://idp.acme.example",
+                "domain": "acme.example",
+                "expectedVersion": "019a7778-abcd-7abc-8abc-0123456789ab",
+                "oidcConfig": {
+                    "clientId": "client-1",
+                    "clientSecret": "secret-1",
+                    "discoveryEndpoint": "https://idp.acme.example/.well-known/openid-configuration",
+                    "groupClaimPath": "resource_access.roles",
+                    "groupNormalization": "trim_lowercase"
+                }
+            })
+        );
+
+        let saml = RegisterIdentityProviderRequest::saml(
+            "acme-saml".to_owned(),
+            "acme.example".to_owned(),
+            "urn:acme:idp".to_owned(),
+            "https://idp.acme.example/sso".to_owned(),
+            "<EntityDescriptor/>".to_owned(),
+        )
+        .with_expected_version("019a7778-abcd-7abc-8abc-0123456789ac".to_owned())
+        .with_saml_attributes(
+            Some("mail".to_owned()),
+            Some("groups".to_owned()),
+            Some("exact".to_owned()),
+        );
+        assert_eq!(
+            serde_json::to_value(saml).unwrap(),
+            serde_json::json!({
+                "providerId": "acme-saml",
+                "issuer": "urn:acme:idp",
+                "domain": "acme.example",
+                "expectedVersion": "019a7778-abcd-7abc-8abc-0123456789ac",
+                "samlConfig": {
+                    "entryPoint": "https://idp.acme.example/sso",
+                    "idpMetadata": { "metadata": "<EntityDescriptor/>" },
+                    "emailAttribute": "mail",
+                    "groupAttribute": "groups",
+                    "groupNormalization": "exact"
+                }
+            })
+        );
     }
 }

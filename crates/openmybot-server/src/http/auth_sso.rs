@@ -18,7 +18,7 @@ use openmybot_infra::auth::sso::{DynamicSsoStart, RegisterIdentityProviderInput,
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use crate::auth::{Authenticated, SensitiveAuthenticated};
+use crate::auth::{Authenticated, SensitiveOriginAuthenticated};
 use crate::error::HttpError;
 use crate::http::ServerState;
 use crate::http::auth_oidc::{dynamic_login_error, issued_session_response, no_store};
@@ -232,24 +232,40 @@ pub async fn list(
     ))
 }
 
+/// `GET /api/admin/identity-providers/{provider_id}`；纯只读非秘密编辑回填投影（不检 fresh）。
+pub async fn get_edit_context(
+    State(state): State<ServerState>,
+    Authenticated(auth): Authenticated,
+    Path(provider_id): Path<String>,
+) -> Response {
+    if let Err(error) = require_admin(&auth) {
+        return error.into_response();
+    }
+    let Ok(provider) = ProviderId::parse(&provider_id) else {
+        return stable_error(StatusCode::NOT_FOUND, "authentication_failed");
+    };
+    let Some(service) = state.dynamic_sso() else {
+        return stable_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "authentication_unavailable",
+        );
+    };
+    match service.get_edit_context(&provider).await {
+        Ok(context) => no_store_response(Json(context).into_response()),
+        Err(error) => dynamic_login_error(error),
+    }
+}
+
 /// `POST /api/auth/sso/register`；fresh admin + Origin。
 pub async fn register(
     State(state): State<ServerState>,
-    SensitiveAuthenticated(resolved): SensitiveAuthenticated,
-    headers: HeaderMap,
+    SensitiveOriginAuthenticated(auth): SensitiveOriginAuthenticated,
     body: Result<Json<RegisterIdentityProviderInput>, JsonRejection>,
 ) -> Response {
-    if let Err(error) = state
-        .authorize_sensitive_write(&resolved, request_origin(&headers))
-        .await
-    {
-        return HttpError::from(error).into_response();
-    }
     let Json(body) = match body {
         Ok(body) => body,
         Err(_) => return stable_error(StatusCode::BAD_REQUEST, "malformed_payload"),
     };
-    let actor = resolved.context().actor().clone();
     let Some(service) = state.dynamic_sso() else {
         return stable_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -257,7 +273,7 @@ pub async fn register(
         );
     };
     match service
-        .register(body, &actor, OffsetDateTime::now_utc())
+        .register(body, auth.actor(), OffsetDateTime::now_utc())
         .await
     {
         Ok(provider) => no_store_response(Json(provider).into_response()),
@@ -268,21 +284,13 @@ pub async fn register(
 /// `POST /api/auth/sso/update-provider`；更新会统一失效旧 account/session anchors。
 pub async fn update(
     State(state): State<ServerState>,
-    SensitiveAuthenticated(resolved): SensitiveAuthenticated,
-    headers: HeaderMap,
+    SensitiveOriginAuthenticated(auth): SensitiveOriginAuthenticated,
     body: Result<Json<RegisterIdentityProviderInput>, JsonRejection>,
 ) -> Response {
-    if let Err(error) = state
-        .authorize_sensitive_write(&resolved, request_origin(&headers))
-        .await
-    {
-        return HttpError::from(error).into_response();
-    }
     let Json(body) = match body {
         Ok(body) => body,
         Err(_) => return stable_error(StatusCode::BAD_REQUEST, "malformed_payload"),
     };
-    let actor = resolved.context().actor().clone();
     let Some(service) = state.dynamic_sso() else {
         return stable_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -290,7 +298,7 @@ pub async fn update(
         );
     };
     match service
-        .update(body, &actor, OffsetDateTime::now_utc())
+        .update(body, auth.actor(), OffsetDateTime::now_utc())
         .await
     {
         Ok(provider) => no_store_response(Json(provider).into_response()),
@@ -301,37 +309,23 @@ pub async fn update(
 /// `POST /api/auth/sso/delete-provider` 兼容面。
 pub async fn remove_compat(
     State(state): State<ServerState>,
-    SensitiveAuthenticated(resolved): SensitiveAuthenticated,
-    headers: HeaderMap,
+    SensitiveOriginAuthenticated(auth): SensitiveOriginAuthenticated,
     body: Result<Json<ProviderIdBody>, JsonRejection>,
 ) -> Response {
-    if let Err(error) = state
-        .authorize_sensitive_write(&resolved, request_origin(&headers))
-        .await
-    {
-        return HttpError::from(error).into_response();
-    }
     let Json(body) = match body {
         Ok(body) => body,
         Err(_) => return stable_error(StatusCode::BAD_REQUEST, "malformed_payload"),
     };
-    remove_authorized(state, resolved.context().actor().clone(), body.provider_id).await
+    remove_authorized(state, auth.actor().clone(), body.provider_id).await
 }
 
 /// `DELETE /api/admin/identity-providers/{provider_id}`。
 pub async fn remove_admin(
     State(state): State<ServerState>,
-    SensitiveAuthenticated(resolved): SensitiveAuthenticated,
-    headers: HeaderMap,
+    SensitiveOriginAuthenticated(auth): SensitiveOriginAuthenticated,
     Path(provider_id): Path<String>,
 ) -> Response {
-    if let Err(error) = state
-        .authorize_sensitive_write(&resolved, request_origin(&headers))
-        .await
-    {
-        return HttpError::from(error).into_response();
-    }
-    remove_authorized(state, resolved.context().actor().clone(), provider_id).await
+    remove_authorized(state, auth.actor().clone(), provider_id).await
 }
 
 async fn remove_authorized(state: ServerState, actor: ActorId, provider_id: String) -> Response {
@@ -368,12 +362,6 @@ fn trusted_origin(state: &ServerState, headers: &HeaderMap) -> bool {
         .get(ORIGIN)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|origin| state.trusts_login_origin(origin))
-}
-
-fn request_origin(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(ORIGIN)
-        .map(|value| value.to_str().unwrap_or(""))
 }
 
 fn route_cookie_header(
