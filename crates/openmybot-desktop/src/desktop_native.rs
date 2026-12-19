@@ -265,6 +265,8 @@ mod tests {
     use crate::{DesktopAgentBudgets, DesktopOpenAiProviderInput};
 
     fn unique_temp_dir(label: &str) -> PathBuf {
+        use std::os::unix::fs::MetadataExt as _;
+
         static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
         let dir = std::env::temp_dir().join(format!(
             "openmybot-desktop-native-{label}-{}-{}",
@@ -276,7 +278,13 @@ mod tests {
             .mode(0o700)
             .create(&dir)
             .expect("create isolated temp dir");
-        dir
+        let canonical = fs::canonicalize(&dir).expect("canonicalize isolated temp dir");
+        let created_meta = fs::symlink_metadata(&dir).expect("stat created temp dir");
+        let canonical_meta = fs::symlink_metadata(&canonical).expect("stat canonical temp dir");
+        assert_eq!(created_meta.dev(), canonical_meta.dev());
+        assert_eq!(created_meta.ino(), canonical_meta.ino());
+        assert_eq!(canonical_meta.mode() & 0o777, 0o700);
+        canonical
     }
 
     #[tokio::test]
