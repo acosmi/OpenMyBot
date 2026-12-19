@@ -313,6 +313,9 @@ pub const fn command_kind(command: &AppCommand) -> &'static str {
         AppCommand::GetRunCostBudget => "get_run_cost_budget",
         AppCommand::ReplaceRunCostBudget(_) => "replace_run_cost_budget",
         AppCommand::IssueScreenSession(_) => "issue_screen_session",
+        AppCommand::ControlScreenSession(_) => "control_screen_session",
+        AppCommand::ApplyScreenInput(_) => "apply_screen_input",
+        AppCommand::GetThreadComputer { .. } => "get_thread_computer",
     }
 }
 
@@ -817,6 +820,53 @@ mod tests {
                     permission: openmybot_contracts::native_control::NativeOsPermission::Accessibility,
                 },
                 "request_native_os_permission",
+            ),
+            (
+                AppCommand::ControlScreenSession(
+                    openmybot_contracts::screen::ScreenControlRequest {
+                        target: openmybot_contracts::screen::ScreenSessionTarget {
+                            computer_id: openmybot_contracts::ids::ComputerId::new("comp-1"),
+                            computer_generation: openmybot_contracts::ids::ComputerGeneration::new(
+                                1,
+                            ),
+                            tab_id: openmybot_contracts::ids::TabId::new("tab-1"),
+                        },
+                        action: openmybot_contracts::screen::ScreenControlAction::Take,
+                        binding: openmybot_contracts::screen::ScreenViewerBindingRequest::Server {
+                            origin: "https://example.invalid".to_owned(),
+                        },
+                    },
+                ),
+                "control_screen_session",
+            ),
+            (
+                AppCommand::ApplyScreenInput(
+                    openmybot_contracts::screen::ScreenInputRequest::new(
+                        openmybot_contracts::screen::ScreenSessionTarget {
+                            computer_id: openmybot_contracts::ids::ComputerId::new("comp-1"),
+                            computer_generation: openmybot_contracts::ids::ComputerGeneration::new(
+                                1,
+                            ),
+                            tab_id: openmybot_contracts::ids::TabId::new("tab-1"),
+                        },
+                        vec![openmybot_contracts::screen::ScreenInputEvent::Text {
+                            text: "a".to_owned(),
+                        }],
+                        openmybot_contracts::screen::ScreenViewerBindingRequest::Server {
+                            origin: "https://example.invalid".to_owned(),
+                        },
+                    )
+                    .unwrap(),
+                ),
+                "apply_screen_input",
+            ),
+            (
+                AppCommand::GetThreadComputer {
+                    thread_id: openmybot_contracts::ids::ThreadId::new(
+                        "550e8400-e29b-81d4-a716-446655440000",
+                    ),
+                },
+                "get_thread_computer",
             ),
             (
                 AppCommand::ResolveRemoteInterrupt {

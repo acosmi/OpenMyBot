@@ -29,6 +29,7 @@ use openmybot_contracts::policy::{ActionPolicyDocument, ActionPolicyMode};
 use openmybot_contracts::remote_interrupt::{RemoteInterruptAnswer, RemoteInterruptAnswerStatus};
 use openmybot_contracts::sandboxed::SaveSandboxedComponentRequest;
 use openmybot_contracts::screen::{
+    ScreenControlAction, ScreenControlRequest, ScreenInputEvent, ScreenInputRequest,
     ScreenSessionRequest, ScreenSessionTarget, ScreenViewerBindingRequest,
 };
 use openmybot_contracts::sdk_gateway_model_catalog::{
@@ -154,7 +155,7 @@ fn subscriptions() -> [SubscriptionRequest; 4] {
 }
 
 // Fixed independent expected inventory; no wildcard in the typed projection below.
-const EXPECTED_COMMANDS: [&str; 139] = [
+const EXPECTED_COMMANDS: [&str; 142] = [
     "GetRuntimeCapabilities",
     "SaveRunMessageTextArtifact",
     "GetArtifactMetadata",
@@ -282,6 +283,9 @@ const EXPECTED_COMMANDS: [&str; 139] = [
     "GetRunCostBudget",
     "ReplaceRunCostBudget",
     "IssueScreenSession",
+    "ControlScreenSession",
+    "ApplyScreenInput",
+    "GetThreadComputer",
     "ListAutomationDefinitions",
     "CreateAutomationDefinition",
     "GetAutomationDefinition",
@@ -425,6 +429,9 @@ fn variant_name(command: &AppCommand) -> &'static str {
         AppCommand::GetRunCostBudget => "GetRunCostBudget",
         AppCommand::ReplaceRunCostBudget(..) => "ReplaceRunCostBudget",
         AppCommand::IssueScreenSession(..) => "IssueScreenSession",
+        AppCommand::ControlScreenSession(..) => "ControlScreenSession",
+        AppCommand::ApplyScreenInput(..) => "ApplyScreenInput",
+        AppCommand::GetThreadComputer { .. } => "GetThreadComputer",
         AppCommand::ListAutomationDefinitions(..) => "ListAutomationDefinitions",
         AppCommand::CreateAutomationDefinition(..) => "CreateAutomationDefinition",
         AppCommand::GetAutomationDefinition { .. } => "GetAutomationDefinition",
@@ -961,6 +968,36 @@ fn commands() -> Vec<AppCommand> {
                 origin: String::new(),
             },
         }),
+        AppCommand::ControlScreenSession(ScreenControlRequest {
+            target: ScreenSessionTarget {
+                computer_id: ComputerId::new(""),
+                computer_generation: ComputerGeneration::new(0),
+                tab_id: TabId::new(""),
+            },
+            action: ScreenControlAction::Take,
+            binding: ScreenViewerBindingRequest::Server {
+                origin: String::new(),
+            },
+        }),
+        AppCommand::ApplyScreenInput(
+            ScreenInputRequest::new(
+                ScreenSessionTarget {
+                    computer_id: ComputerId::new(""),
+                    computer_generation: ComputerGeneration::new(0),
+                    tab_id: TabId::new(""),
+                },
+                vec![ScreenInputEvent::Text {
+                    text: "a".to_owned(),
+                }],
+                ScreenViewerBindingRequest::Server {
+                    origin: String::new(),
+                },
+            )
+            .expect("valid input"),
+        ),
+        AppCommand::GetThreadComputer {
+            thread_id: ThreadId::new(""),
+        },
         AppCommand::ListAutomationDefinitions(ListAutomationDefinitions::default()),
         AppCommand::CreateAutomationDefinition(CreateAutomationDefinition {
             automation_id: automation.clone(),
@@ -1479,7 +1516,7 @@ fn assert_untouched(app: &Guarded, poison: &Poison) {
 async fn every_command_variant_refuses_unbound_delegation_before_dispatch() {
     let (app, poison) = guarded();
     let inventory = commands();
-    assert_eq!(inventory.len(), 139);
+    assert_eq!(inventory.len(), 142);
     assert_eq!(
         inventory.iter().map(variant_name).collect::<Vec<_>>(),
         EXPECTED_COMMANDS
@@ -1565,6 +1602,8 @@ async fn delegated_approval_and_sensitive_requests_refuse_before_validation() {
         "CreateChannel",
         "CreateAgent",
         "IssueScreenSession",
+        "ControlScreenSession",
+        "ApplyScreenInput",
     ];
     let selected = commands()
         .into_iter()

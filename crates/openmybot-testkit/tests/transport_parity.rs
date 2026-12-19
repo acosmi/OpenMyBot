@@ -618,6 +618,9 @@ fn http_route_of(command: &AppCommand) -> Option<String> {
         | AppCommand::GetRunCostBudget
         | AppCommand::ReplaceRunCostBudget(_)
         | AppCommand::IssueScreenSession(_)
+        | AppCommand::ControlScreenSession(_)
+        | AppCommand::ApplyScreenInput(_)
+        | AppCommand::GetThreadComputer { .. }
         | AppCommand::ListPendingRemoteInterrupts
         | AppCommand::ResolveRemoteInterrupt { .. } => None,
     }

@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use openmybot_contracts::auth::{AuthContext, AuthGeneration};
 use openmybot_contracts::error::AppError;
 use openmybot_contracts::ids::{
-    ActorId, BotId, CapabilityId, CatalogGeneration, ComputerGeneration, DocumentGeneration, RunId,
-    TenantId, ThreadId, ToolCallId,
+    ActorId, BotId, CapabilityId, CatalogGeneration, ComputerGeneration, ComputerId, DeploymentId,
+    DocumentGeneration, RunId, TenantId, ThreadId, ToolCallId,
 };
 use openmybot_contracts::tool::{ToolCommitState, ToolInvocation, ToolResult};
 use openmybot_domain::audit::hash::Sha256Digest;
@@ -793,6 +793,426 @@ impl ToolExecutionReport {
             redacted_output,
         }
     }
+}
+
+/// Closed 13-key set accepted by `computer_key` without modifiers (`spec revision R487`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BrowserKey {
+    /// `Enter` key (action intent: `activate`).
+    Enter,
+    /// `Escape` key.
+    Escape,
+    /// `Tab` key.
+    Tab,
+    /// `Backspace` key.
+    Backspace,
+    /// `Delete` key.
+    Delete,
+    /// `ArrowUp` key.
+    ArrowUp,
+    /// `ArrowDown` key.
+    ArrowDown,
+    /// `ArrowLeft` key.
+    ArrowLeft,
+    /// `ArrowRight` key.
+    ArrowRight,
+    /// `PageUp` key.
+    PageUp,
+    /// `PageDown` key.
+    PageDown,
+    /// `Home` key.
+    Home,
+    /// `End` key.
+    End,
+}
+
+impl BrowserKey {
+    /// Complete closed list of all 13 browser keys.
+    pub const ALL: [Self; 13] = [
+        Self::Enter,
+        Self::Escape,
+        Self::Tab,
+        Self::Backspace,
+        Self::Delete,
+        Self::ArrowUp,
+        Self::ArrowDown,
+        Self::ArrowLeft,
+        Self::ArrowRight,
+        Self::PageUp,
+        Self::PageDown,
+        Self::Home,
+        Self::End,
+    ];
+
+    /// Canonical wire name of the key.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Enter => "Enter",
+            Self::Escape => "Escape",
+            Self::Tab => "Tab",
+            Self::Backspace => "Backspace",
+            Self::Delete => "Delete",
+            Self::ArrowUp => "ArrowUp",
+            Self::ArrowDown => "ArrowDown",
+            Self::ArrowLeft => "ArrowLeft",
+            Self::ArrowRight => "ArrowRight",
+            Self::PageUp => "PageUp",
+            Self::PageDown => "PageDown",
+            Self::Home => "Home",
+            Self::End => "End",
+        }
+    }
+
+    /// Parse one closed browser key string once at the tool boundary.
+    #[must_use]
+    pub fn parse_closed(value: &str) -> Option<Self> {
+        match value {
+            "Enter" => Some(Self::Enter),
+            "Escape" => Some(Self::Escape),
+            "Tab" => Some(Self::Tab),
+            "Backspace" => Some(Self::Backspace),
+            "Delete" => Some(Self::Delete),
+            "ArrowUp" => Some(Self::ArrowUp),
+            "ArrowDown" => Some(Self::ArrowDown),
+            "ArrowLeft" => Some(Self::ArrowLeft),
+            "ArrowRight" => Some(Self::ArrowRight),
+            "PageUp" => Some(Self::PageUp),
+            "PageDown" => Some(Self::PageDown),
+            "Home" => Some(Self::Home),
+            "End" => Some(Self::End),
+            _ => None,
+        }
+    }
+
+    /// Whether this key has `activate` policy intent (`Enter`); all other keys have `type` intent.
+    #[must_use]
+    pub const fn is_enter(self) -> bool {
+        matches!(self, Self::Enter)
+    }
+}
+
+/// Closed 7-code browser tool execution error set (`spec revision R487`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BrowserToolErrorCode {
+    /// Owner shutting down, Engine launch failed/timed out, Engine exited, or `session_missing`.
+    ComputerUnavailable,
+    /// Same-Bot sibling thread holds lease, live cap full with active leases, or lease draining.
+    ComputerBusy,
+    /// Active human control lease blocks `navigate`, `click`, `type`, or `key`.
+    ComputerHumanControl,
+    /// Tool `target` does not match the scope's live `<computer_id>/<generation>/<tab_id>`.
+    ComputerTargetStale,
+    /// Element ref or cursor sequence/document generation is stale, or Engine returned `node_stale`.
+    ComputerRefStale,
+    /// Engine returned `node_not_actionable`.
+    ComputerNodeNotActionable,
+    /// Engine returned `navigation_failed` (including egress proxy refusal).
+    ComputerNavigationFailed,
+}
+
+impl BrowserToolErrorCode {
+    /// Complete closed list of all 7 browser tool error codes.
+    pub const ALL: [Self; 7] = [
+        Self::ComputerUnavailable,
+        Self::ComputerBusy,
+        Self::ComputerHumanControl,
+        Self::ComputerTargetStale,
+        Self::ComputerRefStale,
+        Self::ComputerNodeNotActionable,
+        Self::ComputerNavigationFailed,
+    ];
+
+    /// Stable wire error code recorded in `ToolExecutionReport.error_code`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ComputerUnavailable => "computer_unavailable",
+            Self::ComputerBusy => "computer_busy",
+            Self::ComputerHumanControl => "computer_human_control",
+            Self::ComputerTargetStale => "computer_target_stale",
+            Self::ComputerRefStale => "computer_ref_stale",
+            Self::ComputerNodeNotActionable => "computer_node_not_actionable",
+            Self::ComputerNavigationFailed => "computer_navigation_failed",
+        }
+    }
+
+    /// Authoritative commit state (`ComputerNavigationFailed` is `Committed`; the other six are `NotCommitted`).
+    #[must_use]
+    pub const fn commit_state(self) -> CommitState {
+        match self {
+            Self::ComputerUnavailable
+            | Self::ComputerBusy
+            | Self::ComputerHumanControl
+            | Self::ComputerTargetStale
+            | Self::ComputerRefStale
+            | Self::ComputerNodeNotActionable => CommitState::NotCommitted,
+            Self::ComputerNavigationFailed => CommitState::Committed,
+        }
+    }
+}
+
+/// Non-Serde request for [`BrowserToolPort::resolve_scope`]. Never launches Engine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserResolveScopeRequest {
+    /// Authoritative deployment.
+    pub deployment: DeploymentId,
+    /// Authoritative tenant.
+    pub tenant: TenantId,
+    /// Authoritative bot.
+    pub bot: BotId,
+    /// Authoritative actor.
+    pub actor: ActorId,
+    /// Authoritative auth generation.
+    pub auth_generation: AuthGeneration,
+    /// Authoritative thread.
+    pub thread: ThreadId,
+    /// Optional parsed tool `target` string (`<computer_id>/<generation>/<tab_id>`).
+    pub target: Option<String>,
+    /// Optional element ref requested by `click`, `type`, or `key`.
+    pub element_ref: Option<String>,
+}
+
+/// Resolved target element metadata used only for policy evaluation (`PolicyContext.element`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserResolvedElement {
+    /// Stable per-document element reference.
+    pub element_ref: String,
+    /// Accessibility role.
+    pub role: String,
+    /// Accessibility name.
+    pub name: String,
+}
+
+/// Authoritative read-only browser scope snapshot returned by [`BrowserToolPort::resolve_scope`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserScopeSnapshot {
+    /// Deterministic `ComputerId` for this scope, even when no live Engine instance exists.
+    pub computer_id: ComputerId,
+    /// Current instance generation, or `ComputerGeneration::new(0)` when no live instance exists.
+    pub computer_generation: ComputerGeneration,
+    /// Current document generation, or `None` when no live instance exists.
+    pub document_generation: Option<DocumentGeneration>,
+    /// Current external page URL, or empty string when absent or on the internal boot document.
+    pub current_url: String,
+    /// Lowercase ASCII host (`<= 253` bytes), or empty string when absent or on the internal boot document.
+    pub current_host: String,
+    /// Matched element metadata when `target` and `element_ref` match the live snapshot; else `None`.
+    pub element: Option<BrowserResolvedElement>,
+}
+
+/// Non-Serde validated browser tool call dispatched to [`BrowserToolPort::execute`].
+#[derive(Clone, PartialEq, Eq)]
+pub enum BrowserToolCall {
+    /// Navigate to a validated absolute `http`/`https` URL.
+    Navigate {
+        /// WHATWG-serialized `http`/`https` URL (`<= 2048` bytes).
+        url: String,
+        /// Optional existing `<computer_id>/<generation>/<tab_id>` target.
+        target: Option<String>,
+    },
+    /// Read a paginated accessibility snapshot of the current document.
+    Snapshot {
+        /// Required `<computer_id>/<generation>/<tab_id>` target.
+        target: String,
+        /// Optional pagination cursor.
+        cursor: Option<String>,
+    },
+    /// Read paginated extracted text of the current document.
+    Read {
+        /// Required `<computer_id>/<generation>/<tab_id>` target.
+        target: String,
+        /// Optional pagination cursor.
+        cursor: Option<String>,
+    },
+    /// Scroll to and click one referenced element.
+    Click {
+        /// Required `<computer_id>/<generation>/<tab_id>` target.
+        target: String,
+        /// Element reference from the current snapshot.
+        element_ref: String,
+    },
+    /// Focus and type UTF-8 text into one referenced element, optionally submitting with `Enter`.
+    Type {
+        /// Required `<computer_id>/<generation>/<tab_id>` target.
+        target: String,
+        /// Element reference from the current snapshot.
+        element_ref: String,
+        /// UTF-8 text payload (`<= 8192` bytes); redacted in `Debug`.
+        text: String,
+        /// Whether to send `Enter` after inserting `text`.
+        submit: bool,
+    },
+    /// Focus one referenced element and send one closed [`BrowserKey`] down/up pair.
+    Key {
+        /// Required `<computer_id>/<generation>/<tab_id>` target.
+        target: String,
+        /// Element reference from the current snapshot.
+        element_ref: String,
+        /// Closed browser key without modifiers.
+        key: BrowserKey,
+    },
+}
+
+impl fmt::Debug for BrowserToolCall {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Navigate { url, target } => formatter
+                .debug_struct("BrowserToolCall::Navigate")
+                .field("url_bytes", &url.len())
+                .field("target", target)
+                .finish(),
+            Self::Snapshot { target, cursor } => formatter
+                .debug_struct("BrowserToolCall::Snapshot")
+                .field("target", target)
+                .field("has_cursor", &cursor.is_some())
+                .finish(),
+            Self::Read { target, cursor } => formatter
+                .debug_struct("BrowserToolCall::Read")
+                .field("target", target)
+                .field("has_cursor", &cursor.is_some())
+                .finish(),
+            Self::Click {
+                target,
+                element_ref,
+            } => formatter
+                .debug_struct("BrowserToolCall::Click")
+                .field("target", target)
+                .field("element_ref", element_ref)
+                .finish(),
+            Self::Type {
+                target,
+                element_ref,
+                text,
+                submit,
+            } => formatter
+                .debug_struct("BrowserToolCall::Type")
+                .field("target", target)
+                .field("element_ref", element_ref)
+                .field("text_bytes", &text.len())
+                .field("submit", submit)
+                .finish(),
+            Self::Key {
+                target,
+                element_ref,
+                key,
+            } => formatter
+                .debug_struct("BrowserToolCall::Key")
+                .field("target", target)
+                .field("element_ref", element_ref)
+                .field("key", key)
+                .finish(),
+        }
+    }
+}
+
+/// One element projected by `computer_snapshot`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserSnapshotElement {
+    /// Stable per-document element reference (`ref`).
+    pub element_ref: String,
+    /// Accessibility role.
+    pub role: String,
+    /// Accessibility name (model-visible truncation happens in the tool layer).
+    pub name: String,
+    /// Optional value (model-visible truncation happens in the tool layer).
+    pub value: Option<String>,
+}
+
+/// Non-Serde browser tool execution output returned by [`BrowserToolPort::execute`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrowserToolOutput {
+    /// Output of `computer_navigate`.
+    Navigate {
+        /// Active `<computer_id>/<generation>/<tab_id>` target.
+        target: String,
+        /// Final external page URL.
+        url: String,
+        /// Final page title.
+        title: String,
+        /// Whether navigation settled before deadline.
+        settled: bool,
+    },
+    /// Output of `computer_snapshot`.
+    Snapshot {
+        /// Active `<computer_id>/<generation>/<tab_id>` target.
+        target: String,
+        /// Current page URL.
+        url: String,
+        /// Current page title.
+        title: String,
+        /// Page slice of snapshot elements.
+        elements: Vec<BrowserSnapshotElement>,
+        /// Next pagination cursor, if more elements remain.
+        next_cursor: Option<String>,
+        /// Whether snapshot output was truncated.
+        truncated: bool,
+        /// Cumulative count of refused in-page navigations.
+        refused_navigations: u64,
+    },
+    /// Output of `computer_read`.
+    Read {
+        /// Active `<computer_id>/<generation>/<tab_id>` target.
+        target: String,
+        /// Current page URL.
+        url: String,
+        /// Current page title.
+        title: String,
+        /// Page slice of extracted UTF-8 text.
+        text: String,
+        /// Next pagination cursor, if more text remains.
+        next_cursor: Option<String>,
+        /// Total UTF-8 bytes of stored document text.
+        total_bytes: u64,
+        /// Whether read output was truncated.
+        truncated: bool,
+        /// Cumulative count of refused in-page navigations.
+        refused_navigations: u64,
+    },
+    /// Output of `computer_click`, `computer_type`, or `computer_key`.
+    Applied {
+        /// Active `<computer_id>/<generation>/<tab_id>` target.
+        target: String,
+    },
+}
+
+/// Non-Serde execution envelope passed to [`BrowserToolPort::execute`].
+#[derive(Clone, Debug)]
+pub struct BrowserToolExecuteRequest {
+    /// Authoritative deployment.
+    pub deployment: DeploymentId,
+    /// Authoritative tenant.
+    pub tenant: TenantId,
+    /// Authoritative bot.
+    pub bot: BotId,
+    /// Authoritative actor.
+    pub actor: ActorId,
+    /// Authoritative auth generation.
+    pub auth_generation: AuthGeneration,
+    /// Authoritative thread.
+    pub thread: ThreadId,
+    /// Authoritative run identity.
+    pub run_id: RunId,
+    /// Validated browser tool call.
+    pub call: BrowserToolCall,
+    /// Optional Rust-host-only cancellation signal (`spec revision R480`).
+    pub cancellation: Option<ToolExecutionCancellation>,
+}
+
+/// Rust-only outbound port implemented by the Desktop browser computer owner and injected into
+/// `PostgresBuiltInToolControlPlane` (`spec revision R487`).
+///
+/// When absent (e.g., on Server), the six `computer_*` built-in tools are omitted from the catalog.
+#[async_trait]
+pub trait BrowserToolPort: Send + Sync {
+    /// Read authoritative scope facts for policy evaluation without launching Engine.
+    async fn resolve_scope(&self, request: BrowserResolveScopeRequest) -> BrowserScopeSnapshot;
+
+    /// Execute one already-authorized browser tool call after durable decision/attempt commit.
+    async fn execute(
+        &self,
+        request: BrowserToolExecuteRequest,
+    ) -> Result<BrowserToolOutput, BrowserToolErrorCode>;
 }
 
 /// Catalog/scope/policy/approval/executor 控制面。它提供权威事实，application 决定调用顺序。
@@ -1793,5 +2213,40 @@ mod tests {
             orphan_receiver.cancelled().await,
             ToolCancellationReason::HostDropped
         );
+    }
+
+    #[test]
+    fn browser_tool_port_closed_enums_and_redacted_debug_match_r487_contract() {
+        assert_eq!(BrowserKey::ALL.len(), 13);
+        for key in BrowserKey::ALL {
+            assert_eq!(BrowserKey::parse_closed(key.as_str()), Some(key));
+            assert_eq!(key.is_enter(), matches!(key, BrowserKey::Enter));
+        }
+        assert_eq!(BrowserKey::parse_closed("enter"), None);
+        assert_eq!(BrowserKey::parse_closed("Control+Enter"), None);
+        assert_eq!(BrowserKey::parse_closed(""), None);
+
+        assert_eq!(BrowserToolErrorCode::ALL.len(), 7);
+        for code in BrowserToolErrorCode::ALL {
+            let expected_commit = if matches!(code, BrowserToolErrorCode::ComputerNavigationFailed)
+            {
+                CommitState::Committed
+            } else {
+                CommitState::NotCommitted
+            };
+            assert_eq!(code.commit_state(), expected_commit);
+            assert!(code.as_str().starts_with("computer_"));
+        }
+
+        let call = BrowserToolCall::Type {
+            target: "comp-1/2/tab-1".to_owned(),
+            element_ref: "e12".to_owned(),
+            text: "never-log-this-secret-input".to_owned(),
+            submit: true,
+        };
+        let debug = format!("{call:?}");
+        assert!(!debug.contains("never-log-this-secret-input"));
+        assert!(debug.contains("text_bytes: 27"));
+        assert!(debug.contains("submit: true"));
     }
 }

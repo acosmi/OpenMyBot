@@ -75,7 +75,10 @@ use crate::sandboxed::{
     PublishedSandboxedComponents, SandboxedComponentDeleted, SandboxedComponentResponse,
     SandboxedComponents, SaveSandboxedComponentRequest,
 };
-use crate::screen::{ScreenSessionRequest, ScreenSessionTicket};
+use crate::screen::{
+    ScreenControlRequest, ScreenControlState, ScreenInputAccepted, ScreenInputRequest,
+    ScreenSessionRequest, ScreenSessionTicket, ThreadComputerView,
+};
 use crate::sdk_gateway_login::{
     BeginSdkGatewayLogin, DisconnectSdkGatewayConnection, SdkGatewayConnectionList,
     SdkGatewayDisconnected, SdkGatewayLogin,
@@ -879,6 +882,19 @@ pub enum AppCommand {
 
     /// Issue one actor/generation/host-bound ScreenSession ticket.
     IssueScreenSession(ScreenSessionRequest),
+
+    /// Take, release, or stop a live browser screen session (`spec revision R487`).
+    ControlScreenSession(ScreenControlRequest),
+
+    /// Forward a bounded batch of human screen input events for an active human lease (`spec revision R487`).
+    ApplyScreenInput(ScreenInputRequest),
+
+    /// Read the active browser computer state for one visible thread without launching Engine (`spec revision R487`).
+    #[serde(rename_all = "camelCase")]
+    GetThreadComputer {
+        /// Visible conversation thread.
+        thread_id: ThreadId,
+    },
 }
 
 /// 应用层应答。封闭 enum，与 [`AppCommand`] 一一对应。
@@ -1072,6 +1088,12 @@ pub enum AppReply {
     RunCostBudget(RunCostBudgetPreference),
     /// One-time screen viewer ticket; its `Debug` implementation redacts the secret protocol.
     ScreenSession(ScreenSessionTicket),
+    /// [`AppCommand::ControlScreenSession`] response (`spec revision R487`).
+    ScreenControl(ScreenControlState),
+    /// [`AppCommand::ApplyScreenInput`] response (`spec revision R487`).
+    ScreenInputAccepted(ScreenInputAccepted),
+    /// [`AppCommand::GetThreadComputer`] response (`spec revision R487`).
+    ThreadComputer(ThreadComputerView),
     /// [`AppCommand::RefreshSdkGatewayModelCatalog`] response.
     SdkGatewayModelCatalogRefresh(SdkGatewayModelCatalogRefresh),
     /// [`AppCommand::ListSdkGatewayModelCatalog`] response.
@@ -2930,6 +2952,87 @@ mod tests {
             r#"{"kind":"grant_native_target","threadId":"550e8400-e29b-81d4-a716-446655440000","candidateId":"nc-0123456789abcdef0123456789abcdef","extra":1}"#,
             r#"{"kind":"request_native_os_permission","permission":"screen_recording"}"#,
             r#"{"kind":"request_native_os_permission"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<AppCommand>(bad).is_err(),
+                "expected malformed rejection for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn screen_control_input_and_thread_computer_commands_roundtrip_and_reject_malformed() {
+        use crate::ids::{ComputerGeneration, ComputerId, TabId};
+        use crate::screen::{
+            ScreenControlAction, ScreenControlMode, ScreenInputEvent, ScreenSessionTarget,
+            ScreenViewerBindingRequest,
+        };
+
+        let target = ScreenSessionTarget {
+            computer_id: ComputerId::new("comp-1"),
+            computer_generation: ComputerGeneration::new(1),
+            tab_id: TabId::new("tab-1"),
+        };
+        let binding = ScreenViewerBindingRequest::Desktop {
+            origin: "wrokbot://localhost".to_owned(),
+            window_label: "main".to_owned(),
+            window_binding: 3,
+        };
+        let control = AppCommand::ControlScreenSession(ScreenControlRequest {
+            target: target.clone(),
+            action: ScreenControlAction::Take,
+            binding: binding.clone(),
+        });
+        let input = AppCommand::ApplyScreenInput(
+            ScreenInputRequest::new(
+                target.clone(),
+                vec![ScreenInputEvent::Text {
+                    text: "hi".to_owned(),
+                }],
+                binding,
+            )
+            .expect("valid input request"),
+        );
+        let thread_computer = AppCommand::GetThreadComputer {
+            thread_id: ThreadId::new("550e8400-e29b-81d4-a716-446655440000"),
+        };
+
+        for command in [&control, &input, &thread_computer] {
+            let encoded = serde_json::to_string(command).unwrap();
+            assert_eq!(
+                serde_json::from_str::<AppCommand>(&encoded).unwrap(),
+                *command
+            );
+        }
+
+        let thread_json = serde_json::to_string(&thread_computer).unwrap();
+        assert_eq!(
+            thread_json,
+            r#"{"kind":"get_thread_computer","threadId":"550e8400-e29b-81d4-a716-446655440000"}"#
+        );
+
+        let replies = [
+            AppReply::ScreenControl(ScreenControlState {
+                control: ScreenControlMode::Human,
+            }),
+            AppReply::ScreenInputAccepted(ScreenInputAccepted { accepted: true }),
+            AppReply::ThreadComputer(ThreadComputerView {
+                target: Some(target),
+                url: None,
+                title: None,
+                control: ScreenControlMode::Bot,
+            }),
+        ];
+        for reply in replies {
+            let encoded = serde_json::to_string(&reply).unwrap();
+            assert_eq!(serde_json::from_str::<AppReply>(&encoded).unwrap(), reply);
+        }
+
+        for bad in [
+            r#"{"kind":"get_thread_computer"}"#,
+            r#"{"kind":"get_thread_computer","threadId":"550e8400-e29b-81d4-a716-446655440000","extra":1}"#,
+            r#"{"kind":"control_screen_session","target":{"computerId":"c","computerGeneration":1,"tabId":"t"},"action":"invalid","binding":{"host":"server","origin":"https://x"}}"#,
+            r#"{"kind":"apply_screen_input","target":{"computerId":"c","computerGeneration":1,"tabId":"t"},"events":[],"binding":{"host":"server","origin":"https://x"}}"#,
         ] {
             assert!(
                 serde_json::from_str::<AppCommand>(bad).is_err(),

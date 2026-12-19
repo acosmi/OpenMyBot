@@ -265,7 +265,7 @@ pub use sandboxed_components::{
 };
 pub use screen_sessions::{
     NoScreenSessionAdministration, ScreenSessionAdministration, ScreenSessionAdministrationError,
-    issue_screen_session,
+    apply_screen_input, control_screen_session, get_thread_computer, issue_screen_session,
 };
 pub use sdk_gateway_model_catalog::{
     NoSdkGatewayModelCatalog, SdkGatewayModelCatalog, SdkGatewayModelCatalogError,
@@ -276,13 +276,15 @@ pub use service::{
     SUBSCRIBE_SPAN_NAME, TRACE_ONLY_SPAN_FIELDS, command_kind, subscription_kind,
 };
 pub use tool::{
-    AuthorizedToolCall, ExecutableToolCall, NoToolControlPlane, NoToolJournal, ResolvedToolScope,
-    ToolApprovalPresentation, ToolApprovalRequest, ToolAuditDraftError, ToolCallSequence,
-    ToolCallSequenceError, ToolCancellationHandle, ToolCancellationReason,
-    ToolCancellationRegistration, ToolCancellationRegistry, ToolControlPlane, ToolDecisionDraft,
-    ToolExecutionCancellation, ToolExecutionReport, ToolJournal, ToolOutcomeDraft,
-    ToolPolicyEvaluation, ToolPortError, ToolPreflightRefusal, ToolRefusalDraft, invoke_tool,
-    tool_execution_cancellation,
+    AuthorizedToolCall, BrowserKey, BrowserResolveScopeRequest, BrowserResolvedElement,
+    BrowserScopeSnapshot, BrowserSnapshotElement, BrowserToolCall, BrowserToolErrorCode,
+    BrowserToolExecuteRequest, BrowserToolOutput, BrowserToolPort, ExecutableToolCall,
+    NoToolControlPlane, NoToolJournal, ResolvedToolScope, ToolApprovalPresentation,
+    ToolApprovalRequest, ToolAuditDraftError, ToolCallSequence, ToolCallSequenceError,
+    ToolCancellationHandle, ToolCancellationReason, ToolCancellationRegistration,
+    ToolCancellationRegistry, ToolControlPlane, ToolDecisionDraft, ToolExecutionCancellation,
+    ToolExecutionReport, ToolJournal, ToolOutcomeDraft, ToolPolicyEvaluation, ToolPortError,
+    ToolPreflightRefusal, ToolRefusalDraft, invoke_tool, tool_execution_cancellation,
 };
 pub use ui_preferences::{
     NoUiPreferenceAdministration, UiPreferenceAdministration, UiPreferenceAdministrationError,
