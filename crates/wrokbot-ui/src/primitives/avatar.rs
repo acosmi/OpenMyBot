@@ -62,6 +62,7 @@ pub fn Avatar(
             }.into_any())}
         </span>
     }
+    .into_any()
 }
 
 const GENERAL_MASCOTS: [(&str, &str); 4] = [

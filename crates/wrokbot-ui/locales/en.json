@@ -380,6 +380,7 @@
     "connect": "Connect",
     "connect_description": "You will continue to the provider to review and authorize the requested access.",
     "connect_unavailable": "An administrator must configure the public OAuth callback before this account can be connected.",
+    "desktop_oauth_note": "Desktop local mode does not run personal OAuth connect or disconnect flows. Configure deployment Bearer MCP connectors under Plugins instead.",
     "connect_success": "{{ account }} connected.",
     "connect_failed": "The account was not connected. No provider error details were retained in this page.",
     "disconnect": "Disconnect",
@@ -1191,6 +1192,7 @@
     "bridge_empty": "No model account connections yet. Choose a provider and sign in to connect your account.",
     "bridge_login_pending": "Waiting for provider authorization…",
     "bridge_login_completed": "Model account connected. Refreshing available models…",
+    "bridge_login_completed_confirm_refresh": "Sign-in completed. Complete local system confirmation, then click Refresh model catalog.",
     "bridge_login_cancelled": "Model account sign-in was cancelled.",
     "bridge_login_expired": "Model account sign-in expired. Start sign-in again.",
     "bridge_login_failed": "Model account sign-in did not complete. Check your network and try again.",
@@ -1314,5 +1316,21 @@
     "model_repick": "The model catalogue changed; choose again",
     "pending_bar_summary": "{{ count }} waiting in queue",
     "pending_bar_held": "{{ count }} paused"
+  },
+  "local_confirmation": {
+    "title": "Local system confirmation required",
+    "description": "This window needs fresh local confirmation before completing sensitive changes. Authenticate with Touch ID or your system password.",
+    "account_action": "Local confirmation",
+    "confirm_action": "Confirm with system",
+    "confirming": "Waiting for confirmation…",
+    "status_unavailable": "Local confirmation timed out or became unavailable. Start a new confirmation below to restore it.",
+    "status_pending": "A system confirmation prompt is already in progress. Finish it in the system dialog.",
+    "confirmed_resubmit": "Local system confirmation succeeded. Failed writes are never replayed automatically; close this dialog and submit your action again.",
+    "cancelled": "System confirmation was cancelled and nothing was submitted. Click below to try again.",
+    "conflict": "Another confirmation is already in progress for this window. Complete it or try again shortly.",
+    "unavailable": "Local confirmation is unavailable or this window is not focused. Click the window to focus it and retry.",
+    "failed": "Could not complete local system confirmation. Try again.",
+    "no_auto_replay_note": "Failed writes are not replayed automatically. Any secret inputs were cleared; re-enter them and submit again after confirming.",
+    "required_retry_hint": "Local system confirmation is required. Secret inputs were cleared; confirm and save again."
   }
 }

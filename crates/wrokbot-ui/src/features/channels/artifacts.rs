@@ -1672,12 +1672,17 @@ impl Drop for ChannelOriginLease {
 #[derive(Clone, Copy)]
 pub(crate) struct ArtifactActions {
     state: RwSignal<ActionState>,
+    #[cfg(target_arch = "wasm32")]
+    local_confirmation: Option<crate::local_confirmation::LocalConfirmationControl>,
 }
 
 impl ArtifactActions {
     pub(crate) fn new() -> Self {
         let actions = Self {
             state: RwSignal::new(ActionState::default()),
+            #[cfg(target_arch = "wasm32")]
+            local_confirmation: use_context::<crate::local_confirmation::LocalConfirmationControl>(
+            ),
         };
         #[cfg(target_arch = "wasm32")]
         {
@@ -1881,6 +1886,12 @@ impl ArtifactActions {
                         // Otherwise Drop retains Unknown; the old ACK cannot populate another view.
                     }
                     Err(SaveError::NotSubmitted) => ticket.settle(SavePhase::NotSubmitted),
+                    Err(SaveError::LocalConfirmationRequired) => {
+                        ticket.settle(SavePhase::NotSubmitted);
+                        if let Some(control) = self.local_confirmation {
+                            control.prompt();
+                        }
+                    }
                     Err(SaveError::Unknown(_)) => ticket.settle(SavePhase::Unknown),
                 }
             });

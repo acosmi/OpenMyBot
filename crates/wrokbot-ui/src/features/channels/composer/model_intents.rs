@@ -15,6 +15,7 @@ pub(crate) fn is_definite_rejection(error: ApiError) -> bool {
     matches!(
         error,
         ApiError::Unauthorized
+            | ApiError::LocalConfirmationRequired
             | ApiError::Forbidden
             | ApiError::NotFound
             | ApiError::Conflict
@@ -568,7 +569,11 @@ mod tests {
     #[test]
     fn unpriced_budget_and_bad_request_400_are_definite_rejections_that_never_lock_unknown() {
         Owner::new().with(|| {
-            for error in [ApiError::RunCostBudgetUnpriced, ApiError::BadRequest] {
+            for error in [
+                ApiError::RunCostBudgetUnpriced,
+                ApiError::BadRequest,
+                ApiError::LocalConfirmationRequired,
+            ] {
                 assert!(is_definite_rejection(error));
                 let actions = RunSubmissionActions::new();
                 actions

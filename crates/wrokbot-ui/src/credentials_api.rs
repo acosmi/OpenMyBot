@@ -68,7 +68,7 @@ pub(crate) async fn save(
             .await
             .map_err(|_| ApiError::Network)?;
         if response.status() != if previous.is_some() { 200 } else { 201 } {
-            return Err(super::status_error(response.status()));
+            return Err(super::response_error(&response).await);
         }
         let result: CredentialWritten = bounded_response(response).await?;
         let row = result.credential;
@@ -100,7 +100,7 @@ pub(crate) async fn revoke(id: &str) -> Result<(), ApiError> {
             .await
             .map_err(|_| ApiError::Network)?;
         if response.status() != 200 {
-            return Err(super::status_error(response.status()));
+            return Err(super::response_error(&response).await);
         }
         let receipt: CredentialRevocationReceipt = bounded_response(response).await?;
         if receipt.credential.id != id

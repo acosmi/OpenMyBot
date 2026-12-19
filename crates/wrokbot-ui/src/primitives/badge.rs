@@ -45,6 +45,7 @@ pub fn Badge(
             {children()}
         </span>
     }
+    .into_any()
 }
 
 #[cfg(test)]

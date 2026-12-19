@@ -85,6 +85,7 @@ pub(crate) fn family_lock(kind: ConfigurationKind) -> Signal<bool> {
 pub(crate) struct ConfigurationWrites {
     writes: RwSignal<BTreeMap<WriteKey, WriteStatus>>,
     sandbox_cas: RwSignal<BTreeMap<String, SandboxCasEntry>>,
+    local_confirmation: Option<crate::local_confirmation::LocalConfirmationControl>,
     #[cfg(any(target_arch = "wasm32", test))]
     cas_serial: RwSignal<u64>,
     #[cfg(target_arch = "wasm32")]
@@ -96,6 +97,8 @@ impl ConfigurationWrites {
         Self {
             writes: RwSignal::new(BTreeMap::new()),
             sandbox_cas: RwSignal::new(BTreeMap::new()),
+            local_confirmation: use_context::<crate::local_confirmation::LocalConfirmationControl>(
+            ),
             #[cfg(any(target_arch = "wasm32", test))]
             cas_serial: RwSignal::new(0),
             #[cfg(target_arch = "wasm32")]
@@ -262,6 +265,9 @@ impl ConfigurationWrites {
             return false;
         }
         entry.current = false;
+        if let Err(CasWriteError::Rejected(error)) = result {
+            crate::local_confirmation::prompt_if_required(self.local_confirmation, error);
+        }
         match result {
             Ok(()) => {
                 self.writes.try_update(|writes| {
@@ -380,6 +386,9 @@ impl ConfigurationWrites {
     }
 
     fn complete(self, key: &WriteKey, outcome: Result<(), ApiError>) -> bool {
+        if let Err(error) = outcome {
+            crate::local_confirmation::prompt_if_required(self.local_confirmation, error);
+        }
         self.writes
             .try_update(|writes| {
                 let phase = writes.get(key).copied();
@@ -626,7 +635,11 @@ pub(crate) fn ConfigurationWriteNotice() -> impl IntoView {
 fn definite_rejection(error: ApiError) -> bool {
     matches!(
         error,
-        ApiError::NotSubmitted | ApiError::Unauthorized | ApiError::Forbidden | ApiError::NotFound
+        ApiError::NotSubmitted
+            | ApiError::Unauthorized
+            | ApiError::LocalConfirmationRequired
+            | ApiError::Forbidden
+            | ApiError::NotFound
     )
 }
 
@@ -666,6 +679,7 @@ mod tests {
                 Ok(()),
                 Err(ApiError::NotSubmitted),
                 Err(ApiError::Unauthorized),
+                Err(ApiError::LocalConfirmationRequired),
                 Err(ApiError::Forbidden),
                 Err(ApiError::NotFound),
             ] {

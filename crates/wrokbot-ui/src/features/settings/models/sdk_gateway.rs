@@ -150,7 +150,9 @@ pub(crate) enum GatewayFeedback {
 pub(crate) const fn write_error_feedback(error: ApiError) -> GatewayFeedback {
     match error {
         ApiError::ReconciliationRequired => GatewayFeedback::WriteReconcileRequired,
-        ApiError::Forbidden | ApiError::Unauthorized => GatewayFeedback::WriteFreshAuthRequired,
+        ApiError::Forbidden | ApiError::Unauthorized | ApiError::LocalConfirmationRequired => {
+            GatewayFeedback::WriteFreshAuthRequired
+        }
         ApiError::Conflict | ApiError::NotFound => GatewayFeedback::WriteConflict,
         ApiError::NotSubmitted
         | ApiError::Network
@@ -164,6 +166,15 @@ pub(crate) const fn write_error_feedback(error: ApiError) -> GatewayFeedback {
         | ApiError::RunCostBudgetUnpriced
         | ApiError::BadRequest => GatewayFeedback::WriteFailed,
     }
+}
+
+/// Only clear an in-flight login when the host confirmed cancellation or reported `404`.
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) fn should_clear_active_login_on_cancel(
+    result: &Result<SdkGatewayLogin, ApiError>,
+) -> bool {
+    matches!(result, Ok(_) | Err(ApiError::NotFound))
 }
 
 /// Map one disconnect confirmation to closed UI feedback.
@@ -319,6 +330,8 @@ pub(super) fn SdkGatewaySection() -> impl IntoView {
 fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
     let i18n = use_i18n();
     let caps = expect_context::<RuntimeCapabilitiesDirectory>();
+    #[cfg(target_arch = "wasm32")]
+    let local_confirmation = use_context::<crate::local_confirmation::LocalConfirmationControl>();
 
     let connections = RwSignal::new(Vec::<SdkGatewayConnectionSummary>::new());
     let connections_truncated = RwSignal::new(false);
@@ -455,6 +468,35 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
             reload_all.run(());
         });
     });
+
+    #[cfg(target_arch = "wasm32")]
+    #[inline(never)]
+    fn schedule_poll(
+        login_id: String,
+        expected_epoch: u64,
+        poll_epoch: RwSignal<u64>,
+        active_login: RwSignal<Option<SdkGatewayLogin>>,
+        relogin_prior: RwSignal<Option<ReloginPrior>>,
+        feedback: RwSignal<Option<GatewayFeedback>>,
+        caps: RuntimeCapabilitiesDirectory,
+        reload_all: UnsyncCallback<()>,
+        finalize_enrolled: UnsyncCallback<String>,
+    ) {
+        schedule_timeout(LOGIN_POLL_INTERVAL_MS, move || {
+            spawn_poll_step(
+                login_id,
+                expected_epoch,
+                false,
+                poll_epoch,
+                active_login,
+                relogin_prior,
+                feedback,
+                caps,
+                reload_all,
+                finalize_enrolled,
+            );
+        });
+    }
 
     #[cfg(target_arch = "wasm32")]
     fn spawn_poll_step(
@@ -617,24 +659,22 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                         } else {
                             active_login.set(Some(login.clone()));
                             feedback.set(Some(GatewayFeedback::LoginState(login.state)));
-                            schedule_timeout(LOGIN_POLL_INTERVAL_MS, move || {
-                                spawn_poll_step(
-                                    login_id,
-                                    next_epoch,
-                                    false,
-                                    poll_epoch,
-                                    active_login,
-                                    relogin_prior,
-                                    feedback,
-                                    caps,
-                                    reload_all,
-                                    finalize_enrolled,
-                                );
-                            });
+                            schedule_poll(
+                                login_id,
+                                next_epoch,
+                                poll_epoch,
+                                active_login,
+                                relogin_prior,
+                                feedback,
+                                caps,
+                                reload_all,
+                                finalize_enrolled,
+                            );
                         }
                     }
                     Err(error) => {
                         relogin_prior.set(None);
+                        crate::local_confirmation::prompt_if_required(local_confirmation, error);
                         feedback.set(Some(write_error_feedback(error)));
                         caps.reload();
                         reload_all.run(());
@@ -659,13 +699,16 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
         }
         write_busy.set(true);
         // Stop any scheduled poll callback before cancelling.
-        poll_epoch.update(|epoch| *epoch = epoch.saturating_add(1));
+        let cancel_epoch = poll_epoch.get_untracked().saturating_add(1);
+        poll_epoch.set(cancel_epoch);
         #[cfg(target_arch = "wasm32")]
         leptos::task::spawn_local_scoped_with_cancellation(async move {
             let result = cancel_sdk_gateway_login(&current.login_id).await;
             write_busy.set(false);
-            active_login.set(None);
-            relogin_prior.set(None);
+            if should_clear_active_login_on_cancel(&result) {
+                active_login.set(None);
+                relogin_prior.set(None);
+            }
             match result {
                 Ok(login) => {
                     feedback.set(Some(GatewayFeedback::LoginState(login.state)));
@@ -677,7 +720,21 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                     }
                 }
                 Err(error) => {
+                    crate::local_confirmation::prompt_if_required(local_confirmation, error);
                     feedback.set(Some(write_error_feedback(error)));
+                    if error != ApiError::NotFound && !current.state.is_terminal() {
+                        schedule_poll(
+                            current.login_id,
+                            cancel_epoch,
+                            poll_epoch,
+                            active_login,
+                            relogin_prior,
+                            feedback,
+                            caps,
+                            reload_all,
+                            finalize_enrolled,
+                        );
+                    }
                 }
             }
             caps.reload();
@@ -709,6 +766,7 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                     caps.bump_v2_catalog();
                 }
                 Err(error) => {
+                    crate::local_confirmation::prompt_if_required(local_confirmation, error);
                     feedback.set(Some(write_error_feedback(error)));
                 }
             }
@@ -743,6 +801,7 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                         caps.bump_v2_catalog();
                     }
                     Err(error) => {
+                        crate::local_confirmation::prompt_if_required(local_confirmation, error);
                         feedback.set(Some(write_error_feedback(error)));
                     }
                 }
@@ -1193,6 +1252,19 @@ mod tests {
             write_error_feedback(ApiError::Unauthorized),
             GatewayFeedback::WriteFreshAuthRequired
         );
+        assert_eq!(
+            write_error_feedback(ApiError::LocalConfirmationRequired),
+            GatewayFeedback::WriteFreshAuthRequired
+        );
+        assert!(should_clear_active_login_on_cancel(&Err(
+            ApiError::NotFound
+        )));
+        assert!(!should_clear_active_login_on_cancel(&Err(
+            ApiError::LocalConfirmationRequired
+        )));
+        assert!(!should_clear_active_login_on_cancel(&Err(
+            ApiError::Network
+        )));
         assert_eq!(
             write_error_feedback(ApiError::Conflict),
             GatewayFeedback::WriteConflict

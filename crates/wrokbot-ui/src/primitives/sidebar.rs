@@ -447,6 +447,7 @@ pub fn SidebarRow(
             {below.map(|below| below.run())}
         </li>
     }
+    .into_any()
 }
 
 fn sidebar_context() -> SidebarContext {

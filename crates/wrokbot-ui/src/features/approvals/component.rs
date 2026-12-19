@@ -102,6 +102,7 @@ pub(crate) struct ToolApprovalActions {
     now: RwSignal<i64>,
     decisions: RwSignal<BTreeMap<String, DecisionObservation>>,
     retained: RwSignal<BTreeMap<String, ApprovalCardView>>,
+    local_confirmation: Option<crate::local_confirmation::LocalConfirmationControl>,
 }
 
 impl ToolApprovalActions {
@@ -122,6 +123,8 @@ impl ToolApprovalActions {
             now: RwSignal::new(now_epoch_seconds()),
             decisions: RwSignal::new(BTreeMap::new()),
             retained: RwSignal::new(BTreeMap::new()),
+            local_confirmation: use_context::<crate::local_confirmation::LocalConfirmationControl>(
+            ),
         };
         start_realtime(refresh, actions.now);
         actions
@@ -191,6 +194,16 @@ impl ToolApprovalActions {
         if !entries.get(id).is_some_and(|entry| {
             entry.decision == decision && entry.phase == DecisionPhase::Submitting
         }) {
+            return;
+        }
+        if result == Err(ApiError::LocalConfirmationRequired) {
+            self.decisions.update(|entries| {
+                entries.remove(id);
+            });
+            crate::local_confirmation::prompt_if_required(
+                self.local_confirmation,
+                ApiError::LocalConfirmationRequired,
+            );
             return;
         }
         let confirmed = matches!(result, Ok(ref receipt) if receipt.approval_id == id && receipt.decision == decision);

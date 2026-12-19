@@ -321,6 +321,11 @@ fn SignInPage() -> impl IntoView {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+const fn desktop_sign_in_recovers_to_app(is_tauri: bool, me_ok: bool) -> bool {
+    is_tauri && me_ok
+}
+
 fn install_capabilities_loader(
     state: RwSignal<CapabilityState>,
     capabilities: RwSignal<Option<AuthenticationCapabilities>>,
@@ -332,6 +337,18 @@ fn install_capabilities_loader(
         state.set(CapabilityState::Loading);
         capabilities.set(None);
         leptos::task::spawn_local_scoped_with_cancellation(async move {
+            if crate::api::desktop_transport::is_tauri_host() {
+                let me_ok = crate::api::load_current_user().await.is_ok();
+                if retry_generation.get_untracked() != attempt {
+                    return;
+                }
+                if desktop_sign_in_recovers_to_app(true, me_ok) {
+                    if replace_location(APP_PATH).is_err() {
+                        state.set(CapabilityState::Failed);
+                    }
+                    return;
+                }
+            }
             let result = load_authentication_capabilities().await;
             if retry_generation.get_untracked() != attempt {
                 return;
@@ -625,5 +642,8 @@ mod tests {
         assert_eq!(provider_name(AuthProviderId::Google), "Google");
         assert_eq!(provider_name(AuthProviderId::Microsoft), "Microsoft");
         assert_eq!(provider_name(AuthProviderId::Okta), "Okta");
+        assert!(desktop_sign_in_recovers_to_app(true, true));
+        assert!(!desktop_sign_in_recovers_to_app(true, false));
+        assert!(!desktop_sign_in_recovers_to_app(false, true));
     }
 }

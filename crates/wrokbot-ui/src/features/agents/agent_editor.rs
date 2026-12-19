@@ -81,6 +81,9 @@ pub fn AgentEditor(
             .unwrap_or_default(),
     );
     let auth = SecretInputController::new(MAX_AGENT_AUTH_BYTES, SecretInputPolicy::Authorization);
+    crate::local_confirmation::clear_secret_on_local_confirmation(auth);
+    #[cfg(target_arch = "wasm32")]
+    let local_confirmation = use_context::<crate::local_confirmation::LocalConfirmationControl>();
     let visibility = RwSignal::new(Some(
         match profile
             .as_ref()
@@ -235,9 +238,15 @@ pub fn AgentEditor(
                         .reason
                         .unwrap_or(AgentConnectionFailure::Inconclusive),
                 ))),
-                Err(_) => connection.set(Some(ConnectionState::Rejected(
-                    AgentConnectionFailure::Inconclusive,
-                ))),
+                Err(error) => {
+                    if error == crate::api::ApiError::LocalConfirmationRequired {
+                        auth.clear();
+                        crate::local_confirmation::prompt_if_required(local_confirmation, error);
+                    }
+                    connection.set(Some(ConnectionState::Rejected(
+                        AgentConnectionFailure::Inconclusive,
+                    )));
+                }
             }
             connection_pending.set(false);
         });

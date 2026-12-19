@@ -37,6 +37,7 @@ pub(crate) struct ModelActions {
     pub(crate) revision: RwSignal<u64>,
     metadata: RwSignal<BTreeMap<String, MetadataHold>>,
     metadata_serial: RwSignal<u64>,
+    local_confirmation: Option<crate::local_confirmation::LocalConfirmationControl>,
     owner: StoredValue<Option<Owner>>,
 }
 impl ModelActions {
@@ -46,6 +47,8 @@ impl ModelActions {
             revision: RwSignal::new(0),
             metadata: RwSignal::new(BTreeMap::new()),
             metadata_serial: RwSignal::new(0),
+            local_confirmation: use_context::<crate::local_confirmation::LocalConfirmationControl>(
+            ),
             owner: StoredValue::new(Owner::current()),
         }
     }
@@ -139,6 +142,12 @@ impl ModelActions {
                 holds.insert(id.to_owned(), hold);
             }
             Err(error) => {
+                if let MetadataError::Rejected(api_error) = *error {
+                    crate::local_confirmation::prompt_if_required(
+                        self.local_confirmation,
+                        api_error,
+                    );
+                }
                 hold.phase = Phase::Error;
                 hold.uncertain |= *error == MetadataError::Unknown;
                 holds.insert(id.to_owned(), hold);
@@ -192,6 +201,9 @@ impl ModelActions {
     fn complete(self, result: Result<(), WriteError>, finished: impl FnOnce(bool)) {
         if self.status.try_get_untracked().is_none() {
             return;
+        }
+        if let Err(WriteError::Rejected(error)) = result {
+            crate::local_confirmation::prompt_if_required(self.local_confirmation, error);
         }
         self.status.try_set(match result {
             Ok(()) => Status::Saved,

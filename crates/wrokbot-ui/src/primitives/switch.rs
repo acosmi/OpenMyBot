@@ -60,6 +60,7 @@ pub fn Switch(
             <span class="ob-switch-thumb" aria-hidden="true"></span>
         </button>
     }
+    .into_any()
 }
 
 fn toggle(checked: RwSignal<bool>, on_change: Option<UnsyncCallback<bool>>) {

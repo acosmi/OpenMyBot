@@ -23,6 +23,7 @@ pub fn Timestamp(
             {move || localized_relative_time(i18n, current_time(), at)}
         </time>
     }
+    .into_any()
 }
 
 /// Full date and time in the interface language, including the time zone.

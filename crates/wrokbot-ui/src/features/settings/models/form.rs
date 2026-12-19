@@ -95,6 +95,7 @@ pub(super) fn ModelForm(
     let enabled = RwSignal::new(base.as_ref().is_none_or(|v| v.enabled));
     let select_open = RwSignal::new(false);
     let key = SecretInputController::new(16 * 1024, SecretInputPolicy::Authorization);
+    crate::local_confirmation::clear_secret_on_local_confirmation(key);
     let invalid = RwSignal::new(false);
     let blocked = Signal::derive(move || {
         actions.status.get().locked()
@@ -104,7 +105,8 @@ pub(super) fn ModelForm(
             })
             || matches!(
                 actions.status.get(),
-                Status::Failed(WriteError::Rejected(_))
+                Status::Failed(WriteError::Rejected(error))
+                    if error != ApiError::LocalConfirmationRequired
             )
     });
     let key_required = Signal::derive(move || {
@@ -200,6 +202,7 @@ pub(super) fn ModelForm(
             <Show when=move || invalid.get() || matches!(actions.status.get(), Status::Failed(WriteError::InvalidInput))><Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>{move ||t!(i18n, models.invalid)}</Notice></Show>
             <Show when=move || matches!(actions.status.get(), Status::Failed(WriteError::Rejected(ApiError::Conflict|ApiError::NotFound)))><Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>{move ||t!(i18n, models.conflict)}</Notice></Show>
             <Show when=move || matches!(actions.status.get(), Status::Failed(WriteError::Rejected(ApiError::Unauthorized|ApiError::Forbidden)))><Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>{move ||t!(i18n, models.authentication)}</Notice></Show>
+            <Show when=move || matches!(actions.status.get(), Status::Failed(WriteError::Rejected(ApiError::LocalConfirmationRequired)))><Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>{move ||t!(i18n, local_confirmation.required_retry_hint)}</Notice></Show>
             <Show when=move || matches!(actions.status.get(), Status::Failed(WriteError::Unknown))><Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>{move ||t!(i18n, models.unknown)}</Notice></Show>
             <Show when=move || deleting fallback=move || view! {
                 <Field control_id="model-name" label=move ||t_string!(i18n, models.name).to_owned() disabled=blocked><Input value=name/></Field>
