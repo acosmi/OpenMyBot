@@ -7,13 +7,14 @@ use openmybot_agent::{
     AgentToolInvoker, AuthorizedAgentToolGateway, BuiltInAgentConfig, BuiltInAgentRuntime,
     ProviderRouter, RemoteAguiProvider, RetryingProvider, RetryingProviderConfig,
 };
+use openmybot_application::provider::ProviderToolDefinition;
 use openmybot_application::tenant::package::{
     BuiltInProviderSource, LoadedTenantPackage, TenantAgentConfiguration, TenantAgentType,
 };
 use openmybot_application::{
     AgentAudit, ApplicationService, NoRunDispatchConsumer, ProviderAdapter,
     RemoteInterruptCoordinator, RunDispatchConsumer, RunRuntime, ToolCancellationRegistry,
-    remember_provider_tool,
+    native_provider_tools, remember_provider_tool,
 };
 use openmybot_contracts::ids::{DeploymentId, TenantId};
 use openmybot_domain::remote_callback::RemoteRunAssertionSigner;
@@ -226,6 +227,7 @@ pub(crate) struct DesktopAgentHostInput {
     pub(crate) remote_transport: Arc<SafeRemoteAguiTransport>,
     pub(crate) budgets: DesktopAgentBudgets,
     pub(crate) recovery_gate: openmybot_infra::recovery_control::RecoveryReadGate,
+    pub(crate) expose_native_tools: bool,
 }
 
 pub(crate) struct DesktopAgentHost {
@@ -292,6 +294,7 @@ pub(crate) fn start_desktop_agent_host(
         remote_transport,
         budgets,
         recovery_gate,
+        expose_native_tools,
     } = input;
     #[cfg(target_os = "macos")]
     let account_bridge_owner = account_bridge
@@ -439,7 +442,7 @@ pub(crate) fn start_desktop_agent_host(
             .with_model_dataset_binding(model_dataset_binding)
             .map_err(|_| DesktopAgentRuntimeError::Assembly)?
             .with_rate_cards(package.package.model.rate_card.clone(), None)
-            .with_tools(vec![remember_provider_tool()])
+            .with_tools(desktop_builtin_provider_tools(expose_native_tools))
             .with_remote_assertions(remote_assertions)
             .with_mcp_catalog(mcp_catalog)
             .with_components(components)
@@ -473,9 +476,45 @@ pub(crate) fn start_desktop_agent_host(
     })
 }
 
+pub(crate) fn desktop_builtin_provider_tools(
+    expose_native_tools: bool,
+) -> Vec<ProviderToolDefinition> {
+    let mut tools = vec![remember_provider_tool()];
+    if expose_native_tools {
+        tools.extend(native_provider_tools());
+    }
+    tools
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_builtin_provider_tools_include_native_tools_only_when_owner_lock_held() {
+        let without_native = desktop_builtin_provider_tools(false);
+        assert_eq!(
+            without_native
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["remember"]
+        );
+
+        let with_native = desktop_builtin_provider_tools(true);
+        assert_eq!(
+            with_native
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "remember",
+                "native_list_targets",
+                "native_observe",
+                "native_perform_action",
+            ]
+        );
+    }
 
     #[test]
     fn provider_and_budget_inputs_are_https_only_and_bounded() {

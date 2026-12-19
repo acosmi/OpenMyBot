@@ -132,6 +132,8 @@ pub mod cancel;
 mod desktop_agent_runtime;
 #[cfg(feature = "desktop-local-bootstrap")]
 pub mod desktop_local_bootstrap;
+#[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
+pub(crate) mod desktop_native;
 #[cfg(all(feature = "desktop-launcher", target_os = "macos"))]
 pub mod desktop_release;
 #[cfg(feature = "desktop-vault")]

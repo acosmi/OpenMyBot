@@ -71,6 +71,7 @@ desktop-local-runtime = [
     "tauri-host",
     "dep:openmybot-agent",
     "dep:openmybot-computer",
+    "openmybot-computer/macos-native",
     "dep:url",
     "openmybot-infra/server-runtime",
 ]

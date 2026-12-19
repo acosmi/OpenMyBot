@@ -36,7 +36,7 @@ use http::{Method, Request, Response, StatusCode};
 use openmybot_contracts::agent::{
     AgentConnectionTestRequest, AgentMutationRequest, AgentProfileResponse, AgentProfilesResponse,
 };
-use openmybot_contracts::auth::AuthContext;
+use openmybot_contracts::auth::{AuthContext, Role};
 use openmybot_contracts::budget::RunCostBudgetPreference;
 #[cfg(test)]
 use openmybot_contracts::command::BeginThreadRunBody;
@@ -63,6 +63,9 @@ use openmybot_contracts::ids::{BotId, ChannelId, RunId, ThreadId};
 use openmybot_contracts::mcp::{
     McpCuratedServerSelection, McpCustomServerRegistration, PluginGrantKind, PluginGrantMutation,
     PluginSkillMutation, PluginSkillRevisionRequest,
+};
+use openmybot_contracts::native_control::{
+    GrantNativeTargetRequest, RequestNativeOsPermissionRequest,
 };
 use openmybot_contracts::people::CurrentUserResponse;
 use openmybot_contracts::reconciliation::{
@@ -2136,6 +2139,9 @@ impl DesktopTauriProtocol {
         }
         if account_bridge::owns_path(&path) {
             return self.account_bridge(label, request, authority).await;
+        }
+        if path == "/api/native" || path.starts_with("/api/native/") {
+            return Box::pin(self.native_control(label, request, authority)).await;
         }
         if path == "/api/memories" || path.starts_with("/api/memories/") {
             return self.memories(label, request, authority).await;
@@ -4308,6 +4314,190 @@ impl DesktopTauriProtocol {
             Ok(AppReply::ToolApprovalResolved(resolved)) => json_response(&resolved),
             Ok(_) => dependency_response(),
             Err(error) => error_response(error),
+        }
+    }
+
+    async fn native_control(
+        &self,
+        label: &str,
+        mut request: Request<Vec<u8>>,
+        authority: WindowAuthority,
+    ) -> Response<Vec<u8>> {
+        if let Err(error) = self.native_control_binding_current(label, &authority) {
+            request.body_mut().fill(0);
+            return error_response(error);
+        }
+        if !(authority.auth.has_role(Role::User) || authority.auth.has_role(Role::Admin)) {
+            request.body_mut().fill(0);
+            return error_response(AppError::NotVisible);
+        }
+
+        enum NativeRoute<'a> {
+            Candidates,
+            OsPermission,
+            ThreadState { raw_thread_id: &'a str },
+            ThreadTarget { raw_thread_id: &'a str },
+        }
+
+        let path = request.uri().path().to_owned();
+        let route = if path == "/api/native/target-candidates" {
+            Some(NativeRoute::Candidates)
+        } else if path == "/api/native/os-permission" {
+            Some(NativeRoute::OsPermission)
+        } else if let Some(rest) = path.strip_prefix("/api/native/threads/") {
+            if let Some(raw_thread_id) = rest
+                .strip_suffix("/target")
+                .filter(|id| !id.is_empty() && !id.contains('/'))
+            {
+                Some(NativeRoute::ThreadTarget { raw_thread_id })
+            } else if !rest.is_empty() && !rest.contains('/') {
+                Some(NativeRoute::ThreadState {
+                    raw_thread_id: rest,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some(route) = route else {
+            request.body_mut().fill(0);
+            return empty_response(StatusCode::NOT_FOUND);
+        };
+
+        let method = request.method().clone();
+        let method_allowed = match route {
+            NativeRoute::Candidates | NativeRoute::ThreadState { .. } => method == Method::GET,
+            NativeRoute::OsPermission => method == Method::POST,
+            NativeRoute::ThreadTarget { .. } => method == Method::PUT || method == Method::DELETE,
+        };
+        if !method_allowed {
+            request.body_mut().fill(0);
+            return empty_response(StatusCode::METHOD_NOT_ALLOWED);
+        }
+
+        let write = method != Method::GET;
+        let requires_fresh =
+            matches!(route, NativeRoute::ThreadTarget { .. }) && method == Method::PUT;
+        if requires_fresh && !authority.is_fresh() {
+            request.body_mut().fill(0);
+            return error_response(AppError::SensitiveWriteRefused {
+                reason: SensitiveWriteReason::SessionNotFresh,
+            });
+        }
+        if request.uri().query().is_some() {
+            request.body_mut().fill(0);
+            return error_response(AppError::MalformedPayload { field: "query" });
+        }
+
+        let command = match route {
+            NativeRoute::Candidates => {
+                if !request.body().is_empty() {
+                    request.body_mut().fill(0);
+                    return error_response(AppError::MalformedPayload { field: "body" });
+                }
+                AppCommand::ListNativeTargetCandidates
+            }
+            NativeRoute::OsPermission => {
+                let body = match parse_sensitive_body::<RequestNativeOsPermissionRequest>(
+                    &mut request,
+                    API_BODY_MAX_BYTES,
+                ) {
+                    Ok(body) => body,
+                    Err(error) => return sensitive_body_error_response(error),
+                };
+                AppCommand::RequestNativeOsPermission {
+                    permission: body.permission,
+                }
+            }
+            NativeRoute::ThreadState { raw_thread_id } => {
+                if !request.body().is_empty() {
+                    request.body_mut().fill(0);
+                    return error_response(AppError::MalformedPayload { field: "body" });
+                }
+                let Some(decoded) = percent_decode_segment(raw_thread_id) else {
+                    return error_response(AppError::MalformedPayload { field: "thread_id" });
+                };
+                AppCommand::GetNativeControlState {
+                    thread_id: ThreadId::new(decoded),
+                }
+            }
+            NativeRoute::ThreadTarget { raw_thread_id } if method == Method::PUT => {
+                let Some(decoded) = percent_decode_segment(raw_thread_id) else {
+                    request.body_mut().fill(0);
+                    return error_response(AppError::MalformedPayload { field: "thread_id" });
+                };
+                let body = match parse_sensitive_body::<GrantNativeTargetRequest>(
+                    &mut request,
+                    API_BODY_MAX_BYTES,
+                ) {
+                    Ok(body) => body,
+                    Err(error) => return sensitive_body_error_response(error),
+                };
+                AppCommand::GrantNativeTarget {
+                    thread_id: ThreadId::new(decoded),
+                    candidate_id: body.candidate_id,
+                }
+            }
+            NativeRoute::ThreadTarget { raw_thread_id } => {
+                if !request.body().is_empty() {
+                    request.body_mut().fill(0);
+                    return error_response(AppError::MalformedPayload { field: "body" });
+                }
+                let Some(decoded) = percent_decode_segment(raw_thread_id) else {
+                    return error_response(AppError::MalformedPayload { field: "thread_id" });
+                };
+                AppCommand::RevokeNativeTarget {
+                    thread_id: ThreadId::new(decoded),
+                }
+            }
+        };
+
+        if let Err(error) = self.native_control_binding_current(label, &authority) {
+            return error_response(error);
+        }
+        let result = self
+            .transport
+            .execute(authority.auth.clone(), command)
+            .await;
+        if let Err(error) = self.native_control_binding_current(label, &authority) {
+            return if write
+                && (result.is_ok()
+                    || matches!(
+                        result,
+                        Err(AppError::ReconciliationRequired { accepted: true })
+                    ))
+            {
+                error_response(AppError::ReconciliationRequired { accepted: true })
+            } else {
+                error_response(error)
+            };
+        }
+
+        match result {
+            Ok(AppReply::NativeTargetCandidates(response)) => json_response(&response),
+            Ok(AppReply::NativeControlState(response)) => json_response(&response),
+            Ok(AppReply::NativeOsPermissions(response)) => json_response(&response),
+            Ok(_) => dependency_response(),
+            Err(error) => error_response(error),
+        }
+    }
+
+    fn native_control_binding_current(
+        &self,
+        label: &str,
+        admitted: &WindowAuthority,
+    ) -> Result<(), AppError> {
+        match self.authority(label) {
+            Ok(Some(current))
+                if current.binding_id == admitted.binding_id && !admitted.closed.is_cancelled() =>
+            {
+                Ok(())
+            }
+            Ok(_) => Err(AppError::Unauthenticated),
+            Err(_) => Err(AppError::DependencyUnavailable {
+                dependency: "desktop_window_authority",
+            }),
         }
     }
 
@@ -10340,6 +10530,292 @@ mod tests {
             )
             .await;
         assert_eq!(bad_encoding.status(), StatusCode::BAD_REQUEST);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_control_routes_enforce_auth_roles_methods_freshness_query_body_and_no_store() {
+        use openmybot_contracts::auth::AuthContextBuilder;
+        use openmybot_contracts::native_control::{
+            NATIVE_CONTROL_SCHEMA_VERSION, NativeAccessibilityPermissionState, NativeControlMode,
+            NativeControlStateResponse, NativeOsPermissionsResponse,
+            NativeTargetCandidatesResponse,
+        };
+
+        let (protocol, root) = protocol();
+        assert_eq!(
+            DESKTOP_TAURI_COMMANDS,
+            [
+                DESKTOP_STRUCTURED_OPEN_COMMAND,
+                DESKTOP_STRUCTURED_CLOSE_COMMAND,
+                DESKTOP_WINDOW_CHROME_COMMAND,
+            ]
+        );
+
+        let tid = "550e8400-e29b-81d4-a716-446655440001";
+        let valid_candidate = "nc-0123456789abcdef0123456789abcdef";
+
+        // 1. Unauthenticated (unbound window) returns 401 across all five routes.
+        for (method, uri, body) in [
+            (
+                Method::GET,
+                format!("/api/native/threads/{tid}"),
+                Vec::new(),
+            ),
+            (
+                Method::GET,
+                "/api/native/target-candidates".to_owned(),
+                Vec::new(),
+            ),
+            (
+                Method::PUT,
+                format!("/api/native/threads/{tid}/target"),
+                serde_json::to_vec(&serde_json::json!({ "candidateId": valid_candidate })).unwrap(),
+            ),
+            (
+                Method::DELETE,
+                format!("/api/native/threads/{tid}/target"),
+                Vec::new(),
+            ),
+            (
+                Method::POST,
+                "/api/native/os-permission".to_owned(),
+                serde_json::to_vec(&serde_json::json!({ "permission": "accessibility" })).unwrap(),
+            ),
+        ] {
+            let reply = protocol
+                .handle(
+                    "unbound-native",
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(body)
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(reply.headers()[CACHE_CONTROL], "no-store");
+        }
+
+        // 2. Actor without User/Admin role is rejected with 404 NotVisible.
+        let no_role_actor = AuthContextBuilder::from_verified_session(
+            DeploymentId::new("dep-desktop"),
+            TenantId::new("tenant-desktop"),
+            ActorId::new("no-role-1"),
+            openmybot_contracts::auth::AuthGeneration::new(1),
+            true,
+        )
+        .build();
+        protocol
+            .bind_window(
+                "auditor-native",
+                no_role_actor,
+                Some(Duration::from_secs(60)),
+            )
+            .unwrap();
+        let reply = protocol
+            .handle(
+                "auditor-native",
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/native/target-candidates")
+                    .body(Vec::new())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(reply.status(), StatusCode::NOT_FOUND);
+        assert_eq!(reply.headers()[CACHE_CONTROL], "no-store");
+
+        // 3. Stale (non-fresh) User window: PUT /target is rejected before body parsing, while
+        //    DELETE /target and POST /os-permission are allowed without fresh and pass through to
+        //    the unassembled stub (503 dependency_unavailable).
+        protocol.bind_window("stale-native", auth(), None).unwrap();
+        let stale_put = protocol
+            .handle(
+                "stale-native",
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/native/threads/{tid}/target"))
+                    .body(b"not-even-json".to_vec())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(stale_put.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(stale_put.headers()[CACHE_CONTROL], "no-store");
+
+        let stale_delete = protocol
+            .handle(
+                "stale-native",
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/native/threads/{tid}/target"))
+                    .body(Vec::new())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(stale_delete.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(stale_delete.headers()[CACHE_CONTROL], "no-store");
+
+        let stale_perm = protocol
+            .handle(
+                "stale-native",
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/native/os-permission")
+                    .body(
+                        serde_json::to_vec(&serde_json::json!({ "permission": "accessibility" }))
+                            .unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(stale_perm.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(stale_perm.headers()[CACHE_CONTROL], "no-store");
+
+        // 4. Fresh User window: unknown routes (404), wrong methods (405), queries (400),
+        //    malformed bodies / non-empty GET/DELETE bodies (400), bad percent encoding (400).
+        protocol
+            .bind_window("fresh-native", auth(), Some(Duration::from_secs(60)))
+            .unwrap();
+        for uri in [
+            "/api/native",
+            "/api/native/unknown",
+            "/api/native/threads/",
+            "/api/native/threads/a/b/c",
+        ] {
+            let reply = protocol
+                .handle(
+                    "fresh-native",
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(uri)
+                        .body(Vec::new())
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(reply.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+        for (method, uri) in [
+            (Method::POST, "/api/native/target-candidates"),
+            (Method::GET, "/api/native/os-permission"),
+            (Method::POST, "/api/native/threads/abc"),
+            (Method::POST, "/api/native/threads/abc/target"),
+            (Method::GET, "/api/native/threads/abc/target"),
+        ] {
+            let reply = protocol
+                .handle(
+                    "fresh-native",
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Vec::new())
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(reply.status(), StatusCode::METHOD_NOT_ALLOWED, "{uri}");
+        }
+        for (method, uri, body) in [
+            (Method::GET, "/api/native/target-candidates?x=1", Vec::new()),
+            (Method::GET, "/api/native/target-candidates", b"{}".to_vec()),
+            (Method::GET, "/api/native/threads/abc?x=1", Vec::new()),
+            (Method::GET, "/api/native/threads/abc", b"x".to_vec()),
+            (Method::GET, "/api/native/threads/%ZZ", Vec::new()),
+            (
+                Method::DELETE,
+                "/api/native/threads/abc/target?x=1",
+                Vec::new(),
+            ),
+            (
+                Method::DELETE,
+                "/api/native/threads/abc/target",
+                b"{}".to_vec(),
+            ),
+            (Method::DELETE, "/api/native/threads/%ZZ/target", Vec::new()),
+            (
+                Method::PUT,
+                "/api/native/threads/abc/target?x=1",
+                serde_json::to_vec(&serde_json::json!({ "candidateId": valid_candidate })).unwrap(),
+            ),
+            (
+                Method::PUT,
+                "/api/native/threads/abc/target",
+                serde_json::to_vec(
+                    &serde_json::json!({ "candidateId": valid_candidate, "extra": 1 }),
+                )
+                .unwrap(),
+            ),
+            (
+                Method::PUT,
+                "/api/native/threads/%ZZ/target",
+                serde_json::to_vec(&serde_json::json!({ "candidateId": valid_candidate })).unwrap(),
+            ),
+            (
+                Method::POST,
+                "/api/native/os-permission?x=1",
+                serde_json::to_vec(&serde_json::json!({ "permission": "accessibility" })).unwrap(),
+            ),
+            (
+                Method::POST,
+                "/api/native/os-permission",
+                serde_json::to_vec(&serde_json::json!({ "permission": "screen_recording" }))
+                    .unwrap(),
+            ),
+        ] {
+            let reply = protocol
+                .handle(
+                    "fresh-native",
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(body)
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(reply.status(), StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(reply.headers()[CACHE_CONTROL], "no-store");
+        }
+
+        // 5. Valid fresh calls reach ApplicationService (stub returns 503 when port unassembled,
+        //    and response types compile against closed Contracts DTOs).
+        let _ = (
+            NATIVE_CONTROL_SCHEMA_VERSION,
+            NativeAccessibilityPermissionState::Unknown,
+            NativeControlMode::Unavailable,
+            std::mem::size_of::<NativeTargetCandidatesResponse>(),
+            std::mem::size_of::<NativeControlStateResponse>(),
+            std::mem::size_of::<NativeOsPermissionsResponse>(),
+        );
+        for (method, uri, body) in [
+            (
+                Method::GET,
+                "/api/native/target-candidates".to_owned(),
+                Vec::new(),
+            ),
+            (
+                Method::GET,
+                format!("/api/native/threads/{tid}"),
+                Vec::new(),
+            ),
+            (
+                Method::PUT,
+                format!("/api/native/threads/{tid}/target"),
+                serde_json::to_vec(&serde_json::json!({ "candidateId": valid_candidate })).unwrap(),
+            ),
+        ] {
+            let reply = protocol
+                .handle(
+                    "fresh-native",
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(body)
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(reply.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(reply.headers()[CACHE_CONTROL], "no-store");
+        }
 
         fs::remove_dir_all(root).unwrap();
     }
