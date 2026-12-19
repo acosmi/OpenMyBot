@@ -148,6 +148,7 @@ pub fn draft(run: RunId) -> ToolDecisionDraft {
         policy_version: PolicyVersionTag::new("journal-policy"),
         approval_id: None,
         idempotency_key: None,
+        page_host: None,
     }
 }
 

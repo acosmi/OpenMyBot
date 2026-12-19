@@ -290,6 +290,7 @@ async fn tool_budget_recovers_original_acknowledged_journal_once() {
                 policy_version: PolicyVersionTag::new("owned-tool-policy"),
                 approval_id: None,
                 idempotency_key: None,
+                page_host: None,
             };
             let receipt = journal.record_decision(&decision).await.unwrap();
             let capability_id = CapabilityId::new(format!("owned-tool-budget-capability-{call_seq}"));

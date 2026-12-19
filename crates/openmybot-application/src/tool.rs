@@ -15,7 +15,9 @@ use openmybot_contracts::ids::{
 };
 use openmybot_contracts::tool::{ToolCommitState, ToolInvocation, ToolResult};
 use openmybot_domain::audit::hash::Sha256Digest;
-use openmybot_domain::audit::payload::{AuditFact, AuditIdentifier, AuditLabel, AuditPayload};
+use openmybot_domain::audit::payload::{
+    AuditFact, AuditIdentifier, AuditLabel, AuditPageHost, AuditPayload,
+};
 use openmybot_domain::policy::{PolicyContext, PolicyDecision};
 use openmybot_domain::tool::approval::{ApprovalTarget, PolicyVersionTag};
 use openmybot_domain::tool::args::{ToolArguments, ToolArgumentsError};
@@ -353,6 +355,9 @@ pub struct ResolvedToolScope {
     /// Structural/content governance refusal computed from authoritative scope plus validated
     /// arguments. It uses the same durable refusal/audit path as CEL and never reaches execution.
     pub preflight_refusal: Option<ToolPreflightRefusal>,
+    /// Canonical lowercase ASCII browser page host for `computer.action_*` audit payloads (`spec revision R487`).
+    /// `None` for non-browser tools or when no external page host exists.
+    pub page_host: Option<String>,
 }
 
 /// Redacted approval presentation. Raw tool arguments remain in the private execution envelope;
@@ -512,6 +517,8 @@ pub struct ToolDecisionDraft {
     pub approval_id: Option<String>,
     /// 实际幂等键。
     pub idempotency_key: Option<IdempotencyKey>,
+    /// Canonical lowercase ASCII browser page host recorded in `page_host` when present (`spec revision R487`).
+    pub page_host: Option<String>,
 }
 
 /// policy/approval 拒绝的审计草稿；拒绝时不创建 attempt。
@@ -604,6 +611,9 @@ fn common_audit_facts(
     ];
     if let Some(approval_id) = &decision.approval_id {
         facts.push(AuditFact::ApprovalId(AuditIdentifier::new(approval_id)?));
+    }
+    if let Some(page_host) = &decision.page_host {
+        facts.push(AuditFact::PageHost(AuditPageHost::new(page_host.as_str())?));
     }
     Ok(facts)
 }
@@ -1430,6 +1440,7 @@ pub(crate) async fn invoke_tool_guarded<C: ToolControlPlane, J: ToolJournal>(
         policy_version: policy.version.clone(),
         approval_id: None,
         idempotency_key: scope.idempotency_key.clone(),
+        page_host: scope.page_host.clone(),
     };
 
     if let Some(refusal) = &scope.preflight_refusal {
@@ -1901,6 +1912,7 @@ mod tests {
                 policy_context: context(auth.actor().as_str(), invocation.bot_id.as_str()),
                 idempotency_key: None,
                 preflight_refusal: None,
+                page_host: None,
             })
         }
 

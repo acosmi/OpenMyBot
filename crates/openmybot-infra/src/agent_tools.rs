@@ -5,26 +5,43 @@ use openmybot_domain::content_governance::{
     contains_known_secret as is_known_secret_value, is_secret_field_name,
 };
 
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::IpAddr;
 use std::str::FromStr as _;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use openmybot_application::native::NativeComputer;
 use openmybot_application::{
     AgentAuthorizationError, AgentAuthorizationSource, AuthorizedToolCall,
-    BUILTIN_TOOL_CATALOG_GENERATION, ExecutableToolCall, REMEMBER_TOOL_NAME, RememberToolArguments,
+    BUILTIN_TOOL_CATALOG_GENERATION, BrowserResolveScopeRequest, BrowserSnapshotElement,
+    BrowserToolCall, BrowserToolErrorCode, BrowserToolExecuteRequest, BrowserToolOutput,
+    BrowserToolPort, COMPUTER_CLICK_TOOL_NAME, COMPUTER_KEY_TOOL_NAME, COMPUTER_NAVIGATE_TOOL_NAME,
+    COMPUTER_READ_TOOL_NAME, COMPUTER_SNAPSHOT_TOOL_NAME, COMPUTER_TYPE_TOOL_NAME,
+    ComputerClickArguments, ComputerKeyArguments, ComputerNavigateArguments, ComputerReadArguments,
+    ComputerSnapshotArguments, ComputerTypeArguments, ExecutableToolCall,
+    MAX_COMPUTER_SNAPSHOT_FIELD_BYTES, REMEMBER_TOOL_NAME, RememberToolArguments,
     RememberToolMemory, RememberToolMemoryRequest, ResolvedToolScope, ToolApprovalPresentation,
     ToolApprovalRequest, ToolCallSequence, ToolCallSequenceError, ToolCancellationRegistry,
     ToolControlPlane, ToolExecutionCancellation, ToolExecutionReport, ToolPolicyEvaluation,
-    ToolPortError, ToolPreflightRefusal, parse_remember_tool_arguments, remember_tool_metadata,
+    ToolPortError, ToolPreflightRefusal, browser_computer_resource_lock,
+    browser_tool_metadata_by_name, is_browser_tool_name, parse_computer_click_arguments,
+    parse_computer_key_arguments, parse_computer_navigate_arguments, parse_computer_read_arguments,
+    parse_computer_snapshot_arguments, parse_computer_type_arguments,
+    parse_remember_tool_arguments, remember_tool_metadata,
 };
 use openmybot_contracts::auth::{AuthContext, AuthContextBuilder, AuthGeneration, Role};
-use openmybot_contracts::ids::{ActorId, ComputerGeneration, DeploymentId, RunId, TenantId};
+use openmybot_contracts::ids::{
+    ActorId, ComputerGeneration, ComputerId, DeploymentId, DocumentGeneration, RunId, TenantId,
+    ThreadId,
+};
 use openmybot_contracts::tool::ToolInvocation;
+use openmybot_domain::audit::payload::AuditPageHost;
 use openmybot_domain::identity::roles::resolve_effective_role;
 use openmybot_domain::policy::context::{
-    ActorRef, BotRef, Intent, McpEffect, McpRef, PageRef, PolicyContext, ToolRef,
+    ActorRef, BotRef, ElementRef, Intent, McpEffect, McpRef, PageRef, PolicyContext, ToolRef,
 };
 use openmybot_domain::policy::evaluate;
 use openmybot_domain::tool::approval::{
@@ -36,8 +53,10 @@ use openmybot_domain::tool::metadata::{
     ApprovalClass, Effect, EffectClassification, Idempotency, ResourceLockKey, SandboxRequirement,
     ToolLimits, ToolMetadata, ToolName,
 };
-use openmybot_domain::tool::pipeline::{ApprovalEvidence, ApprovalOutcome};
-use serde_json::json;
+use openmybot_domain::tool::pipeline::{ApprovalEvidence, ApprovalOutcome, RedeemedCapability};
+use serde::Serialize;
+use serde_json::{Value, json};
+use url::{Host, Url};
 
 use crate::google_drive::{GoogleDriveError, GoogleDriveRestTransport};
 use crate::mcp::{MAX_MCP_RESULT_CHARS, MCP_CALL_TIMEOUT, McpClientError, SafeRmcpClient};
@@ -45,6 +64,7 @@ use crate::mcp_catalog::{
     GrantedMcpTool, McpCatalogError, PostgresMcpCatalog, VendorTransportKind,
 };
 use crate::mcp_credentials::{McpCredentialError, PostgresMcpCredentialBroker};
+use crate::net::safe_http::EgressPolicy;
 use crate::policy::PolicyStore;
 use crate::tool_approval::{DurableHumanDecision, PostgresToolApprovalCoordinator};
 
@@ -243,6 +263,8 @@ impl AgentAuthorizationSource for PostgresAgentAuthorizationSource {
     }
 }
 
+type BrowserLockMap = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+
 /// First-party catalog/scope/policy/executor implementation. Initial catalog contains `remember`.
 #[derive(Clone)]
 pub struct PostgresBuiltInToolControlPlane<M> {
@@ -256,6 +278,8 @@ pub struct PostgresBuiltInToolControlPlane<M> {
     approvals: Option<Arc<PostgresToolApprovalCoordinator>>,
     cancellations: Option<Arc<ToolCancellationRegistry>>,
     native: Option<Arc<dyn NativeComputer>>,
+    browser: Option<Arc<dyn BrowserToolPort>>,
+    browser_locks: BrowserLockMap,
     recovery_gate: crate::recovery_control::RecoveryReadGate,
 }
 
@@ -266,9 +290,19 @@ struct McpToolRuntime {
     credentials: Option<Arc<PostgresMcpCredentialBroker>>,
 }
 
+enum ParsedBrowserToolArguments {
+    Navigate(ComputerNavigateArguments),
+    Snapshot(ComputerSnapshotArguments),
+    Read(ComputerReadArguments),
+    Click(ComputerClickArguments),
+    Type(ComputerTypeArguments),
+    Key(ComputerKeyArguments),
+}
+
 enum ResolvedToolKind {
     Remember(RememberToolArguments),
     Native(crate::native_tools::ParsedNativeToolArguments),
+    Browser(ParsedBrowserToolArguments),
     Mcp(GrantedMcpTool, bool),
 }
 
@@ -294,6 +328,8 @@ impl<M> PostgresBuiltInToolControlPlane<M> {
             approvals: None,
             cancellations: None,
             native: None,
+            browser: None,
+            browser_locks: Arc::new(Mutex::new(HashMap::new())),
             recovery_gate,
         }
     }
@@ -347,6 +383,15 @@ impl<M> PostgresBuiltInToolControlPlane<M> {
         self.native = Some(native);
         self
     }
+
+    /// Attach the Desktop browser computer tool port (`spec revision R487`).
+    ///
+    /// Without this attachment, the six `computer_*` built-in tools remain invisible in the catalog.
+    #[must_use]
+    pub fn with_browser_computer(mut self, browser: Arc<dyn BrowserToolPort>) -> Self {
+        self.browser = Some(browser);
+        self
+    }
 }
 
 impl<M> core::fmt::Debug for PostgresBuiltInToolControlPlane<M> {
@@ -361,6 +406,7 @@ impl<M> core::fmt::Debug for PostgresBuiltInToolControlPlane<M> {
             .field("approvals", &self.approvals.is_some())
             .field("cancellations", &self.cancellations.is_some())
             .field("native", &self.native.is_some())
+            .field("browser", &self.browser.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -488,6 +534,11 @@ where
             }
             crate::native_tools::native_tool_metadata(name.as_str())
                 .ok_or(ToolPortError::NotVisible)
+        } else if is_browser_tool_name(name.as_str()) {
+            if self.browser.is_none() {
+                return Err(ToolPortError::NotVisible);
+            }
+            browser_tool_metadata_by_name(name.as_str()).ok_or(ToolPortError::NotVisible)
         } else {
             let runtime = self.mcp.as_ref().ok_or(ToolPortError::NotVisible)?;
             let tool = runtime
@@ -524,6 +575,17 @@ where
                 return Err(ToolPortError::NotVisible);
             }
             ResolvedToolKind::Native(crate::native_tools::parse_native_tool_arguments(
+                metadata.name.as_str(),
+                arguments.as_value(),
+            )?)
+        } else if is_browser_tool_name(metadata.name.as_str()) {
+            if self.browser.is_none() {
+                return Err(ToolPortError::NotVisible);
+            }
+            if browser_tool_metadata_by_name(metadata.name.as_str()).as_ref() != Some(metadata) {
+                return Err(ToolPortError::NotVisible);
+            }
+            ResolvedToolKind::Browser(parse_browser_tool_arguments(
                 metadata.name.as_str(),
                 arguments.as_value(),
             )?)
@@ -597,6 +659,9 @@ where
             .try_get("thread_id")
             .map_err(|_| ToolPortError::Corrupt { field: "thread_id" })?;
         let thread_id = openmybot_contracts::ids::ThreadId::new(thread_id);
+        let mut computer_generation = ComputerGeneration::new(0);
+        let mut target_document_generation: Option<DocumentGeneration> = None;
+        let mut page_host: Option<String> = None;
         let (target, policy_context, preflight_refusal, approval_presentation) = match kind {
             ResolvedToolKind::Remember(parsed) => {
                 let target = match parsed.scope() {
@@ -651,6 +716,20 @@ where
                     parsed,
                 )
                 .await
+            }
+            ResolvedToolKind::Browser(parsed) => {
+                let browser = self.browser.as_deref().ok_or(ToolPortError::NotVisible)?;
+                let resolved =
+                    resolve_browser_scope(browser, auth, invocation, &thread_id, parsed).await;
+                computer_generation = resolved.computer_generation;
+                target_document_generation = resolved.target_document_generation;
+                page_host = resolved.page_host;
+                (
+                    resolved.target,
+                    resolved.policy_context,
+                    resolved.preflight_refusal,
+                    None,
+                )
             }
             ResolvedToolKind::Mcp(tool, contains_secret) => {
                 let read_only = tool.effect == Effect::Read;
@@ -714,12 +793,13 @@ where
             bot_id: invocation.bot_id.clone(),
             call_seq: invocation.call_seq,
             target,
-            computer_generation: ComputerGeneration::new(0),
-            target_document_generation: None,
+            computer_generation,
+            target_document_generation,
             approval_presentation,
             policy_context,
             idempotency_key: None,
             preflight_refusal,
+            page_host,
         })
     }
 
@@ -776,6 +856,20 @@ where
         if crate::native_tools::is_native_tool_name(call.metadata().name.as_str()) {
             return crate::native_tools::execute_native_tool(
                 self.native.as_deref(),
+                &self.pool,
+                &self.deployment,
+                &self.tenant,
+                self.cancellations.as_deref(),
+                call,
+                redeemed,
+                started,
+            )
+            .await;
+        }
+        if is_browser_tool_name(call.metadata().name.as_str()) {
+            return execute_browser_tool(
+                self.browser.as_deref(),
+                &self.browser_locks,
                 &self.pool,
                 &self.deployment,
                 &self.tenant,
@@ -1506,5 +1600,1671 @@ mod content_governance_tests {
         assert_eq!(summary["nested"]["apiKey"], "[redacted]");
         assert!(summary["url"].as_str().unwrap().contains("?redacted"));
         assert_eq!(summary["long"].as_str().unwrap().chars().count(), 256);
+    }
+}
+
+const BROWSER_CANCELLATION_GRACE: Duration = Duration::from_secs(5);
+
+/// Evaluate the four non-configurable browser navigation deny rules in fixed precedence order
+/// (`spec revision R487`).
+///
+/// Shared by `computer_navigate` preflight and browser `window_requested` evaluation.
+#[must_use]
+pub fn evaluate_browser_navigate_fixed_rules(
+    url: &Url,
+    has_raw_authority_at: bool,
+) -> Option<&'static str> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Some("browser.navigate.deny_scheme");
+    }
+    if !url.username().is_empty() || url.password().is_some() || has_raw_authority_at {
+        return Some("browser.navigate.deny_userinfo");
+    }
+    let private_host = match url.host() {
+        None => true,
+        Some(Host::Domain(domain)) => {
+            let lower = domain.to_ascii_lowercase();
+            let bare = lower.trim_end_matches('.');
+            bare == "localhost" || bare.ends_with(".localhost")
+        }
+        Some(Host::Ipv4(v4)) => !EgressPolicy::default().permits(IpAddr::V4(v4)),
+        Some(Host::Ipv6(v6)) => !EgressPolicy::default().permits(IpAddr::V6(v6)),
+    };
+    if private_host {
+        return Some("browser.navigate.deny_private_hosts");
+    }
+    if !matches!(url.port_or_known_default(), Some(80 | 443)) {
+        return Some("browser.navigate.deny_port");
+    }
+    None
+}
+
+fn canonical_audit_page_host(raw_host: &str) -> Option<String> {
+    if raw_host.is_empty() {
+        return None;
+    }
+    AuditPageHost::new(raw_host.to_ascii_lowercase())
+        .ok()
+        .map(|host| host.as_str().to_owned())
+}
+
+fn map_parse_input_error(error: openmybot_contracts::error::AppError) -> ToolPortError {
+    match error {
+        openmybot_contracts::error::AppError::MalformedPayload { field } => {
+            ToolPortError::InvalidInput { field }
+        }
+        _ => ToolPortError::InvalidInput { field: "arguments" },
+    }
+}
+
+fn parse_browser_tool_arguments(
+    name: &str,
+    value: &Value,
+) -> Result<ParsedBrowserToolArguments, ToolPortError> {
+    match name {
+        COMPUTER_NAVIGATE_TOOL_NAME => Ok(ParsedBrowserToolArguments::Navigate(
+            parse_computer_navigate_arguments(value).map_err(map_parse_input_error)?,
+        )),
+        COMPUTER_SNAPSHOT_TOOL_NAME => Ok(ParsedBrowserToolArguments::Snapshot(
+            parse_computer_snapshot_arguments(value).map_err(map_parse_input_error)?,
+        )),
+        COMPUTER_READ_TOOL_NAME => Ok(ParsedBrowserToolArguments::Read(
+            parse_computer_read_arguments(value).map_err(map_parse_input_error)?,
+        )),
+        COMPUTER_CLICK_TOOL_NAME => Ok(ParsedBrowserToolArguments::Click(
+            parse_computer_click_arguments(value).map_err(map_parse_input_error)?,
+        )),
+        COMPUTER_TYPE_TOOL_NAME => Ok(ParsedBrowserToolArguments::Type(
+            parse_computer_type_arguments(value).map_err(map_parse_input_error)?,
+        )),
+        COMPUTER_KEY_TOOL_NAME => Ok(ParsedBrowserToolArguments::Key(
+            parse_computer_key_arguments(value).map_err(map_parse_input_error)?,
+        )),
+        _ => Err(ToolPortError::NotVisible),
+    }
+}
+
+struct ResolvedBrowserScope {
+    target: ApprovalTarget,
+    computer_generation: ComputerGeneration,
+    target_document_generation: Option<DocumentGeneration>,
+    policy_context: PolicyContext,
+    preflight_refusal: Option<ToolPreflightRefusal>,
+    page_host: Option<String>,
+}
+
+async fn resolve_browser_scope(
+    browser: &dyn BrowserToolPort,
+    auth: &AuthContext,
+    invocation: &ToolInvocation,
+    thread_id: &ThreadId,
+    parsed: ParsedBrowserToolArguments,
+) -> ResolvedBrowserScope {
+    let (target_arg, element_ref_arg) = match &parsed {
+        ParsedBrowserToolArguments::Navigate(args) => (args.target().map(str::to_owned), None),
+        ParsedBrowserToolArguments::Snapshot(args) => (Some(args.target().to_owned()), None),
+        ParsedBrowserToolArguments::Read(args) => (Some(args.target().to_owned()), None),
+        ParsedBrowserToolArguments::Click(args) => (
+            Some(args.target().to_owned()),
+            Some(args.element_ref().to_owned()),
+        ),
+        ParsedBrowserToolArguments::Type(args) => (
+            Some(args.target().to_owned()),
+            Some(args.element_ref().to_owned()),
+        ),
+        ParsedBrowserToolArguments::Key(args) => (
+            Some(args.target().to_owned()),
+            Some(args.element_ref().to_owned()),
+        ),
+    };
+
+    let snapshot = browser
+        .resolve_scope(BrowserResolveScopeRequest {
+            deployment: auth.deployment().clone(),
+            tenant: auth.tenant().clone(),
+            bot: invocation.bot_id.clone(),
+            actor: auth.actor().clone(),
+            auth_generation: auth.auth_generation(),
+            thread: thread_id.clone(),
+            target: target_arg,
+            element_ref: element_ref_arg.clone(),
+        })
+        .await;
+
+    let (tool_name, intent, page, element, key, preflight_refusal) = match parsed {
+        ParsedBrowserToolArguments::Navigate(args) => {
+            let host = args
+                .url()
+                .host_str()
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            let refusal =
+                evaluate_browser_navigate_fixed_rules(args.url(), args.has_raw_authority_at())
+                    .map(|rule| ToolPreflightRefusal::new(rule, "policy_refused"));
+            (
+                COMPUTER_NAVIGATE_TOOL_NAME,
+                Intent::Navigate,
+                PageRef {
+                    url: args.url().as_str().to_owned(),
+                    host,
+                },
+                None,
+                None,
+                refusal,
+            )
+        }
+        ParsedBrowserToolArguments::Snapshot(_) => (
+            COMPUTER_SNAPSHOT_TOOL_NAME,
+            Intent::Read,
+            PageRef {
+                url: snapshot.current_url,
+                host: snapshot.current_host,
+            },
+            None,
+            None,
+            None,
+        ),
+        ParsedBrowserToolArguments::Read(_) => (
+            COMPUTER_READ_TOOL_NAME,
+            Intent::Read,
+            PageRef {
+                url: snapshot.current_url,
+                host: snapshot.current_host,
+            },
+            None,
+            None,
+            None,
+        ),
+        ParsedBrowserToolArguments::Click(args) => {
+            let element = resolved_policy_element(snapshot.element, args.element_ref());
+            (
+                COMPUTER_CLICK_TOOL_NAME,
+                Intent::Activate,
+                PageRef {
+                    url: snapshot.current_url,
+                    host: snapshot.current_host,
+                },
+                Some(element),
+                None,
+                None,
+            )
+        }
+        ParsedBrowserToolArguments::Type(args) => {
+            let element = resolved_policy_element(snapshot.element, args.element_ref());
+            let key = args.submit().then(|| "Enter".to_owned());
+            (
+                COMPUTER_TYPE_TOOL_NAME,
+                Intent::Type,
+                PageRef {
+                    url: snapshot.current_url,
+                    host: snapshot.current_host,
+                },
+                Some(element),
+                key,
+                None,
+            )
+        }
+        ParsedBrowserToolArguments::Key(args) => {
+            let element = resolved_policy_element(snapshot.element, args.element_ref());
+            let intent = if args.key().is_enter() {
+                Intent::Activate
+            } else {
+                Intent::Type
+            };
+            (
+                COMPUTER_KEY_TOOL_NAME,
+                intent,
+                PageRef {
+                    url: snapshot.current_url,
+                    host: snapshot.current_host,
+                },
+                Some(element),
+                Some(args.key().as_str().to_owned()),
+                None,
+            )
+        }
+    };
+
+    let page_host = canonical_audit_page_host(&page.host);
+    ResolvedBrowserScope {
+        target: ApprovalTarget {
+            kind: "browser_computer",
+            id: snapshot.computer_id.as_str().to_owned(),
+        },
+        computer_generation: snapshot.computer_generation,
+        target_document_generation: snapshot.document_generation,
+        policy_context: PolicyContext {
+            tool: ToolRef {
+                name: tool_name.to_owned(),
+            },
+            bot: BotRef {
+                id: invocation.bot_id.as_str().to_owned(),
+            },
+            page,
+            actor: ActorRef {
+                id: auth.actor().as_str().to_owned(),
+            },
+            element,
+            key,
+            intent: Some(intent),
+            file: None,
+            mcp: None,
+            command: None,
+        },
+        preflight_refusal,
+        page_host,
+    }
+}
+
+fn resolved_policy_element(
+    resolved: Option<openmybot_application::BrowserResolvedElement>,
+    raw_ref: &str,
+) -> ElementRef {
+    match resolved {
+        Some(el) => ElementRef {
+            reference: el.element_ref,
+            role: el.role,
+            name: el.name,
+            kind: None,
+        },
+        None => ElementRef {
+            reference: raw_ref.to_owned(),
+            role: String::new(),
+            name: String::new(),
+            kind: None,
+        },
+    }
+}
+
+fn browser_call_from_parsed(parsed: ParsedBrowserToolArguments) -> BrowserToolCall {
+    match parsed {
+        ParsedBrowserToolArguments::Navigate(args) => BrowserToolCall::Navigate {
+            url: args.url().as_str().to_owned(),
+            target: args.target().map(str::to_owned),
+        },
+        ParsedBrowserToolArguments::Snapshot(args) => BrowserToolCall::Snapshot {
+            target: args.target().to_owned(),
+            cursor: args.cursor().map(str::to_owned),
+        },
+        ParsedBrowserToolArguments::Read(args) => BrowserToolCall::Read {
+            target: args.target().to_owned(),
+            cursor: args.cursor().map(str::to_owned),
+        },
+        ParsedBrowserToolArguments::Click(args) => BrowserToolCall::Click {
+            target: args.target().to_owned(),
+            element_ref: args.element_ref().to_owned(),
+        },
+        ParsedBrowserToolArguments::Type(args) => BrowserToolCall::Type {
+            target: args.target().to_owned(),
+            element_ref: args.element_ref().to_owned(),
+            text: args.text().to_owned(),
+            submit: args.submit(),
+        },
+        ParsedBrowserToolArguments::Key(args) => BrowserToolCall::Key {
+            target: args.target().to_owned(),
+            element_ref: args.element_ref().to_owned(),
+            key: args.key(),
+        },
+    }
+}
+
+fn browser_error_message(code: BrowserToolErrorCode) -> &'static str {
+    match code {
+        BrowserToolErrorCode::ComputerUnavailable => "Browser computer is unavailable.",
+        BrowserToolErrorCode::ComputerBusy => "Browser computer is busy.",
+        BrowserToolErrorCode::ComputerHumanControl => {
+            "Human control is active on this browser computer."
+        }
+        BrowserToolErrorCode::ComputerTargetStale => {
+            "Browser computer target is stale; navigate or obtain a fresh target."
+        }
+        BrowserToolErrorCode::ComputerRefStale => {
+            "Element reference or cursor is stale; take a fresh snapshot."
+        }
+        BrowserToolErrorCode::ComputerNodeNotActionable => {
+            "Referenced element is not currently actionable."
+        }
+        BrowserToolErrorCode::ComputerNavigationFailed => "Browser navigation failed.",
+    }
+}
+
+fn browser_error_report(
+    redeemed: RedeemedCapability,
+    code: BrowserToolErrorCode,
+    elapsed: Duration,
+) -> ToolExecutionReport {
+    ToolExecutionReport::new(
+        redeemed,
+        browser_error_message(code).to_owned(),
+        code.commit_state(),
+        elapsed,
+        Some(code.as_str()),
+    )
+}
+
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+fn binary_search_max_prefix(max_len: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
+    let mut low = 0usize;
+    let mut high = max_len;
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if fits(mid) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    low
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserNavigateOutputWire<'a> {
+    target: &'a str,
+    url: &'a str,
+    title: &'a str,
+    settled: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserSnapshotElementWire<'a> {
+    #[serde(rename = "ref")]
+    element_ref: &'a str,
+    role: &'a str,
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserSnapshotOutputWire<'a> {
+    target: &'a str,
+    url: &'a str,
+    title: &'a str,
+    elements: &'a [BrowserSnapshotElementWire<'a>],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<&'a str>,
+    truncated: bool,
+    refused_navigations: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserReadOutputWire<'a> {
+    target: &'a str,
+    url: &'a str,
+    title: &'a str,
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<&'a str>,
+    total_bytes: u64,
+    truncated: bool,
+    refused_navigations: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowserAppliedOutputWire<'a> {
+    target: &'a str,
+    applied: bool,
+}
+
+fn serialize_browser_output(output: &BrowserToolOutput, max_bytes: usize) -> String {
+    match output {
+        BrowserToolOutput::Navigate {
+            target,
+            url,
+            title,
+            settled,
+        } => {
+            let render = |shown_title: &str| {
+                serde_json::to_string(&BrowserNavigateOutputWire {
+                    target,
+                    url,
+                    title: shown_title,
+                    settled: *settled,
+                })
+                .unwrap_or_else(|_| "{}".to_owned())
+            };
+            let full = render(title);
+            if full.len() <= max_bytes {
+                return full;
+            }
+            let keep = binary_search_max_prefix(title.len(), |n| {
+                render(truncate_utf8_bytes(title, n)).len() <= max_bytes
+            });
+            render(truncate_utf8_bytes(title, keep))
+        }
+        BrowserToolOutput::Snapshot {
+            target,
+            url,
+            title,
+            elements,
+            next_cursor,
+            truncated,
+            refused_navigations,
+        } => {
+            let projected: Vec<BrowserSnapshotElementWire<'_>> = elements
+                .iter()
+                .map(|el: &BrowserSnapshotElement| BrowserSnapshotElementWire {
+                    element_ref: el.element_ref.as_str(),
+                    role: el.role.as_str(),
+                    name: truncate_utf8_bytes(&el.name, MAX_COMPUTER_SNAPSHOT_FIELD_BYTES),
+                    value: el
+                        .value
+                        .as_deref()
+                        .map(|v| truncate_utf8_bytes(v, MAX_COMPUTER_SNAPSHOT_FIELD_BYTES)),
+                })
+                .collect();
+            let render = |keep: usize, is_truncated: bool| {
+                serde_json::to_string(&BrowserSnapshotOutputWire {
+                    target,
+                    url,
+                    title,
+                    elements: &projected[..keep],
+                    next_cursor: next_cursor.as_deref(),
+                    truncated: is_truncated,
+                    refused_navigations: *refused_navigations,
+                })
+                .unwrap_or_else(|_| "{}".to_owned())
+            };
+            let full = render(projected.len(), *truncated);
+            if full.len() <= max_bytes {
+                return full;
+            }
+            let keep =
+                binary_search_max_prefix(projected.len(), |n| render(n, true).len() <= max_bytes);
+            render(keep, true)
+        }
+        BrowserToolOutput::Read {
+            target,
+            url,
+            title,
+            text,
+            next_cursor,
+            total_bytes,
+            truncated,
+            refused_navigations,
+        } => {
+            let render = |slice: &str, is_truncated: bool| {
+                serde_json::to_string(&BrowserReadOutputWire {
+                    target,
+                    url,
+                    title,
+                    text: slice,
+                    next_cursor: next_cursor.as_deref(),
+                    total_bytes: *total_bytes,
+                    truncated: is_truncated,
+                    refused_navigations: *refused_navigations,
+                })
+                .unwrap_or_else(|_| "{}".to_owned())
+            };
+            let full = render(text, *truncated);
+            if full.len() <= max_bytes {
+                return full;
+            }
+            let keep_bytes = binary_search_max_prefix(text.len(), |n| {
+                render(truncate_utf8_bytes(text, n), true).len() <= max_bytes
+            });
+            render(truncate_utf8_bytes(text, keep_bytes), true)
+        }
+        BrowserToolOutput::Applied { target } => serde_json::to_string(&BrowserAppliedOutputWire {
+            target,
+            applied: true,
+        })
+        .unwrap_or_else(|_| "{}".to_owned()),
+    }
+}
+
+enum BrowserExecuteAborted {
+    TimedOut,
+    CancelledAfterStart(openmybot_application::ToolCancellationReason),
+}
+
+async fn run_browser_execute_with_timeout_and_grace<T, Fut>(
+    timeout: Duration,
+    grace: Duration,
+    cancellation: Option<ToolExecutionCancellation>,
+    operation: Fut,
+) -> Result<T, BrowserExecuteAborted>
+where
+    Fut: Future<Output = T>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    tokio::pin!(operation);
+    let Some(mut cancel) = cancellation else {
+        return tokio::time::timeout_at(deadline, operation)
+            .await
+            .map_err(|_| BrowserExecuteAborted::TimedOut);
+    };
+    tokio::select! {
+        biased;
+        output = &mut operation => Ok(output),
+        () = tokio::time::sleep_until(deadline) => Err(BrowserExecuteAborted::TimedOut),
+        reason = cancel.cancelled() => {
+            let grace_deadline = (tokio::time::Instant::now() + grace).min(deadline);
+            tokio::time::timeout_at(grace_deadline, &mut operation)
+                .await
+                .map_err(|_| BrowserExecuteAborted::CancelledAfterStart(reason))
+        }
+    }
+}
+
+async fn browser_execution_scope_is_current(
+    pool: &crate::db::pool::DatabasePool,
+    deployment: &DeploymentId,
+    tenant: &TenantId,
+    call: &ExecutableToolCall,
+) -> bool {
+    let Ok(auth_generation) = i64::try_from(call.auth_generation().get()) else {
+        return false;
+    };
+    let Ok(client) = pool.get().await else {
+        return false;
+    };
+    let result = client
+        .query_one(
+            "SELECT EXISTS(
+                SELECT 1 FROM public.runs r
+                JOIN public.threads t ON t.thread_id=r.thread_id
+                JOIN public.thread_memberships tm ON tm.thread_id=t.thread_id
+                JOIN public.thread_leases l ON l.thread_id=t.thread_id
+                JOIN public.agent_profiles ap ON ap.agent_id=r.bot_id
+                JOIN public.users u ON u.id=r.actor_id
+                WHERE r.run_id=$1 AND r.bot_id=$2 AND r.actor_id=$3 AND r.status='running'
+                  AND t.deployment_id=$4 AND t.tenant_id=$5 AND t.status<>'deleted'
+                  AND tm.user_id=$3 AND l.fencing_token=r.fencing_token
+                  AND l.expires_at>clock_timestamp() AND ap.deleted_at IS NULL
+                  AND (ap.visibility='public' OR ap.owner_user_id=$3)
+                  AND coalesce(u.auth_generation,0)=$6
+                  AND NOT EXISTS(SELECT 1 FROM public.revoked_access ra
+                                 WHERE ra.email=lower(u.email))
+                  AND EXISTS(SELECT 1 FROM public.user_roles ur WHERE ur.user_id=u.id)
+            )",
+            &[
+                &call.run().as_str(),
+                &call.actor().bot().as_str(),
+                &call.actor().actor().as_str(),
+                &deployment.as_str(),
+                &tenant.as_str(),
+                &auth_generation,
+            ],
+        )
+        .await;
+    match result.and_then(|row| row.try_get::<_, bool>(0)) {
+        Ok(current) => current,
+        Err(error) => {
+            tracing::error!(error = %error, "browser tool effect 前权威 scope 复核失败");
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_browser_tool(
+    browser: Option<&dyn BrowserToolPort>,
+    browser_locks: &BrowserLockMap,
+    pool: &crate::db::pool::DatabasePool,
+    deployment: &DeploymentId,
+    tenant: &TenantId,
+    cancellations: Option<&ToolCancellationRegistry>,
+    call: ExecutableToolCall,
+    redeemed: RedeemedCapability,
+    started: Instant,
+) -> ToolExecutionReport {
+    let Some(browser) = browser else {
+        return browser_error_report(
+            redeemed,
+            BrowserToolErrorCode::ComputerUnavailable,
+            started.elapsed(),
+        );
+    };
+    let parsed = match parse_browser_tool_arguments(
+        call.metadata().name.as_str(),
+        call.arguments().as_value(),
+    ) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return ToolExecutionReport::new(
+                redeemed,
+                "Tool arguments were invalid.".to_owned(),
+                CommitState::NotCommitted,
+                started.elapsed(),
+                Some("invalid_arguments"),
+            );
+        }
+    };
+    if !browser_execution_scope_is_current(pool, deployment, tenant, &call).await {
+        return browser_error_report(
+            redeemed,
+            BrowserToolErrorCode::ComputerUnavailable,
+            started.elapsed(),
+        );
+    }
+
+    let cancellation = cancellations.and_then(|registry| registry.cancellation_for(call.call_id()));
+    if let Some(reason) = cancellation
+        .as_ref()
+        .and_then(ToolExecutionCancellation::requested)
+    {
+        return ToolExecutionReport::new(
+            redeemed,
+            "Browser tool call was cancelled before execution started.".to_owned(),
+            CommitState::NotCommitted,
+            started.elapsed(),
+            Some(reason.stable_code()),
+        );
+    }
+
+    let lock_key = browser_computer_resource_lock(&ComputerId::new(call.target().id.as_str()))
+        .map(|key| key.as_str().to_owned())
+        .unwrap_or_else(|_| format!("computer:{}", call.target().id));
+    let computer_mutex = {
+        let mut locks = browser_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            locks
+                .entry(lock_key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    };
+
+    let timeout_budget = call.metadata().timeout;
+    let remaining_for_lock = timeout_budget.saturating_sub(started.elapsed());
+    let _guard = {
+        let acquire = computer_mutex.lock();
+        tokio::pin!(acquire);
+        if let Some(mut cancel_rx) = cancellation.clone() {
+            tokio::select! {
+                biased;
+                guard = &mut acquire => guard,
+                reason = cancel_rx.cancelled() => {
+                    return ToolExecutionReport::new(
+                        redeemed,
+                        "Browser tool call was cancelled before execution started.".to_owned(),
+                        CommitState::NotCommitted,
+                        started.elapsed(),
+                        Some(reason.stable_code()),
+                    );
+                }
+                () = tokio::time::sleep(remaining_for_lock) => {
+                    return ToolExecutionReport::new(
+                        redeemed,
+                        "Browser tool call timed out before execution started.".to_owned(),
+                        CommitState::NotCommitted,
+                        started.elapsed(),
+                        Some("tool_timeout"),
+                    );
+                }
+            }
+        } else {
+            match tokio::time::timeout(remaining_for_lock, acquire).await {
+                Ok(guard) => guard,
+                Err(_) => {
+                    return ToolExecutionReport::new(
+                        redeemed,
+                        "Browser tool call timed out before execution started.".to_owned(),
+                        CommitState::NotCommitted,
+                        started.elapsed(),
+                        Some("tool_timeout"),
+                    );
+                }
+            }
+        }
+    };
+
+    if let Some(reason) = cancellation
+        .as_ref()
+        .and_then(ToolExecutionCancellation::requested)
+    {
+        return ToolExecutionReport::new(
+            redeemed,
+            "Browser tool call was cancelled before execution started.".to_owned(),
+            CommitState::NotCommitted,
+            started.elapsed(),
+            Some(reason.stable_code()),
+        );
+    }
+
+    let request = BrowserToolExecuteRequest {
+        deployment: deployment.clone(),
+        tenant: tenant.clone(),
+        bot: call.actor().bot().clone(),
+        actor: call.actor().actor().clone(),
+        auth_generation: call.auth_generation(),
+        thread: call.thread().clone(),
+        run_id: call.run().clone(),
+        call: browser_call_from_parsed(parsed),
+        cancellation: cancellation.clone(),
+    };
+    let remaining_for_exec = timeout_budget.saturating_sub(started.elapsed());
+    let max_visible = call.metadata().limits.max_model_visible_bytes as usize;
+    match run_browser_execute_with_timeout_and_grace(
+        remaining_for_exec,
+        BROWSER_CANCELLATION_GRACE,
+        cancellation,
+        browser.execute(request),
+    )
+    .await
+    {
+        Ok(Ok(output)) => ToolExecutionReport::new(
+            redeemed,
+            serialize_browser_output(&output, max_visible),
+            CommitState::Committed,
+            started.elapsed(),
+            None,
+        ),
+        Ok(Err(code)) => browser_error_report(redeemed, code, started.elapsed()),
+        Err(BrowserExecuteAborted::TimedOut) => ToolExecutionReport::new(
+            redeemed,
+            "Browser tool call timed out.".to_owned(),
+            CommitState::Unknown,
+            started.elapsed(),
+            Some("tool_timeout"),
+        ),
+        Err(BrowserExecuteAborted::CancelledAfterStart(reason)) => ToolExecutionReport::new(
+            redeemed,
+            "Browser tool call was cancelled after execution started.".to_owned(),
+            CommitState::Unknown,
+            started.elapsed(),
+            Some(reason.stable_code()),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod browser_tool_tests {
+    use super::*;
+
+    mod harness {
+        use crate as openmybot_infra;
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../test-support/postgres_harness.rs"
+        ));
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use openmybot_application::{
+        BrowserResolvedElement, BrowserScopeSnapshot, ToolCancellationReason, invoke_tool,
+        tool_execution_cancellation,
+    };
+    use openmybot_contracts::error::AppError;
+    use openmybot_contracts::ids::{BotId, ToolCallId};
+    use openmybot_contracts::tool::ToolCommitState;
+    use openmybot_domain::policy::{ActionPolicy, PolicyMode};
+    use tokio::sync::Notify;
+
+    use crate::auth::single_user::desktop_local::{DESKTOP_LOCAL_ACTOR_ID, DESKTOP_LOCAL_EMAIL};
+    use crate::db::fresh;
+    use crate::db::pool::{self, DatabaseConfig};
+    use crate::memory_admin::PostgresMemoryAdministration;
+    use crate::recovery_control::RecoveryReadGate;
+    use crate::repo::tools::PostgresToolJournal;
+
+    struct FakeBrowserState {
+        snapshot: BrowserScopeSnapshot,
+        resolve_calls: usize,
+        execute_calls: usize,
+        executed: Vec<BrowserToolCall>,
+        next_result: Result<BrowserToolOutput, BrowserToolErrorCode>,
+        in_flight: usize,
+        max_concurrency: usize,
+        block_execute_until_release: bool,
+    }
+
+    #[derive(Clone)]
+    struct FakeBrowserPort {
+        state: Arc<Mutex<FakeBrowserState>>,
+        exec_started: Arc<Notify>,
+        exec_release: Arc<Notify>,
+    }
+
+    impl FakeBrowserPort {
+        fn new() -> Self {
+            Self {
+                state: Arc::new(Mutex::new(FakeBrowserState {
+                    snapshot: BrowserScopeSnapshot {
+                        computer_id: ComputerId::new("comp-test-1"),
+                        computer_generation: ComputerGeneration::new(2),
+                        document_generation: Some(DocumentGeneration::new(5)),
+                        current_url: "https://example.com/page".to_owned(),
+                        current_host: "example.com".to_owned(),
+                        element: Some(BrowserResolvedElement {
+                            element_ref: "e1".to_owned(),
+                            role: "button".to_owned(),
+                            name: "Continue".to_owned(),
+                        }),
+                    },
+                    resolve_calls: 0,
+                    execute_calls: 0,
+                    executed: Vec::new(),
+                    next_result: Ok(BrowserToolOutput::Applied {
+                        target: "comp-test-1/2/tab-1".to_owned(),
+                    }),
+                    in_flight: 0,
+                    max_concurrency: 0,
+                    block_execute_until_release: false,
+                })),
+                exec_started: Arc::new(Notify::new()),
+                exec_release: Arc::new(Notify::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl BrowserToolPort for FakeBrowserPort {
+        async fn resolve_scope(
+            &self,
+            _request: BrowserResolveScopeRequest,
+        ) -> BrowserScopeSnapshot {
+            let mut st = self.state.lock().unwrap();
+            st.resolve_calls += 1;
+            st.snapshot.clone()
+        }
+
+        async fn execute(
+            &self,
+            request: BrowserToolExecuteRequest,
+        ) -> Result<BrowserToolOutput, BrowserToolErrorCode> {
+            let block = {
+                let mut st = self.state.lock().unwrap();
+                st.execute_calls += 1;
+                st.in_flight += 1;
+                if st.in_flight > st.max_concurrency {
+                    st.max_concurrency = st.in_flight;
+                }
+                st.executed.push(request.call);
+                st.block_execute_until_release
+            };
+            if block {
+                self.exec_started.notify_waiters();
+                self.exec_release.notified().await;
+            }
+            let mut st = self.state.lock().unwrap();
+            st.in_flight -= 1;
+            st.next_result.clone()
+        }
+    }
+
+    struct PgFixture {
+        pool: pool::DatabasePool,
+        bot: BotId,
+        run: RunId,
+        auth: AuthContext,
+        policy: PolicyStore,
+        cancellations: Arc<ToolCancellationRegistry>,
+        journal: PostgresToolJournal,
+        control: PostgresBuiltInToolControlPlane<PostgresMemoryAdministration>,
+        fake_browser: Arc<FakeBrowserPort>,
+        next_seq: AtomicUsize,
+    }
+
+    impl PgFixture {
+        async fn new(
+            config: DatabaseConfig,
+            initial_policy: Option<ActionPolicy>,
+            attach_browser: bool,
+        ) -> Self {
+            let config = config.with_max_pool_size(8);
+            let pool = pool::connect(&config).await.expect("connect pool");
+            let mut client = pool.get().await.expect("client");
+            fresh::apply(&mut client).await.expect("fresh schema");
+
+            let deployment = DeploymentId::new("dep-browser-tools");
+            let tenant = TenantId::new("ten-browser-tools");
+            let actor = ActorId::new(DESKTOP_LOCAL_ACTOR_ID);
+            let bot = BotId::new("bot-browser");
+            let thread = ThreadId::new("thr-browser-1");
+            let run = RunId::new("run-browser-1");
+
+            client
+                .batch_execute(&format!(
+                    "INSERT INTO public.users(id,email,name,auth_generation) \
+                       VALUES ('{}','{}','Local Owner',1); \
+                     INSERT INTO public.user_roles(user_id,role) VALUES ('{}','admin'); \
+                     INSERT INTO public.agents(id,name,type,configuration) \
+                       VALUES ('{}','Browser Bot','built_in','{{\"systemPrompt\":\"Standing.\",\"providerSource\":\"managed\"}}'); \
+                     INSERT INTO public.agent_profiles(agent_id,owner_user_id,title,role_description,avatar_seed,visibility) \
+                       VALUES ('{}','{}','Browser Bot','','seed','public'); \
+                     INSERT INTO public.threads(thread_id,tenant_id,deployment_id,created_by,anchor_kind,anchor_id,status,next_message_seq,next_event_seq,created_at,updated_at) \
+                       VALUES ('{}','{}','{}','{}','direct_bot','{}','active',1,0,clock_timestamp(),clock_timestamp()); \
+                     INSERT INTO public.thread_memberships(thread_id,user_id) \
+                       VALUES ('{}','{}'); \
+                     INSERT INTO public.runs(run_id,thread_id,bot_id,actor_id,foreground,status,fencing_token,next_event_seq,created_at,started_at) \
+                       VALUES ('{}','{}','{}','{}',true,'running',7,0,clock_timestamp(),clock_timestamp()); \
+                     INSERT INTO public.thread_leases(thread_id,owner_id,fencing_token,acquired_at,expires_at,updated_at) \
+                       VALUES ('{}','test-owner',7,clock_timestamp(),clock_timestamp()+interval '10 minutes',clock_timestamp());",
+                    actor.as_str(),
+                    DESKTOP_LOCAL_EMAIL,
+                    actor.as_str(),
+                    bot.as_str(),
+                    bot.as_str(),
+                    actor.as_str(),
+                    thread.as_str(),
+                    tenant.as_str(),
+                    deployment.as_str(),
+                    actor.as_str(),
+                    bot.as_str(),
+                    thread.as_str(),
+                    actor.as_str(),
+                    run.as_str(),
+                    thread.as_str(),
+                    bot.as_str(),
+                    actor.as_str(),
+                    thread.as_str(),
+                ))
+                .await
+                .expect("seed active run");
+            drop(client);
+
+            let gate = RecoveryReadGate::outside_recovery_domain(&pool, &deployment, &tenant);
+            let policy = PolicyStore::postgres(pool.clone(), None);
+            if let Some(pol) = initial_policy {
+                policy
+                    .set(pol, Some(actor.as_str()))
+                    .await
+                    .expect("save policy");
+            } else {
+                policy.load().await.expect("load policy");
+            }
+            let cancellations = Arc::new(ToolCancellationRegistry::default());
+            let fake_browser = Arc::new(FakeBrowserPort::new());
+            let memory = Arc::new(PostgresMemoryAdministration::new(pool.clone()));
+            let mut control = PostgresBuiltInToolControlPlane::new(
+                pool.clone(),
+                deployment.clone(),
+                tenant.clone(),
+                policy.clone(),
+                memory,
+                gate,
+            )
+            .with_tool_cancellations(Arc::clone(&cancellations));
+            if attach_browser {
+                control = control
+                    .with_browser_computer(Arc::clone(&fake_browser) as Arc<dyn BrowserToolPort>);
+            }
+            let journal = PostgresToolJournal::new(pool.clone(), vec![0x42; 32]).expect("journal");
+            let auth = AuthContextBuilder::from_verified_session(
+                deployment,
+                tenant,
+                actor,
+                AuthGeneration::new(1),
+                true,
+            )
+            .with_role(Role::Admin)
+            .build();
+
+            Self {
+                pool,
+                bot,
+                run,
+                auth,
+                policy,
+                cancellations,
+                journal,
+                control,
+                fake_browser,
+                next_seq: AtomicUsize::new(1),
+            }
+        }
+
+        fn next_invocation(&self, tool_name: &str, arguments: Value) -> ToolInvocation {
+            let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) as u64;
+            ToolInvocation {
+                call_id: ToolCallId::new(format!("call-browser-{seq}")),
+                run_id: self.run.clone(),
+                bot_id: self.bot.clone(),
+                call_seq: seq,
+                tool_name: tool_name.to_owned(),
+                arguments,
+            }
+        }
+
+        async fn count_calls_and_attempts(&self) -> (i64, i64) {
+            let client = self.pool.get().await.expect("client");
+            let calls: i64 = client
+                .query_one("SELECT count(*)::bigint FROM public.tool_calls", &[])
+                .await
+                .unwrap()
+                .get(0);
+            let attempts: i64 = client
+                .query_one("SELECT count(*)::bigint FROM public.tool_attempts", &[])
+                .await
+                .unwrap()
+                .get(0);
+            (calls, attempts)
+        }
+
+        async fn latest_audit(&self) -> (String, Value) {
+            let client = self.pool.get().await.expect("client");
+            let row = client
+                .query_one(
+                    "SELECT event_type, payload FROM public.audit_events ORDER BY created_at DESC, id DESC LIMIT 1",
+                    &[],
+                )
+                .await
+                .unwrap();
+            (row.get(0), row.get(1))
+        }
+    }
+
+    fn allow_all_policy() -> ActionPolicy {
+        ActionPolicy {
+            mode: PolicyMode::Enforce,
+            deny: Vec::new(),
+            allow: vec!["true".to_owned()],
+        }
+    }
+
+    #[test]
+    fn fixed_navigate_deny_rules_apply_in_strict_order_and_block_bypass_variants() {
+        let check = |raw: &str| {
+            let parsed = parse_computer_navigate_arguments(&json!({"url": raw})).unwrap();
+            evaluate_browser_navigate_fixed_rules(parsed.url(), parsed.has_raw_authority_at())
+        };
+        // Rule 1: deny_scheme precedes userinfo/private/port.
+        assert_eq!(
+            check("ftp://user:pass@127.0.0.1:21/file"),
+            Some("browser.navigate.deny_scheme")
+        );
+        assert_eq!(
+            check("file:///etc/passwd"),
+            Some("browser.navigate.deny_scheme")
+        );
+        assert_eq!(
+            check("javascript:alert(1)"),
+            Some("browser.navigate.deny_scheme")
+        );
+        // Rule 2: deny_userinfo precedes private/port, including empty `@` userinfo.
+        assert_eq!(
+            check("http://alice@127.0.0.1:8080/"),
+            Some("browser.navigate.deny_userinfo")
+        );
+        assert_eq!(
+            check("http://@example.com/"),
+            Some("browser.navigate.deny_userinfo")
+        );
+        assert_eq!(
+            check("https://:@example.com/"),
+            Some("browser.navigate.deny_userinfo")
+        );
+        // Rule 3: deny_private_hosts covers localhost, trailing dot, .localhost, IPv4/IPv6 private & mapped.
+        assert_eq!(
+            check("http://localhost:8080/"),
+            Some("browser.navigate.deny_private_hosts")
+        );
+        assert_eq!(
+            check("http://localhost./"),
+            Some("browser.navigate.deny_private_hosts")
+        );
+        assert_eq!(
+            check("https://sub.localhost./"),
+            Some("browser.navigate.deny_private_hosts")
+        );
+        assert_eq!(
+            check("http://127.1/"),
+            Some("browser.navigate.deny_private_hosts")
+        );
+        assert_eq!(
+            check("http://10.0.0.1/"),
+            Some("browser.navigate.deny_private_hosts")
+        );
+        assert_eq!(
+            check("http://[::1]/"),
+            Some("browser.navigate.deny_private_hosts")
+        );
+        assert_eq!(
+            check("http://[::ffff:127.0.0.1]/"),
+            Some("browser.navigate.deny_private_hosts")
+        );
+        // Rule 4: deny_port allows only 80 and 443.
+        assert_eq!(
+            check("https://example.com:8443/"),
+            Some("browser.navigate.deny_port")
+        );
+        assert_eq!(
+            check("http://93.184.216.34:8080/"),
+            Some("browser.navigate.deny_port")
+        );
+        // Allowed public http/https on 80/443.
+        assert_eq!(check("http://example.com/"), None);
+        assert_eq!(check("https://example.com:443/path?q=1"), None);
+        assert_eq!(check("https://93.184.216.34/"), None);
+    }
+
+    #[test]
+    fn snapshot_output_truncates_name_and_value_at_160_utf8_bytes_and_prunes_to_32kib() {
+        let long_cjk = "汉".repeat(80); // 240 UTF-8 bytes
+        let output = BrowserToolOutput::Snapshot {
+            target: "comp-1/1/tab-1".to_owned(),
+            url: "https://example.com/".to_owned(),
+            title: "Example".to_owned(),
+            elements: vec![
+                BrowserSnapshotElement {
+                    element_ref: "e1".to_owned(),
+                    role: "textbox".to_owned(),
+                    name: long_cjk.clone(),
+                    value: Some(long_cjk),
+                },
+                BrowserSnapshotElement {
+                    element_ref: "e2".to_owned(),
+                    role: "button".to_owned(),
+                    name: "OK".to_owned(),
+                    value: None,
+                },
+            ],
+            next_cursor: None,
+            truncated: false,
+            refused_navigations: 2,
+        };
+        let encoded = serialize_browser_output(&output, 32 * 1024);
+        let parsed: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(parsed["refusedNavigations"], json!(2));
+        assert!(parsed.get("nextCursor").is_none());
+        let name = parsed["elements"][0]["name"].as_str().unwrap();
+        let value = parsed["elements"][0]["value"].as_str().unwrap();
+        assert!(name.len() <= MAX_COMPUTER_SNAPSHOT_FIELD_BYTES);
+        assert_eq!(name.len(), 159); // 53 * 3 bytes on valid UTF-8 boundary
+        assert_eq!(value.len(), 159);
+        assert!(parsed["elements"][1].get("value").is_none());
+    }
+
+    #[tokio::test]
+    async fn browser_timeout_and_r480_cancellation_grace_enforce_unknown_commit_state() {
+        let timed_out = run_browser_execute_with_timeout_and_grace(
+            Duration::from_millis(25),
+            Duration::from_millis(50),
+            None,
+            std::future::pending::<()>(),
+        )
+        .await;
+        assert!(matches!(timed_out, Err(BrowserExecuteAborted::TimedOut)));
+
+        // Cancel in-flight: completes within grace -> settles cleanly.
+        let (handle, rx) = tool_execution_cancellation();
+        let release = Arc::new(Notify::new());
+        let release_clone = Arc::clone(&release);
+        let fast = tokio::spawn(async move {
+            run_browser_execute_with_timeout_and_grace(
+                Duration::from_secs(5),
+                Duration::from_millis(200),
+                Some(rx),
+                async move {
+                    release_clone.notified().await;
+                    42_u32
+                },
+            )
+            .await
+        });
+        handle.cancel(ToolCancellationReason::User);
+        release.notify_one();
+        assert!(matches!(fast.await.unwrap(), Ok(42)));
+
+        // Cancel in-flight: exceeds grace -> CancelledAfterStart (Unknown).
+        let (handle, rx) = tool_execution_cancellation();
+        let stalled = tokio::spawn(async move {
+            run_browser_execute_with_timeout_and_grace(
+                Duration::from_secs(5),
+                Duration::from_millis(30),
+                Some(rx),
+                std::future::pending::<()>(),
+            )
+            .await
+        });
+        handle.cancel(ToolCancellationReason::User);
+        assert!(matches!(
+            stalled.await.unwrap(),
+            Err(BrowserExecuteAborted::CancelledAfterStart(
+                ToolCancellationReason::User
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires OPENBOT_TEST_DATABASE_URL PostgreSQL 17.11"]
+    async fn uninjected_browser_port_keeps_all_six_tools_invisible() {
+        let admin = harness::admin_config("browser_tools_uninjected");
+        harness::with_temp_database(&admin, "browseruninjected", |config| async move {
+            let fx = PgFixture::new(config, Some(allow_all_policy()), false).await;
+            for name in [
+                COMPUTER_NAVIGATE_TOOL_NAME,
+                COMPUTER_SNAPSHOT_TOOL_NAME,
+                COMPUTER_READ_TOOL_NAME,
+                COMPUTER_CLICK_TOOL_NAME,
+                COMPUTER_TYPE_TOOL_NAME,
+                COMPUTER_KEY_TOOL_NAME,
+            ] {
+                let err = fx.control.metadata(&ToolName::new(name).unwrap()).await;
+                assert_eq!(err, Err(ToolPortError::NotVisible));
+            }
+            Ok(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires OPENBOT_TEST_DATABASE_URL PostgreSQL 17.11"]
+    async fn unconfigured_policy_and_all_four_fixed_rules_refuse_without_calls_or_engine_launch() {
+        let admin = harness::admin_config("browser_tools_refusals");
+        harness::with_temp_database(&admin, "browserrefusals", |config| async move {
+            // 1. Unconfigured policy refuses all 6 tools without launching Engine.
+            let fx = PgFixture::new(config, None, true).await;
+            let all_six = [
+                (
+                    COMPUTER_NAVIGATE_TOOL_NAME,
+                    json!({"url": "https://example.com/"}),
+                ),
+                (
+                    COMPUTER_SNAPSHOT_TOOL_NAME,
+                    json!({"target": "comp-test-1/2/tab-1"}),
+                ),
+                (
+                    COMPUTER_READ_TOOL_NAME,
+                    json!({"target": "comp-test-1/2/tab-1"}),
+                ),
+                (
+                    COMPUTER_CLICK_TOOL_NAME,
+                    json!({"target": "comp-test-1/2/tab-1", "ref": "e1"}),
+                ),
+                (
+                    COMPUTER_TYPE_TOOL_NAME,
+                    json!({"target": "comp-test-1/2/tab-1", "ref": "e1", "text": "hi", "submit": false}),
+                ),
+                (
+                    COMPUTER_KEY_TOOL_NAME,
+                    json!({"target": "comp-test-1/2/tab-1", "ref": "e1", "key": "Enter"}),
+                ),
+            ];
+            for (name, args) in all_six {
+                let res = invoke_tool(
+                    &fx.control,
+                    &fx.journal,
+                    &fx.auth,
+                    fx.next_invocation(name, args),
+                )
+                .await;
+                assert!(
+                    matches!(res, Err(AppError::PolicyRefused { .. })),
+                    "expected PolicyRefused for {name}, got {res:?}"
+                );
+                let (event_type, payload) = fx.latest_audit().await;
+                assert_eq!(event_type, "computer.action_refused");
+                assert_eq!(payload["page_host"], json!("example.com"));
+            }
+            assert_eq!(fx.count_calls_and_attempts().await, (0, 0));
+            assert_eq!(fx.fake_browser.state.lock().unwrap().execute_calls, 0);
+
+            // 2. Permissive allow policy: all 4 fixed navigate rules still refuse with zero calls/attempts.
+            fx.policy
+                .set(allow_all_policy(), Some(DESKTOP_LOCAL_ACTOR_ID))
+                .await
+                .unwrap();
+            for (url, expected_rule, expected_host) in [
+                ("ftp://example.com/a", "browser.navigate.deny_scheme", Some("example.com")),
+                ("file:///etc/passwd", "browser.navigate.deny_scheme", None),
+                ("https://user@example.com/", "browser.navigate.deny_userinfo", Some("example.com")),
+                ("http://localhost./", "browser.navigate.deny_private_hosts", Some("localhost.")),
+                ("https://example.com:8443/", "browser.navigate.deny_port", Some("example.com")),
+            ] {
+                let res = invoke_tool(
+                    &fx.control,
+                    &fx.journal,
+                    &fx.auth,
+                    fx.next_invocation(COMPUTER_NAVIGATE_TOOL_NAME, json!({"url": url})),
+                )
+                .await;
+                assert!(
+                    matches!(res, Err(AppError::PolicyRefused { ref rule, .. }) if rule == expected_rule),
+                    "expected {expected_rule} for {url}, got {res:?}"
+                );
+                let (event_type, payload) = fx.latest_audit().await;
+                assert_eq!(event_type, "computer.action_refused");
+                assert_eq!(payload["refused_by_rule"], json!(expected_rule));
+                match expected_host {
+                    Some(host) => assert_eq!(payload["page_host"], json!(host)),
+                    None => assert!(payload.get("page_host").is_none()),
+                }
+            }
+            assert_eq!(fx.count_calls_and_attempts().await, (0, 0));
+            assert_eq!(fx.fake_browser.state.lock().unwrap().execute_calls, 0);
+
+            // 3. Malformed target syntax fails at input validation (400) without calls/attempts or Engine launch.
+            let bad_target = invoke_tool(
+                &fx.control,
+                &fx.journal,
+                &fx.auth,
+                fx.next_invocation(
+                    COMPUTER_CLICK_TOOL_NAME,
+                    json!({"target": "comp-test-1/0/tab-1", "ref": "e1"}),
+                ),
+            )
+            .await;
+            assert!(matches!(
+                bad_target,
+                Err(AppError::MalformedPayload { field: "target" })
+            ));
+            assert_eq!(fx.count_calls_and_attempts().await, (0, 0));
+            assert_eq!(fx.fake_browser.state.lock().unwrap().execute_calls, 0);
+            Ok(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires OPENBOT_TEST_DATABASE_URL PostgreSQL 17.11"]
+    async fn allowed_six_tools_policy_context_seven_errors_and_per_computer_lock_all_match_r487() {
+        let admin = harness::admin_config("browser_tools_lifecycle");
+        harness::with_temp_database(&admin, "browserlifecycle", |config| async move {
+            // Policy denies Submit buttons (even beyond 160 bytes) and Enter submit key on blocked.example.
+            let policy = ActionPolicy {
+                mode: PolicyMode::Enforce,
+                deny: vec![
+                    "intent == 'activate' && element.name.contains('FINAL-DELETE-BUTTON')"
+                        .to_owned(),
+                    "page.host == 'blocked.example' && key == 'Enter'".to_owned(),
+                ],
+                allow: vec!["true".to_owned()],
+            };
+            let fx = PgFixture::new(config, Some(policy), true).await;
+
+            // Untruncated PolicyContext.element.name (>160 bytes) still trips CEL deny rule!
+            fx.fake_browser.state.lock().unwrap().snapshot.element = Some(BrowserResolvedElement {
+                element_ref: "e-long".to_owned(),
+                role: "button".to_owned(),
+                name: format!("{}FINAL-DELETE-BUTTON", "x".repeat(200)),
+            });
+            let denied_long = invoke_tool(
+                &fx.control,
+                &fx.journal,
+                &fx.auth,
+                fx.next_invocation(
+                    COMPUTER_CLICK_TOOL_NAME,
+                    json!({"target": "comp-test-1/2/tab-1", "ref": "e-long"}),
+                ),
+            )
+            .await;
+            assert!(matches!(denied_long, Err(AppError::PolicyRefused { .. })));
+
+            // `computer_type` with submit=true exposes key="Enter" to CEL!
+            {
+                let mut st = fx.fake_browser.state.lock().unwrap();
+                st.snapshot.current_host = "blocked.example".to_owned();
+                st.snapshot.current_url = "https://blocked.example/form".to_owned();
+                st.snapshot.element = Some(BrowserResolvedElement {
+                    element_ref: "e-in".to_owned(),
+                    role: "textbox".to_owned(),
+                    name: "Input".to_owned(),
+                });
+            }
+            let denied_submit = invoke_tool(
+                &fx.control,
+                &fx.journal,
+                &fx.auth,
+                fx.next_invocation(
+                    COMPUTER_TYPE_TOOL_NAME,
+                    json!({"target": "comp-test-1/2/tab-1", "ref": "e-in", "text": "ok", "submit": true}),
+                ),
+            )
+            .await;
+            assert!(matches!(denied_submit, Err(AppError::PolicyRefused { .. })));
+
+            // Allowed calls across navigate, snapshot, read, click, type, key write decision+attempt+page_host audit.
+            {
+                let mut st = fx.fake_browser.state.lock().unwrap();
+                st.snapshot.current_host = "example.com".to_owned();
+                st.snapshot.current_url = "https://example.com/app".to_owned();
+                st.next_result = Ok(BrowserToolOutput::Navigate {
+                    target: "comp-test-1/2/tab-1".to_owned(),
+                    url: "https://example.com/app".to_owned(),
+                    title: "App".to_owned(),
+                    settled: true,
+                });
+            }
+            let nav_res = invoke_tool(
+                &fx.control,
+                &fx.journal,
+                &fx.auth,
+                fx.next_invocation(
+                    COMPUTER_NAVIGATE_TOOL_NAME,
+                    json!({"url": "https://EXAMPLE.COM/app?secret=1#frag"}),
+                ),
+            )
+            .await
+            .expect("navigate allowed");
+            assert_eq!(nav_res.commit_state, ToolCommitState::Committed);
+            assert_eq!(nav_res.error_code, None);
+            let nav_json: Value = serde_json::from_str(&nav_res.content).unwrap();
+            assert_eq!(nav_json["settled"], json!(true));
+            let (ev, payload) = fx.latest_audit().await;
+            assert_eq!(ev, "computer.action_allowed");
+            assert_eq!(payload["page_host"], json!("example.com"));
+            assert_eq!(payload["approval_class"], json!("not_required"));
+
+            // Snapshot with >160B name/value truncates model output while keeping valid JSON.
+            fx.fake_browser.state.lock().unwrap().next_result = Ok(BrowserToolOutput::Snapshot {
+                target: "comp-test-1/2/tab-1".to_owned(),
+                url: "https://example.com/app".to_owned(),
+                title: "App".to_owned(),
+                elements: vec![BrowserSnapshotElement {
+                    element_ref: "e1".to_owned(),
+                    role: "button".to_owned(),
+                    name: "n".repeat(200),
+                    value: Some("v".repeat(200)),
+                }],
+                next_cursor: Some("cur-2".to_owned()),
+                truncated: false,
+                refused_navigations: 1,
+            });
+            let snap_res = invoke_tool(
+                &fx.control,
+                &fx.journal,
+                &fx.auth,
+                fx.next_invocation(
+                    COMPUTER_SNAPSHOT_TOOL_NAME,
+                    json!({"target": "comp-test-1/2/tab-1"}),
+                ),
+            )
+            .await
+            .unwrap();
+            let snap_json: Value = serde_json::from_str(&snap_res.content).unwrap();
+            assert_eq!(snap_json["elements"][0]["name"].as_str().unwrap().len(), 160);
+            assert_eq!(snap_json["elements"][0]["value"].as_str().unwrap().len(), 160);
+            assert_eq!(snap_json["nextCursor"], json!("cur-2"));
+
+            // Read & Applied (click, type, key).
+            fx.fake_browser.state.lock().unwrap().next_result = Ok(BrowserToolOutput::Read {
+                target: "comp-test-1/2/tab-1".to_owned(),
+                url: "https://example.com/app".to_owned(),
+                title: "App".to_owned(),
+                text: "Hello world".to_owned(),
+                next_cursor: None,
+                total_bytes: 11,
+                truncated: false,
+                refused_navigations: 0,
+            });
+            let read_res = invoke_tool(
+                &fx.control,
+                &fx.journal,
+                &fx.auth,
+                fx.next_invocation(
+                    COMPUTER_READ_TOOL_NAME,
+                    json!({"target": "comp-test-1/2/tab-1"}),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&read_res.content).unwrap()["totalBytes"],
+                json!(11)
+            );
+
+            fx.fake_browser.state.lock().unwrap().next_result = Ok(BrowserToolOutput::Applied {
+                target: "comp-test-1/2/tab-1".to_owned(),
+            });
+            for (name, args) in [
+                (
+                    COMPUTER_CLICK_TOOL_NAME,
+                    json!({"target": "comp-test-1/2/tab-1", "ref": "e-in"}),
+                ),
+                (
+                    COMPUTER_TYPE_TOOL_NAME,
+                    json!({"target": "comp-test-1/2/tab-1", "ref": "e-in", "text": "", "submit": false}),
+                ),
+                (
+                    COMPUTER_KEY_TOOL_NAME,
+                    json!({"target": "comp-test-1/2/tab-1", "ref": "e-in", "key": "PageDown"}),
+                ),
+            ] {
+                let res = invoke_tool(
+                    &fx.control,
+                    &fx.journal,
+                    &fx.auth,
+                    fx.next_invocation(name, args),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&res.content).unwrap(),
+                    json!({"target": "comp-test-1/2/tab-1", "applied": true})
+                );
+            }
+
+            // All 7 BrowserToolErrorCode values produce exact error_code, CommitState, and computer.action_failed audit.
+            for code in BrowserToolErrorCode::ALL {
+                fx.fake_browser.state.lock().unwrap().next_result = Err(code);
+                let res = invoke_tool(
+                    &fx.control,
+                    &fx.journal,
+                    &fx.auth,
+                    fx.next_invocation(
+                        COMPUTER_KEY_TOOL_NAME,
+                        json!({"target": "comp-test-1/2/tab-1", "ref": "e-in", "key": "Escape"}),
+                    ),
+                )
+                .await
+                .unwrap();
+                assert_eq!(res.error_code.as_deref(), Some(code.as_str()));
+                let expected_commit = if code == BrowserToolErrorCode::ComputerNavigationFailed {
+                    ToolCommitState::Committed
+                } else {
+                    ToolCommitState::NotCommitted
+                };
+                assert_eq!(res.commit_state, expected_commit);
+                let (ev, payload) = fx.latest_audit().await;
+                assert_eq!(ev, "computer.action_failed");
+                assert_eq!(payload["error_code"], json!(code.as_str()));
+                assert_eq!(payload["page_host"], json!("example.com"));
+            }
+
+            // Empty current_host (no live instance) omits `page_host` cleanly and falls through to computer_target_stale.
+            {
+                let mut st = fx.fake_browser.state.lock().unwrap();
+                st.snapshot.computer_generation = ComputerGeneration::new(0);
+                st.snapshot.document_generation = None;
+                st.snapshot.current_url.clear();
+                st.snapshot.current_host.clear();
+                st.snapshot.element = None;
+                st.next_result = Err(BrowserToolErrorCode::ComputerTargetStale);
+            }
+            let stale_res = invoke_tool(
+                &fx.control,
+                &fx.journal,
+                &fx.auth,
+                fx.next_invocation(
+                    COMPUTER_CLICK_TOOL_NAME,
+                    json!({"target": "comp-test-1/1/tab-1", "ref": "e99"}),
+                ),
+            )
+            .await
+            .unwrap();
+            assert_eq!(stale_res.error_code.as_deref(), Some("computer_target_stale"));
+            assert_eq!(stale_res.commit_state, ToolCommitState::NotCommitted);
+            let (ev, payload) = fx.latest_audit().await;
+            assert_eq!(ev, "computer.action_failed");
+            assert!(payload.get("page_host").is_none());
+
+            // Pre-call cancellation stops before reaching the browser port with CommitState::NotCommitted.
+            {
+                let mut st = fx.fake_browser.state.lock().unwrap();
+                st.snapshot.computer_generation = ComputerGeneration::new(2);
+                st.snapshot.document_generation = Some(DocumentGeneration::new(5));
+                st.snapshot.current_url = "https://example.com/app".to_owned();
+                st.snapshot.current_host = "example.com".to_owned();
+            }
+            let pre_cancel_inv = fx.next_invocation(
+                COMPUTER_KEY_TOOL_NAME,
+                json!({"target": "comp-test-1/2/tab-1", "ref": "e1", "key": "Tab"}),
+            );
+            let before_calls = fx.fake_browser.state.lock().unwrap().execute_calls;
+            let (handle, rx) = tool_execution_cancellation();
+            let _reg = fx
+                .cancellations
+                .register(pre_cancel_inv.call_id.clone(), rx)
+                .expect("register cancellation");
+            handle.cancel(ToolCancellationReason::User);
+            let cancelled = invoke_tool(&fx.control, &fx.journal, &fx.auth, pre_cancel_inv)
+                .await
+                .unwrap();
+            assert_eq!(cancelled.commit_state, ToolCommitState::NotCommitted);
+            assert_eq!(
+                cancelled.error_code.as_deref(),
+                Some(ToolCancellationReason::User.stable_code())
+            );
+            assert_eq!(
+                fx.fake_browser.state.lock().unwrap().execute_calls,
+                before_calls
+            );
+
+            // Per-computer resource lock serializes concurrent calls targeting the same computer_id.
+            {
+                let mut st = fx.fake_browser.state.lock().unwrap();
+                st.max_concurrency = 0;
+                st.block_execute_until_release = true;
+                st.next_result = Ok(BrowserToolOutput::Applied {
+                    target: "comp-test-1/2/tab-1".to_owned(),
+                });
+            }
+            let inv1 = fx.next_invocation(
+                COMPUTER_KEY_TOOL_NAME,
+                json!({"target": "comp-test-1/2/tab-1", "ref": "e1", "key": "Tab"}),
+            );
+            let inv2 = fx.next_invocation(
+                COMPUTER_KEY_TOOL_NAME,
+                json!({"target": "comp-test-1/2/tab-1", "ref": "e1", "key": "End"}),
+            );
+            let c1 = fx.control.clone();
+            let j1 = fx.journal.clone();
+            let a1 = fx.auth.clone();
+            let c2 = fx.control.clone();
+            let j2 = fx.journal.clone();
+            let a2 = fx.auth.clone();
+            let t1 = tokio::spawn(async move { invoke_tool(&c1, &j1, &a1, inv1).await });
+            fx.fake_browser.exec_started.notified().await;
+            let t2 = tokio::spawn(async move { invoke_tool(&c2, &j2, &a2, inv2).await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(fx.fake_browser.state.lock().unwrap().in_flight, 1);
+            fx.fake_browser.state.lock().unwrap().block_execute_until_release = false;
+            fx.fake_browser.exec_release.notify_waiters();
+            assert!(t1.await.unwrap().is_ok());
+            assert!(t2.await.unwrap().is_ok());
+            assert_eq!(fx.fake_browser.state.lock().unwrap().max_concurrency, 1);
+            Ok(())
+        })
+        .await;
     }
 }

@@ -309,6 +309,7 @@ impl ToolControlPlane for ApprovedControl {
             },
             idempotency_key: None,
             preflight_refusal: None,
+            page_host: None,
         })
     }
     async fn evaluate_policy(

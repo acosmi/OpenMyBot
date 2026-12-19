@@ -1728,6 +1728,7 @@ fn tool_draft(run: &RunId, call: &str, sequence: u64) -> ToolDecisionDraft {
         policy_version: PolicyVersionTag::new("closure-policy"),
         approval_id: None,
         idempotency_key: None,
+        page_host: None,
     }
 }
 

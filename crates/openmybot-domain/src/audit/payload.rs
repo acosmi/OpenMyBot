@@ -149,6 +149,65 @@ impl AuditEndpointOrigin {
     }
 }
 
+/// Canonical lowercase ASCII browser page host recorded without scheme, port, userinfo, path,
+/// query, or fragment (`spec revision R487`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AuditPageHost(String);
+
+impl AuditPageHost {
+    /// Maximum DNS / canonical host byte length (`spec revision R487`).
+    pub const MAX_BYTES: usize = 253;
+
+    /// Validate a canonical lowercase ASCII host (domain, IPv4, or bracketed IPv6 literal)
+    /// with no port, path, query, fragment, userinfo, whitespace, or control bytes.
+    ///
+    /// # Errors
+    ///
+    /// Empty, oversized, uppercase, non-ASCII, port-bearing, or URL-part-bearing values fail.
+    pub fn new(value: impl Into<String>) -> Result<Self, AuditFieldError> {
+        let value = value.into();
+        if value.is_empty() {
+            return Err(AuditFieldError::Empty);
+        }
+        if value.len() > Self::MAX_BYTES {
+            return Err(AuditFieldError::TooLong { found: value.len() });
+        }
+        let bytes = value.as_bytes();
+        if !bytes.iter().all(|byte| {
+            matches!(
+                byte,
+                b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_' | b':' | b'[' | b']'
+            )
+        }) {
+            return Err(AuditFieldError::InvalidPageHost);
+        }
+        if bytes[0] == b'[' {
+            if bytes.len() < 4 || *bytes.last().unwrap_or(&0) != b']' {
+                return Err(AuditFieldError::InvalidPageHost);
+            }
+            let inner = &bytes[1..bytes.len() - 1];
+            if !inner.contains(&b':') || inner.contains(&b'[') || inner.contains(&b']') {
+                return Err(AuditFieldError::InvalidPageHost);
+            }
+        } else if bytes.contains(&b':') || bytes.contains(&b'[') || bytes.contains(&b']') {
+            return Err(AuditFieldError::InvalidPageHost);
+        }
+        Ok(Self(value))
+    }
+
+    /// Borrow the validated lowercase ASCII page host.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for AuditPageHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Bounded ordered identifier list used for routing candidates, never content.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditIdentifierList(Vec<AuditIdentifier>);
@@ -316,6 +375,9 @@ pub enum AuditFieldError {
     /// Endpoint audit data was not a canonical HTTP(S) origin.
     #[error("audit_field_invalid_origin")]
     InvalidOrigin,
+    /// Browser page host was not a canonical lowercase ASCII host without port or URL parts.
+    #[error("audit_field_invalid_page_host")]
+    InvalidPageHost,
     /// A gateway attempt identifier was not a canonical lowercase UUIDv7.
     #[error("audit_field_invalid_gateway_authorization_attempt_id")]
     InvalidGatewayAuthorizationAttemptId,
@@ -476,6 +538,8 @@ pub enum AuditFact {
     Bot(AuditIdentifier),
     /// Canonical remote Agent origin; path, query, fragment, userinfo, and credential are absent.
     AgentEndpointOrigin(AuditEndpointOrigin),
+    /// Canonical lowercase ASCII browser page host (`<= 253` bytes, no port/path/query/fragment; `spec revision R487`).
+    PageHost(AuditPageHost),
     /// 该次调用的 effect 分类结果。
     EffectClass(AuditLabel),
     /// 该分类是否由"无法识别的 effect 字符串"降级而来（§8.2）。
@@ -639,6 +703,7 @@ impl AuditFact {
             Self::ApprovalPreferenceRevision(_) => "approval_preference_revision",
             Self::Bot(_) => "bot",
             Self::AgentEndpointOrigin(_) => "agent_endpoint_origin",
+            Self::PageHost(_) => "page_host",
             Self::EffectClass(_) => "effect_class",
             Self::EffectDowngraded(_) => "effect_downgraded",
             Self::CanonicalArgsHash(_) => "canonical_args_hash",
@@ -729,6 +794,7 @@ impl AuditFact {
             | Self::CredentialKeyReference(value)
             | Self::PreviousCredential(value) => Value::String(value.as_str().to_owned()),
             Self::AgentEndpointOrigin(value) => Value::String(value.as_str().to_owned()),
+            Self::PageHost(value) => Value::String(value.as_str().to_owned()),
             Self::EffectClass(label)
             | Self::CredentialKind(label)
             | Self::ComponentReads(label)
@@ -845,6 +911,7 @@ impl AuditFact {
             | Self::CredentialKeyReference(value)
             | Self::PreviousCredential(value) => writer.str(value.as_str()),
             Self::AgentEndpointOrigin(value) => writer.str(value.as_str()),
+            Self::PageHost(value) => writer.str(value.as_str()),
             Self::EffectClass(label)
             | Self::CredentialKind(label)
             | Self::ComponentReads(label)
@@ -949,6 +1016,7 @@ pub const AUDIT_FIELD_LEDGER: &[&str] = &[
     "approval_preference_revision",
     "bot",
     "agent_endpoint_origin",
+    "page_host",
     "effect_class",
     "effect_downgraded",
     "canonical_args_hash",
@@ -1369,6 +1437,49 @@ mod tests {
     }
 
     #[test]
+    fn page_host_accepts_only_lowercase_ascii_host_without_port_or_url_parts() {
+        for valid in [
+            "example.com",
+            "sub.example-1.test",
+            "127.0.0.1",
+            "[2001:db8::1]",
+            "[::1]",
+            &"a".repeat(AuditPageHost::MAX_BYTES),
+        ] {
+            assert_eq!(AuditPageHost::new(valid).unwrap().as_str(), valid);
+        }
+        assert_eq!(AuditPageHost::new(""), Err(AuditFieldError::Empty));
+        assert_eq!(
+            AuditPageHost::new("a".repeat(AuditPageHost::MAX_BYTES + 1)),
+            Err(AuditFieldError::TooLong {
+                found: AuditPageHost::MAX_BYTES + 1
+            })
+        );
+        for invalid in [
+            "Example.com",
+            "example.com:443",
+            "[2001:db8::1]:443",
+            "[]",
+            "[foo]",
+            "[[::1]]",
+            "example.com/path",
+            "example.com?q=1",
+            "example.com#frag",
+            "user@example.com",
+            "example.com ",
+            "example.com\n",
+            "xn--café.example",
+            "2001:db8::1",
+        ] {
+            assert_eq!(
+                AuditPageHost::new(invalid),
+                Err(AuditFieldError::InvalidPageHost),
+                "expected InvalidPageHost for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
     fn gateway_authorization_attempt_id_is_canonical_v7() {
         let valid = "019a0300-0000-7000-8abc-000000000003";
         assert_eq!(
@@ -1508,6 +1619,7 @@ mod tests {
             AuditFact::AgentEndpointOrigin(
                 AuditEndpointOrigin::new("https://agent.example:8443").unwrap(),
             ),
+            AuditFact::PageHost(AuditPageHost::new("example.com").unwrap()),
             AuditFact::EffectClass(AuditLabel::new("execute")),
             AuditFact::EffectDowngraded(true),
             AuditFact::CanonicalArgsHash(Sha256Digest::of(b"args")),
