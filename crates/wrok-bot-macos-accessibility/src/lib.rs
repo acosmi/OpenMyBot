@@ -738,6 +738,30 @@ mod tests {
             uptime_raw_ns: 110_000_000_000,
         };
         assert!(slept_2s.sleep_detected_since(t0));
+
+        // Long-running Macs legitimately accumulate >24h of prior sleep; detection must depend
+        // strictly on the delta between samples, never on an upper bound on cumulative offset.
+        let thirty_days_ns: i128 = 30 * 86_400 * 1_000_000_000;
+        let baseline_after_long_uptime = SleepClockSample {
+            monotonic_raw_ns: thirty_days_ns + 500_000_000_000,
+            uptime_raw_ns: 500_000_000_000,
+        };
+        assert!(baseline_after_long_uptime.sleep_offset_ns() > 86_400_000_000_000_i128);
+        let awake_after_long_uptime = SleepClockSample {
+            monotonic_raw_ns: baseline_after_long_uptime.monotonic_raw_ns + 5_000_000_000,
+            uptime_raw_ns: baseline_after_long_uptime.uptime_raw_ns + 5_000_000_000,
+        };
+        assert!(!awake_after_long_uptime.sleep_detected_since(baseline_after_long_uptime));
+        let exact_1s_after_long_uptime = SleepClockSample {
+            monotonic_raw_ns: baseline_after_long_uptime.monotonic_raw_ns + 2_000_000_000,
+            uptime_raw_ns: baseline_after_long_uptime.uptime_raw_ns + 1_000_000_000,
+        };
+        assert!(!exact_1s_after_long_uptime.sleep_detected_since(baseline_after_long_uptime));
+        let slept_after_long_uptime = SleepClockSample {
+            monotonic_raw_ns: baseline_after_long_uptime.monotonic_raw_ns + 2_000_000_001,
+            uptime_raw_ns: baseline_after_long_uptime.uptime_raw_ns + 1_000_000_000,
+        };
+        assert!(slept_after_long_uptime.sleep_detected_since(baseline_after_long_uptime));
     }
 
     #[cfg(target_os = "macos")]
@@ -753,7 +777,6 @@ mod tests {
         let s1 = boundary.read_sleep_clocks().expect("sleep clocks 1");
         let s2 = boundary.read_sleep_clocks().expect("sleep clocks 2");
         assert!(!s2.sleep_detected_since(s1));
-        assert!(s1.sleep_offset_ns().abs() < 86_400_000_000_000_i128);
         let session = boundary.query_session_state().expect("session state");
         assert!(matches!(
             session,
