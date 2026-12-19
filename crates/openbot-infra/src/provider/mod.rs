@@ -1,5 +1,6 @@
 //! Provider adapters；vendor wire types 不穿 application boundary。
 
+pub mod account_bridge;
 pub mod anthropic;
 pub mod context;
 pub mod credential;

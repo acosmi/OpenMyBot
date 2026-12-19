@@ -234,12 +234,9 @@ pub(crate) fn prepare_thread_run_v2(
         });
     }
     match command.model_selection.source() {
-        ModelSelectionIntentSource::Custom | ModelSelectionIntentSource::SdkGateway => {}
-        ModelSelectionIntentSource::AccountBridge => {
-            return Err(AppError::MalformedPayload {
-                field: "model_selection",
-            });
-        }
+        ModelSelectionIntentSource::Custom
+        | ModelSelectionIntentSource::SdkGateway
+        | ModelSelectionIntentSource::AccountBridge => {}
     }
     normalize_artifact_refs(&mut command.artifact_refs)?;
     let request = BeginThreadRunV2Request {
@@ -1237,23 +1234,8 @@ mod tests {
 
     #[tokio::test]
     async fn begin_v2_rejects_unsupported_source_and_original_budgets_before_port() {
-        use openbot_contracts::versioned_model_selection::{
-            ModelSelectionIntentSource, RunModelSelectionV2,
-        };
         let good = begin_v2_command();
         let mut commands = Vec::new();
-        {
-            let mut command = good.clone();
-            command.model_selection = RunModelSelectionV2::new(
-                ModelSelectionIntentSource::AccountBridge,
-                command.model_selection.connection_id().to_owned(),
-                7,
-                command.model_selection.model_id().to_owned(),
-                9,
-            )
-            .unwrap();
-            commands.push(command);
-        }
         let mut no_message = good.clone();
         no_message.message.clear();
         commands.push(no_message);
@@ -1303,6 +1285,39 @@ mod tests {
             assert!(directory.calls.lock().unwrap().is_empty());
             assert!(directory.v2_calls.lock().unwrap().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn begin_v2_account_bridge_source_passes_application_gate_and_reaches_directory_port() {
+        use openbot_contracts::versioned_model_selection::{
+            ModelSelectionIntentSource, RunModelSelectionV2,
+        };
+        let mut command = begin_v2_command();
+        let connection_id = command.model_selection.connection_id().to_owned();
+        command.model_selection = RunModelSelectionV2::new(
+            ModelSelectionIntentSource::AccountBridge,
+            connection_id.clone(),
+            2,
+            format!(
+                "account_bridge:{}:gpt-5",
+                connection_id.to_ascii_lowercase()
+            ),
+            4,
+        )
+        .unwrap();
+        let directory = begin_directory(Err(ThreadDirectoryError::Unavailable));
+        assert!(matches!(
+            begin_thread_run_v2(
+                &directory,
+                &crate::artifacts::NoArtifactAdministration,
+                &auth(),
+                command,
+            )
+            .await,
+            Err(AppError::DependencyUnavailable { .. })
+        ));
+        assert!(directory.calls.lock().unwrap().is_empty());
+        assert_eq!(directory.v2_calls.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

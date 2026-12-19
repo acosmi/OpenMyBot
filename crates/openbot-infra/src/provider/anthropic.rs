@@ -224,6 +224,16 @@ pub(super) fn build_request_body(
     model: &str,
     request: &ProviderRequest,
 ) -> Result<Vec<u8>, ProviderPortError> {
+    let body = build_request_body_object(model, request)?;
+    serde_json::to_vec(&Value::Object(body)).map_err(|_| ProviderPortError::InvalidRequest {
+        field: "provider_request",
+    })
+}
+
+pub(super) fn build_request_body_object(
+    model: &str,
+    request: &ProviderRequest,
+) -> Result<serde_json::Map<String, Value>, ProviderPortError> {
     let mut system = Vec::new();
     let mut messages: Vec<Value> = Vec::new();
     for message in &request.messages {
@@ -305,9 +315,12 @@ pub(super) fn build_request_body(
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
     }
-    serde_json::to_vec(&body).map_err(|_| ProviderPortError::InvalidRequest {
-        field: "provider_request",
-    })
+    match body {
+        Value::Object(map) => Ok(map),
+        _ => Err(ProviderPortError::InvalidRequest {
+            field: "provider_request",
+        }),
+    }
 }
 
 fn push_message_block(
@@ -457,19 +470,26 @@ enum AnthropicBlock {
 
 impl AnthropicDecoder {
     pub(super) fn ingest(&mut self, data: &str) -> Result<Vec<ProviderEvent>, ProviderFailure> {
+        let value: Value =
+            serde_json::from_str(data).map_err(|_| ProviderFailure::InvalidResponse)?;
+        self.ingest_value(&value)
+    }
+
+    pub(super) fn ingest_value(
+        &mut self,
+        value: &Value,
+    ) -> Result<Vec<ProviderEvent>, ProviderFailure> {
         if self.terminal {
             return Err(ProviderFailure::InvalidResponse);
         }
-        let value: Value =
-            serde_json::from_str(data).map_err(|_| ProviderFailure::InvalidResponse)?;
-        let event_type = string_field(&value, "type")?;
+        let event_type = string_field(value, "type")?;
         let mut output = Vec::new();
         match event_type {
             "message_start" => {
                 if self.response_id.is_some() || !self.blocks.is_empty() {
                     return Err(ProviderFailure::InvalidResponse);
                 }
-                let message = object_field(&value, "message")?;
+                let message = object_field(value, "message")?;
                 let id = string_field(message, "id")?.to_owned();
                 let content = message
                     .get("content")
@@ -484,8 +504,8 @@ impl AnthropicDecoder {
             }
             "content_block_start" => {
                 self.require_started()?;
-                let index = u32_field(&value, "index")?;
-                let block = object_field(&value, "content_block")?;
+                let index = u32_field(value, "index")?;
+                let block = object_field(value, "content_block")?;
                 let block_type = string_field(block, "type")?;
                 let (state, kind) = match block_type {
                     "text" => {
@@ -540,8 +560,8 @@ impl AnthropicDecoder {
             }
             "content_block_delta" => {
                 self.require_started()?;
-                let index = u32_field(&value, "index")?;
-                let delta = object_field(&value, "delta")?;
+                let index = u32_field(value, "index")?;
+                let delta = object_field(value, "delta")?;
                 let delta_type = string_field(delta, "type")?;
                 let block = self
                     .blocks
@@ -594,7 +614,7 @@ impl AnthropicDecoder {
             }
             "content_block_stop" => {
                 self.require_started()?;
-                let index = u32_field(&value, "index")?;
+                let index = u32_field(value, "index")?;
                 let block = self
                     .blocks
                     .remove(&index)
@@ -632,7 +652,7 @@ impl AnthropicDecoder {
             "message_delta" => {
                 self.require_started()?;
                 self.update_usage(value.get("usage"))?;
-                let delta = object_field(&value, "delta")?;
+                let delta = object_field(value, "delta")?;
                 match delta.get("stop_reason") {
                     None | Some(Value::Null) => {}
                     Some(Value::String(reason)) => match reason.as_str() {
@@ -673,7 +693,7 @@ impl AnthropicDecoder {
                 self.terminal = true;
             }
             "error" => {
-                let error = object_field(&value, "error")?;
+                let error = object_field(value, "error")?;
                 let failure = match string_field(error, "type")? {
                     "authentication_error" | "permission_error" => ProviderFailure::Authentication,
                     "rate_limit_error" => ProviderFailure::RateLimited { retry_after: None },

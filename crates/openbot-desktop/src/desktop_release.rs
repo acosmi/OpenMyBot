@@ -576,7 +576,8 @@ impl VerifiedDesktopRelease {
         let runtime = DesktopLocalRuntimeConfig::new(release, self.application, move |authority| {
             tenant.bind(authority.auth_context().tenant().as_str())
         })
-        .with_reviewed_normal_capture(self.capture);
+        .with_reviewed_normal_capture(self.capture)
+        .with_account_bridge(self.account_bridge);
         let runtime = match self.recovery {
             Some(bootstrap) => runtime.with_recovery_bootstrap(bootstrap),
             None => runtime,

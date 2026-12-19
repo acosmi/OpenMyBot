@@ -92,8 +92,8 @@ impl core::fmt::Debug for ChannelRoutingProviderInput {
     }
 }
 
-/// Desktop Local SDK Gateway composition input (`spec revision R489`/`R490`).
-pub struct DesktopSdkGatewayAssemblyInput {
+/// Desktop Local SDK Gateway configuration (`spec revision R489`/`R490`).
+pub struct DesktopSdkGatewayConfig {
     /// Canonical HTTPS gateway origin (production passes [`crate::gateway_authority::DEFAULT_SDK_GATEWAY_ORIGIN`]).
     pub origin: String,
     /// Reviewed safe dialer used for fenced gateway operations.
@@ -102,11 +102,45 @@ pub struct DesktopSdkGatewayAssemblyInput {
     pub installation_id: String,
 }
 
+impl core::fmt::Debug for DesktopSdkGatewayConfig {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("DesktopSdkGatewayConfig")
+            .field("origin", &"<reviewed-https>")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Desktop Local built-in Account Bridge administration wiring (`spec revision R486`).
+pub struct DesktopAccountBridgeAssemblyInput {
+    /// Desktop supervisor-backed domain plugin port.
+    pub plugin: Arc<dyn openbot_application::account_bridge::AccountBridgePlugin>,
+    /// System browser opener port used for browser OAuth / device verification URLs.
+    pub browser_opener: Arc<dyn openbot_application::account_bridge::AccountBridgeBrowserOpener>,
+}
+
+impl core::fmt::Debug for DesktopAccountBridgeAssemblyInput {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("DesktopAccountBridgeAssemblyInput")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Desktop Local optional provider/authority composition inputs (`spec revision R486`/`R489`/`R490`).
+pub struct DesktopSdkGatewayAssemblyInput {
+    /// Optional SDK Gateway composition config (`None` when budgets do not enable SDK Gateway).
+    pub sdk_gateway: Option<DesktopSdkGatewayConfig>,
+    /// Optional built-in Account Bridge wiring (`Some` when release manifest verifies v4 `account_bridge`).
+    pub account_bridge: Option<DesktopAccountBridgeAssemblyInput>,
+}
+
 impl core::fmt::Debug for DesktopSdkGatewayAssemblyInput {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
             .debug_struct("DesktopSdkGatewayAssemblyInput")
-            .field("origin", &"<reviewed-https>")
+            .field("sdk_gateway", &self.sdk_gateway.is_some())
+            .field("account_bridge", &self.account_bridge.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -258,6 +292,8 @@ pub struct PostgresApplicationAssembly {
     sdk_gateway_journal_runtime:
         Option<Arc<crate::gateway_authorization::journal::GatewayAuthorizationJournalRuntimeOwner>>,
     sdk_gateway_login: Option<Arc<crate::sdk_gateway_login::PostgresSdkGatewayLoginService>>,
+    /// Desktop Local Account Bridge PostgreSQL/Vault authority store (`spec revision R486`); `None` on Server and when release lacks v4 `account_bridge`.
+    pub account_bridge_store: Option<Arc<crate::account_bridge::PostgresAccountBridgeStore>>,
     terminal_runtime: Option<Arc<PostgresRunRuntime>>,
     capture_facts_closed: bool,
     #[cfg(all(feature = "server-runtime", target_os = "macos"))]
@@ -293,6 +329,7 @@ impl core::fmt::Debug for PostgresApplicationAssembly {
             .field("delegated_entry", &self.delegated_entry.is_some())
             .field("automation_delivery", &self.automation_delivery.is_some())
             .field("sdk_gateway_accounts", &self.sdk_gateway_accounts.is_some())
+            .field("account_bridge_store", &self.account_bridge_store.is_some())
             .finish()
     }
 }
@@ -482,7 +519,11 @@ async fn assemble_with_automation(
         )
         .map_err(|_| fail("remote_interrupts"))?,
     );
-    let sdk_gateway_origin = match &sdk_gateway {
+    let (sdk_gateway_config, account_bridge_input) = match sdk_gateway {
+        Some(desktop) => (desktop.sdk_gateway, desktop.account_bridge),
+        None => (None, None),
+    };
+    let sdk_gateway_origin = match &sdk_gateway_config {
         Some(config) => crate::gateway_authority::normalize_gateway_origin(&config.origin)
             .map_err(|_| fail("sdk_gateway_origin"))?,
         None => crate::gateway_authority::normalize_gateway_origin(
@@ -491,7 +532,7 @@ async fn assemble_with_automation(
         .map_err(|_| fail("sdk_gateway_origin"))?,
     };
     let (sdk_gateway_accounts, sdk_gateway_journal_runtime, sdk_gateway_authorization_journal) =
-        match sdk_gateway {
+        match sdk_gateway_config {
             Some(config) => {
                 let accounts = Arc::new(
                     crate::gateway_authority::PostgresGatewayAccounts::new(
@@ -529,6 +570,35 @@ async fn assemble_with_automation(
             }
             None => (None, None, None),
         };
+    let (account_bridge_store, account_bridge_admin): (
+        Option<Arc<crate::account_bridge::PostgresAccountBridgeStore>>,
+        Option<Arc<dyn openbot_application::account_bridge::AccountBridgeAdministration>>,
+    ) = match account_bridge_input {
+        Some(config) => {
+            let store = Arc::new(
+                crate::account_bridge::PostgresAccountBridgeStore::new(
+                    pool.clone(),
+                    credential_vault.clone(),
+                    deployment.clone(),
+                    tenant.clone(),
+                    SecretBytes::new(audit_key.to_vec()),
+                )
+                .map_err(|_| fail("account_bridge_store"))?,
+            );
+            let coordinator: Arc<
+                dyn openbot_application::account_bridge::AccountBridgeAdministration,
+            > = Arc::new(
+                openbot_application::account_bridge::AccountBridgeCoordinator::new(
+                    Arc::clone(&store)
+                        as Arc<dyn openbot_application::account_bridge::AccountBridgeAuthority>,
+                    config.plugin,
+                    config.browser_opener,
+                ),
+            );
+            (Some(store), Some(coordinator))
+        }
+        None => (None, None),
+    };
     let model_dataset_binding = Arc::new(
         PostgresModelDatasetBinding::unbound(pool.clone(), deployment.clone(), tenant.clone())
             .map_err(|_| fail("model_dataset_binding"))?,
@@ -550,6 +620,13 @@ async fn assemble_with_automation(
             .with_sdk_gateway_accounts(Arc::clone(accounts), &sdk_gateway_origin)
             .map_err(|_| fail("thread_directory_sdk_gateway"))?,
         None => thread_directory,
+    };
+    let thread_directory = if account_bridge_store.is_some() {
+        thread_directory
+            .with_account_bridge_enabled()
+            .map_err(|_| fail("thread_directory_account_bridge"))?
+    } else {
+        thread_directory
     };
     let pending_inputs = Arc::new(openbot_application::PendingInputDispatcher::new(
         Arc::new(thread_directory.clone()),
@@ -894,6 +971,10 @@ async fn assemble_with_automation(
             as Arc<dyn openbot_application::sdk_gateway_login::SdkGatewayLoginAdministration>),
         None => application,
     };
+    let application = match account_bridge_admin {
+        Some(bridge) => application.with_account_bridge(bridge),
+        None => application,
+    };
     let application = match runtime_capability_collector {
         Some(collector) => application.with_runtime_capabilities(collector),
         None => application,
@@ -925,6 +1006,7 @@ async fn assemble_with_automation(
         sdk_gateway_authorization_journal,
         sdk_gateway_journal_runtime,
         sdk_gateway_login,
+        account_bridge_store,
         remote_interrupts,
         mcp_catalog,
         components,

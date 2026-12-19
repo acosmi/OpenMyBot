@@ -203,9 +203,9 @@ pub use ports::{
     ThreadHistoryDeletion, ThreadHistoryRequest, UpdateMemoryControlRequest,
 };
 pub use provider::{
-    AgentAudit, AgentAuditError, AgentAuditKind, AgentAuthorizationError, AgentAuthorizationSource,
-    AgentContextError, AgentContextSource, AgentSamplingContext, NoAgentAudit,
-    NoRemoteInterruptCoordinator, PROVIDER_REMOTE_INTERRUPT_MAX_ITEMS,
+    AccountBridgeRunBinding, AgentAudit, AgentAuditError, AgentAuditKind, AgentAuthorizationError,
+    AgentAuthorizationSource, AgentContextError, AgentContextSource, AgentSamplingContext,
+    NoAgentAudit, NoRemoteInterruptCoordinator, PROVIDER_REMOTE_INTERRUPT_MAX_ITEMS,
     PROVIDER_REMOTE_PROJECTION_MAX_BYTES, PROVIDER_REMOTE_RESUME_PAYLOAD_MAX_BYTES,
     ProviderAdapter, ProviderBillingFamily, ProviderCostUpperBound, ProviderEvent, ProviderFailure,
     ProviderMessage, ProviderMessageRole, ProviderOutputKind, ProviderPortError, ProviderRateCard,

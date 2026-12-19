@@ -32,7 +32,7 @@ use openbot_contracts::model_connections::ModelConnectionSource;
 use openbot_domain::vault::SecretBytes;
 use time::OffsetDateTime;
 use url::Url;
-use uuid::Uuid;
+pub use uuid::Uuid;
 
 /// Maximum model entries accepted from one plugin `models` reply.
 pub const MAX_ACCOUNT_BRIDGE_FETCHED_MODELS: usize = 1_000;

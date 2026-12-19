@@ -591,6 +591,9 @@ impl PostgresAgentContextSource {
                     Some(crate::model_runtime::ContextModelRoute::SdkGateway(binding)) => {
                         ProviderRoute::SdkGatewayModel(binding.clone())
                     }
+                    Some(crate::model_runtime::ContextModelRoute::AccountBridge(binding)) => {
+                        ProviderRoute::AccountBridgeModel(binding.clone())
+                    }
                     None => {
                         let route = provider_route(&configuration)?;
                         if let ProviderRoute::Extension(key) = &route
@@ -607,6 +610,7 @@ impl PostgresAgentContextSource {
                     ProviderRoute::RemoteAgUi(_)
                     | ProviderRoute::CustomModel(_)
                     | ProviderRoute::SdkGatewayModel(_)
+                    | ProviderRoute::AccountBridgeModel(_)
                     | ProviderRoute::Extension(_) => None,
                 };
                 let base_standing_prompt = standing_prompt(&configuration)?;

@@ -50,6 +50,7 @@ impl ProviderRequest {
             }
             ProviderRoute::CustomModel(binding) => contains_known_secret(binding.model()),
             ProviderRoute::SdkGatewayModel(binding) => contains_known_secret(binding.model()),
+            ProviderRoute::AccountBridgeModel(binding) => contains_known_secret(binding.model()),
             ProviderRoute::Extension(key) => contains_known_secret(key.as_str()),
             ProviderRoute::Managed | ProviderRoute::PackageOpenAi => false,
         };
