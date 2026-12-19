@@ -2,6 +2,8 @@
 
 use leptos::prelude::*;
 
+use crate::api::desktop_transport::is_tauri_host;
+use crate::features::admin::server_only_admin_surfaces_visible;
 use crate::features::layout::{PageHeader, PageRows, PageShell, PageWidth};
 use crate::i18n::{t_string, use_i18n};
 use crate::icons::Icon;
@@ -11,6 +13,7 @@ use crate::primitives::{IconSize, IconView};
 #[component]
 pub fn AdminHomePage() -> impl IntoView {
     let i18n = use_i18n();
+    let show_server_only = server_only_admin_surfaces_visible(is_tauri_host());
     view! {
         <PageShell width=PageWidth::Content>
             <PageHeader
@@ -20,18 +23,20 @@ pub fn AdminHomePage() -> impl IntoView {
                 description=move || t_string!(i18n, admin.overview_intro).to_owned()
             />
             <PageRows>
-                <AdminOverviewRow
-                    href="/admin/people"
-                    icon=Icon::Users
-                    title=move || t_string!(i18n, admin.nav_people).to_owned()
-                    description=move || t_string!(i18n, admin.people_intro).to_owned()
-                />
-                <AdminOverviewRow
-                    href="/admin/boundaries"
-                    icon=Icon::Shield
-                    title=move || t_string!(i18n, boundaries.title).to_owned()
-                    description=move || t_string!(i18n, boundaries.intro).to_owned()
-                />
+                {show_server_only.then(|| view! {
+                    <AdminOverviewRow
+                        href="/admin/people"
+                        icon=Icon::Users
+                        title=move || t_string!(i18n, admin.nav_people).to_owned()
+                        description=move || t_string!(i18n, admin.people_intro).to_owned()
+                    />
+                    <AdminOverviewRow
+                        href="/admin/boundaries"
+                        icon=Icon::Shield
+                        title=move || t_string!(i18n, boundaries.title).to_owned()
+                        description=move || t_string!(i18n, boundaries.intro).to_owned()
+                    />
+                })}
                 <AdminOverviewRow
                     href="/admin/plugins"
                     icon=Icon::Plug
@@ -62,18 +67,20 @@ pub fn AdminHomePage() -> impl IntoView {
                     title=move || t_string!(i18n, admin.nav_components).to_owned()
                     description=move || t_string!(i18n, admin.components_intro).to_owned()
                 />
-                <AdminOverviewRow
-                    href="/admin/identity-providers"
-                    icon=Icon::Landmark
-                    title=move || t_string!(i18n, admin.nav_identity_providers).to_owned()
-                    description=move || t_string!(i18n, admin.identity_providers_intro).to_owned()
-                />
-                <AdminOverviewRow
-                    href="/admin/audit"
-                    icon=Icon::ScrollText
-                    title=move || t_string!(i18n, admin.nav_audit).to_owned()
-                    description=move || t_string!(i18n, admin.audit_intro).to_owned()
-                />
+                {show_server_only.then(|| view! {
+                    <AdminOverviewRow
+                        href="/admin/identity-providers"
+                        icon=Icon::Landmark
+                        title=move || t_string!(i18n, admin.nav_identity_providers).to_owned()
+                        description=move || t_string!(i18n, admin.identity_providers_intro).to_owned()
+                    />
+                    <AdminOverviewRow
+                        href="/admin/audit"
+                        icon=Icon::ScrollText
+                        title=move || t_string!(i18n, admin.nav_audit).to_owned()
+                        description=move || t_string!(i18n, admin.audit_intro).to_owned()
+                    />
+                })}
                 <AdminOverviewRow
                     href="/approvals"
                     icon=Icon::Inbox

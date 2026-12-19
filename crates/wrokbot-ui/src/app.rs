@@ -8,7 +8,8 @@ use leptos_router::path;
 use crate::features::admin::{
     AdminAuditPage, AdminBoundariesPage, AdminCredentialsPage, AdminHomePage,
     AdminIdentityProvidersPage, AdminPeoplePage, AdminPluginsPage, AdminShell,
-    SandboxPlaygroundPage,
+    SandboxPlaygroundPage, ServerOnlyAdminSurface, desktop_admin_unavailable_view,
+    server_only_admin_surfaces_visible,
 };
 use crate::features::agents::AgentsPage;
 use crate::features::approvals::ApprovalPage;
@@ -166,12 +167,16 @@ fn AdminHomeRoute() -> impl IntoView {
 
 #[component]
 fn AdminAuditRoute() -> impl IntoView {
-    view! { <AdminShell><AdminAuditPage /></AdminShell> }
+    server_only_admin_route(ServerOnlyAdminSurface::Audit, || {
+        view! { <AdminAuditPage /> }.into_any()
+    })
 }
 
 #[component]
 fn AdminBoundariesRoute() -> impl IntoView {
-    view! { <AdminShell><AdminBoundariesPage /></AdminShell> }
+    server_only_admin_route(ServerOnlyAdminSurface::Boundaries, || {
+        view! { <AdminBoundariesPage /> }.into_any()
+    })
 }
 
 #[component]
@@ -186,12 +191,32 @@ fn AdminComponentDetailRoute() -> impl IntoView {
 
 #[component]
 fn AdminIdentityProvidersRoute() -> impl IntoView {
-    view! { <AdminShell><AdminIdentityProvidersPage /></AdminShell> }
+    server_only_admin_route(ServerOnlyAdminSurface::IdentityProviders, || {
+        view! { <AdminIdentityProvidersPage /> }.into_any()
+    })
 }
 
 #[component]
 fn AdminPeopleRoute() -> impl IntoView {
-    view! { <AdminShell><AdminPeoplePage /></AdminShell> }
+    server_only_admin_route(ServerOnlyAdminSurface::People, || {
+        view! { <AdminPeoplePage /> }.into_any()
+    })
+}
+
+fn server_only_admin_route(surface: ServerOnlyAdminSurface, render: fn() -> AnyView) -> AnyView {
+    view! {
+        <AdminShell>
+            {move || {
+                if server_only_admin_surfaces_visible(crate::api::desktop_transport::is_tauri_host())
+                {
+                    render()
+                } else {
+                    desktop_admin_unavailable_view(surface)
+                }
+            }}
+        </AdminShell>
+    }
+    .into_any()
 }
 
 #[component]

@@ -760,6 +760,11 @@ pub fn SandboxPlaygroundPage() -> impl IntoView {
                 title=move || t_string!(i18n, admin.playground_title).to_owned()
                 description=move || t_string!(i18n, admin.playground_intro).to_owned()
             />
+            {crate::api::desktop_transport::is_tauri_host().then(|| view! {
+                <div id="playground-desktop-note" class="ob-readonly-capability-bar" role="status">
+                    {move || t!(i18n, admin.playground_desktop_preview_note)}
+                </div>
+            })}
             <div class="ob-playground-actions">
                 <Button
                     variant=ButtonVariant::Chip
