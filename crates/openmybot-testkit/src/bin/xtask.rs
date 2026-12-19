@@ -23,6 +23,7 @@
 //! - `acceptance-check` —— 核 v5/macOS 与 v6 M0/M1/full_v6 收集记录；不认证产品或发行。
 //! - `release`      —— macOS release root, signing, app assembly, notarization and verification.
 //! - `account-bridge` —— built-in account bridge plugin staging and signed digest pairing (spec revision R486).
+//! - `soak`           —— read-only macOS Desktop 24h soak observer (spec revision R488).
 //! - `ci`           —— 按 v3 §16.3 的固定顺序跑本机可执行的那一段闸门。
 //!
 //! 用法（`.cargo/config.toml` 已配 alias）：
@@ -104,6 +105,9 @@ mod release;
 
 #[path = "../xtask/account_bridge.rs"]
 mod account_bridge;
+
+#[path = "../xtask/soak.rs"]
+mod soak;
 
 #[cfg(target_os = "macos")]
 #[path = "../xtask/release_sign.rs"]
@@ -304,6 +308,7 @@ fn main() -> ExitCode {
         Some("account-bridge") => {
             workspace_root().and_then(|root| account_bridge::run(&root, &args[1..]))
         }
+        Some("soak") => soak::run(&args[1..]),
         Some("ci") => cmd_ci(),
         Some("help") | Some("--help") | Some("-h") | None => {
             print_usage();
@@ -385,6 +390,8 @@ xtask —— OpenMyBot 仓库闸门驱动器
   cargo xtask account-bridge stage --input <dir> --app <Wrok Bot.app> --record <stage-record.json>
   cargo xtask account-bridge record-signed --app <Wrok Bot.app> --stage-record <stage-record.json> --out <paired-record.json>
                                       Stage pinned account-bridge plugin files and pair post-sign digests
+  cargo xtask soak --pid <MAIN_PID> --app-data-root <ABS> --engine-dir <ABS> --t0-unix-ms <MS> --out <ABS> --artifact-digest <SHA256> [--scopes <N>] [--interval-secs <SECS>]
+                                      Read-only macOS Desktop 24h soak observer (spec revision R488)
   cargo xtask ci                      按 v3 §16.3 顺序跑本机可执行的闸门段
   cargo xtask help                    打印本帮助
 "
