@@ -380,6 +380,7 @@ impl fmt::Debug for ToolApprovalPresentation {
 pub struct ToolPreflightRefusal {
     rule: PolicyRuleId,
     error_code: &'static str,
+    surface_as_tool_result: bool,
 }
 
 impl ToolPreflightRefusal {
@@ -389,6 +390,19 @@ impl ToolPreflightRefusal {
         Self {
             rule: PolicyRuleId::new(rule),
             error_code,
+            surface_as_tool_result: false,
+        }
+    }
+
+    /// Construct a non-policy pre-execution refusal whose closed `error_code` surfaces directly
+    /// as a `NotCommitted` [`ToolResult`] without creating a `tool_attempts` row or approval
+    /// prompt (`spec revision R491`).
+    #[must_use]
+    pub fn not_committed_result(rule: &'static str, error_code: &'static str) -> Self {
+        Self {
+            rule: PolicyRuleId::new(rule),
+            error_code,
+            surface_as_tool_result: true,
         }
     }
 }
@@ -1007,6 +1021,18 @@ pub(crate) async fn invoke_tool_guarded<C: ToolControlPlane, J: ToolJournal>(
             })
             .await
             .map_err(ToolPortError::into_app_error)?;
+        if refusal.surface_as_tool_result {
+            let content = serde_json::json!({ "error": refusal.error_code }).to_string();
+            let visible_bytes = u32::try_from(content.len()).unwrap_or(u32::MAX);
+            return Ok(ToolResult {
+                call_id: invocation.call_id,
+                content,
+                error_code: Some(refusal.error_code.to_owned()),
+                commit_state: ToolCommitState::NotCommitted,
+                visible_bytes,
+                truncated: false,
+            });
+        }
         return Err(AppError::PolicyRefused {
             rule: refusal.rule.as_str().to_owned(),
             decision: None,
