@@ -23,6 +23,9 @@ testkit = []
 # example is structurally absent from default/product bins and cannot launch on host Linux without
 # RunscAttestation.
 runsc-spike = []
+# Optional macOS native accessibility adapter (`spec revision R491`). Only Desktop's
+# `desktop-local-runtime` on macOS enables this feature; Server and Windows/Linux Desktop never do.
+macos-native = ["dep:wrok-bot-macos-accessibility", "dep:wrok-bot-macos-process"]
 
 [dependencies]
 # Authority-owned IDs/AuthContext and the one canonical ECMAScript TrimString implementation.
@@ -41,7 +44,12 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 getrandom.workspace = true
+tracing.workspace = true
 tokio = { workspace = true, features = ["process"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wrok-bot-macos-accessibility = { workspace = true, optional = true }
+wrok-bot-macos-process = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # R127 keeps every Win32 unsafe call in one independently audited security-boundary crate. The

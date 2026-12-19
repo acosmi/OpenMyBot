@@ -3,6 +3,8 @@
 pub mod consent;
 pub mod control;
 pub mod identity;
+#[cfg(all(target_os = "macos", feature = "macos-native"))]
+pub mod macos;
 pub mod pixel_egress;
 pub mod runtime;
 
@@ -24,6 +26,8 @@ pub use identity::{
     NativeActionCategory, NativeDisplayId, NativeKey, NativeModifier, NativeTarget,
     NativeTargetHandle, NativeWindowId, ObservationGeneration, OsSessionId,
 };
+#[cfg(all(target_os = "macos", feature = "macos-native"))]
+pub use macos::{MacOsNativeAdapter, MacOsNativeConfig, MacOsNativeOwnerLock};
 pub use pixel_egress::{
     EgressContext, EgressReceipt, EgressStatus, MAX_PIXEL_HEIGHT, MAX_PIXEL_PAYLOAD_BYTES,
     MAX_PIXEL_WIDTH, MIN_FRAME_INTERVAL, PixelDeliveryGate, PixelEgressCoordinator,
