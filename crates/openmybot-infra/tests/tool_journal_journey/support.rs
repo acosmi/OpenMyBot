@@ -412,6 +412,7 @@ impl ToolControlPlane for CountingControl {
             },
             idempotency_key: None,
             preflight_refusal: None,
+            page_host: None,
         })
     }
 

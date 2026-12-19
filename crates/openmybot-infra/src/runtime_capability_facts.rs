@@ -260,6 +260,23 @@ impl RuntimeCapabilityJointSnapshot {
         self.facts.os_input = fact.accessibility;
         self
     }
+    /// Attach Desktop browser computer release-dependency and owner source facts (`spec revision R487`).
+    ///
+    /// Hosts that do not call this method (such as Server) continue projecting
+    /// `unsupported` / `independent_api_missing`.
+    #[must_use]
+    pub fn with_browser_computer(
+        mut self,
+        release_dependency: Evidence,
+        computer_source: SourceFact,
+    ) -> Self {
+        self.facts.implementations.browser_control = Presence::Present {
+            independent_api: Evidence::Present,
+            release_dependency,
+        };
+        self.facts.computer_source = computer_source;
+        self
+    }
     /// Attach Desktop Local SDK Gateway support, level-1 release dependency evidence, and v2 selection inventory facts (`spec revision R489`).
     #[must_use]
     pub fn with_sdk_gateway(mut self, release_dependency: Evidence) -> Self {
@@ -2690,6 +2707,164 @@ mod consumers {
                         snap.facts.product_permissions[native_idx] = prod;
                         snap.facts.acting_policy = policy_fact;
                         let _ = project_native(snap.facts);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn with_browser_computer_covers_all_six_plus_one_rows_and_240_cartesian_states_with_zero_503() {
+        let browser_idx = 6usize; // CapabilityId::BrowserControl ordinal
+        let project_browser = |facts: RuntimeCapabilityFacts| {
+            let binding = BindingClaim::declare(
+                ActorId::new("local-owner"),
+                AuthGeneration::new(0),
+                HostMode::DesktopLocal,
+                SessionLiveness::Active,
+                Some(WindowBindingClaim::declare("main", 1).expect("window claim")),
+            )
+            .expect("binding claim");
+            let runtime = std::num::NonZeroU64::new(1).expect("runtime epoch");
+            let report = project_runtime_capabilities(RuntimeCapabilityRequest {
+                current_runtime: runtime,
+                observed_runtime: runtime,
+                current_binding: &binding,
+                observed_binding: &binding,
+                revision: "rev-browser-test",
+                facts: &facts,
+            })
+            .expect("browser_control must never cause a 503 projection fault");
+            report.status(CapabilityId::BrowserControl)
+        };
+
+        let make_snapshot = |mut facts: RuntimeCapabilityFacts| RuntimeCapabilityJointSnapshot {
+            facts: {
+                facts.product_permissions = [PermissionFact::Granted; 13];
+                facts.acting_policy = PolicyFact::Configured;
+                facts.model_key = ModelKeyFact::Present;
+                facts.model_provider = ProviderFact::Available;
+                facts
+            },
+            custom_v2_config: ConfigFact::Missing,
+            sdk_v2_config: ConfigFact::Missing,
+            bridge_v2_config: ConfigFact::Missing,
+            sdk_release: Evidence::Missing,
+            bridge_release: Evidence::Missing,
+            bridge_source: BridgeSourceFact::Unknown,
+            tail: Arc::new(NoopTail),
+        };
+
+        // Uncalled host (Server): unchanged unsupported / independent_api_missing.
+        let uncalled = project_browser(make_snapshot(base_facts()).facts);
+        assert_eq!(uncalled.state(), CapabilityState::Unsupported);
+        assert_eq!(uncalled.reason_code(), ReasonCode::IndependentApiMissing);
+
+        // Row 1: missing engine release segment (short-circuits even if permission Denied / policy Unconfigured).
+        let mut row1_snap = make_snapshot(base_facts())
+            .with_browser_computer(Evidence::Missing, SourceFact::Absent);
+        row1_snap.facts.product_permissions[browser_idx] = PermissionFact::Denied;
+        row1_snap.facts.acting_policy = PolicyFact::Unconfigured;
+        let row1 = project_browser(row1_snap.facts);
+        assert_eq!(row1.state(), CapabilityState::Unavailable);
+        assert_eq!(row1.reason_code(), ReasonCode::ReleaseDependencyMissing);
+
+        // Row 2: release Present, policy Unconfigured / Empty / Invalid (across Unknown/Present/Expired source).
+        for (policy_fact, expected_reason) in [
+            (PolicyFact::Unconfigured, ReasonCode::PolicyUnconfigured),
+            (PolicyFact::Empty, ReasonCode::PolicyEmpty),
+            (PolicyFact::Invalid, ReasonCode::PolicyInvalid),
+        ] {
+            for source in [
+                SourceFact::Unknown,
+                SourceFact::Present,
+                SourceFact::Expired,
+            ] {
+                let mut snap =
+                    make_snapshot(base_facts()).with_browser_computer(Evidence::Present, source);
+                snap.facts.acting_policy = policy_fact;
+                let row2 = project_browser(snap.facts);
+                assert_eq!(row2.state(), CapabilityState::Unconfigured);
+                assert_eq!(row2.reason_code(), expected_reason);
+            }
+        }
+
+        // Row 3: release Present, policy Unknown -> unavailable / policy_unproven.
+        for source in [
+            SourceFact::Unknown,
+            SourceFact::Present,
+            SourceFact::Expired,
+        ] {
+            let mut snap =
+                make_snapshot(base_facts()).with_browser_computer(Evidence::Present, source);
+            snap.facts.acting_policy = PolicyFact::Unknown;
+            let row3 = project_browser(snap.facts);
+            assert_eq!(row3.state(), CapabilityState::Unavailable);
+            assert_eq!(row3.reason_code(), ReasonCode::PolicyUnproven);
+        }
+
+        // Row 4: owner assembling (computer_source Unknown) + Configured policy -> unavailable / source_unproven.
+        let row4 = project_browser(
+            make_snapshot(base_facts())
+                .with_browser_computer(Evidence::Present, SourceFact::Unknown)
+                .facts,
+        );
+        assert_eq!(row4.state(), CapabilityState::Unavailable);
+        assert_eq!(row4.reason_code(), ReasonCode::SourceUnproven);
+
+        // Row 5: owner ready (computer_source Present) + Configured policy -> ready / current_checks_available.
+        let row5 = project_browser(
+            make_snapshot(base_facts())
+                .with_browser_computer(Evidence::Present, SourceFact::Present)
+                .facts,
+        );
+        assert_eq!(row5.state(), CapabilityState::Ready);
+        assert_eq!(row5.reason_code(), ReasonCode::CurrentChecksAvailable);
+
+        // Row 6: owner shutting down (computer_source Expired) + Configured policy -> unavailable / source_expired.
+        let row6 = project_browser(
+            make_snapshot(base_facts())
+                .with_browser_computer(Evidence::Present, SourceFact::Expired)
+                .facts,
+        );
+        assert_eq!(row6.state(), CapabilityState::Unavailable);
+        assert_eq!(row6.reason_code(), ReasonCode::SourceExpired);
+
+        // Row 7 (level 2): product permission Denied -> permission_required / product_permission_required.
+        let mut row7_snap = make_snapshot(base_facts())
+            .with_browser_computer(Evidence::Present, SourceFact::Unknown);
+        row7_snap.facts.product_permissions[browser_idx] = PermissionFact::Denied;
+        row7_snap.facts.acting_policy = PolicyFact::Unconfigured;
+        let row7 = project_browser(row7_snap.facts);
+        assert_eq!(row7.state(), CapabilityState::PermissionRequired);
+        assert_eq!(row7.reason_code(), ReasonCode::ProductPermissionRequired);
+
+        // Exhaustive 240-state Cartesian product (3 x 4 x 5 x 4): zero 503 projection faults.
+        for release_dep in [Evidence::Present, Evidence::Missing, Evidence::Unknown] {
+            for prod in [
+                PermissionFact::Granted,
+                PermissionFact::Denied,
+                PermissionFact::Unknown,
+                PermissionFact::Expired,
+            ] {
+                for policy_fact in [
+                    PolicyFact::Configured,
+                    PolicyFact::Unconfigured,
+                    PolicyFact::Empty,
+                    PolicyFact::Invalid,
+                    PolicyFact::Unknown,
+                ] {
+                    for source in [
+                        SourceFact::Present,
+                        SourceFact::Absent,
+                        SourceFact::Unknown,
+                        SourceFact::Expired,
+                    ] {
+                        let mut snap =
+                            make_snapshot(base_facts()).with_browser_computer(release_dep, source);
+                        snap.facts.product_permissions[browser_idx] = prod;
+                        snap.facts.acting_policy = policy_fact;
+                        let _ = project_browser(snap.facts);
                     }
                 }
             }
