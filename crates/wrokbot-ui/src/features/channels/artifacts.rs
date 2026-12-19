@@ -290,6 +290,7 @@ struct OriginIntent {
     text_sha256: String,
     skills: Vec<String>,
     model: Option<openbot_contracts::model_connections::RunModelSelection>,
+    model_v2: Option<openbot_contracts::versioned_model_selection::RunModelSelectionV2>,
 }
 
 impl OriginIntent {
@@ -299,13 +300,21 @@ impl OriginIntent {
         text: &str,
         skills: &[String],
         model: &Option<openbot_contracts::model_connections::RunModelSelection>,
+        model_v2: &Option<openbot_contracts::versioned_model_selection::RunModelSelectionV2>,
     ) -> Option<Self> {
         if text.is_empty()
             || text.len() > MAX_THREAD_MESSAGE_BYTES
             || !openbot_contracts::artifacts::is_valid_artifact_identity(run.as_str())
             || !openbot_contracts::artifacts::is_valid_artifact_identity(bot.as_str())
             || !openbot_contracts::command::valid_selected_skill_slugs(skills)
+            || (model.is_some() && model_v2.is_some())
             || model.as_ref().is_some_and(|model| !model.is_valid())
+            || model_v2.as_ref().is_some_and(|model| {
+                !openbot_contracts::versioned_model_selection::VersionedRunModelSelection::V2(
+                    model.clone(),
+                )
+                .is_valid()
+            })
         {
             return None;
         }
@@ -315,6 +324,7 @@ impl OriginIntent {
             text_sha256: text_digest(text),
             skills: skills.to_vec(),
             model: model.clone(),
+            model_v2: model_v2.clone(),
         })
     }
 
@@ -324,6 +334,7 @@ impl OriginIntent {
             && self.text_sha256 == text_digest(&intent.message)
             && self.skills == intent.selected_skill_slugs
             && self.model == intent.model_selection
+            && self.model_v2 == intent.model_selection_v2
     }
 }
 
@@ -374,10 +385,17 @@ fn handoff_budget(
     if intent.message.is_empty()
         || intent.message.len() > MAX_THREAD_MESSAGE_BYTES
         || !openbot_contracts::command::valid_selected_skill_slugs(&intent.selected_skill_slugs)
+        || (intent.model_selection.is_some() && intent.model_selection_v2.is_some())
         || intent
             .model_selection
             .as_ref()
             .is_some_and(|model| !model.is_valid())
+        || intent.model_selection_v2.as_ref().is_some_and(|model| {
+            !openbot_contracts::versioned_model_selection::VersionedRunModelSelection::V2(
+                model.clone(),
+            )
+            .is_valid()
+        })
     {
         return None;
     }
@@ -410,6 +428,10 @@ fn handoff_budget(
     }
     if let Some(model) = &intent.model_selection {
         bytes = bytes.checked_add(model.connection_id.as_str().len())?;
+    }
+    if let Some(model_v2) = &intent.model_selection_v2 {
+        bytes = bytes.checked_add(model_v2.connection_id().len())?;
+        bytes = bytes.checked_add(model_v2.model_id().len())?;
     }
     (bytes <= MAX_THREAD_MESSAGE_BYTES).then_some(bytes)
 }
@@ -1678,9 +1700,10 @@ impl ArtifactActions {
         text: &str,
         skills: &[String],
         model: &Option<openbot_contracts::model_connections::RunModelSelection>,
+        model_v2: &Option<openbot_contracts::versioned_model_selection::RunModelSelectionV2>,
     ) -> Option<ChannelOriginLease> {
         let owner = Owner::current()?.downgrade();
-        let intent = OriginIntent::new(run, bot, text, skills, model)?;
+        let intent = OriginIntent::new(run, bot, text, skills, model, model_v2)?;
         let id = self
             .state
             .try_update(|state| state.start_origin(intent.clone()))
@@ -3057,6 +3080,7 @@ mod tests {
             &intent.message,
             &intent.selected_skill_slugs,
             &intent.model_selection,
+            &intent.model_selection_v2,
         )
         .unwrap()
     }
@@ -3504,7 +3528,8 @@ mod tests {
                 &intent.agent_id,
                 &intent.message,
                 &intent.selected_skill_slugs,
-                &intent.model_selection
+                &intent.model_selection,
+                &intent.model_selection_v2,
             )
             .is_none()
         );
@@ -3691,5 +3716,68 @@ mod tests {
                 .state
                 .with_untracked(|state| state.operation.is_none())
         );
+    }
+
+    #[test]
+    fn channel_handoff_tracks_model_selection_v2_and_enforces_mutual_exclusion_and_budget() {
+        let conn = "01991389-7380-7000-8000-000000000099";
+        let v2 = openbot_contracts::versioned_model_selection::RunModelSelectionV2::new(
+            openbot_contracts::versioned_model_selection::ModelSelectionIntentSource::SdkGateway,
+            conn.to_owned(),
+            2,
+            format!("sdk_gateway:{conn}:openai:gpt-5"),
+            4,
+        )
+        .expect("valid v2 selection");
+
+        let mut intent = channel_intent();
+        intent.model_selection = None;
+        intent.model_selection_v2 = Some(v2.clone());
+        let origin = origin_intent(&intent);
+        assert!(origin.matches(&intent));
+
+        // Changing v2 revision or model breaks match.
+        let mut drifted = intent.clone();
+        drifted.model_selection_v2 = Some(
+            openbot_contracts::versioned_model_selection::RunModelSelectionV2::new(
+                openbot_contracts::versioned_model_selection::ModelSelectionIntentSource::SdkGateway,
+                conn.to_owned(),
+                2,
+                format!("sdk_gateway:{conn}:openai:gpt-5"),
+                5,
+            )
+            .expect("revised v2 selection"),
+        );
+        assert!(!origin.matches(&drifted));
+
+        // Handoff budget charges v2 connection_id + model_id bytes.
+        let actor = read().source.actor;
+        let target = "/channel/channel-1";
+        let base_budget = {
+            let mut none_intent = intent.clone();
+            none_intent.model_selection_v2 = None;
+            handoff_budget(&none_intent, &actor, target).expect("base budget")
+        };
+        let v2_budget = handoff_budget(&intent, &actor, target).expect("v2 budget");
+        assert_eq!(
+            v2_budget - base_budget,
+            v2.connection_id().len() + v2.model_id().len()
+        );
+
+        // Mutual exclusion: both v1 and v2 present is rejected in OriginIntent and handoff_budget.
+        let mut both = channel_intent();
+        both.model_selection_v2 = Some(v2);
+        assert!(
+            OriginIntent::new(
+                &both.run_id,
+                &both.agent_id,
+                &both.message,
+                &both.selected_skill_slugs,
+                &both.model_selection,
+                &both.model_selection_v2,
+            )
+            .is_none()
+        );
+        assert!(handoff_budget(&both, &actor, target).is_none());
     }
 }

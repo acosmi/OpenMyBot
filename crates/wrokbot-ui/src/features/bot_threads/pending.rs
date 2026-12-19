@@ -8,6 +8,7 @@
 use leptos::prelude::*;
 use openbot_contracts::command::{PendingInput, PendingInputHeldReason, PendingInputState};
 use openbot_contracts::ids::{RunId, ThreadId};
+use openbot_contracts::versioned_model_selection::ModelSelectionIntentSource;
 
 use crate::api::ApiError;
 #[cfg(target_arch = "wasm32")]
@@ -181,6 +182,7 @@ pub fn PendingInputsPanel(
                                 let release_input = item.clone();
                                 let connection = item.model_selection.connection_id().to_owned();
                                 let revision = item.model_selection.expected_connection_revision();
+                                let source = item.model_selection.source();
                                 let skills = item
                                     .selected_skill_slugs
                                     .iter()
@@ -198,7 +200,11 @@ pub fn PendingInputsPanel(
                                         <p class="ob-bot-pending-message">{item.message}</p>
                                         <p class="ob-bot-pending-meta">
                                             <span class="ob-bot-pending-assistant">{assistant.get_value()}</span>
-                                            <span>{move || t!(i18n, bot_work.pending_model_snapshot)}</span>
+                                            <span>{move || match source {
+                                                ModelSelectionIntentSource::Custom => t_string!(i18n, bot_work.pending_model_snapshot).to_owned(),
+                                                ModelSelectionIntentSource::SdkGateway => t_string!(i18n, bot_work.pending_model_sdk_gateway).to_owned(),
+                                                ModelSelectionIntentSource::AccountBridge => t_string!(i18n, bot_work.pending_model_account_bridge).to_owned(),
+                                            }}</span>
                                             {(!skills.is_empty()).then(|| view! {
                                                 <span class="ob-bot-pending-skills">{skills}</span>
                                             })}

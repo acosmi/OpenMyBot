@@ -35,14 +35,14 @@ use crate::api::desktop_transport::{
 use crate::api::mint_run_id;
 #[cfg(target_arch = "wasm32")]
 use crate::api::{
-    begin_thread_run_with_skills_and_model, cancel_thread_run, list_pending_inputs, load_agent,
-    load_thread_conversation, mint_thread_id, stop_thread_work, submit_thread_input,
-    thread_event_stream_path,
+    begin_thread_run_v2, begin_thread_run_with_skills_and_model, cancel_thread_run,
+    list_pending_inputs, load_agent, load_thread_conversation, mint_thread_id, stop_thread_work,
+    submit_thread_input, thread_event_stream_path,
 };
 use crate::features::agents::{AgentPresence, AgentPresenceState, use_agent_directory};
 #[cfg(target_arch = "wasm32")]
 use crate::features::bot_threads::attention::read_attention_index;
-use crate::features::bot_threads::model::ModelComposerV2;
+use crate::features::bot_threads::model::{ModelComposerV2, source_badge_label};
 use crate::features::bot_threads::pending::PendingInputsPanel;
 #[cfg(target_arch = "wasm32")]
 use crate::features::bot_threads::pending::pending_position;
@@ -81,6 +81,7 @@ use crate::primitives::{
     MessageScrollerItem, MessageScrollerViewport, Notice, NoticeTone, TechnicalDetails, Textarea,
     bot_mascot_src, use_sidebar,
 };
+use crate::runtime_capabilities::RuntimeCapabilitiesDirectory;
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsCast as _;
@@ -274,6 +275,7 @@ fn action_read_allows_stop(snapshot: &ThreadConversationSnapshot, run: &RunId) -
 fn direct_notice_for(error: crate::api::ApiError) -> Option<DirectNotice> {
     match error {
         crate::api::ApiError::PendingInputLimit => Some(DirectNotice::InputLimit),
+        crate::api::ApiError::RunCostBudgetUnpriced => Some(DirectNotice::UnpricedBudget),
         error if is_definite_rejection(error) => Some(DirectNotice::Rejected),
         _ => None,
     }
@@ -295,6 +297,7 @@ fn direct_notice_text(locale: Locale, notice: DirectNotice) -> String {
     match notice {
         DirectNotice::ModelRequired => td_string!(locale, bot_work.model_required),
         DirectNotice::InputLimit => td_string!(locale, bot_work.input_limit),
+        DirectNotice::UnpricedBudget => td_string!(locale, channels.submit_unpriced_budget),
         DirectNotice::Rejected => td_string!(locale, channels.submit_rejected),
         DirectNotice::StopRejected => td_string!(locale, bot_work.stop_rejected),
         DirectNotice::StopUnconfirmed => td_string!(locale, channels.cancel_error),
@@ -955,6 +958,8 @@ enum DirectNotice {
     ModelRequired,
     /// The conversation already holds the full pending and held budget.
     InputLimit,
+    /// The selected model is unpriced while a per-run cost limit is active.
+    UnpricedBudget,
     /// The Server refused the submission; nothing was accepted.
     Rejected,
     /// The Server refused the stop; nothing was held or cancelled.
@@ -1069,9 +1074,13 @@ fn ConversationSurface(
         Signal::derive(move || model_support.get() == Some(true)),
         Signal::derive(move || agent_id.get_value()),
     );
-    // The direct assistant submits through `SubmitThreadInput`, which accepts only a v2 body
-    // with a `custom` selection. Its choice comes from the owner's custom model catalog and is
-    // never the channel picker's v1 selection.
+    let channel_model_v2 = ModelComposerV2::new_for_channel(
+        Signal::derive(move || !direct && model_support.get() == Some(true)),
+        Signal::derive(move || agent_id.get_value()),
+    );
+    let caps = use_context::<RuntimeCapabilitiesDirectory>();
+    // The direct assistant submits through `SubmitThreadInput`, which accepts a v2 body
+    // carrying the frozen catalog selection from any enabled v2 model source.
     let direct_model = ModelComposerV2::new(Signal::derive(move || {
         direct && model_support.get() == Some(true)
     }));
@@ -1115,6 +1124,15 @@ fn ConversationSurface(
     let resumable = RwSignal::new(None::<PendingTurn>);
     let resumable_recovery = RwSignal::new(None::<RunRecovery>);
     let submissions = expect_context::<RunSubmissionActions>();
+    let use_channel_v2 = Signal::derive(move || {
+        if direct {
+            return false;
+        }
+        if let Some(attempt) = resumable.get() {
+            return attempt.model_selection_v2.is_some();
+        }
+        caps.is_some_and(RuntimeCapabilitiesDirectory::model_selection_v2_ready)
+    });
     // Direct input recovery uses the same app-owned barrier as the other send entries.
     let direct_retry = Signal::derive(move || if direct { resumable.get() } else { None });
     Effect::new(move |_| {
@@ -1143,7 +1161,14 @@ fn ConversationSurface(
         if direct {
             direct_model.selected.set(intent.model_selection_v2.clone());
             direct_local_item.set(Some(intent.clone()));
+        } else if intent.model_selection_v2.is_some() {
+            model_composer.clear();
+            channel_model_v2.restore_selection(
+                intent.model_selection_v2.clone(),
+                Some(intent.agent_id.clone()),
+            );
         } else {
+            channel_model_v2.clear();
             model_composer.restore_selection(
                 intent.model_selection.clone(),
                 Some(intent.agent_id.clone()),
@@ -1431,16 +1456,32 @@ fn ConversationSurface(
                 return;
             };
             artifact_source.stage_begin(&attempt);
-            let result = begin_thread_run_with_skills_and_model(
-                resolved_thread,
-                &attempt.agent_id,
-                &attempt.run_id,
-                attempt.anchor.clone(),
-                &attempt.message,
-                &attempt.selected_skill_slugs,
-                attempt.model_selection.as_ref(),
-            )
-            .await;
+            let result = match attempt.model_selection_v2.as_ref() {
+                Some(selection_v2) => {
+                    begin_thread_run_v2(
+                        resolved_thread,
+                        &attempt.agent_id,
+                        &attempt.run_id,
+                        attempt.anchor.clone(),
+                        &attempt.message,
+                        &attempt.selected_skill_slugs,
+                        selection_v2,
+                    )
+                    .await
+                }
+                None => {
+                    begin_thread_run_with_skills_and_model(
+                        resolved_thread,
+                        &attempt.agent_id,
+                        &attempt.run_id,
+                        attempt.anchor.clone(),
+                        &attempt.message,
+                        &attempt.selected_skill_slugs,
+                        attempt.model_selection.as_ref(),
+                    )
+                    .await
+                }
+            };
             artifact_source.begin_reply(&attempt.run_id, result.as_ref().map_err(|_| ()));
             match &result {
                 Ok(_) => ticket.accepted(),
@@ -1469,9 +1510,12 @@ fn ConversationSurface(
                             && skill_composer.selected.get_untracked()
                                 == attempt.selected_skill_slugs
                             && model_composer.selected.get_untracked() == attempt.model_selection
+                            && channel_model_v2.selected.get_untracked()
+                                == attempt.model_selection_v2
                         {
                             skill_composer.clear();
                             model_composer.clear();
+                            channel_model_v2.clear();
                         }
                         if current.active_run_id.is_none()
                             && action_read.same_observed_foreground(&current)
@@ -1510,9 +1554,11 @@ fn ConversationSurface(
                     if draft.get_untracked() == attempt.message
                         && skill_composer.selected.get_untracked() == attempt.selected_skill_slugs
                         && model_composer.selected.get_untracked() == attempt.model_selection
+                        && channel_model_v2.selected.get_untracked() == attempt.model_selection_v2
                     {
                         skill_composer.clear();
                         model_composer.clear();
+                        channel_model_v2.clear();
                     }
                     resumable.set(None);
                     resumable_recovery.set(None);
@@ -1521,24 +1567,17 @@ fn ConversationSurface(
                     reload_generation.update(|value| *value = value.saturating_add(1));
                 }
                 Err(error) => {
-                    let definite = matches!(
-                        error,
-                        crate::api::ApiError::NotFound
-                            | crate::api::ApiError::Forbidden
-                            | crate::api::ApiError::Unauthorized
-                            | crate::api::ApiError::Conflict
-                    );
+                    let definite = is_definite_rejection(error);
                     if definite {
                         resumable.set(None);
                         resumable_recovery.set(None);
                         begin_unknown.set(false);
-                        send_notice.set(Some(if error == crate::api::ApiError::Conflict {
-                            SubmissionNotice::Conflict
-                        } else {
-                            SubmissionNotice::Rejected
-                        }));
+                        send_notice.set(Some(crate::features::channels::new::definite_notice(
+                            Some(error),
+                        )));
                         skill_composer.reload();
                         model_composer.directory_reload();
+                        channel_model_v2.reload();
                     } else if submissions.has_barrier() {
                         resumable_recovery.set(Some(recovery));
                         begin_unknown.set(true);
@@ -1737,15 +1776,29 @@ fn ConversationSurface(
             direct_submit.run((intent, false));
             return;
         }
-        if let Some(model_notice) = model_notice(model_composer.selection_status()) {
-            send_notice.set(Some(model_notice));
-            return;
-        }
-        let model_selection = match model_composer.freeze() {
-            Ok(selection) => selection,
-            Err(_) => {
-                send_notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
+        let (model_selection, model_selection_v2) = if use_channel_v2.get_untracked() {
+            if let Some(model_notice) = model_notice(channel_model_v2.selection_status()) {
+                send_notice.set(Some(model_notice));
                 return;
+            }
+            match channel_model_v2.freeze_channel() {
+                Ok(selection_v2) => (None, selection_v2),
+                Err(_) => {
+                    send_notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
+                    return;
+                }
+            }
+        } else {
+            if let Some(model_notice) = model_notice(model_composer.selection_status()) {
+                send_notice.set(Some(model_notice));
+                return;
+            }
+            match model_composer.freeze() {
+                Ok(selection) => (selection, None),
+                Err(_) => {
+                    send_notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
+                    return;
+                }
             }
         };
         let intent = RunIntent {
@@ -1756,7 +1809,7 @@ fn ConversationSurface(
             message: composer_draft.text,
             selected_skill_slugs: composer_draft.command_ids,
             model_selection,
-            model_selection_v2: None,
+            model_selection_v2,
         };
         let current = queued.get_untracked();
         let transition = reduce_queue(
@@ -1773,6 +1826,7 @@ fn ConversationSurface(
         if submitted_queued {
             skill_composer.clear();
             model_composer.clear();
+            channel_model_v2.clear();
         }
         if let Some(run) = run {
             send_now.run(run);
@@ -1990,8 +2044,19 @@ fn ConversationSurface(
     let composer_model = if direct {
         ComposerModel::Direct(direct_model)
     } else {
-        ComposerModel::Run(model_composer)
+        ComposerModel::Channel {
+            v1: model_composer,
+            v2: channel_model_v2,
+            use_v2: use_channel_v2,
+        }
     };
+    let active_channel_model_status = Signal::derive(move || {
+        if use_channel_v2.get() {
+            channel_model_v2.selection_status()
+        } else {
+            model_composer.selection_status()
+        }
+    });
     let notices = Signal::derive(move || {
         let locale = i18n.get_locale();
         let mut notices = Vec::new();
@@ -2020,7 +2085,7 @@ fn ConversationSurface(
         notices.extend(submission_slot_notice(
             i18n,
             send_notice.get(),
-            model_composer.selection_status(),
+            active_channel_model_status.get(),
             show_channels,
         ));
         if begin_unknown.get() && !direct {
@@ -2299,20 +2364,34 @@ fn ConversationSurface(
                                         .map(|agent| agent.name.clone())
                                 });
                                 let assistant = assistant.unwrap_or_else(|| t_string!(i18n, channels.unlisted_assistant).to_owned());
-                                let model = message.intent.model_selection.as_ref().map_or_else(
-                                    || t_string!(i18n, models.use_agent_default).to_owned(),
-                                    |_| t_string!(i18n, bot_work.pending_model_snapshot).to_owned(),
-                                );
-                                let model_details = message.intent.model_selection.as_ref().map(|selection| {
-                                    let connection = selection.connection_id.clone();
-                                    let revision = selection.expected_revision;
-                                    view! {
-                                        <TechnicalDetails copy=connection.clone()>
-                                            <code>{connection}</code>
+                                let model = if let Some(selection_v2) = message.intent.model_selection_v2.as_ref() {
+                                    source_badge_label(i18n.get_locale(), selection_v2.source()).to_owned()
+                                } else if message.intent.model_selection.is_some() {
+                                    t_string!(i18n, bot_work.pending_model_snapshot).to_owned()
+                                } else {
+                                    t_string!(i18n, models.use_agent_default).to_owned()
+                                };
+                                let model_details = if let Some(selection_v2) = message.intent.model_selection_v2.as_ref() {
+                                    let model_id = selection_v2.model_id().to_owned();
+                                    let revision = selection_v2.expected_catalog_revision();
+                                    Some(view! {
+                                        <TechnicalDetails copy=model_id.clone()>
+                                            <code>{model_id}</code>
                                             <span>{move || t_string!(i18n, bot_work.pending_model_revision, revision = revision).to_owned()}</span>
                                         </TechnicalDetails>
-                                    }
-                                });
+                                    })
+                                } else {
+                                    message.intent.model_selection.as_ref().map(|selection| {
+                                        let connection = selection.connection_id.clone();
+                                        let revision = selection.expected_revision;
+                                        view! {
+                                            <TechnicalDetails copy=connection.clone()>
+                                                <code>{connection}</code>
+                                                <span>{move || t_string!(i18n, bot_work.pending_model_revision, revision = revision).to_owned()}</span>
+                                            </TechnicalDetails>
+                                        }
+                                    })
+                                };
                                 let intent_summary = t_string!(i18n, channels.queued_intent_snapshot, assistant=assistant, model=model).to_owned();
                                 let remove_label = t_string!(
                                     i18n,
@@ -3024,10 +3103,15 @@ mod tests {
             direct_notice_for(ApiError::PendingInputLimit),
             Some(DirectNotice::InputLimit)
         );
+        assert_eq!(
+            direct_notice_for(ApiError::RunCostBudgetUnpriced),
+            Some(DirectNotice::UnpricedBudget)
+        );
         for error in [
             ApiError::PendingInputState,
             ApiError::Conflict,
             ApiError::AnchorUnsupported,
+            ApiError::BadRequest,
             ApiError::Unauthorized,
             ApiError::Forbidden,
             ApiError::NotFound,
