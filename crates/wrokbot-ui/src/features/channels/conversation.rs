@@ -2567,7 +2567,12 @@ fn ToolTranscriptCard(activity_id: String, tool: TranscriptTool) -> impl IntoVie
     let recorded = tool.result.is_some();
     let failed = tool.error_code.is_some();
     let data_call = tool.call_id.clone();
-    let computer = tool.name.starts_with("computer_");
+    let tool_name = tool.name.clone();
+    let computer = tool.name.starts_with("computer_")
+        || matches!(
+            tool.name.as_str(),
+            "native_list_targets" | "native_observe" | "native_perform_action"
+        );
     let unnamed = tool.name.is_empty();
     let label = display.label;
     let detail = display.detail;
@@ -2598,6 +2603,12 @@ fn ToolTranscriptCard(activity_id: String, tool: TranscriptTool) -> impl IntoVie
             <span class="ob-tool-strip-name">
                 {move || if unnamed {
                     t_string!(i18n, channels.tool_unrecognized).to_owned()
+                } else if tool_name == "native_list_targets" {
+                    t_string!(i18n, computer.native_tool_list_targets).to_owned()
+                } else if tool_name == "native_observe" {
+                    t_string!(i18n, computer.native_tool_observe).to_owned()
+                } else if tool_name == "native_perform_action" {
+                    t_string!(i18n, computer.native_tool_perform_action).to_owned()
                 } else {
                     match &detail {
                         Some(server) => format!("{label} · {server}"),

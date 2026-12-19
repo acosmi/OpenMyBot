@@ -30,6 +30,9 @@ pub(crate) mod artifacts;
 #[path = "credentials_api.rs"]
 pub(crate) mod credentials;
 
+#[path = "native_control_api.rs"]
+pub(crate) mod native_control;
+
 /// Serialize a sensitive request without a serde_json::Value copy. The temporary Rust JSON buffer
 /// is zeroized before awaiting the browser request; JS/network buffers remain browser-owned.
 #[cfg(target_arch = "wasm32")]
