@@ -457,6 +457,7 @@ pub(crate) fn ModelPicker(state: ModelComposer, disabled: Signal<bool>) -> impl 
             </Select>
         </div>
     }
+    .into_any()
 }
 
 fn selection_key(selection: Option<&RunModelSelection>) -> Option<String> {

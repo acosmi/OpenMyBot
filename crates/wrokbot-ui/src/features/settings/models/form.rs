@@ -229,4 +229,5 @@ pub(super) fn ModelForm(
             <Button id="model-confirm" variant=if deleting {ButtonVariant::DangerText} else {ButtonVariant::Primary} disabled=blocked loading=Signal::derive(move ||actions.status.get()==Status::Pending) on_activate=save>{move ||if deleting {t_string!(i18n, models.remove).to_owned()} else {t_string!(i18n, common.save).to_owned()}}</Button>
         </div>
     }
+    .into_any()
 }

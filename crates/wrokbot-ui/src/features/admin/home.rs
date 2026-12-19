@@ -96,6 +96,7 @@ pub fn AdminHomePage() -> impl IntoView {
             </PageRows>
         </PageShell>
     }
+    .into_any()
 }
 
 #[component]
@@ -119,4 +120,5 @@ fn AdminOverviewRow(
             </span>
         </a>
     }
+    .into_any()
 }

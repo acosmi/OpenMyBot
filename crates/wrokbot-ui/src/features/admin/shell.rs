@@ -43,6 +43,7 @@ pub fn AdminShell(children: ChildrenFn) -> impl IntoView {
             {move || admin_shell_view(children.get_value())}
         </Show>
     }
+    .into_any()
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -62,6 +63,7 @@ fn admin_shell_view(children: ChildrenFn) -> impl IntoView {
             <div class="ob-section-content">{children()}</div>
         </div>
     }
+    .into_any()
 }
 
 fn admin_gate_fallback(

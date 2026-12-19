@@ -95,6 +95,7 @@ pub fn ThemeToggle() -> impl IntoView {
             </button>
         </div>
     }
+    .into_any()
 }
 
 fn handle_radio_key(

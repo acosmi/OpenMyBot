@@ -191,6 +191,7 @@ pub fn SecretInput(
             on:input=move |_| controller.edited() on:change=move |_| controller.edited()
         />
     }
+    .into_any()
 }
 
 #[cfg(test)]

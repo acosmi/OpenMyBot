@@ -366,14 +366,14 @@ fn ComponentDetail(detail: ComponentDetailData, state: MutationState) -> impl In
             title=move || t_string!(i18n, admin.component_available_to).to_owned()
             description=available_summary
         >
-            <Show when=move || agents_empty>
+            {agents_empty.then(|| view! {
                 <PageEmpty>{move || t!(i18n, admin.component_no_bots)}</PageEmpty>
-            </Show>
+            })}
             <PageRows>
-                <For
-                    each=move || agents.get_value()
-                    key=|agent| agent.id.clone()
-                    children=move |agent| {
+                {agents
+                    .get_value()
+                    .into_iter()
+                    .map(|agent| {
                         let agent_id = agent.id.as_str().to_owned();
                         let operation_id = format!("agent:{agent_id}");
                         let checked = RwSignal::new(!withheld.get_value().contains(&agent_id));
@@ -402,8 +402,8 @@ fn ComponentDetail(detail: ComponentDetailData, state: MutationState) -> impl In
                                 />
                             </div>
                         }
-                    }
-                />
+                    })
+                    .collect_view()}
             </PageRows>
         </PageSection>
         <PageSection
@@ -415,14 +415,14 @@ fn ComponentDetail(detail: ComponentDetailData, state: MutationState) -> impl In
                 granted_functions.get_value().join(", ")
             }
         >
-            <Show when=move || functions_empty>
+            {functions_empty.then(|| view! {
                 <PageEmpty>{move || t!(i18n, admin.component_no_functions)}</PageEmpty>
-            </Show>
+            })}
             <PageRows>
-                <For
-                    each=move || functions.get_value()
-                    key=|function| function.name.clone()
-                    children=move |function| {
+                {functions
+                    .get_value()
+                    .into_iter()
+                    .map(|function| {
                         let function_name = function.name.clone();
                         let operation_id = format!("function:{function_name}");
                         let checked = RwSignal::new(granted_functions.get_value().contains(&function_name));
@@ -451,8 +451,8 @@ fn ComponentDetail(detail: ComponentDetailData, state: MutationState) -> impl In
                                 />
                             </div>
                         }
-                    }
-                />
+                    })
+                    .collect_view()}
             </PageRows>
         </PageSection>
         <PageSection

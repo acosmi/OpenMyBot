@@ -316,10 +316,9 @@ pub fn AdminBoundariesPage() -> impl IntoView {
                     </Show>
 
                     <ul class="ob-boundary-presets">
-                        <For
-                            each=move || BOUNDARY_PRESETS
-                            key=|preset| preset.kind
-                            children=move |preset| {
+                        {BOUNDARY_PRESETS
+                            .into_iter()
+                            .map(|preset| {
                                 let add = move |_| {
                                     draft_error.set(None);
                                     match add_deny_rule(
@@ -351,8 +350,8 @@ pub fn AdminBoundariesPage() -> impl IntoView {
                                         <span>{move || preset_cost(i18n, preset.kind)}</span>
                                     </li>
                                 }
-                            }
-                        />
+                            })
+                            .collect_view()}
                     </ul>
                 </PageSection>
 

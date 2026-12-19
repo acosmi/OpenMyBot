@@ -56,6 +56,7 @@ pub fn CopyButton(
             </Notice>
         </Show>
     }
+    .into_any()
 }
 
 /// Clipboard failure intentionally carries no browser error or copied content.

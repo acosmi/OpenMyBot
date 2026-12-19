@@ -150,4 +150,5 @@ fn SkillsPage(#[prop(optional)] deployment: bool) -> impl IntoView {
         <SkillDialogs dialog state deployment editor />
         </DetailPanelLayout>
     }
+    .into_any()
 }

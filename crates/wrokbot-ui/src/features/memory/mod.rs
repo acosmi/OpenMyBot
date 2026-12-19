@@ -481,6 +481,7 @@ pub fn MemoryPage() -> impl IntoView {
             </DialogContent>
         </Dialog>
     }
+    .into_any()
 }
 
 /// This destination has no authoritative Bot/Thread context. Recall uses only the current
@@ -619,6 +620,7 @@ fn MemorySearch(
             </div>
         </PageSection>
     }
+    .into_any()
 }
 
 #[component]
@@ -662,8 +664,8 @@ fn MemoryRow(
     let show_delete = record.status != MemoryStatus::Deleted;
     let content = record.content.clone();
     let scope = record.scope.clone();
-    let tags = StoredValue::new(record.tags.clone());
-    let source = StoredValue::new(record.source.clone());
+    let tags = record.tags.clone();
+    let source = record.source.clone();
     let created_at = record.created_at;
     let status = record.status;
     let kind = record.memory_kind;
@@ -676,6 +678,28 @@ fn MemoryRow(
     };
     let correct_id = correct_trigger_id(&memory_id);
     let has_actions = !read_only && (show_correct || show_forbid || show_delete);
+    let tag_list = (!tags.is_empty()).then(|| {
+        let items = tags
+            .into_iter()
+            .map(|tag| view! { <li>{tag}</li> })
+            .collect_view();
+        view! {
+            <ul class="ob-memory-tags" aria-label=move || t_string!(i18n, common.optional).to_owned()>
+                {items}
+            </ul>
+        }
+    });
+    let source_detail = source.map(|source| {
+        move || {
+            t_string!(
+                i18n,
+                memory.source_detail,
+                thread = source.thread_id.as_str(),
+                message = source.message_id.as_str(),
+            )
+            .to_owned()
+        }
+    });
     view! {
         <article id=dom_id class="ob-memory-row" data-memory-status=status_name(status)
             data-memory-readonly=read_only.then_some("true") tabindex="-1">
@@ -690,7 +714,7 @@ fn MemoryRow(
                 </div>
                 {has_actions.then(|| view! {
                     <div class="ob-compact-row-actions">
-                        <Show when=move || show_correct>
+                        {show_correct.then(|| view! {
                             <Button
                                 id=correct_id.clone()
                                 variant=ButtonVariant::Ghost
@@ -699,8 +723,8 @@ fn MemoryRow(
                                 disabled=Signal::derive(move || busy.get() || !writes_enabled.get())
                                 on_activate=move |_| on_correct.run(correct_record.get_value())
                             >{move || t!(i18n, memory.correct_entry)}</Button>
-                        </Show>
-                        <Show when=move || show_forbid>
+                        })}
+                        {show_forbid.then(|| view! {
                             <Button
                                 variant=ButtonVariant::Ghost
                                 size=ButtonSize::Small
@@ -708,8 +732,8 @@ fn MemoryRow(
                                 disabled=busy
                                 on_activate=move |_| on_mutate.run((forbid_id.get_value(), MemoryMutation::Forbid))
                             >{move || t!(i18n, memory.forbid_entry)}</Button>
-                        </Show>
-                        <Show when=move || show_delete>
+                        })}
+                        {show_delete.then(|| view! {
                             <Button
                                 variant=ButtonVariant::DangerText
                                 size=ButtonSize::Small
@@ -717,7 +741,7 @@ fn MemoryRow(
                                 disabled=busy
                                 on_activate=move |_| on_mutate.run((delete_id.get_value(), MemoryMutation::Delete))
                             >{move || t!(i18n, memory.delete_entry)}</Button>
-                        </Show>
+                        })}
                     </div>
                 })}
             </div>
@@ -727,26 +751,12 @@ fn MemoryRow(
             <div class="ob-memory-provenance">
                 <span>{move || t!(i18n, memory.created)} " " <Timestamp at=created_at /></span>
                 <span>{move || t_string!(i18n, memory.origin, value = origin_label(i18n, origin)).to_owned()}</span>
-                <Show when=move || source.get_value().is_some()>
-                    {move || source.get_value().map(|source| t_string!(
-                        i18n,
-                        memory.source_detail,
-                        thread = source.thread_id.as_str(),
-                        message = source.message_id.as_str(),
-                    ).to_owned())}
-                </Show>
+                {source_detail}
             </div>
-            <Show when=move || !tags.get_value().is_empty()>
-                <ul class="ob-memory-tags" aria-label=move || t_string!(i18n, common.optional).to_owned()>
-                    <For
-                        each=move || tags.get_value()
-                        key=|tag| tag.clone()
-                        children=move |tag| view! { <li>{tag}</li> }
-                    />
-                </ul>
-            </Show>
+            {tag_list}
         </article>
     }
+    .into_any()
 }
 
 fn install_memory_loader(

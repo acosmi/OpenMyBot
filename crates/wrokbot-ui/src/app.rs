@@ -152,17 +152,17 @@ fn AppRoutes() -> impl IntoView {
 
 #[component]
 fn AdminCredentialsRoute() -> impl IntoView {
-    view! { <AdminShell><AdminCredentialsPage /></AdminShell> }
+    view! { <AdminShell><AdminCredentialsPage /></AdminShell> }.into_any()
 }
 
 #[component]
 fn AdminPluginsRoute() -> impl IntoView {
-    view! { <AdminShell><AdminPluginsPage /></AdminShell> }
+    view! { <AdminShell><AdminPluginsPage /></AdminShell> }.into_any()
 }
 
 #[component]
 fn AdminHomeRoute() -> impl IntoView {
-    view! { <AdminShell><AdminHomePage /></AdminShell> }
+    view! { <AdminShell><AdminHomePage /></AdminShell> }.into_any()
 }
 
 #[component]
@@ -181,12 +181,12 @@ fn AdminBoundariesRoute() -> impl IntoView {
 
 #[component]
 fn AdminComponentsRoute() -> impl IntoView {
-    view! { <AdminShell><AdminComponentsPage /></AdminShell> }
+    view! { <AdminShell><AdminComponentsPage /></AdminShell> }.into_any()
 }
 
 #[component]
 fn AdminComponentDetailRoute() -> impl IntoView {
-    view! { <AdminShell><AdminComponentDetailPage /></AdminShell> }
+    view! { <AdminShell><AdminComponentDetailPage /></AdminShell> }.into_any()
 }
 
 #[component]
@@ -221,7 +221,7 @@ fn server_only_admin_route(surface: ServerOnlyAdminSurface, render: fn() -> AnyV
 
 #[component]
 fn AdminPlaygroundRoute() -> impl IntoView {
-    view! { <AdminShell><SandboxPlaygroundPage /></AdminShell> }
+    view! { <AdminShell><SandboxPlaygroundPage /></AdminShell> }.into_any()
 }
 
 #[component]
@@ -231,11 +231,12 @@ fn SettingsPreferencesRoute() -> impl IntoView {
             <SettingsPage />
         </SettingsShell>
     }
+    .into_any()
 }
 
 #[component]
 fn SettingsModelsRoute() -> impl IntoView {
-    view! { <SettingsShell><ModelServicesPage/></SettingsShell> }
+    view! { <SettingsShell><ModelServicesPage/></SettingsShell> }.into_any()
 }
 
 #[component]
@@ -245,6 +246,7 @@ fn SettingsMemoryRoute() -> impl IntoView {
             <MemoryPage />
         </SettingsShell>
     }
+    .into_any()
 }
 
 #[component]
@@ -254,6 +256,7 @@ fn SettingsConnectedAccountsRoute() -> impl IntoView {
             <ConnectedAccountsPage />
         </SettingsShell>
     }
+    .into_any()
 }
 
 #[component]
@@ -263,6 +266,7 @@ fn SettingsConnectedAccountDetailRoute() -> impl IntoView {
             <ConnectedAccountDetailPage />
         </SettingsShell>
     }
+    .into_any()
 }
 
 #[component]
@@ -272,6 +276,7 @@ fn SettingsComponentsGalleryRoute() -> impl IntoView {
             <ComponentsGalleryPage />
         </SettingsShell>
     }
+    .into_any()
 }
 
 #[component]
@@ -281,6 +286,7 @@ fn SettingsComponentGalleryDetailRoute() -> impl IntoView {
             <ComponentGalleryDetailPage />
         </SettingsShell>
     }
+    .into_any()
 }
 
 #[component]
@@ -295,14 +301,16 @@ fn NotFound() -> impl IntoView {
             <p class="ob-page-intro">{move || t!(i18n, errors.not_found_body)}</p>
         </section>
     }
+    .into_any()
 }
 
 #[component]
 fn AdminSkillsRoute() -> impl IntoView {
-    view! { <AdminShell><DeploymentSkillsPage /></AdminShell> }
+    view! { <AdminShell><DeploymentSkillsPage /></AdminShell> }.into_any()
 }
 
 #[component]
 fn AdminComputersRoute() -> impl IntoView {
     view! { <AdminShell><crate::features::computer::admin::AdminComputersPage/></AdminShell> }
+        .into_any()
 }

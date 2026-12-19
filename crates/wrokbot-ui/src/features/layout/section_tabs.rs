@@ -24,6 +24,7 @@ pub fn SectionTabs(
             </nav>
         </div>
     }
+    .into_any()
 }
 
 /// One tab. A `nested` tab stays current on the pages beneath its destination.
@@ -47,6 +48,7 @@ pub(crate) fn SectionTab(
             </a>
         </li>
     }
+    .into_any()
 }
 
 pub(crate) fn tab_current(pathname: &str, href: &str, nested: bool) -> bool {

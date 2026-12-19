@@ -24,7 +24,7 @@ impl MessageAlign {
 /// Stack consecutive messages from one participant.
 #[component]
 pub fn MessageGroup(children: Children) -> impl IntoView {
-    view! { <div class="ob-message-group">{children()}</div> }
+    view! { <div class="ob-message-group">{children()}</div> }.into_any()
 }
 
 /// One named transcript article.
@@ -47,30 +47,31 @@ pub fn Message(
             {children()}
         </article>
     }
+    .into_any()
 }
 
 /// Avatar slot aligned with the message body.
 #[component]
 pub fn MessageAvatar(children: Children) -> impl IntoView {
-    view! { <div class="ob-message-avatar">{children()}</div> }
+    view! { <div class="ob-message-avatar">{children()}</div> }.into_any()
 }
 
 /// Main body/bubble column.
 #[component]
 pub fn MessageContent(children: Children) -> impl IntoView {
-    view! { <div class="ob-message-content">{children()}</div> }
+    view! { <div class="ob-message-content">{children()}</div> }.into_any()
 }
 
 /// Author/time metadata before content.
 #[component]
 pub fn MessageHeader(children: Children) -> impl IntoView {
-    view! { <header class="ob-message-header">{children()}</header> }
+    view! { <header class="ob-message-header">{children()}</header> }.into_any()
 }
 
 /// Status/action metadata after content.
 #[component]
 pub fn MessageFooter(children: Children) -> impl IntoView {
-    view! { <footer class="ob-message-footer">{children()}</footer> }
+    view! { <footer class="ob-message-footer">{children()}</footer> }.into_any()
 }
 
 #[cfg(test)]

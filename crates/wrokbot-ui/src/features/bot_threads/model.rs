@@ -772,6 +772,7 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
             </Select>
         </div>
     }
+    .into_any()
 }
 
 /// Stable, collision-free picker option value covering the complete v2 selection tuple.

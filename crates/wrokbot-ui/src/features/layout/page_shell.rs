@@ -37,12 +37,13 @@ pub fn PageShell(
             {children()}
         </div>
     }
+    .into_any()
 }
 
 /// Row of page-level actions (refresh, load more) above the page content.
 #[component]
 pub fn PageActions(children: Children) -> impl IntoView {
-    view! { <div class="ob-page-actions">{children()}</div> }
+    view! { <div class="ob-page-actions">{children()}</div> }.into_any()
 }
 
 /// The page's unique h1 and optional explanatory sentence.
@@ -83,6 +84,7 @@ pub fn PageHeader(
             </p>
         </header>
     }
+    .into_any()
 }
 
 /// A named h2 section with an optional explanatory sentence.
@@ -118,12 +120,13 @@ pub fn PageSection(
             {children()}
         </section>
     }
+    .into_any()
 }
 
 /// Thinly divided library rows; callers omit this component for empty collections.
 #[component]
 pub fn PageRows(children: Children) -> impl IntoView {
-    view! { <div class="ob-page-rows">{children()}</div> }
+    view! { <div class="ob-page-rows">{children()}</div> }.into_any()
 }
 
 /// Sentence-level empty fact for an already named configuration section.
@@ -144,6 +147,7 @@ pub fn PageEmpty(
             <span>{children()}</span>
         </p>
     }
+    .into_any()
 }
 
 fn assert_dom_id(id: &str) {

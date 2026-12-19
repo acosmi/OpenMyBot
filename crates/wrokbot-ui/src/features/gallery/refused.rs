@@ -14,4 +14,5 @@ pub fn RefusedCard(#[prop(into)] title: TextProp, reason: String) -> impl IntoVi
             <span>{reason}</span>
         </div>
     }
+    .into_any()
 }
