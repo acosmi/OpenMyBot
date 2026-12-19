@@ -310,7 +310,11 @@ async fn s06_unbound_action_cannot_use_a_capability() {
         h.perform_action(
             capability("unbound", t),
             NativeAction::InsertText {
-                text: "synthetic".into()
+                text: "synthetic".into(),
+                element: openbot_computer::native::AxElementRef {
+                    observation: ObservationGeneration::new(1),
+                    index: 0,
+                },
             },
             now,
             now

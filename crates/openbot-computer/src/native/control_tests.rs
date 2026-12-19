@@ -14,8 +14,8 @@ use super::control::{
     ActionCapability, NativeActionStatus, NativeControlError, NativeSessionEpoch,
 };
 use super::identity::{
-    BootId, CoordinateTransform, LogicalRect, MouseButton, NativeAction, NativeDisplayId,
-    NativeKey, NativeTarget, NativeWindowId, ObservationGeneration, OsSessionId,
+    AxElementRef, BootId, CoordinateTransform, LogicalRect, MouseButton, NativeAction,
+    NativeDisplayId, NativeKey, NativeTarget, NativeWindowId, ObservationGeneration, OsSessionId,
 };
 use super::runtime::{
     MAX_PENDING_ACTIONS, NativeInjectionOutcome, NativePlatformError, NativePlatformPort,
@@ -593,4 +593,254 @@ async fn single_use_capability_consumption_and_unknown_reconciliation() {
 fn fresh_session_id() -> usize {
     static ID: AtomicUsize = AtomicUsize::new(0);
     ID.fetch_add(1, Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn ax_element_observation_mismatch_rejected_before_dispatch() {
+    let registry = NativeSessionRegistry::new();
+    let port = Arc::new(MockPlatformPort::default());
+    let session = OsSessionId::new(format!("session-ax-obs-mismatch-{}", fresh_session_id()));
+    let handle = registry
+        .get_or_create(session.clone(), "bot-ax", port.clone())
+        .await
+        .unwrap();
+    handle.acquire_acting().await.expect("acquire acting");
+
+    let target = sample_target(&session, "window-ax", 3);
+    let target_handle = handle.register_target(target).await;
+    let now = OffsetDateTime::now_utc();
+    let stale_element = AxElementRef {
+        observation: ObservationGeneration::new(2),
+        index: 0,
+    };
+
+    for (cap_id, action) in [
+        (
+            "cap-ax-press-stale",
+            NativeAction::AxAction {
+                action_name: "AXPress".to_owned(),
+                element: stale_element,
+            },
+        ),
+        (
+            "cap-ax-text-stale",
+            NativeAction::InsertText {
+                text: "hello".to_owned(),
+                element: stale_element,
+            },
+        ),
+    ] {
+        let cap = ActionCapability::new(
+            CapabilityId::new(cap_id),
+            ActorId::new("actor-1"),
+            RunId::new("run-1"),
+            PolicyDecisionId::new("dec-1"),
+            target_handle.clone(),
+            ObservationGeneration::new(3),
+            AuthGeneration::new(1),
+            NativeSessionEpoch::new(1),
+        )
+        .with_action(action.clone());
+        let res = handle.perform_action(cap, action, now, now).await;
+        assert_eq!(res, Err(NativeControlError::ObservationExpired));
+    }
+    assert_eq!(port.inject_count.load(Ordering::SeqCst), 0);
+    assert!(!handle.effect_unresolved());
+}
+
+#[tokio::test]
+async fn second_handle_acquire_acting_returns_session_busy_until_first_releases() {
+    let registry = NativeSessionRegistry::new();
+    let port = Arc::new(MockPlatformPort::default());
+    let session = OsSessionId::new(format!("session-two-handles-{}", fresh_session_id()));
+
+    // Two distinct handles for the same session and even the same logical owner_id.
+    let first = registry
+        .get_or_create(session.clone(), "desktop-native", port.clone())
+        .await
+        .unwrap();
+    let second = registry
+        .get_or_create(session, "desktop-native", port)
+        .await
+        .unwrap();
+
+    first
+        .acquire_acting()
+        .await
+        .expect("first handle acquires acting");
+    assert_eq!(
+        second.acquire_acting().await,
+        Err(NativeControlError::SessionBusy)
+    );
+    first
+        .release_acting()
+        .await
+        .expect("first handle releases acting cleanly");
+    second
+        .acquire_acting()
+        .await
+        .expect("second handle acquires after first releases");
+    second
+        .release_acting()
+        .await
+        .expect("second handle releases cleanly");
+}
+
+struct SyncStopOverlapPort {
+    inject_count: AtomicUsize,
+    after_dispatch: Arc<std::sync::Barrier>,
+    stop_epoch_advanced: Arc<std::sync::Barrier>,
+}
+
+#[async_trait]
+impl NativePlatformPort for SyncStopOverlapPort {
+    fn with_current_action(
+        &self,
+        _: &ActionCapability,
+        _: &NativeTarget,
+        _: &NativeAction,
+        effect: &mut dyn FnMut() -> Result<(), NativePlatformError>,
+    ) -> Result<(), NativePlatformError> {
+        effect()
+    }
+
+    fn with_current_cleanup(
+        &self,
+        _: &NativeTarget,
+        effect: &mut dyn FnMut() -> Result<(), NativePlatformError>,
+    ) -> Result<(), NativePlatformError> {
+        effect()
+    }
+
+    async fn inject_action(
+        &self,
+        _target: &NativeTarget,
+        _action: &NativeAction,
+        dispatch_gate: &NativeActionGate<'_>,
+    ) -> Result<NativeInjectionOutcome, NativePlatformError> {
+        dispatch_gate.dispatch(|| {
+            self.inject_count.fetch_add(1, Ordering::SeqCst);
+        })?;
+        // No `.await` after `dispatch` returns: synchronize in the exact synchronous window
+        // between `dispatch` releasing `coordinator.inner` and settle re-acquiring it.
+        tokio::task::block_in_place(|| {
+            self.after_dispatch.wait();
+            self.stop_epoch_advanced.wait();
+        });
+        Ok(NativeInjectionOutcome::Success)
+    }
+
+    async fn release_inputs(
+        &self,
+        _target: &NativeTarget,
+        _keys: &[NativeKey],
+        _buttons: &[MouseButton],
+        dispatch_gate: &NativeCleanupGate<'_>,
+    ) -> Result<(), NativePlatformError> {
+        dispatch_gate.dispatch(|| {})
+    }
+
+    async fn query_session_state(
+        &self,
+        _session: &OsSessionId,
+    ) -> Result<NativeSessionState, NativePlatformError> {
+        Ok(NativeSessionState::Active)
+    }
+}
+
+async fn run_queued_stop_overlap_case(action: NativeAction, expect_confirmed: bool) {
+    let registry = NativeSessionRegistry::new();
+    let after_dispatch = Arc::new(std::sync::Barrier::new(2));
+    let stop_epoch_advanced = Arc::new(std::sync::Barrier::new(2));
+    let port = Arc::new(SyncStopOverlapPort {
+        inject_count: AtomicUsize::new(0),
+        after_dispatch: after_dispatch.clone(),
+        stop_epoch_advanced: stop_epoch_advanced.clone(),
+    });
+    let session = OsSessionId::new(format!("session-queued-stop-{}", fresh_session_id()));
+    let handle = registry
+        .get_or_create(session.clone(), "bot-overlap", port.clone())
+        .await
+        .unwrap();
+    handle.acquire_acting().await.expect("acquire acting");
+
+    let target = sample_target(&session, "window-overlap", 1);
+    let target_handle = handle.register_target(target).await;
+    let initial_epoch = handle.current_epoch().await;
+    let now = OffsetDateTime::now_utc();
+    let cap = ActionCapability::new(
+        CapabilityId::new("cap-overlap"),
+        ActorId::new("actor-1"),
+        RunId::new("run-1"),
+        PolicyDecisionId::new("dec-1"),
+        target_handle,
+        ObservationGeneration::new(1),
+        AuthGeneration::new(1),
+        initial_epoch,
+    )
+    .with_action(action.clone());
+
+    let stop_handle = handle.clone();
+    let rt = tokio::runtime::Handle::current();
+    let stopper = std::thread::spawn(move || {
+        after_dispatch.wait();
+        let stop_task = rt.spawn({
+            let h = stop_handle.clone();
+            async move { h.stop().await }
+        });
+        while rt.block_on(stop_handle.current_epoch()) == initial_epoch {
+            std::thread::yield_now();
+        }
+        stop_epoch_advanced.wait();
+        rt.block_on(stop_task).expect("stop task join")
+    });
+
+    let receipt = handle
+        .perform_action(cap, action, now, now)
+        .await
+        .expect("perform_action returns receipt");
+    let stop_result = stopper.join().expect("stopper thread join");
+
+    assert_eq!(port.inject_count.load(Ordering::SeqCst), 1);
+    if expect_confirmed {
+        assert_eq!(receipt.status(), &NativeActionStatus::Confirmed);
+        assert_eq!(stop_result, Ok(()));
+        assert!(!handle.effect_unresolved());
+    } else {
+        assert!(matches!(
+            receipt.status(),
+            NativeActionStatus::Unknown { .. }
+        ));
+        assert!(matches!(
+            stop_result,
+            Err(NativeControlError::ReconciliationRequired(_))
+        ));
+        assert!(handle.effect_unresolved());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn queued_stop_during_ax_write_confirms_without_unresolved_effect_while_other_actions_stay_unknown()
+ {
+    let element = AxElementRef {
+        observation: ObservationGeneration::new(1),
+        index: 0,
+    };
+    run_queued_stop_overlap_case(
+        NativeAction::AxAction {
+            action_name: "AXPress".to_owned(),
+            element,
+        },
+        true,
+    )
+    .await;
+    run_queued_stop_overlap_case(
+        NativeAction::InsertText {
+            text: "hello".to_owned(),
+            element,
+        },
+        true,
+    )
+    .await;
+    run_queued_stop_overlap_case(NativeAction::MouseMove { x: 10.0, y: 20.0 }, false).await;
 }

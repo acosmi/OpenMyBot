@@ -329,6 +329,15 @@ impl NativeSessionHandle {
     pub fn pending_actions(&self) -> usize {
         self.coordinator.pending.load(Ordering::SeqCst)
     }
+    /// Return whether an earlier action or cleanup left an unresolved effect obligation
+    /// (`spec revision R491`).
+    #[must_use]
+    pub fn effect_unresolved(&self) -> bool {
+        self.coordinator
+            .inner
+            .lock()
+            .map_or(true, |s| s.unknown_effect || s.cleanup_failed)
+    }
     pub async fn register_target(&self, target: NativeTarget) -> NativeTargetHandle {
         let mut s = self
             .coordinator
@@ -498,6 +507,12 @@ impl NativeSessionHandle {
         {
             return Err(NativeControlError::ObservationExpired);
         }
+        if let NativeAction::AxAction { element, .. } | NativeAction::InsertText { element, .. } =
+            action
+            && element.observation != cap.observation_generation()
+        {
+            return Err(NativeControlError::ObservationExpired);
+        }
         action
             .validate(Some(&target.coordinate_transform().bounds))
             .map_err(|_| NativeControlError::InvalidAction("invalid_action"))?;
@@ -604,11 +619,16 @@ impl NativeSessionHandle {
                 .inner
                 .lock()
                 .map_err(|_| NativeControlError::Stopped)?;
+            let is_ax_primitive = matches!(
+                action,
+                NativeAction::AxAction { .. } | NativeAction::InsertText { .. }
+            );
             match result {
                 Ok(NativeInjectionOutcome::Success)
                     if sent
-                        && s.epoch == cap.epoch()
-                        && s.targets.get(cap.target_handle()) == Some(&target) =>
+                        && (is_ax_primitive
+                            || (s.epoch == cap.epoch()
+                                && s.targets.get(cap.target_handle()) == Some(&target))) =>
                 {
                     s.injected_state
                         .record_action_for_target(&target, &action, true);
