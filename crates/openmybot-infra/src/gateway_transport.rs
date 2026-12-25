@@ -56,7 +56,7 @@ impl GatewayRequestDescriptor {
     pub const fn streaming(self) -> bool {
         self.streaming
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "desktop-local", target_os = "macos"))]
     pub(crate) const fn new_for_test(kind: GatewayRequestKind, streaming: bool) -> Self {
         Self { kind, streaming }
     }

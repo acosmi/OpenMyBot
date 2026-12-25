@@ -24,7 +24,7 @@ pub(crate) enum Identity {
     /// The signing certificate's common name, as `codesign` reports it in its first `Authority=`.
     Named(String),
     /// Exact 40-hex SHA-1 fingerprint of a Developer ID certificate (disambiguates identical CNs).
-    Sha1(String),
+    CertFingerprint(String),
 }
 
 impl Identity {
@@ -36,7 +36,7 @@ impl Identity {
             bail!("release_identity_invalid");
         }
         if value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Ok(Self::Sha1(value.to_ascii_uppercase()));
+            return Ok(Self::CertFingerprint(value.to_ascii_uppercase()));
         }
         Ok(Self::Named(value.to_owned()))
     }
@@ -44,7 +44,7 @@ impl Identity {
     fn codesign_args(&self) -> [&str; 2] {
         match self {
             Self::AdHoc => ["-", "--timestamp=none"],
-            Self::Named(name) | Self::Sha1(name) => [name.as_str(), "--timestamp"],
+            Self::Named(name) | Self::CertFingerprint(name) => [name.as_str(), "--timestamp"],
         }
     }
 }
@@ -229,7 +229,7 @@ impl Signature {
             && match identity {
                 Identity::AdHoc => self.ad_hoc() && self.flags & 0x2_0000 == 0,
                 Identity::Named(name) => !self.ad_hoc() && self.authority.as_deref() == Some(name),
-                Identity::Sha1(expected) => {
+                Identity::CertFingerprint(expected) => {
                     !self.ad_hoc()
                         && self
                             .leaf_cert_sha1
@@ -620,7 +620,7 @@ pub(crate) mod tests {
         dev_with_sha.leaf_cert_sha1 = Some(fp.to_ascii_uppercase());
         assert_eq!(
             Identity::parse(fp).unwrap(),
-            Identity::Sha1(fp.to_ascii_uppercase())
+            Identity::CertFingerprint(fp.to_ascii_uppercase())
         );
         assert!(matches!(
             Identity::parse(&"a".repeat(39)).unwrap(),

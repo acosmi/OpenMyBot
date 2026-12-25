@@ -612,11 +612,13 @@ OpenSSL 3.6.3 `LICENSE.txt`（10,175 B），SHA-256
 6A. webpki-roots —— CDLA-Permissive-2.0
 ================================================================================
 
-HTTP 客户端使用的 Mozilla TLS 根证书数据。
+SafeDialer 内置的 Mozilla TLS 根证书数据。1.0.10 按 RUSTSEC-2026-0381 移除
+emSign ECC Root CA - G3；其余 120 个信任锚及名称约束不变。
 
   来源       : https://github.com/rustls/webpki-roots
-  crate      : webpki-roots 1.0.9
-  Cargo 摘要 : Cargo.lock 中该版本的 registry checksum（发行 SBOM 从 lock 机械生成）
+  crate      : webpki-roots 1.0.10
+  Cargo 摘要 : crates.io 原包 SHA-256（与 Cargo.lock 一致）
+               1c1c8e20c8a38fc7d65abfe74eb7280e4aa667e8eec8bc84996d2874810748d9
   许可证     : CDLA-Permissive-2.0
   取证       : crates.io 包内 LICENSE（2,371 B），SHA-256
                e271993808fec50ab29350b39539cdec611a9103f827e0aa26d61da70e2d33f8
