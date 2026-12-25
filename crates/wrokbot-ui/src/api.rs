@@ -176,6 +176,7 @@ use openmybot_contracts::sdk_gateway_model_catalog::RefreshSdkGatewayModelCatalo
 use openmybot_contracts::sdk_gateway_model_catalog::valid_sdk_gateway_catalog_cursor;
 use openmybot_contracts::sdk_gateway_model_catalog::{
     SdkGatewayModelCatalogEntry, SdkGatewayModelCatalogPage, SdkGatewayModelCatalogRefresh,
+    SdkGatewayQuotaSummaryResponse,
 };
 use openmybot_contracts::tool::{PendingToolApprovals, ToolApprovalDecision, ToolApprovalResolved};
 use openmybot_contracts::ui::{SessionStatus, UiPreferences, UpdateUiPreferences};
@@ -2170,6 +2171,39 @@ pub async fn disconnect_sdk_gateway_connection(
     }
 }
 
+/// Read one ready SDK gateway connection's closed subscription/quota summary on demand
+/// (`GET /api/me/sdk-gateway-connections/{id}/quota-summary`, `spec revision R492`).
+pub async fn get_sdk_gateway_quota_summary(
+    connection_id: &str,
+) -> Result<SdkGatewayQuotaSummaryResponse, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = sdk_gateway_quota_summary_path(connection_id)?;
+        let response = Request::send(Request::get(&path)).await?;
+        if response.status() != 200 {
+            return Err(command_response_error(&response).await);
+        }
+        let summary =
+            crate::api::request::Request::decode::<SdkGatewayQuotaSummaryResponse>(&response)
+                .await
+                .map_err(|_| ApiError::InvalidResponse)?;
+        if !summary.is_valid() || !summary.connection_id.eq_ignore_ascii_case(connection_id) {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(summary)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = connection_id;
+        Err(ApiError::Unavailable)
+    }
+}
+
 /// Read the actor's bounded list of non-deleted account bridge connections (`spec revision R486`).
 pub async fn list_account_bridge_connections() -> Result<AccountBridgeConnectionList, ApiError> {
     #[cfg(target_arch = "wasm32")]
@@ -2496,6 +2530,16 @@ fn sdk_gateway_disconnect_path(connection_id: &str) -> Result<String, ApiError> 
     }
     Ok(format!(
         "/api/me/sdk-gateway-connections/{connection_id}/disconnect"
+    ))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn sdk_gateway_quota_summary_path(connection_id: &str) -> Result<String, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(format!(
+        "/api/me/sdk-gateway-connections/{connection_id}/quota-summary"
     ))
 }
 
@@ -7082,6 +7126,10 @@ mod tests {
             format!("/api/me/sdk-gateway-connections/{uuid}/disconnect")
         );
         assert_eq!(
+            sdk_gateway_quota_summary_path(uuid).unwrap(),
+            format!("/api/me/sdk-gateway-connections/{uuid}/quota-summary")
+        );
+        assert_eq!(
             custom_model_catalog_path(None).unwrap(),
             "/api/me/custom-model-catalog"
         );
@@ -7108,6 +7156,14 @@ mod tests {
         );
         assert_eq!(
             sdk_gateway_disconnect_path("../escape").unwrap_err(),
+            ApiError::InvalidResponse
+        );
+        assert_eq!(
+            sdk_gateway_quota_summary_path("../escape").unwrap_err(),
+            ApiError::InvalidResponse
+        );
+        assert_eq!(
+            sdk_gateway_quota_summary_path("not-a-uuid").unwrap_err(),
             ApiError::InvalidResponse
         );
         assert_eq!(

@@ -63,6 +63,9 @@ pub(crate) struct CatalogChoice {
     pub(crate) model: String,
     /// Tri-state image input capability: `Some(true)`, `Some(false)`, or `None` (no claim).
     pub(crate) image_input: Option<bool>,
+    /// Tri-state subscription free-pool eligibility metadata (`Some(true)` only surfaces the neutral
+    /// featured label; `Some(false)` and `None` render nothing).
+    pub(crate) free_pool_eligible: Option<bool>,
     /// True for sources whose catalog entries carry no unit price table (`Unpriced`).
     pub(crate) unpriced: bool,
     /// The exact v2 selection this entry produces; `None` exactly for a disabled entry, which is
@@ -129,6 +132,7 @@ pub(crate) fn choice_from_custom(entry: &CustomModelCatalogEntry) -> CatalogChoi
         name: entry.name.clone(),
         model: entry.model.clone(),
         image_input: None,
+        free_pool_eligible: None,
         unpriced: false,
         selection: selection_v2(entry),
     }
@@ -143,6 +147,7 @@ pub(crate) fn choice_from_sdk_gateway(entry: &SdkGatewayModelCatalogEntry) -> Ca
         name: entry.name.clone(),
         model: entry.model.clone(),
         image_input: entry.image_input,
+        free_pool_eligible: entry.free_pool_eligible,
         unpriced: true,
         selection: selection_v2_sdk_gateway(entry),
     }
@@ -157,6 +162,7 @@ pub(crate) fn choice_from_account_bridge(entry: &AccountBridgeModelCatalogEntry)
         name: entry.name.clone(),
         model: entry.model.clone(),
         image_input: entry.image_input,
+        free_pool_eligible: None,
         unpriced: true,
         selection: selection_v2_account_bridge(entry),
     }
@@ -188,7 +194,20 @@ pub(crate) fn image_input_label(locale: Locale, image_input: Option<bool>) -> Op
     }
 }
 
-/// Compact metadata line for one picker row (`model · source [· Unpriced] [· image] [· Disabled]`).
+/// Tri-state subscription free-pool eligibility badge label; returns `Some(...)` ONLY for
+/// `Some(true)` (`Some(false)` and `None` render nothing and never fall back to name/freeTier guesses).
+#[must_use]
+pub(crate) fn free_pool_eligible_label(
+    locale: Locale,
+    free_pool_eligible: Option<bool>,
+) -> Option<&'static str> {
+    match free_pool_eligible {
+        Some(true) => Some(td_string!(locale, models.gateway_free_pool_eligible_badge)),
+        Some(false) | None => None,
+    }
+}
+
+/// Compact metadata line for one picker row (`model · source [· Unpriced] [· Free pool] [· image] [· Disabled]`).
 #[must_use]
 pub(crate) fn choice_summary(locale: Locale, choice: &CatalogChoice) -> String {
     let mut parts = vec![
@@ -197,6 +216,9 @@ pub(crate) fn choice_summary(locale: Locale, choice: &CatalogChoice) -> String {
     ];
     if choice.unpriced {
         parts.push(td_string!(locale, models.unpriced_badge));
+    }
+    if let Some(featured) = free_pool_eligible_label(locale, choice.free_pool_eligible) {
+        parts.push(featured);
     }
     if let Some(image) = image_input_label(locale, choice.image_input) {
         parts.push(image);
@@ -733,6 +755,7 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
                             choice.name.clone(),
                             choice.model.clone(),
                             choice.image_input,
+                            choice.free_pool_eligible,
                             choice.unpriced,
                         )
                         children=move |choice| {
@@ -1012,6 +1035,45 @@ mod tests {
         assert!(unknown_zh.contains("未标价"));
         assert!(!unknown_zh.contains("支持图像输入"));
         assert!(!unknown_zh.contains("仅文本"));
+    }
+
+    #[test]
+    fn free_pool_eligible_shows_neutral_label_only_for_some_true_across_all_locales() {
+        let mut eligible = sdk_entry("m-free", "Free", None, true);
+        eligible.free_pool_eligible = Some(true);
+        let mut ineligible = sdk_entry("m-paid", "Paid", None, true);
+        ineligible.free_pool_eligible = Some(false);
+        let mut unknown = sdk_entry("m-free-tier-name", "Free Tier", None, true);
+        unknown.free_pool_eligible = None;
+
+        let c_true = choice_from_sdk_gateway(&eligible);
+        let c_false = choice_from_sdk_gateway(&ineligible);
+        let c_none = choice_from_sdk_gateway(&unknown);
+
+        for (locale, expected_badge) in [
+            (Locale::en, "Free pool"),
+            (Locale::zh_CN, "免费池精选"),
+            (Locale::ja, "無料プール対象"),
+            (Locale::ko, "무료 풀 대상"),
+        ] {
+            assert_eq!(
+                free_pool_eligible_label(locale, Some(true)),
+                Some(expected_badge)
+            );
+            assert_eq!(free_pool_eligible_label(locale, Some(false)), None);
+            assert_eq!(free_pool_eligible_label(locale, None), None);
+
+            let s_true = choice_summary(locale, &c_true);
+            let s_false = choice_summary(locale, &c_false);
+            let s_none = choice_summary(locale, &c_none);
+            assert!(s_true.contains(expected_badge), "{locale:?}: {s_true}");
+            assert!(
+                s_true.contains(td_string!(locale, models.unpriced_badge)),
+                "free_pool_eligible must never replace Unpriced badge: {s_true}"
+            );
+            assert!(!s_false.contains(expected_badge), "{locale:?}: {s_false}");
+            assert!(!s_none.contains(expected_badge), "{locale:?}: {s_none}");
+        }
     }
 
     #[test]
