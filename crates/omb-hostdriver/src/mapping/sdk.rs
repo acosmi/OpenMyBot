@@ -5,7 +5,7 @@ use crate::{
     permission::PermissionReplyTarget,
     protocol::sdk::{self, Block, Frame},
 };
-use openbot_application::{ProviderEvent, ProviderOutputKind, ProviderUsage};
+use openmybot_application::{ProviderEvent, ProviderOutputKind, ProviderUsage};
 
 /// Per-run SDK mapping state; the counters stay in this process.
 #[derive(Default)]
@@ -110,7 +110,7 @@ impl Mapper {
 mod tests {
     use super::*;
     use crate::protocol::sdk::parse_line;
-    use openbot_application::ProviderFailure;
+    use openmybot_application::ProviderFailure;
 
     fn run(lines: &[&str]) -> (Mapper, Vec<Mapped>) {
         let mut mapper = Mapper::default();

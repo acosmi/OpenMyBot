@@ -1,8 +1,8 @@
 //! Shared custom-model inventory and explicit per-composer selection.
 
 use leptos::prelude::*;
-use openbot_contracts::ids::BotId;
-use openbot_contracts::model_connections::{
+use openmybot_contracts::ids::BotId;
+use openmybot_contracts::model_connections::{
     ModelConnection, ModelConnectionSource, RunModelSelection,
 };
 
@@ -421,6 +421,8 @@ pub(crate) fn ModelPicker(state: ModelComposer, disabled: Signal<bool>) -> impl 
                         let summary = move || presentation.with_value(|(source, model, _)| {
                             let source_label = match source {
                                 ModelConnectionSource::Custom => t_string!(i18n, models.custom_source).to_owned(),
+                                ModelConnectionSource::SdkGateway => "SDK".to_owned(),
+                                ModelConnectionSource::AccountBridge => "Account Bridge".to_owned(),
                             };
                             let availability = if !enabled {
                                 t_string!(i18n, models.disabled).to_owned()
@@ -431,10 +433,7 @@ pub(crate) fn ModelPicker(state: ModelComposer, disabled: Signal<bool>) -> impl 
                             };
                             format!("{model} · {source_label} · {availability}")
                         });
-                        let label = move || {
-                            let summary = summary();
-                            presentation.with_value(|(_, _, name)| format!("{name} · {summary}"))
-                        };
+                        let label = move || presentation.with_value(|(_, _, name)| name.clone());
                         view! {
                             <SelectItem
                                 id=option_id
@@ -458,6 +457,7 @@ pub(crate) fn ModelPicker(state: ModelComposer, disabled: Signal<bool>) -> impl 
             </Select>
         </div>
     }
+    .into_any()
 }
 
 fn selection_key(selection: Option<&RunModelSelection>) -> Option<String> {
@@ -476,7 +476,7 @@ fn displayed_selection_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openbot_contracts::model_connections::{CustomModelProtocol, ModelConnectionSource};
+    use openmybot_contracts::model_connections::{CustomModelProtocol, ModelConnectionSource};
 
     fn row() -> ModelConnection {
         ModelConnection {

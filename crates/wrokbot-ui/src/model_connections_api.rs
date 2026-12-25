@@ -2,7 +2,7 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 use super::ApiError;
-use openbot_contracts::model_connections::*;
+use openmybot_contracts::model_connections::*;
 
 const ROOT: &str = "/api/me/model-connections";
 const MAX_DIRECTORY_ROWS: usize = 1_000;
@@ -163,7 +163,7 @@ impl MetadataChange {
 pub(crate) enum MetadataError {
     InvalidInput,
     Rejected(ApiError),
-    Conflict(openbot_contracts::revision::RevisionSnapshot),
+    Conflict(openmybot_contracts::revision::RevisionSnapshot),
     Unknown,
 }
 
@@ -207,7 +207,7 @@ pub(crate) async fn write_metadata(
             .await
             .map_err(|_| MetadataError::Unknown)?;
         if response.status() == 409 {
-            let snapshot: openbot_contracts::revision::RevisionSnapshot =
+            let snapshot: openmybot_contracts::revision::RevisionSnapshot =
                 decode(response).await.map_err(|_| MetadataError::Unknown)?;
             if snapshot.current_revision() <= change.base.revision {
                 return Err(MetadataError::Unknown);
@@ -217,7 +217,7 @@ pub(crate) async fn write_metadata(
         if response.status() != 200 {
             return Err(match response.status() {
                 400 | 422 => MetadataError::InvalidInput,
-                401 => MetadataError::Rejected(ApiError::Unauthorized),
+                401 => MetadataError::Rejected(super::response_error(&response).await),
                 403 => MetadataError::Rejected(ApiError::Forbidden),
                 404 => MetadataError::Rejected(ApiError::NotFound),
                 _ => MetadataError::Unknown,
@@ -282,7 +282,10 @@ pub(crate) async fn write(input: Write) -> Result<(), WriteError> {
             .await
             .map_err(|_| WriteError::Unknown)?;
         if response.status() != status {
-            return Err(write_failure(response.status()));
+            if response.status() == 401 {
+                return Err(WriteError::Rejected(super::response_error(&response).await));
+            }
+            return Err(write_failure(response.status(), ""));
         }
         if let Some((name, protocol, model, enabled)) = expected {
             let row: ModelConnection = decode(response).await.map_err(|_| WriteError::Unknown)?;
@@ -312,10 +315,11 @@ pub(crate) async fn write(input: Write) -> Result<(), WriteError> {
     }
 }
 
-fn write_failure(status: u16) -> WriteError {
+#[cfg(any(target_arch = "wasm32", test))]
+fn write_failure(status: u16, body: &str) -> WriteError {
     match status {
         400 | 422 => WriteError::InvalidInput,
-        401 => WriteError::Rejected(ApiError::Unauthorized),
+        401 => WriteError::Rejected(super::status_error_with_body(status, body)),
         403 => WriteError::Rejected(ApiError::Forbidden),
         404 => WriteError::Rejected(ApiError::NotFound),
         409 | 410 | 412 => WriteError::Rejected(ApiError::Conflict),
@@ -474,10 +478,24 @@ mod tests {
     #[test]
     fn uncertain_writes_never_turn_into_retryable_rejections() {
         for status in [200, 201, 202, 204, 301, 408, 429, 500, 502, 503] {
-            assert_eq!(write_failure(status), WriteError::Unknown);
+            assert_eq!(write_failure(status, ""), WriteError::Unknown);
         }
-        assert_eq!(write_failure(409), WriteError::Rejected(ApiError::Conflict));
-        assert_eq!(write_failure(400), WriteError::InvalidInput);
+        assert_eq!(
+            write_failure(409, ""),
+            WriteError::Rejected(ApiError::Conflict)
+        );
+        assert_eq!(write_failure(400, ""), WriteError::InvalidInput);
+        assert_eq!(
+            write_failure(
+                401,
+                r#"{"code":"identity_sensitive_write_session_not_fresh"}"#
+            ),
+            WriteError::Rejected(ApiError::LocalConfirmationRequired)
+        );
+        assert_eq!(
+            write_failure(401, r#"{"code":"other"}"#),
+            WriteError::Rejected(ApiError::Unauthorized)
+        );
     }
     #[test]
     fn page_rejects_duplicate_identity_and_cursor_loops() {

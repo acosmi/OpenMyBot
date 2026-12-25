@@ -45,4 +45,5 @@ pub(crate) fn LibraryEditorFrame(
             </Dialog>
         </Show>
     }
+    .into_any()
 }

@@ -1,4 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 116 24" fill="none">
-  <!-- Original geometric lettering for Wrok Bot. No font or external resource. -->
-  <path d="M2 4 6.5 20 11 9 15.5 20 20 4 M26 20V9 M26 14C26 10.5 28.5 9 32 9 M47 14.5C47 10.5 45.4 9 41.5 9S36 10.5 36 14.5 37.6 20 41.5 20 47 18.5 47 14.5Z M53 4V20 M63 9 53 16 M57 13 64 20 M76 4V20H82C89.5 20 89.5 12 82 12H76 M76 4H81C88.5 4 88.5 12 81 12 M103 14.5C103 10.5 101.4 9 97.5 9S92 10.5 92 14.5 93.6 20 97.5 20 103 18.5 103 14.5Z M109 5V16C109 19 110.5 20 114 20 M106 9H114" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 168 38" fill="none">
+  <g stroke="currentColor" stroke-width="2.2" stroke-linecap="butt" stroke-linejoin="miter" stroke-miterlimit="2.5">
+    <path d="M2.2 16.4L9.8 34.4L17 17.6L24.2 34.4L31.8 16.4"/>
+    <path d="M37.8 16.4V35.6M37.8 23.6C37.8 19 41.2 16.8 46.8 17"/>
+    <circle cx="58.9" cy="25.8" r="9.6"/>
+    <path d="M74.2 1.2V35.6M87.8 16.4L74.2 27.6M78.2 24.4L88.6 35.6"/>
+    <path d="M104.1 9.0H115.8A6.5 6.5 0 0 1 115.8 22.0H104.1V9.0ZM104.1 22.0H117.0A6.5 6.5 0 0 1 117.0 35.0H104.1V22.0Z"/>
+    <circle cx="138.5" cy="25.8" r="9.6"/>
+    <path d="M151.8 17.1H165.0M157.0 10.2V29.8C157.0 34.4 160.2 36.0 166.0 34.2"/>
+  </g>
+  <circle cx="61.2" cy="22.2" r="2.55" fill="#E59A1A"/>
 </svg>

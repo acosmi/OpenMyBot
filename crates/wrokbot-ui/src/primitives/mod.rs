@@ -39,9 +39,12 @@ pub(crate) mod timing;
 mod toast;
 mod tooltip;
 
+#[cfg(feature = "design-gallery")]
+pub(crate) use avatar::BOT_MASCOTS;
+pub(crate) use avatar::bot_mascot_src;
 pub use avatar::{Avatar, AvatarSize};
 pub use badge::{Badge, BadgeTone};
-pub(crate) use brand::BrandMark;
+pub(crate) use brand::{BrandMark, BrandWordmark};
 pub use bubble::{Bubble, BubbleGroup, BubbleKind};
 pub use button::{Button, ButtonPreviewState, ButtonSize, ButtonVariant};
 pub use combobox::{

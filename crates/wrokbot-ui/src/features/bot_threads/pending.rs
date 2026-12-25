@@ -6,16 +6,18 @@
 //! dispatched by the dispatcher in the meantime.
 
 use leptos::prelude::*;
-use openbot_contracts::command::{PendingInput, PendingInputHeldReason, PendingInputState};
-use openbot_contracts::ids::{RunId, ThreadId};
+use openmybot_contracts::command::{PendingInput, PendingInputHeldReason, PendingInputState};
+use openmybot_contracts::ids::{RunId, ThreadId};
+use openmybot_contracts::versioned_model_selection::ModelSelectionIntentSource;
 
 use crate::api::ApiError;
 #[cfg(target_arch = "wasm32")]
 use crate::api::{release_pending_input, withdraw_pending_input};
 use crate::i18n::{Locale, t, t_string, td_string, use_i18n};
+use crate::icons::Icon;
 use crate::primitives::{
-    Badge, BadgeTone, Button, ButtonSize, ButtonVariant, Notice, NoticeTone, TechnicalDetails,
-    Timestamp,
+    Badge, BadgeTone, Button, ButtonSize, ButtonVariant, IconSize, IconView, Notice,
+    NoticePresentation, NoticeTone, TechnicalDetails, Timestamp,
 };
 
 /// The two actions a retained input offers.
@@ -62,6 +64,14 @@ pub fn PendingInputsPanel(
     let i18n = use_i18n();
     let notice = RwSignal::new(None::<PendingNotice>);
     let busy = RwSignal::new(false);
+    let expanded = RwSignal::new(false);
+    let visible = Signal::derive(move || {
+        should_render_pending_bar(
+            items.with(Vec::is_empty),
+            failed.get(),
+            notice.with(Option::is_some),
+        )
+    });
     let act = UnsyncCallback::new(move |(action, input): (PendingAction, PendingInput)| {
         if busy.get_untracked() {
             return;
@@ -88,111 +98,179 @@ pub fn PendingInputsPanel(
             notice.set(Some(PendingNotice::Failed));
         }
     });
+    let assistant = StoredValue::new(assistant);
 
     view! {
-        <section class="ob-bot-pending" aria-label=move || t_string!(i18n, bot_work.pending_label).to_owned()>
-            <header class="ob-bot-pending-header">
-                <h3>{move || t!(i18n, bot_work.pending_label)}</h3>
-                <Button variant=ButtonVariant::Ghost size=ButtonSize::Small on_activate=on_changed>
-                    {move || t!(i18n, common.refresh)}
-                </Button>
-            </header>
-            <Show when=move || loading.get()>
-                <div class="ob-loading" role="status">{move || t!(i18n, common.loading)}</div>
-            </Show>
-            <Show when=move || failed.get()>
-                <Notice tone=NoticeTone::Error>{move || t!(i18n, bot_work.pending_load_error)}</Notice>
-            </Show>
-            <Show when=move || !loading.get() && !failed.get() && items.get().is_empty()>
-                <p class="ob-page-empty">{move || t!(i18n, bot_work.pending_empty)}</p>
-            </Show>
-            <Show when=move || notice.get().is_some()>
-                <Notice tone=NoticeTone::Status>
-                    {move || notice.get().map(|notice| pending_notice_text(i18n.get_locale(), &notice))}
-                </Notice>
-            </Show>
-            <ul class="ob-bot-pending-rows">
-                <For
-                    each=move || {
-                        let items = items.get();
-                        items
-                            .iter()
-                            .map(|item| (pending_position(&items, &item.run_id), item.clone()))
-                            .collect::<Vec<_>>()
-                    }
-                    // The row shows the input's state, queue position and last code, so it is
-                    // rebuilt whenever one of them changes rather than keeping a stale copy.
-                    key=|(position, item)| format!(
-                        "{}|{:?}|{position:?}|{:?}",
-                        item.run_id.as_str(),
-                        item.held_reason,
-                        item.last_error
-                    )
-                    children=move |(position, item)| {
-                        let held = item.held_reason.is_some();
-                        let status_input = item.clone();
-                        let withdraw_input = item.clone();
-                        let release_input = item.clone();
-                        let connection = item.model_selection.connection_id().to_owned();
-                        let revision = item.model_selection.expected_connection_revision();
-                        let skills = item
-                            .selected_skill_slugs
-                            .iter()
-                            .map(|slug| format!("/{slug}"))
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        let submitted_at = item.submitted_at;
-                        view! {
-                            <li class="ob-bot-pending-row">
-                                <div class="ob-bot-pending-head">
-                                    <Badge tone=if held { BadgeTone::Caution } else { BadgeTone::Info }>
-                                        {move || input_status_text(i18n.get_locale(), &status_input)}
-                                    </Badge>
-                                </div>
-                                <p class="ob-bot-pending-message">{item.message}</p>
-                                <p class="ob-bot-pending-meta">
-                                    <span class="ob-bot-pending-assistant">{assistant.clone()}</span>
-                                    <span>{move || t!(i18n, bot_work.pending_model_snapshot)}</span>
-                                    {(!skills.is_empty()).then(|| view! {
-                                        <span class="ob-bot-pending-skills">{skills}</span>
-                                    })}
-                                    {position.map(|position| view! {
-                                        <span class="ob-bot-pending-position">
-                                            {move || t_string!(i18n, bot_work.pending_position, position = position).to_owned()}
-                                        </span>
-                                    })}
-                                    <Timestamp at=submitted_at />
-                                </p>
-                                <TechnicalDetails copy=connection.clone()>
-                                    <code>{connection.clone()}</code>
-                                    <span>{move || t_string!(i18n, bot_work.pending_model_revision, revision = revision).to_owned()}</span>
-                                </TechnicalDetails>
-                                <div class="ob-bot-pending-actions">
-                                    <Button
-                                        variant=ButtonVariant::Ghost
-                                        size=ButtonSize::Small
-                                        disabled=busy
-                                        on_activate=move |_| act.run((PendingAction::Withdraw, withdraw_input.clone()))
-                                    >
-                                        {move || t!(i18n, bot_work.pending_withdraw)}
-                                    </Button>
-                                    {held.then(|| view! {
-                                        <Button
-                                            variant=ButtonVariant::Ghost
-                                            size=ButtonSize::Small
-                                            disabled=busy
-                                            on_activate=move |_| act.run((PendingAction::Release, release_input.clone()))
-                                        >
-                                            {move || t!(i18n, bot_work.pending_release)}
-                                        </Button>
-                                    })}
-                                </div>
-                            </li>
-                        }
-                    }
-                />
-            </ul>
-        </section>
+        <Show when=move || visible.get()>
+            <section
+                class="ob-bot-pending-bar"
+                aria-label=move || t_string!(i18n, bot_work.pending_label).to_owned()
+            >
+                <Show when=move || !items.with(Vec::is_empty)>
+                    <div class="flex items-center justify-between gap-2">
+                        <button
+                            type="button"
+                            class="ob-bot-pending-summary"
+                            aria-expanded=move || expanded.get().to_string()
+                            on:click=move |_| expanded.update(|open| *open = !*open)
+                        >
+                            <span>{move || items.with(|items| pending_bar_text(i18n.get_locale(), items))}</span>
+                            {move || if expanded.get() {
+                                view! { <IconView icon=Icon::ChevronUp size=IconSize::Inline /> }.into_any()
+                            } else {
+                                view! { <IconView icon=Icon::ChevronDown size=IconSize::Inline /> }.into_any()
+                            }}
+                        </button>
+                        <Button
+                            variant=ButtonVariant::Ghost
+                            size=ButtonSize::Small
+                            loading=loading
+                            on_activate=on_changed
+                        >
+                            <IconView icon=Icon::RefreshCw size=IconSize::Inline />
+                            <span class="ob-visually-hidden">{move || t!(i18n, common.refresh)}</span>
+                        </Button>
+                    </div>
+                </Show>
+                <Show when=move || failed.get()>
+                    <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>
+                        <span>{move || t!(i18n, bot_work.pending_load_error)}</span>
+                        <Button
+                            variant=ButtonVariant::Ghost
+                            size=ButtonSize::Small
+                            loading=loading
+                            on_activate=on_changed
+                        >
+                            {move || t!(i18n, common.retry)}
+                        </Button>
+                    </Notice>
+                </Show>
+                <Show when=move || notice.with(Option::is_some)>
+                    <Notice tone=NoticeTone::Status presentation=NoticePresentation::Inline>
+                        <span>{move || notice.get().map(|notice| pending_notice_text(i18n.get_locale(), &notice))}</span>
+                        <Button
+                            variant=ButtonVariant::Ghost
+                            size=ButtonSize::Small
+                            on_activate=move |_| notice.set(None)
+                        >
+                            {move || t!(i18n, common.close)}
+                        </Button>
+                    </Notice>
+                </Show>
+                <Show when=move || expanded.get() && !items.with(Vec::is_empty)>
+                    <ul class="ob-bot-pending-rows">
+                        <For
+                            each=move || {
+                                let items = items.get();
+                                items
+                                    .iter()
+                                    .map(|item| (pending_position(&items, &item.run_id), item.clone()))
+                                    .collect::<Vec<_>>()
+                            }
+                            // The row shows the input's state, queue position and last code, so it is
+                            // rebuilt whenever one of them changes rather than keeping a stale copy.
+                            key=|(position, item)| format!(
+                                "{}|{:?}|{position:?}|{:?}",
+                                item.run_id.as_str(),
+                                item.held_reason,
+                                item.last_error
+                            )
+                            children=move |(position, item)| {
+                                let held = item.held_reason.is_some();
+                                let status_input = item.clone();
+                                let withdraw_input = item.clone();
+                                let release_input = item.clone();
+                                let connection = item.model_selection.connection_id().to_owned();
+                                let revision = item.model_selection.expected_connection_revision();
+                                let source = item.model_selection.source();
+                                let skills = item
+                                    .selected_skill_slugs
+                                    .iter()
+                                    .map(|slug| format!("/{slug}"))
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                let submitted_at = item.submitted_at;
+                                view! {
+                                    <li class="ob-bot-pending-row">
+                                        <div class="ob-bot-pending-head">
+                                            <Badge tone=if held { BadgeTone::Caution } else { BadgeTone::Info }>
+                                                {move || input_status_text(i18n.get_locale(), &status_input)}
+                                            </Badge>
+                                        </div>
+                                        <p class="ob-bot-pending-message">{item.message}</p>
+                                        <p class="ob-bot-pending-meta">
+                                            <span class="ob-bot-pending-assistant">{assistant.get_value()}</span>
+                                            <span>{move || match source {
+                                                ModelSelectionIntentSource::Custom => t_string!(i18n, bot_work.pending_model_snapshot).to_owned(),
+                                                ModelSelectionIntentSource::SdkGateway => t_string!(i18n, bot_work.pending_model_sdk_gateway).to_owned(),
+                                                ModelSelectionIntentSource::AccountBridge => t_string!(i18n, bot_work.pending_model_account_bridge).to_owned(),
+                                            }}</span>
+                                            {(!skills.is_empty()).then(|| view! {
+                                                <span class="ob-bot-pending-skills">{skills}</span>
+                                            })}
+                                            {position.map(|position| view! {
+                                                <span class="ob-bot-pending-position">
+                                                    {move || t_string!(i18n, bot_work.pending_position, position = position).to_owned()}
+                                                </span>
+                                            })}
+                                            <Timestamp at=submitted_at />
+                                        </p>
+                                        <TechnicalDetails copy=connection.clone()>
+                                            <code>{connection.clone()}</code>
+                                            <span>{move || t_string!(i18n, bot_work.pending_model_revision, revision = revision).to_owned()}</span>
+                                        </TechnicalDetails>
+                                        <div class="ob-bot-pending-actions">
+                                            <Button
+                                                variant=ButtonVariant::Ghost
+                                                size=ButtonSize::Small
+                                                disabled=busy
+                                                on_activate=move |_| act.run((PendingAction::Withdraw, withdraw_input.clone()))
+                                            >
+                                                {move || t!(i18n, bot_work.pending_withdraw)}
+                                            </Button>
+                                            {held.then(|| view! {
+                                                <Button
+                                                    variant=ButtonVariant::Ghost
+                                                    size=ButtonSize::Small
+                                                    disabled=busy
+                                                    on_activate=move |_| act.run((PendingAction::Release, release_input.clone()))
+                                                >
+                                                    {move || t!(i18n, bot_work.pending_release)}
+                                                </Button>
+                                            })}
+                                        </div>
+                                    </li>
+                                }
+                            }
+                        />
+                    </ul>
+                </Show>
+            </section>
+        </Show>
+    }
+}
+
+/// Zero DOM is rendered when there are no retained inputs, no read error, and no action receipt.
+const fn should_render_pending_bar(items_empty: bool, failed: bool, has_notice: bool) -> bool {
+    !items_empty || failed || has_notice
+}
+
+/// Single-line compact bar summary for queued and held inputs above the composer.
+fn pending_bar_text(locale: Locale, items: &[PendingInput]) -> String {
+    let pending_count = items
+        .iter()
+        .filter(|item| item.held_reason.is_none())
+        .count();
+    let held_count = items.len().saturating_sub(pending_count);
+    match (pending_count, held_count) {
+        (0, 0) => String::new(),
+        (pending, 0) => td_string!(locale, bot_work.pending_bar_summary, count = pending),
+        (0, held) => td_string!(locale, bot_work.pending_bar_held, count = held),
+        (pending, held) => format!(
+            "{} · {}",
+            td_string!(locale, bot_work.pending_bar_summary, count = pending),
+            td_string!(locale, bot_work.pending_bar_held, count = held)
+        ),
     }
 }
 
@@ -283,7 +361,7 @@ fn pending_notice_text(locale: Locale, notice: &PendingNotice) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openbot_contracts::versioned_model_selection::{
+    use openmybot_contracts::versioned_model_selection::{
         ModelSelectionIntentSource, RunModelSelectionV2,
     };
     use time::OffsetDateTime;
@@ -394,6 +472,34 @@ mod tests {
         assert_eq!(
             notice(PendingAction::Withdraw, Err(ApiError::Network)),
             notice(PendingAction::Release, Err(ApiError::Forbidden))
+        );
+    }
+
+    #[test]
+    fn pending_bar_hides_when_empty_and_clean_and_summarizes_queued_and_held_counts() {
+        assert!(!should_render_pending_bar(true, false, false));
+        assert!(should_render_pending_bar(false, false, false));
+        assert!(should_render_pending_bar(true, true, false));
+        assert!(should_render_pending_bar(true, false, true));
+
+        let queued = input("a", PendingInputState::Pending, None);
+        let held = input(
+            "b",
+            PendingInputState::Held,
+            Some(PendingInputHeldReason::StoppedByUser),
+        );
+        assert_eq!(pending_bar_text(Locale::en, &[]), "");
+        assert_eq!(
+            pending_bar_text(Locale::en, std::slice::from_ref(&queued)),
+            "1 waiting in queue"
+        );
+        assert_eq!(
+            pending_bar_text(Locale::en, std::slice::from_ref(&held)),
+            "1 paused"
+        );
+        assert_eq!(
+            pending_bar_text(Locale::en, &[queued, held]),
+            "1 waiting in queue · 1 paused"
         );
     }
 }

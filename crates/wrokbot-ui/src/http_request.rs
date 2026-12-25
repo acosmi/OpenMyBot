@@ -92,10 +92,24 @@ impl Request {
     }
 }
 
+/// Check whether a response carries a `Cache-Control: no-store` directive.
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+pub(crate) fn has_no_store(response: &gloo_net::http::Response) -> bool {
+    response
+        .headers()
+        .get("Cache-Control")
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("no-store"))
+        })
+}
+
 /// Share the browser body wait while keeping each existing typed DTO and receipt validator.
 #[cfg(target_arch = "wasm32")]
 #[inline(never)]
-fn read_body(
+pub(crate) fn read_body(
     response: &gloo_net::http::Response,
 ) -> std::pin::Pin<
     Box<

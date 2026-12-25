@@ -7,7 +7,7 @@ use crate::{
     permission::PermissionReplyTarget,
     protocol::{LineError, acp as proto_acp, sdk as proto_sdk},
 };
-use openbot_application::ProviderEvent;
+use openmybot_application::ProviderEvent;
 use serde_json::Value;
 
 /// One child permission request normalized across driver surfaces.

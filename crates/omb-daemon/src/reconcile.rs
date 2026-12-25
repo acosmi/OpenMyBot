@@ -6,8 +6,8 @@ use omb_store::{
     confirm_prepared_run, delete_expired, deny_undecided_permissions, end_session,
     list_orphan_sessions, mark_sending_unknown, record_terminal, unfinished_runs,
 };
-use openbot_application::ApplicationService;
-use openbot_contracts::{
+use openmybot_application::ApplicationService;
+use openmybot_contracts::{
     command::{
         AppCommand, AppEvent, AppReply, SubscriptionRequest, ThreadForegroundRunState,
         ThreadRunEventKind,
@@ -15,7 +15,7 @@ use openbot_contracts::{
     error::AppError,
     ids::{RunId, ThreadId},
 };
-use openbot_server::SingleUserAuthResolver;
+use openmybot_server::SingleUserAuthResolver;
 use rustix::process::{Pid, Signal};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -325,15 +325,15 @@ pub(crate) mod tests {
     };
     use omb_hostdriver::HostDriverConfig;
     use omb_store::{Decided, Decision, testkit};
-    use openbot_application::{
+    use openmybot_application::{
         BeginDelegatedThreadRun, DelegatedUntrustedMaterial, RunTerminalKind, RunTerminalNotice,
     };
-    use openbot_contracts::{
+    use openmybot_contracts::{
         auth::DelegationSource,
         ids::{ActorId, BotId},
     };
-    use openbot_domain::vault::{SecretBytes, SecretKind, SecretPrincipal, ServiceId};
-    use openbot_infra::auth::single_user::SINGLE_USER_ACTOR_ID;
+    use openmybot_domain::vault::{SecretBytes, SecretKind, SecretPrincipal, ServiceId};
+    use openmybot_infra::auth::single_user::SINGLE_USER_ACTOR_ID;
     use serde_json::Value;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use tokio::{

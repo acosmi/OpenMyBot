@@ -4,8 +4,8 @@ use core::fmt::Write as _;
 use std::collections::BTreeMap;
 
 use leptos::prelude::*;
-use openbot_contracts::sandboxed::SaveSandboxedComponentRequest;
-use openbot_contracts::sandboxed::{
+use openmybot_contracts::sandboxed::SaveSandboxedComponentRequest;
+use openmybot_contracts::sandboxed::{
     PublishedSandboxedComponent, SandboxedComponentRecord, is_sandboxed_component_name,
 };
 use serde_json::Value;
@@ -178,7 +178,7 @@ struct SandboxEditing {
     core: RwSignal<EditorCore>,
     known: RwSignal<Option<SandboxedComponentRecord>>,
     latest: RwSignal<Option<SandboxedComponentRecord>>,
-    hint: RwSignal<Option<openbot_contracts::revision::RevisionSnapshot>>,
+    hint: RwSignal<Option<openmybot_contracts::revision::RevisionSnapshot>>,
     frozen: RwSignal<Option<FrozenDraft>>,
     reading: RwSignal<bool>,
     read_error: RwSignal<Option<ApiError>>,
@@ -499,7 +499,7 @@ fn recover_draft(
                     return;
                 }
                 if let Some(hint) = editing.hint.get_untracked() {
-                    let current = openbot_contracts::revision::RevisionSnapshot::from_public(
+                    let current = openmybot_contracts::revision::RevisionSnapshot::from_public(
                         record.editing_revision,
                         record.updated_at,
                         &record,
@@ -760,6 +760,11 @@ pub fn SandboxPlaygroundPage() -> impl IntoView {
                 title=move || t_string!(i18n, admin.playground_title).to_owned()
                 description=move || t_string!(i18n, admin.playground_intro).to_owned()
             />
+            {crate::api::desktop_transport::is_tauri_host().then(|| view! {
+                <div id="playground-desktop-note" class="ob-readonly-capability-bar" role="status">
+                    {move || t!(i18n, admin.playground_desktop_preview_note)}
+                </div>
+            })}
             <div class="ob-playground-actions">
                 <Button
                     variant=ButtonVariant::Chip

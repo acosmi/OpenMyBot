@@ -2,13 +2,15 @@
 
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
-use openbot_contracts::policy::{
+use openmybot_contracts::policy::{
     ActionPolicyDocument, ActionPolicyMode, MAX_ACTION_POLICY_EXPRESSION_BYTES,
 };
-use openbot_contracts::text::trim_ecmascript;
+use openmybot_contracts::text::trim_ecmascript;
 
+use crate::api::desktop_transport::is_tauri_host;
 #[cfg(target_arch = "wasm32")]
-use crate::api::{load_action_policy, save_action_policy};
+use crate::api::{ApiError, load_action_policy, save_action_policy};
+use crate::features::admin::server_only_admin_surfaces_visible;
 use crate::features::layout::{PageEmpty, PageHeader, PageSection, PageShell, PageWidth};
 use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;
@@ -145,6 +147,8 @@ pub fn AdminBoundariesPage() -> impl IntoView {
         save_baseline(policy, save, BaselineShape::DefaultDeny);
     };
 
+    let show_audit_link = server_only_admin_surfaces_visible(is_tauri_host());
+
     view! {
         <PageShell width=PageWidth::Content>
             <PageHeader
@@ -152,9 +156,11 @@ pub fn AdminBoundariesPage() -> impl IntoView {
                 title=move || t_string!(i18n, boundaries.title).to_owned()
                 description=move || t_string!(i18n, boundaries.intro).to_owned()
             />
-            <p class="ob-boundaries-audit-link">
-                <a href="/admin/audit">{move || t!(i18n, boundaries.open_audit)}</a>
-            </p>
+            {show_audit_link.then(|| view! {
+                <p class="ob-boundaries-audit-link">
+                    <a href="/admin/audit">{move || t!(i18n, boundaries.open_audit)}</a>
+                </p>
+            })}
             <Show when=move || loading.get()>
                 <div class="ob-loading" role="status">
                     <IconView icon=Icon::LoaderCircle size=IconSize::Navigation />
@@ -316,10 +322,9 @@ pub fn AdminBoundariesPage() -> impl IntoView {
                     </Show>
 
                     <ul class="ob-boundary-presets">
-                        <For
-                            each=move || BOUNDARY_PRESETS
-                            key=|preset| preset.kind
-                            children=move |preset| {
+                        {BOUNDARY_PRESETS
+                            .into_iter()
+                            .map(|preset| {
                                 let add = move |_| {
                                     draft_error.set(None);
                                     match add_deny_rule(
@@ -351,8 +356,8 @@ pub fn AdminBoundariesPage() -> impl IntoView {
                                         <span>{move || preset_cost(i18n, preset.kind)}</span>
                                     </li>
                                 }
-                            }
-                        />
+                            })
+                            .collect_view()}
                     </ul>
                 </PageSection>
 
@@ -511,6 +516,8 @@ fn dispatch_policy_save(
     #[cfg(target_arch = "wasm32")]
     {
         let writes = expect_context::<crate::configuration_writes::ConfigurationWrites>();
+        let capabilities =
+            use_context::<crate::runtime_capabilities::RuntimeCapabilitiesDirectory>();
         let start_worker = move || {
             leptos::task::spawn_local_scoped_with_cancellation(async move {
                 match save_action_policy(&intent.document).await {
@@ -521,11 +528,18 @@ fn dispatch_policy_save(
                         }
                         draft_error.set(None);
                         saved.set(true);
+                        if let Some(directory) = capabilities {
+                            directory.reload();
+                        }
                     }
-                    Err(_) => error.set(!writes.locked(
-                        crate::configuration_writes::ConfigurationKind::Boundaries,
-                        "$policy",
-                    )),
+                    Err(err) => {
+                        if err != ApiError::LocalConfirmationRequired {
+                            error.set(!writes.locked(
+                                crate::configuration_writes::ConfigurationKind::Boundaries,
+                                "$policy",
+                            ));
+                        }
+                    }
                 }
                 pending.set(false);
             });

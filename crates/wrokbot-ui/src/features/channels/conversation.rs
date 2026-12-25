@@ -9,20 +9,22 @@ use core::fmt::Write as _;
 use std::collections::BTreeMap;
 
 use leptos::prelude::*;
-use openbot_contracts::agent::AgentProfile;
+use openmybot_contracts::agent::AgentProfile;
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::command::{AppEvent, SubscriptionRequest, ThreadInputOutcome};
-use openbot_contracts::command::{
+use openmybot_contracts::command::{AppEvent, SubscriptionRequest, ThreadInputOutcome};
+use openmybot_contracts::command::{
     ChannelDetail, PendingInput, PendingInputState, ThreadConversationSnapshot,
     ThreadForegroundRunState, ThreadHistoryMessage, ThreadHistoryRole, ThreadRunAnchor,
     ThreadRunCancellationState, ThreadRunEvent, ThreadRunEventKind,
 };
-use openbot_contracts::components::compiled_component_parameter_schema;
+use openmybot_contracts::components::compiled_component_parameter_schema;
 #[cfg(test)]
-use openbot_contracts::components::{ComponentHumanDecisionAnswer, PendingComponentHumanDecision};
-use openbot_contracts::ids::{BotId, RunId, ThreadId};
-use openbot_contracts::sandboxed::is_sandboxed_component_name;
-use openbot_contracts::text::trim_ecmascript;
+use openmybot_contracts::components::{
+    ComponentHumanDecisionAnswer, PendingComponentHumanDecision,
+};
+use openmybot_contracts::ids::{BotId, RunId, ThreadId};
+use openmybot_contracts::sandboxed::is_sandboxed_component_name;
+use openmybot_contracts::text::trim_ecmascript;
 use sha2::{Digest, Sha256};
 
 use super::artifacts::ArtifactSourceObserver;
@@ -35,14 +37,14 @@ use crate::api::desktop_transport::{
 use crate::api::mint_run_id;
 #[cfg(target_arch = "wasm32")]
 use crate::api::{
-    begin_thread_run_with_skills_and_model, cancel_thread_run, list_pending_inputs, load_agent,
-    load_thread_conversation, mint_thread_id, stop_thread_work, submit_thread_input,
-    thread_event_stream_path,
+    begin_thread_run_v2, begin_thread_run_with_skills_and_model, cancel_thread_run,
+    list_pending_inputs, load_agent, load_thread_conversation, mint_thread_id, stop_thread_work,
+    submit_thread_input, thread_event_stream_path,
 };
 use crate::features::agents::{AgentPresence, AgentPresenceState, use_agent_directory};
 #[cfg(target_arch = "wasm32")]
 use crate::features::bot_threads::attention::read_attention_index;
-use crate::features::bot_threads::model::ModelComposerV2;
+use crate::features::bot_threads::model::{ModelComposerV2, source_badge_label};
 use crate::features::bot_threads::pending::PendingInputsPanel;
 #[cfg(target_arch = "wasm32")]
 use crate::features::bot_threads::pending::pending_position;
@@ -73,12 +75,15 @@ use crate::features::memory::remember::{RememberDialog, RememberReview, Remember
 use crate::features::threads::tool_name::read_tool_name;
 use crate::features::threads::tool_result::for_display;
 use crate::i18n::{Locale, t, t_string, td_string, use_i18n};
+use crate::icons::Icon;
 use crate::primitives::{
     Avatar, AvatarSize, Badge, BadgeTone, Bubble, BubbleKind, Button, ButtonSize, ButtonVariant,
-    Message, MessageAlign, MessageAvatar, MessageContent, MessageFooter, MessageHeader,
-    MessageScroller, MessageScrollerButton, MessageScrollerContent, MessageScrollerItem,
-    MessageScrollerViewport, Notice, NoticeTone, TechnicalDetails, Textarea, use_sidebar,
+    IconSize, IconView, Message, MessageAlign, MessageAvatar, MessageContent, MessageFooter,
+    MessageHeader, MessageScroller, MessageScrollerButton, MessageScrollerContent,
+    MessageScrollerItem, MessageScrollerViewport, Notice, NoticeTone, TechnicalDetails, Textarea,
+    bot_mascot_src, use_sidebar,
 };
+use crate::runtime_capabilities::RuntimeCapabilitiesDirectory;
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsCast as _;
@@ -272,6 +277,7 @@ fn action_read_allows_stop(snapshot: &ThreadConversationSnapshot, run: &RunId) -
 fn direct_notice_for(error: crate::api::ApiError) -> Option<DirectNotice> {
     match error {
         crate::api::ApiError::PendingInputLimit => Some(DirectNotice::InputLimit),
+        crate::api::ApiError::RunCostBudgetUnpriced => Some(DirectNotice::UnpricedBudget),
         error if is_definite_rejection(error) => Some(DirectNotice::Rejected),
         _ => None,
     }
@@ -293,6 +299,7 @@ fn direct_notice_text(locale: Locale, notice: DirectNotice) -> String {
     match notice {
         DirectNotice::ModelRequired => td_string!(locale, bot_work.model_required),
         DirectNotice::InputLimit => td_string!(locale, bot_work.input_limit),
+        DirectNotice::UnpricedBudget => td_string!(locale, channels.submit_unpriced_budget),
         DirectNotice::Rejected => td_string!(locale, channels.submit_rejected),
         DirectNotice::StopRejected => td_string!(locale, bot_work.stop_rejected),
         DirectNotice::StopUnconfirmed => td_string!(locale, channels.cancel_error),
@@ -953,6 +960,8 @@ enum DirectNotice {
     ModelRequired,
     /// The conversation already holds the full pending and held budget.
     InputLimit,
+    /// The selected model is unpriced while a per-run cost limit is active.
+    UnpricedBudget,
     /// The Server refused the submission; nothing was accepted.
     Rejected,
     /// The Server refused the stop; nothing was held or cancelled.
@@ -1067,9 +1076,13 @@ fn ConversationSurface(
         Signal::derive(move || model_support.get() == Some(true)),
         Signal::derive(move || agent_id.get_value()),
     );
-    // The direct assistant submits through `SubmitThreadInput`, which accepts only a v2 body
-    // with a `custom` selection. Its choice comes from the owner's custom model catalog and is
-    // never the channel picker's v1 selection.
+    let channel_model_v2 = ModelComposerV2::new_for_channel(
+        Signal::derive(move || !direct && model_support.get() == Some(true)),
+        Signal::derive(move || agent_id.get_value()),
+    );
+    let caps = use_context::<RuntimeCapabilitiesDirectory>();
+    // The direct assistant submits through `SubmitThreadInput`, which accepts a v2 body
+    // carrying the frozen catalog selection from any enabled v2 model source.
     let direct_model = ModelComposerV2::new(Signal::derive(move || {
         direct && model_support.get() == Some(true)
     }));
@@ -1099,7 +1112,7 @@ fn ConversationSurface(
     let queued = RwSignal::new(Vec::<QueuedMessage>::new());
     let queue_skills_invalid = Signal::derive(move || {
         queued.get().iter().any(|item| {
-            !openbot_contracts::command::valid_selected_skill_slugs(
+            !openmybot_contracts::command::valid_selected_skill_slugs(
                 &item.intent.selected_skill_slugs,
             )
         })
@@ -1113,6 +1126,15 @@ fn ConversationSurface(
     let resumable = RwSignal::new(None::<PendingTurn>);
     let resumable_recovery = RwSignal::new(None::<RunRecovery>);
     let submissions = expect_context::<RunSubmissionActions>();
+    let use_channel_v2 = Signal::derive(move || {
+        if direct {
+            return false;
+        }
+        if let Some(attempt) = resumable.get() {
+            return attempt.model_selection_v2.is_some();
+        }
+        caps.is_some_and(RuntimeCapabilitiesDirectory::model_selection_v2_ready)
+    });
     // Direct input recovery uses the same app-owned barrier as the other send entries.
     let direct_retry = Signal::derive(move || if direct { resumable.get() } else { None });
     Effect::new(move |_| {
@@ -1141,7 +1163,14 @@ fn ConversationSurface(
         if direct {
             direct_model.selected.set(intent.model_selection_v2.clone());
             direct_local_item.set(Some(intent.clone()));
+        } else if intent.model_selection_v2.is_some() {
+            model_composer.clear();
+            channel_model_v2.restore_selection(
+                intent.model_selection_v2.clone(),
+                Some(intent.agent_id.clone()),
+            );
         } else {
+            channel_model_v2.clear();
             model_composer.restore_selection(
                 intent.model_selection.clone(),
                 Some(intent.agent_id.clone()),
@@ -1429,16 +1458,32 @@ fn ConversationSurface(
                 return;
             };
             artifact_source.stage_begin(&attempt);
-            let result = begin_thread_run_with_skills_and_model(
-                resolved_thread,
-                &attempt.agent_id,
-                &attempt.run_id,
-                attempt.anchor.clone(),
-                &attempt.message,
-                &attempt.selected_skill_slugs,
-                attempt.model_selection.as_ref(),
-            )
-            .await;
+            let result = match attempt.model_selection_v2.as_ref() {
+                Some(selection_v2) => {
+                    begin_thread_run_v2(
+                        resolved_thread,
+                        &attempt.agent_id,
+                        &attempt.run_id,
+                        attempt.anchor.clone(),
+                        &attempt.message,
+                        &attempt.selected_skill_slugs,
+                        selection_v2,
+                    )
+                    .await
+                }
+                None => {
+                    begin_thread_run_with_skills_and_model(
+                        resolved_thread,
+                        &attempt.agent_id,
+                        &attempt.run_id,
+                        attempt.anchor.clone(),
+                        &attempt.message,
+                        &attempt.selected_skill_slugs,
+                        attempt.model_selection.as_ref(),
+                    )
+                    .await
+                }
+            };
             artifact_source.begin_reply(&attempt.run_id, result.as_ref().map_err(|_| ()));
             match &result {
                 Ok(_) => ticket.accepted(),
@@ -1467,9 +1512,12 @@ fn ConversationSurface(
                             && skill_composer.selected.get_untracked()
                                 == attempt.selected_skill_slugs
                             && model_composer.selected.get_untracked() == attempt.model_selection
+                            && channel_model_v2.selected.get_untracked()
+                                == attempt.model_selection_v2
                         {
                             skill_composer.clear();
                             model_composer.clear();
+                            channel_model_v2.clear();
                         }
                         if current.active_run_id.is_none()
                             && action_read.same_observed_foreground(&current)
@@ -1508,9 +1556,11 @@ fn ConversationSurface(
                     if draft.get_untracked() == attempt.message
                         && skill_composer.selected.get_untracked() == attempt.selected_skill_slugs
                         && model_composer.selected.get_untracked() == attempt.model_selection
+                        && channel_model_v2.selected.get_untracked() == attempt.model_selection_v2
                     {
                         skill_composer.clear();
                         model_composer.clear();
+                        channel_model_v2.clear();
                     }
                     resumable.set(None);
                     resumable_recovery.set(None);
@@ -1519,24 +1569,17 @@ fn ConversationSurface(
                     reload_generation.update(|value| *value = value.saturating_add(1));
                 }
                 Err(error) => {
-                    let definite = matches!(
-                        error,
-                        crate::api::ApiError::NotFound
-                            | crate::api::ApiError::Forbidden
-                            | crate::api::ApiError::Unauthorized
-                            | crate::api::ApiError::Conflict
-                    );
+                    let definite = is_definite_rejection(error);
                     if definite {
                         resumable.set(None);
                         resumable_recovery.set(None);
                         begin_unknown.set(false);
-                        send_notice.set(Some(if error == crate::api::ApiError::Conflict {
-                            SubmissionNotice::Conflict
-                        } else {
-                            SubmissionNotice::Rejected
-                        }));
+                        send_notice.set(Some(crate::features::channels::new::definite_notice(
+                            Some(error),
+                        )));
                         skill_composer.reload();
                         model_composer.directory_reload();
+                        channel_model_v2.reload();
                     } else if submissions.has_barrier() {
                         resumable_recovery.set(Some(recovery));
                         begin_unknown.set(true);
@@ -1735,15 +1778,29 @@ fn ConversationSurface(
             direct_submit.run((intent, false));
             return;
         }
-        if let Some(model_notice) = model_notice(model_composer.selection_status()) {
-            send_notice.set(Some(model_notice));
-            return;
-        }
-        let model_selection = match model_composer.freeze() {
-            Ok(selection) => selection,
-            Err(_) => {
-                send_notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
+        let (model_selection, model_selection_v2) = if use_channel_v2.get_untracked() {
+            if let Some(model_notice) = model_notice(channel_model_v2.selection_status()) {
+                send_notice.set(Some(model_notice));
                 return;
+            }
+            match channel_model_v2.freeze_channel() {
+                Ok(selection_v2) => (None, selection_v2),
+                Err(_) => {
+                    send_notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
+                    return;
+                }
+            }
+        } else {
+            if let Some(model_notice) = model_notice(model_composer.selection_status()) {
+                send_notice.set(Some(model_notice));
+                return;
+            }
+            match model_composer.freeze() {
+                Ok(selection) => (selection, None),
+                Err(_) => {
+                    send_notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
+                    return;
+                }
             }
         };
         let intent = RunIntent {
@@ -1754,7 +1811,7 @@ fn ConversationSurface(
             message: composer_draft.text,
             selected_skill_slugs: composer_draft.command_ids,
             model_selection,
-            model_selection_v2: None,
+            model_selection_v2,
         };
         let current = queued.get_untracked();
         let transition = reduce_queue(
@@ -1771,6 +1828,7 @@ fn ConversationSurface(
         if submitted_queued {
             skill_composer.clear();
             model_composer.clear();
+            channel_model_v2.clear();
         }
         if let Some(run) = run {
             send_now.run(run);
@@ -1988,8 +2046,19 @@ fn ConversationSurface(
     let composer_model = if direct {
         ComposerModel::Direct(direct_model)
     } else {
-        ComposerModel::Run(model_composer)
+        ComposerModel::Channel {
+            v1: model_composer,
+            v2: channel_model_v2,
+            use_v2: use_channel_v2,
+        }
     };
+    let active_channel_model_status = Signal::derive(move || {
+        if use_channel_v2.get() {
+            channel_model_v2.selection_status()
+        } else {
+            model_composer.selection_status()
+        }
+    });
     let notices = Signal::derive(move || {
         let locale = i18n.get_locale();
         let mut notices = Vec::new();
@@ -2018,7 +2087,7 @@ fn ConversationSurface(
         notices.extend(submission_slot_notice(
             i18n,
             send_notice.get(),
-            model_composer.selection_status(),
+            active_channel_model_status.get(),
             show_channels,
         ));
         if begin_unknown.get() && !direct {
@@ -2187,16 +2256,6 @@ fn ConversationSurface(
                 <MessageScrollerViewport>
                     <MessageScrollerContent busy=busy>
                         <crate::features::approvals::InlineToolApprovals run=Signal::derive(move || { let state = state.get(); state.active_run_id.or_else(||state.observed_run.map(|row| row.run)) }) />
-                        <Show when=move || {
-                            !loading.get()
-                                && state.get().messages.is_empty()
-                                && state.get().streaming_text.is_empty()
-                                && !component_attention.has_for_run(state.get().active_run_id)
-                                && !remote_attention.has_for_run(state.get().active_run_id)
-                                && !tool_attention.has_for_run(state.get().active_run_id)
-                        }>
-                            <p class="ob-page-empty">{move || t!(i18n, channels.conversation_empty)}</p>
-                        </Show>
                         <For
                             each=move || state.get().messages
                             key=|message| (message.id.clone(), message.content.clone(), message.component.as_ref().and_then(|c| c.result.clone()), message.component.as_ref().and_then(|c| c.error_code.clone()), message.tool.as_ref().map(|tool| (tool.call_id.clone(),tool.agent_id.clone(),tool.result.clone(),tool.error_code.clone())))
@@ -2229,11 +2288,19 @@ fn ConversationSurface(
                                         >
                                             <MessageAvatar>
                                                 <span aria-hidden="true">
-                                                    <Avatar
-                                                        principal_id=streaming_agent_seed.get_value()
-                                                        name=streaming_agent_name.get_value()
-                                                        size=AvatarSize::Small
-                                                    />
+                                                    {
+                                                        let seed = streaming_agent_seed.get_value();
+                                                        let name = streaming_agent_name.get_value();
+                                                        let mascot = bot_mascot_src(&seed, Some(&name));
+                                                        view! {
+                                                            <Avatar
+                                                                principal_id=seed
+                                                                name=name
+                                                                image_src=mascot
+                                                                size=AvatarSize::Small
+                                                            />
+                                                        }
+                                                    }
                                                 </span>
                                             </MessageAvatar>
                                             <MessageContent>
@@ -2299,20 +2366,34 @@ fn ConversationSurface(
                                         .map(|agent| agent.name.clone())
                                 });
                                 let assistant = assistant.unwrap_or_else(|| t_string!(i18n, channels.unlisted_assistant).to_owned());
-                                let model = message.intent.model_selection.as_ref().map_or_else(
-                                    || t_string!(i18n, models.use_agent_default).to_owned(),
-                                    |_| t_string!(i18n, bot_work.pending_model_snapshot).to_owned(),
-                                );
-                                let model_details = message.intent.model_selection.as_ref().map(|selection| {
-                                    let connection = selection.connection_id.clone();
-                                    let revision = selection.expected_revision;
-                                    view! {
-                                        <TechnicalDetails copy=connection.clone()>
-                                            <code>{connection}</code>
+                                let model = if let Some(selection_v2) = message.intent.model_selection_v2.as_ref() {
+                                    source_badge_label(i18n.get_locale(), selection_v2.source()).to_owned()
+                                } else if message.intent.model_selection.is_some() {
+                                    t_string!(i18n, bot_work.pending_model_snapshot).to_owned()
+                                } else {
+                                    t_string!(i18n, models.use_agent_default).to_owned()
+                                };
+                                let model_details = if let Some(selection_v2) = message.intent.model_selection_v2.as_ref() {
+                                    let model_id = selection_v2.model_id().to_owned();
+                                    let revision = selection_v2.expected_catalog_revision();
+                                    Some(view! {
+                                        <TechnicalDetails copy=model_id.clone()>
+                                            <code>{model_id}</code>
                                             <span>{move || t_string!(i18n, bot_work.pending_model_revision, revision = revision).to_owned()}</span>
                                         </TechnicalDetails>
-                                    }
-                                });
+                                    })
+                                } else {
+                                    message.intent.model_selection.as_ref().map(|selection| {
+                                        let connection = selection.connection_id.clone();
+                                        let revision = selection.expected_revision;
+                                        view! {
+                                            <TechnicalDetails copy=connection.clone()>
+                                                <code>{connection}</code>
+                                                <span>{move || t_string!(i18n, bot_work.pending_model_revision, revision = revision).to_owned()}</span>
+                                            </TechnicalDetails>
+                                        }
+                                    })
+                                };
                                 let intent_summary = t_string!(i18n, channels.queued_intent_snapshot, assistant=assistant, model=model).to_owned();
                                 let remove_label = t_string!(
                                     i18n,
@@ -2331,7 +2412,9 @@ fn ConversationSurface(
                                             >
                                                 <MessageContent>
                                                     <Bubble kind=BubbleKind::User>
-                                                        <div class="ob-skill-chips">{message.intent.selected_skill_slugs.into_iter().map(|slug| view! { <code>{format!("/{slug}")}</code> }).collect_view()}</div>
+                                                        {(!message.intent.selected_skill_slugs.is_empty()).then(|| view! {
+                                                            <div class="ob-skill-chips">{message.intent.selected_skill_slugs.into_iter().map(|slug| view! { <code>{format!("/{slug}")}</code> }).collect_view()}</div>
+                                                        })}
                                                         <p class="ob-transcript-text">{visible_text}</p>
                                                     </Bubble>
                                                     <MessageFooter>
@@ -2378,7 +2461,9 @@ fn ConversationSurface(
                                             >
                                                 <MessageContent>
                                                     <Bubble kind=BubbleKind::User>
-                                                        <div class="ob-skill-chips">{intent.selected_skill_slugs.into_iter().map(|slug| view! { <code>{format!("/{slug}")}</code> }).collect_view()}</div>
+                                                        {(!intent.selected_skill_slugs.is_empty()).then(|| view! {
+                                                            <div class="ob-skill-chips">{intent.selected_skill_slugs.into_iter().map(|slug| view! { <code>{format!("/{slug}")}</code> }).collect_view()}</div>
+                                                        })}
                                                         <p class="ob-transcript-text">{visible_text}</p>
                                                     </Bubble>
                                                     <MessageFooter>
@@ -2406,16 +2491,6 @@ fn ConversationSurface(
                             }}
                         </Notice>
                     </Show>
-                    {direct_work.get_value().map(|work| view! {
-                        <PendingInputsPanel
-                            thread=work.thread
-                            assistant=agent_name.clone()
-                            items=Signal::derive(move || pending_items.get())
-                            loading=Signal::derive(move || pending_loading.get())
-                            failed=Signal::derive(move || pending_failed.get())
-                            on_changed=refresh_pending
-                        />
-                    })}
                     </MessageScrollerContent>
                 </MessageScrollerViewport>
                 <MessageScrollerButton
@@ -2424,13 +2499,33 @@ fn ConversationSurface(
             </MessageScroller>
             <ComputerWorkspace activity=Signal::derive(move || {
                 state.get().messages.into_iter().filter(|m| matches!(m.kind, TranscriptKind::ToolCall | TranscriptKind::ToolResult | TranscriptKind::Component)).rev().take(100).map(|m| {
-                    let label = if m.kind == TranscriptKind::ToolResult { t_string!(i18n, channels.tool_result_label).to_owned() } else { m.content.chars().take(160).collect() };
+                    let label = if m.kind == TranscriptKind::ToolResult {
+                        t_string!(i18n, channels.tool_result_label).to_owned()
+                    } else if m.kind == TranscriptKind::ToolCall {
+                        if m.content.is_empty() {
+                            t_string!(i18n, channels.tool_unrecognized).to_owned()
+                        } else {
+                            read_tool_name(&m.content).label
+                        }
+                    } else {
+                        m.content.chars().take(160).collect()
+                    };
                     let output = m.tool.and_then(|tool|match (tool.error_code,tool.result) { (Some(code),result)=>Some(format!("{code}\n{}",result.unwrap_or_default())),(None,result)=>result }).or_else(||m.component.and_then(|c| c.result)).unwrap_or(m.content);
                     WorkspaceActivity { id: m.id, label, output }
                 }).collect()
             }) observation=Signal::derive(move || state.get().observed_run) thread=thread_id.into()/>
             <RememberDialog review=remember_review/>
             <div class="ob-conversation-input">
+                {direct_work.get_value().map(|work| view! {
+                    <PendingInputsPanel
+                        thread=work.thread
+                        assistant=streaming_agent_name.get_value()
+                        items=Signal::derive(move || pending_items.get())
+                        loading=Signal::derive(move || pending_loading.get())
+                        failed=Signal::derive(move || pending_failed.get())
+                        on_changed=refresh_pending
+                    />
+                })}
                 <StatusSlot notices/>
                 <super::composer::presentation::ComposerFrame active=true busy=Signal::derive(move || submitting.get())>
                 <Textarea
@@ -2461,36 +2556,81 @@ fn ConversationSurface(
         </div>
         </ConversationWorkspace>
     }
+    .into_any()
 }
 
 #[component]
-fn ToolTranscriptCard(tool: TranscriptTool) -> impl IntoView {
+fn ToolTranscriptCard(activity_id: String, tool: TranscriptTool) -> impl IntoView {
     let i18n = use_i18n();
     let display = read_tool_name(&tool.name);
     let controls = expect_context::<WorkspaceControls>();
     let recorded = tool.result.is_some();
-    let error = tool.error_code.clone();
-    let failed = error.is_some();
+    let failed = tool.error_code.is_some();
     let data_call = tool.call_id.clone();
-    let computer = tool.name.starts_with("computer_");
+    let tool_name = tool.name.clone();
+    let computer = tool.name.starts_with("computer_")
+        || matches!(
+            tool.name.as_str(),
+            "native_list_targets" | "native_observe" | "native_perform_action"
+        );
     let unnamed = tool.name.is_empty();
     let label = display.label;
-    let technical = [
-        tool.call_id,
-        tool.agent_id.map(|id| id.as_str().to_owned()),
-        error,
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>();
-    view! { <article class="ob-tool-card" data-tool-call=data_call data-tool-state=if failed { "review" } else if recorded { "recorded" } else { "waiting" }>
-        <header><strong>{move || if unnamed { t_string!(i18n, channels.tool_unrecognized).to_owned() } else { label.clone() }}</strong>{display.detail.map(|detail| view! { <span>{detail}</span> })}
-            <span class="ob-tool-state">{move || if failed { t_string!(i18n, channels.tool_record_error).to_owned() } else if recorded { t_string!(i18n, channels.tool_result_recorded).to_owned() } else { t_string!(i18n, channels.tool_waiting_result).to_owned() }}</span>
-            <Button variant=ButtonVariant::Ghost size=ButtonSize::Small on_activate=move |_| controls.show(if computer { WorkspaceTab::Computer } else { WorkspaceTab::Results })>{move || t!(i18n, gallery.details)}</Button>
-        </header>
-        {(!technical.is_empty()).then(|| view! { <div class="ob-tool-source"><TechnicalDetails copy=technical.join("\n")>{technical.into_iter().map(|value| view! { <code>{value}</code> }).collect_view()}</TechnicalDetails></div> })}
-        {tool.result.map(|result| view! { <details><summary>{move || t!(i18n, channels.tool_result_label)}</summary><pre>{result}</pre></details> })}
-    </article> }
+    let detail = display.detail;
+    let icon = if computer {
+        Icon::Monitor
+    } else if failed {
+        Icon::CircleAlert
+    } else if recorded {
+        Icon::CircleCheck
+    } else {
+        Icon::SquareTerminal
+    };
+    let tab = if computer {
+        WorkspaceTab::Computer
+    } else {
+        WorkspaceTab::Results
+    };
+    let open_id = StoredValue::new(activity_id);
+    view! {
+        <button
+            type="button"
+            class="ob-tool-strip"
+            data-tool-call=data_call
+            data-tool-state=if failed { "review" } else if recorded { "recorded" } else { "waiting" }
+            on:click=move |_| controls.show_activity(Some(open_id.get_value()), tab)
+        >
+            <IconView icon size=IconSize::Inline />
+            <span class="ob-tool-strip-name">
+                {move || if unnamed {
+                    t_string!(i18n, channels.tool_unrecognized).to_owned()
+                } else if tool_name == "native_list_targets" {
+                    t_string!(i18n, computer.native_tool_list_targets).to_owned()
+                } else if tool_name == "native_observe" {
+                    t_string!(i18n, computer.native_tool_observe).to_owned()
+                } else if tool_name == "native_perform_action" {
+                    t_string!(i18n, computer.native_tool_perform_action).to_owned()
+                } else {
+                    match &detail {
+                        Some(server) => format!("{label} · {server}"),
+                        None => label.clone(),
+                    }
+                }}
+            </span>
+            <span class="ob-tool-state">
+                {move || if failed {
+                    t_string!(i18n, channels.tool_record_error).to_owned()
+                } else if recorded {
+                    t_string!(i18n, channels.tool_result_recorded).to_owned()
+                } else {
+                    t_string!(i18n, channels.tool_waiting_result).to_owned()
+                }}
+            </span>
+            <span class="ob-tool-strip-action inline-flex items-center gap-1">
+                {move || t!(i18n, gallery.details)}
+                <IconView icon=Icon::ChevronRight size=IconSize::Inline />
+            </span>
+        </button>
+    }
 }
 
 #[component]
@@ -2506,6 +2646,7 @@ fn TranscriptMessage(
 ) -> impl IntoView {
     let i18n = use_i18n();
     let artifact_message_id = message.id.clone();
+    let tool_activity_id = message.id.clone();
     let remember_source = StoredValue::new((message.id.clone(), message.content.clone()));
     let can_remember = memory_available
         && matches!(
@@ -2516,9 +2657,14 @@ fn TranscriptMessage(
     let remember = can_remember
         .then(|| UnsyncCallback::new(move |_| on_remember.run(remember_source.get_value())));
     let user = message.kind == TranscriptKind::User;
+    let is_tool = matches!(
+        message.kind,
+        TranscriptKind::ToolCall | TranscriptKind::ToolResult
+    );
     let kind = message.kind;
     let content = message.content;
     let tool = message.tool;
+    let selected_skills = message.selected_skill_slugs;
     let body = match message.component {
         Some(component) => view! {
             <ConversationComponent
@@ -2534,10 +2680,18 @@ fn TranscriptMessage(
             />
         }
         .into_any(),
-        None if tool.is_some() => view! { <ToolTranscriptCard tool=tool.expect("present tool projection")/> }.into_any(),
+        None if tool.is_some() => view! {
+            <ToolTranscriptCard
+                activity_id=tool_activity_id
+                tool=tool.expect("present tool projection")
+            />
+        }
+        .into_any(),
         None => view! {
             <Bubble kind=if user { BubbleKind::User } else { BubbleKind::Assistant }>
-                <div class="ob-skill-chips">{message.selected_skill_slugs.into_iter().map(|slug| view! { <code>{format!("/{slug}")}</code> }).collect_view()}</div>
+                {(!selected_skills.is_empty()).then(|| view! {
+                    <div class="ob-skill-chips">{selected_skills.into_iter().map(|slug| view! { <code>{format!("/{slug}")}</code> }).collect_view()}</div>
+                })}
                 {if kind == TranscriptKind::Assistant { view! { <MarkdownBody content/> }.into_any() } else { view! { <p class="ob-transcript-text">{content}</p> }.into_any() }}
             </Bubble>
         }
@@ -2545,6 +2699,7 @@ fn TranscriptMessage(
     };
     let avatar_seed = StoredValue::new(agent_seed);
     let avatar_name = StoredValue::new(agent_name);
+    let show_assistant_chrome = !user && !is_tool;
     let label = move || match kind {
         TranscriptKind::User => t_string!(i18n, channels.user_message_label).to_owned(),
         TranscriptKind::Assistant => t_string!(i18n, channels.assistant_message_label).to_owned(),
@@ -2557,36 +2712,40 @@ fn TranscriptMessage(
             message_id=transcript_dom_id(&message.id)
             scroll_anchor=user
         >
-            <Message
-                align=if user { MessageAlign::End } else { MessageAlign::Start }
-                aria_label=label
-            >
-                <MessageAvatar>
-                    <span aria-hidden="true">
-                        <Avatar
-                            principal_id=if user { "current-user".to_owned() } else { avatar_seed.get_value() }
-                            name=if user {
-                                t_string!(i18n, channels.you).to_owned()
-                            } else {
-                                avatar_name.get_value()
-                            }
-                            size=AvatarSize::Small
+            <div class="group">
+                <Message
+                    align=if user { MessageAlign::End } else { MessageAlign::Start }
+                    aria_label=label
+                >
+                    {show_assistant_chrome.then(|| {
+                        let seed = avatar_seed.get_value();
+                        let name = avatar_name.get_value();
+                        let mascot = bot_mascot_src(&seed, Some(&name));
+                        view! {
+                            <MessageAvatar>
+                                <span aria-hidden="true">
+                                    <Avatar
+                                        principal_id=seed
+                                        name=name
+                                        image_src=mascot
+                                        size=AvatarSize::Small
+                                    />
+                                </span>
+                            </MessageAvatar>
+                        }
+                    })}
+                    <MessageContent>
+                        {show_assistant_chrome.then(|| view! {
+                            <MessageHeader>{avatar_name.get_value()}</MessageHeader>
+                        })}
+                        {body}
+                        <MessageActions
+                            on_remember=remember
+                            artifact=user.then_some((artifact_message_id, artifact_source))
                         />
-                    </span>
-                </MessageAvatar>
-                <MessageContent>
-                    <MessageHeader>{move || if user {
-                        t_string!(i18n, channels.you).to_owned()
-                    } else {
-                        avatar_name.get_value()
-                    }}</MessageHeader>
-                    {body}
-                    <MessageActions
-                        on_remember=remember
-                        artifact=user.then_some((artifact_message_id, artifact_source))
-                    />
-                </MessageContent>
-            </Message>
+                    </MessageContent>
+                </Message>
+            </div>
         </MessageScrollerItem>
     }
 }
@@ -2742,6 +2901,10 @@ fn install_conversation_sync(
                 let cursor = artifact_source.bootstrap_cursor(cursor);
                 if is_tauri_host() {
                     let expected_thread = thread.clone();
+                    let reload_requested = std::rc::Rc::new(std::cell::Cell::new(false));
+                    let reload_on_event = std::rc::Rc::clone(&reload_requested);
+                    let reload_on_terminal = std::rc::Rc::clone(&reload_requested);
+                    let reload_on_error = std::rc::Rc::clone(&reload_requested);
                     let handlers = DesktopStructuredHandlers::new(
                         move |event| match apply_thread_stream_event(
                             event,
@@ -2750,14 +2913,25 @@ fn install_conversation_sync(
                             artifact_source,
                         ) {
                             ThreadStreamOutcome::Keep => true,
-                            ThreadStreamOutcome::Reload => false,
+                            ThreadStreamOutcome::Reload => {
+                                reload_on_event.set(true);
+                                false
+                            }
                             ThreadStreamOutcome::Error => {
                                 stream_error.set(true);
                                 false
                             }
                         },
-                        move |_| stream_error.set(true),
-                        move || stream_error.set(true),
+                        move |_| {
+                            if !reload_on_terminal.get() {
+                                stream_error.set(true);
+                            }
+                        },
+                        move || {
+                            if !reload_on_error.get() {
+                                stream_error.set(true);
+                            }
+                        },
                     );
                     match open_desktop_structured(
                         SubscriptionRequest::ThreadEvents {
@@ -2776,13 +2950,18 @@ fn install_conversation_sync(
                             }
                             desktop_connection.set_value(Some(opened));
                             _ = wasm_bindgen_futures::JsFuture::from(finished).await;
+                            desktop_connection.set_value(None);
                         }
                         Err(()) => stream_error.set(true),
                     }
                     if generation.get_untracked() == current_generation
                         && thread_id.get_untracked().as_ref() == Some(&thread)
                     {
-                        thread_reconnect_delay().await;
+                        if desktop_stream_finish_action(reload_requested.get())
+                            == DesktopStreamFinishAction::ReconnectAfterDelay
+                        {
+                            thread_reconnect_delay().await;
+                        }
                         if generation.get_untracked() == current_generation {
                             generation.update(|value| *value = value.saturating_add(1));
                         }
@@ -2945,7 +3124,7 @@ fn open_event_source(
 
 #[cfg(test)]
 mod tests {
-    use openbot_contracts::command::ThreadRunEvent;
+    use openmybot_contracts::command::ThreadRunEvent;
     use time::OffsetDateTime;
 
     use super::*;
@@ -2958,10 +3137,15 @@ mod tests {
             direct_notice_for(ApiError::PendingInputLimit),
             Some(DirectNotice::InputLimit)
         );
+        assert_eq!(
+            direct_notice_for(ApiError::RunCostBudgetUnpriced),
+            Some(DirectNotice::UnpricedBudget)
+        );
         for error in [
             ApiError::PendingInputState,
             ApiError::Conflict,
             ApiError::AnchorUnsupported,
+            ApiError::BadRequest,
             ApiError::Unauthorized,
             ApiError::Forbidden,
             ApiError::NotFound,
@@ -3025,8 +3209,8 @@ mod tests {
             queued_at: time::OffsetDateTime::UNIX_EPOCH,
             message: "next".to_owned(),
             selected_skill_slugs: Vec::new(),
-            model_selection: openbot_contracts::versioned_model_selection::RunModelSelectionV2::new(
-                openbot_contracts::versioned_model_selection::ModelSelectionIntentSource::Custom,
+            model_selection: openmybot_contracts::versioned_model_selection::RunModelSelectionV2::new(
+                openmybot_contracts::versioned_model_selection::ModelSelectionIntentSource::Custom,
                 "01991389-7380-7000-8000-000000000004".to_owned(),
                 3,
                 "custom:01991389-7380-7000-8000-000000000004".to_owned(),
@@ -3037,7 +3221,8 @@ mod tests {
         };
         let mut held = pending.clone();
         held.state = PendingInputState::Held;
-        held.held_reason = Some(openbot_contracts::command::PendingInputHeldReason::StoppedByUser);
+        held.held_reason =
+            Some(openmybot_contracts::command::PendingInputHeldReason::StoppedByUser);
         let running = Some(ThreadForegroundRunState::Running);
         let cancelling = Some(ThreadForegroundRunState::Cancelling);
 
@@ -3529,8 +3714,8 @@ mod tests {
         let answers = BTreeMap::from([(
             pending.decision_id.clone(),
             ComponentHumanDecisionAnswer::Approval(
-                openbot_contracts::components::ComponentApprovalAnswer {
-                    decision: openbot_contracts::components::ComponentApprovalDecision::Approved,
+                openmybot_contracts::components::ComponentApprovalAnswer {
+                    decision: openmybot_contracts::components::ComponentApprovalDecision::Approved,
                     note: None,
                 },
             ),
@@ -4169,5 +4354,33 @@ mod tests {
         );
         assert_eq!(state.cursor, Some(1));
         assert_eq!(state.streaming_text, "existing output new actual output");
+    }
+
+    #[test]
+    fn desktop_ipc_reload_outcome_reloads_immediately_without_reconnect_delay() {
+        assert_eq!(
+            desktop_stream_finish_action(true),
+            DesktopStreamFinishAction::ReloadImmediately
+        );
+        assert_eq!(
+            desktop_stream_finish_action(false),
+            DesktopStreamFinishAction::ReconnectAfterDelay
+        );
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DesktopStreamFinishAction {
+    ReloadImmediately,
+    ReconnectAfterDelay,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+const fn desktop_stream_finish_action(reload_requested: bool) -> DesktopStreamFinishAction {
+    if reload_requested {
+        DesktopStreamFinishAction::ReloadImmediately
+    } else {
+        DesktopStreamFinishAction::ReconnectAfterDelay
     }
 }

@@ -13,7 +13,7 @@ use omb_store::{
         insert_sender_in_for, set_terminal,
     },
 };
-use openbot_application::{
+use openmybot_application::{
     ProviderAdapter, ProviderEvent, ProviderExtensionKey, ProviderFailure, ProviderMessage,
     ProviderMessageRole, ProviderOutputKind, ProviderPortError, ProviderRequest, ProviderRoute,
     ProviderSession, StopOutcome,

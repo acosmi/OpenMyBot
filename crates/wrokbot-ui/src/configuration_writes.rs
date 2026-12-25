@@ -11,7 +11,7 @@ use crate::revision_editor::Phase;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) enum CasWriteError {
-    Conflict(openbot_contracts::revision::RevisionSnapshot),
+    Conflict(openmybot_contracts::revision::RevisionSnapshot),
     Rejected(ApiError),
     Unknown(ApiError),
 }
@@ -85,6 +85,7 @@ pub(crate) fn family_lock(kind: ConfigurationKind) -> Signal<bool> {
 pub(crate) struct ConfigurationWrites {
     writes: RwSignal<BTreeMap<WriteKey, WriteStatus>>,
     sandbox_cas: RwSignal<BTreeMap<String, SandboxCasEntry>>,
+    local_confirmation: Option<crate::local_confirmation::LocalConfirmationControl>,
     #[cfg(any(target_arch = "wasm32", test))]
     cas_serial: RwSignal<u64>,
     #[cfg(target_arch = "wasm32")]
@@ -96,6 +97,8 @@ impl ConfigurationWrites {
         Self {
             writes: RwSignal::new(BTreeMap::new()),
             sandbox_cas: RwSignal::new(BTreeMap::new()),
+            local_confirmation: use_context::<crate::local_confirmation::LocalConfirmationControl>(
+            ),
             #[cfg(any(target_arch = "wasm32", test))]
             cas_serial: RwSignal::new(0),
             #[cfg(target_arch = "wasm32")]
@@ -156,7 +159,7 @@ impl ConfigurationWrites {
         expected_revision: i64,
         mode: SandboxCasMode,
     ) -> Option<u64> {
-        if !openbot_contracts::sandboxed::is_sandboxed_component_name(name)
+        if !openmybot_contracts::sandboxed::is_sandboxed_component_name(name)
             || expected_revision <= 0
         {
             return None;
@@ -262,6 +265,9 @@ impl ConfigurationWrites {
             return false;
         }
         entry.current = false;
+        if let Err(CasWriteError::Rejected(error)) = result {
+            crate::local_confirmation::prompt_if_required(self.local_confirmation, error);
+        }
         match result {
             Ok(()) => {
                 self.writes.try_update(|writes| {
@@ -380,6 +386,18 @@ impl ConfigurationWrites {
     }
 
     fn complete(self, key: &WriteKey, outcome: Result<(), ApiError>) -> bool {
+        self.complete_with_conflict_policy(key, outcome, false)
+    }
+
+    fn complete_with_conflict_policy(
+        self,
+        key: &WriteKey,
+        outcome: Result<(), ApiError>,
+        conflict_is_definite: bool,
+    ) -> bool {
+        if let Err(error) = outcome {
+            crate::local_confirmation::prompt_if_required(self.local_confirmation, error);
+        }
         self.writes
             .try_update(|writes| {
                 let phase = writes.get(key).copied();
@@ -389,10 +407,11 @@ impl ConfigurationWrites {
                 ) {
                     return false;
                 }
-                if outcome.is_ok()
-                    || (phase == Some(WriteStatus::Pending)
-                        && outcome.is_err_and(definite_rejection))
-                {
+                let definite = outcome.is_err_and(|error| {
+                    definite_rejection(error)
+                        || (conflict_is_definite && error == ApiError::Conflict)
+                });
+                if outcome.is_ok() || (phase == Some(WriteStatus::Pending) && definite) {
                     writes.remove(key);
                 } else {
                     writes.insert(
@@ -440,6 +459,18 @@ impl SubmittedWrite {
             Err(ApiError::Unauthorized)
         }
     }
+
+    #[inline(never)]
+    fn finish_definite_conflict(&self, outcome: Result<(), ApiError>) -> Result<(), ApiError> {
+        if self
+            .writes
+            .complete_with_conflict_policy(&self.key, outcome, true)
+        {
+            Ok(())
+        } else {
+            Err(ApiError::Unauthorized)
+        }
+    }
 }
 
 /// A captured phase handle; it carries no request body or permission claim.
@@ -468,6 +499,28 @@ pub(crate) fn track<'a, T: 'a>(
     work: impl std::future::Future<Output = Result<T, ApiError>> + 'a,
 ) -> impl std::future::Future<Output = Result<T, ApiError>> + 'a {
     track_boxed(kind, id, Box::pin(work))
+}
+
+/// Guard one atomic CAS write whose verified `409` body proves a pre-commit rejection.
+pub(crate) fn track_definite_conflict<'a, T: 'a>(
+    kind: ConfigurationKind,
+    id: String,
+    work: impl std::future::Future<Output = Result<T, ApiError>> + 'a,
+) -> impl std::future::Future<Output = Result<T, ApiError>> + 'a {
+    track_definite_conflict_boxed(kind, id, Box::pin(work))
+}
+
+async fn track_definite_conflict_boxed<T>(
+    kind: ConfigurationKind,
+    id: String,
+    work: std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, ApiError>> + '_>>,
+) -> Result<T, ApiError> {
+    let guard = SubmittedWrite::start(kind, id)?;
+    let result = work.await;
+    if let Some(guard) = &guard {
+        guard.finish_definite_conflict(result.as_ref().map(|_| ()).map_err(|error| *error))?;
+    }
+    result
 }
 
 async fn track_boxed<T>(
@@ -626,7 +679,12 @@ pub(crate) fn ConfigurationWriteNotice() -> impl IntoView {
 fn definite_rejection(error: ApiError) -> bool {
     matches!(
         error,
-        ApiError::NotSubmitted | ApiError::Unauthorized | ApiError::Forbidden | ApiError::NotFound
+        ApiError::NotSubmitted
+            | ApiError::BadRequest
+            | ApiError::Unauthorized
+            | ApiError::LocalConfirmationRequired
+            | ApiError::Forbidden
+            | ApiError::NotFound
     )
 }
 
@@ -665,7 +723,9 @@ mod tests {
             for result in [
                 Ok(()),
                 Err(ApiError::NotSubmitted),
+                Err(ApiError::BadRequest),
                 Err(ApiError::Unauthorized),
+                Err(ApiError::LocalConfirmationRequired),
                 Err(ApiError::Forbidden),
                 Err(ApiError::NotFound),
             ] {
@@ -675,6 +735,27 @@ mod tests {
                 assert!(writes.complete(&key, result));
                 assert!(!writes.locked(key.0, &key.1));
             }
+
+            let writes = ConfigurationWrites::new();
+            let key = (ConfigurationKind::IdentityProviders, "acme-saml".to_owned());
+            assert!(writes.begin(&key));
+            assert!(writes.complete_with_conflict_policy(&key, Err(ApiError::Conflict), true));
+            assert!(!writes.locked(key.0, &key.1));
+            assert!(writes.begin(&key));
+            assert!(writes.complete_with_conflict_policy(&key, Err(ApiError::Server), true));
+            assert_eq!(writes.status(key.0, &key.1), Some(WriteStatus::Unknown));
+
+            // Invalid CEL 400 (BadRequest) releases $policy lock; proxy 400 (Server) keeps Unknown.
+            let policy_key = (ConfigurationKind::Boundaries, "$policy".to_owned());
+            assert!(writes.begin(&policy_key));
+            assert!(writes.complete(&policy_key, Err(ApiError::BadRequest)));
+            assert!(!writes.locked(policy_key.0, &policy_key.1));
+            assert!(writes.begin(&policy_key));
+            assert!(writes.complete(&policy_key, Err(ApiError::Server)));
+            assert_eq!(
+                writes.status(policy_key.0, &policy_key.1),
+                Some(WriteStatus::Unknown)
+            );
         });
     }
 
@@ -761,7 +842,7 @@ mod tests {
                 writes.status(ConfigurationKind::Sandbox, name),
                 Some(WriteStatus::Pending)
             );
-            let snapshot = openbot_contracts::revision::RevisionSnapshot::from_public(
+            let snapshot = openmybot_contracts::revision::RevisionSnapshot::from_public(
                 5,
                 time::OffsetDateTime::UNIX_EPOCH,
                 &serde_json::json!({"name":name}),

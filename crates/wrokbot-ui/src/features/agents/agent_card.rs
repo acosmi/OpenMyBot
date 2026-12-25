@@ -3,11 +3,11 @@
 use core::fmt::Write as _;
 
 use leptos::prelude::*;
-use openbot_contracts::agent::AgentProfile;
+use openmybot_contracts::agent::AgentProfile;
 use sha2::{Digest, Sha256};
 
 use crate::api::agent_profile_href;
-use crate::primitives::{Avatar, AvatarSize};
+use crate::primitives::{Avatar, AvatarSize, bot_mascot_src};
 
 /// Render one navigable coworker card using only fields already authorized by the Server.
 #[component]
@@ -25,6 +25,7 @@ pub fn AgentCard(
     let dom_id = card_dom_id(agent.id.as_str());
     let avatar_seed = agent.avatar_seed.clone();
     let avatar_name = agent.name.clone();
+    let mascot = bot_mascot_src(&avatar_seed, Some(&avatar_name));
     let name = agent.name;
     let role_description = agent.role_description;
     view! {
@@ -33,7 +34,8 @@ pub fn AgentCard(
                 <Avatar
                     principal_id=avatar_seed
                     name=avatar_name
-                    size=AvatarSize::Large
+                    image_src=mascot
+                    size=AvatarSize::Medium
                 />
             </span>
             <span class="ob-agent-card-copy">

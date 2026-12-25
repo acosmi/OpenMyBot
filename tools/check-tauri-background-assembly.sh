@@ -9,14 +9,17 @@ fail() {
   exit 1
 }
 
-source=$(awk '/^mod tests \{/{exit} {print}' crates/openbot-desktop/src/tauri_background.rs)
+source=$(awk '/^mod tests \{/{exit} {print}' crates/openmybot-desktop/src/tauri_background.rs)
 
 [[ $(rg -c '^[[:space:]]*\.app_data_dir\(\)' <<<"$source") == 1 ]] \
   || fail "setup must resolve exactly one Tauri app_data_dir authority"
 [[ $(rg -c 'PostgresSidecarSupervisor::start\(' <<<"$source") == 1 ]] \
   || fail "verified PostgreSQL sidecar start owner count drift"
-[[ $(rg -c 'assemble_postgres_application\(' <<<"$source") == 1 ]] \
+[[ $(rg -c 'assemble_postgres_desktop_application\(' <<<"$source") == 1 ]] \
   || fail "shared ApplicationService assembly consumer count drift"
+if rg -n 'assemble_postgres_application\(|assemble_postgres_server_application\(' <<<"$source" >/dev/null; then
+  fail "Desktop background owner bypassed assemble_postgres_desktop_application"
+fi
 [[ $(rg -c 'create_verified_window\(' <<<"$source") == 1 ]] \
   || fail "verified first-window creation count drift"
 [[ $(rg -c 'window\.create' <<<"$source") == 1 ]] \
@@ -36,7 +39,7 @@ done
 
 line_of() {
   local pattern="$1"
-  rg -n "$pattern" crates/openbot-desktop/src/tauri_background.rs \
+  rg -n "$pattern" crates/openmybot-desktop/src/tauri_background.rs \
     | head -1 | cut -d: -f1
 }
 
@@ -48,25 +51,25 @@ window_line=$(line_of 'let window = lifecycle\.create_verified_window')
   || fail "prepare→protocol→owner→window order drift"
 
 python3 tools/tauri_background_assembly_guard.py \
-  crates/openbot-desktop/src/tauri_background.rs \
+  crates/openmybot-desktop/src/tauri_background.rs \
   || fail "production Desktop Local staged shutdown structure drift"
 
-grep -Fq 'desktop-local-runtime = [' crates/openbot-desktop/Cargo.toml \
+grep -Fq 'desktop-local-runtime = [' crates/openmybot-desktop/Cargo.toml \
   || fail "desktop-local-runtime feature missing"
-grep -Fq '    "openbot-infra/server-runtime",' crates/openbot-desktop/Cargo.toml \
+grep -Fq '    "openmybot-infra/server-runtime",' crates/openmybot-desktop/Cargo.toml \
   || fail "full Desktop runtime lost shared Infra adapters"
-grep -Fq '    "dep:openbot-agent",' crates/openbot-desktop/Cargo.toml \
+grep -Fq '    "dep:openmybot-agent",' crates/openmybot-desktop/Cargo.toml \
   || fail "full Desktop runtime lost built-in Agent host"
-if rg -n 'openbot-infra/server-sso' crates/openbot-desktop/Cargo.toml >/dev/null; then
+if rg -n 'openmybot-infra/server-sso' crates/openmybot-desktop/Cargo.toml >/dev/null; then
   fail "Desktop runtime pulled Server SSO/xmlsec"
 fi
 
-[[ $(rg -c 'ui_preferences: Arc<dyn UiPreferenceAdministration>' crates/openbot-infra/src/application_assembly.rs) == 1 ]] \
+[[ $(rg -c 'ui_preferences: Arc<dyn UiPreferenceAdministration>' crates/openmybot-infra/src/application_assembly.rs) == 1 ]] \
   || fail "shared assembly host preference port missing"
-[[ $(rg -c 'ui_preferences: Arc::new\(PostgresUiPreferenceAdministration::new' crates/openbot-server/src/main.rs) == 1 ]] \
+[[ $(rg -c 'ui_preferences: Arc::new\(PostgresUiPreferenceAdministration::new' crates/openmybot-server/src/main.rs) == 1 ]] \
   || fail "Server must inject its PostgreSQL preference adapter once"
 
-agent_source=$(awk '/^#\[cfg\(test\)\]/{exit} {print}' crates/openbot-desktop/src/desktop_agent_runtime.rs)
+agent_source=$(awk '/^#\[cfg\(test\)\]/{exit} {print}' crates/openmybot-desktop/src/desktop_agent_runtime.rs)
 [[ $(rg -c 'RunRelay::start_with_database\(' <<<"$agent_source") == 1 ]] \
   || fail "Desktop durable RunRelay count drift"
 [[ $(rg -c 'BuiltInAgentRuntime::start_with_remote_interrupts\(' <<<"$agent_source") == 1 ]] \
@@ -77,7 +80,7 @@ if rg -n 'std::env|allow_http|environment_api_key|SchemePolicy::HttpOrHttps' <<<
   fail "Desktop Agent host gained environment or plaintext HTTP fallback"
 fi
 
-slot_source=$(awk '/^mod tests \{/{exit} {print}' crates/openbot-desktop/src/tauri_host.rs)
+slot_source=$(awk '/^mod tests \{/{exit} {print}' crates/openmybot-desktop/src/tauri_host.rs)
 [[ $(rg -c 'empty_response\(StatusCode::SERVICE_UNAVAILABLE\)' <<<"$slot_source") == 1 ]] \
   || fail "pending custom protocol no longer returns fail-closed 503"
 [[ $(rg -c 'ProtocolAlreadyReady' <<<"$slot_source") -ge 3 ]] \

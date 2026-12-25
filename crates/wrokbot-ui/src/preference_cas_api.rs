@@ -2,7 +2,7 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 use super::ApiError;
-use openbot_contracts::{
+use openmybot_contracts::{
     revision::RevisionSnapshot,
     ui::{UiLocale, UiPreferences, UiTheme, UpdateUiPreferences},
 };
@@ -168,7 +168,7 @@ pub(crate) async fn save(
         if status != 200 && status != 409 {
             return Err(match status {
                 400 | 422 => CasError::InvalidInput,
-                401 => CasError::Rejected(ApiError::Unauthorized),
+                401 => CasError::Rejected(super::response_error(&response).await),
                 403 => CasError::Rejected(ApiError::Forbidden),
                 404 => CasError::Rejected(ApiError::NotFound),
                 _ => CasError::Unknown,
@@ -211,6 +211,18 @@ mod tests {
             projection(r#"{"theme":null,"locale":null,"revision":null,"updatedAt":null}"#).unwrap(),
             UiPreferences::default()
         );
+        for (wire, expected) in [
+            ("en", UiLocale::En),
+            ("zh-CN", UiLocale::ZhCn),
+            ("ja", UiLocale::Ja),
+            ("ko", UiLocale::Ko),
+        ] {
+            let parsed = projection(&format!(
+                r#"{{"theme":"dark","locale":"{wire}","revision":1,"updatedAt":"2026-01-01T00:00:00Z"}}"#
+            ))
+            .unwrap();
+            assert_eq!(parsed.locale, Some(expected));
+        }
         for bad in [
             r#"{}"#,
             r#"{"theme":null,"locale":null,"revision":null}"#,

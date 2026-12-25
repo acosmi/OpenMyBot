@@ -64,6 +64,7 @@ pub fn Tooltip(
             </span>
         </Provider>
     }
+    .into_any()
 }
 
 /// Button/link trigger wired to its nearest Tooltip provider.

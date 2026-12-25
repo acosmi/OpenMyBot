@@ -37,6 +37,7 @@ pub(crate) struct ModelActions {
     pub(crate) revision: RwSignal<u64>,
     metadata: RwSignal<BTreeMap<String, MetadataHold>>,
     metadata_serial: RwSignal<u64>,
+    local_confirmation: Option<crate::local_confirmation::LocalConfirmationControl>,
     owner: StoredValue<Option<Owner>>,
 }
 impl ModelActions {
@@ -46,6 +47,8 @@ impl ModelActions {
             revision: RwSignal::new(0),
             metadata: RwSignal::new(BTreeMap::new()),
             metadata_serial: RwSignal::new(0),
+            local_confirmation: use_context::<crate::local_confirmation::LocalConfirmationControl>(
+            ),
             owner: StoredValue::new(Owner::current()),
         }
     }
@@ -114,7 +117,7 @@ impl ModelActions {
         self,
         id: &str,
         lease: MetadataLease,
-        result: &Result<openbot_contracts::model_connections::ModelConnection, MetadataError>,
+        result: &Result<openmybot_contracts::model_connections::ModelConnection, MetadataError>,
     ) -> bool {
         let Some(mut holds) = self.metadata.try_get_untracked() else {
             return false;
@@ -139,6 +142,12 @@ impl ModelActions {
                 holds.insert(id.to_owned(), hold);
             }
             Err(error) => {
+                if let MetadataError::Rejected(api_error) = *error {
+                    crate::local_confirmation::prompt_if_required(
+                        self.local_confirmation,
+                        api_error,
+                    );
+                }
                 hold.phase = Phase::Error;
                 hold.uncertain |= *error == MetadataError::Unknown;
                 holds.insert(id.to_owned(), hold);
@@ -173,7 +182,7 @@ impl ModelActions {
         change: MetadataChange,
         lease: MetadataLease,
         finished: impl FnOnce(
-            Result<openbot_contracts::model_connections::ModelConnection, MetadataError>,
+            Result<openmybot_contracts::model_connections::ModelConnection, MetadataError>,
         ) + 'static,
     ) {
         let Some(Some(owner)) = self.owner.try_get_value() else {
@@ -193,6 +202,9 @@ impl ModelActions {
         if self.status.try_get_untracked().is_none() {
             return;
         }
+        if let Err(WriteError::Rejected(error)) = result {
+            crate::local_confirmation::prompt_if_required(self.local_confirmation, error);
+        }
         self.status.try_set(match result {
             Ok(()) => Status::Saved,
             Err(e) => Status::Failed(e),
@@ -209,8 +221,8 @@ impl ModelActions {
 mod tests {
     use super::*;
 
-    fn receipt() -> openbot_contracts::model_connections::ModelConnection {
-        use openbot_contracts::model_connections::{
+    fn receipt() -> openmybot_contracts::model_connections::ModelConnection {
+        use openmybot_contracts::model_connections::{
             CustomModelProtocol, ModelConnection, ModelConnectionSource,
         };
         ModelConnection {
@@ -257,7 +269,7 @@ mod tests {
             let retry = actions.claim_metadata(&row.id, true).unwrap();
             assert!(!actions.finish_metadata(&row.id, original, &Ok(row.clone())));
             assert!(actions.metadata_hold(&row.id).unwrap().pending);
-            let snapshot = openbot_contracts::revision::RevisionSnapshot::from_public(
+            let snapshot = openmybot_contracts::revision::RevisionSnapshot::from_public(
                 row.revision,
                 row.updated_at,
                 &row,

@@ -8,7 +8,8 @@ use leptos_router::path;
 use crate::features::admin::{
     AdminAuditPage, AdminBoundariesPage, AdminCredentialsPage, AdminHomePage,
     AdminIdentityProvidersPage, AdminPeoplePage, AdminPluginsPage, AdminShell,
-    SandboxPlaygroundPage,
+    SandboxPlaygroundPage, ServerOnlyAdminSurface, desktop_admin_unavailable_view,
+    server_only_admin_surfaces_visible,
 };
 use crate::features::agents::AgentsPage;
 use crate::features::approvals::ApprovalPage;
@@ -47,6 +48,7 @@ pub fn App() -> impl IntoView {
 /// Authenticated-mount-owned projections cannot survive a session boundary or accept its late reads.
 #[component]
 fn AuthenticatedWorkspace() -> impl IntoView {
+    provide_context(crate::local_confirmation::LocalConfirmationControl::new());
     provide_context(crate::configuration_writes::ConfigurationWrites::new());
     provide_context(crate::features::channels::run_observation::ObservedRunDirectory::new());
     provide_context(crate::features::approvals::ToolApprovalActions::new());
@@ -57,6 +59,7 @@ fn AuthenticatedWorkspace() -> impl IntoView {
     provide_context(crate::features::channels::artifacts::ArtifactActions::new());
     let model_actions = crate::features::settings::models::ModelActions::new();
     provide_context(model_actions);
+    provide_context(crate::runtime_capabilities::RuntimeCapabilitiesDirectory::new(model_actions));
     provide_context(
         crate::features::channels::composer::models::ModelDirectory::new(model_actions),
     );
@@ -149,52 +152,74 @@ fn AppRoutes() -> impl IntoView {
 
 #[component]
 fn AdminCredentialsRoute() -> impl IntoView {
-    view! { <AdminShell><AdminCredentialsPage /></AdminShell> }
+    view! { <AdminShell><AdminCredentialsPage /></AdminShell> }.into_any()
 }
 
 #[component]
 fn AdminPluginsRoute() -> impl IntoView {
-    view! { <AdminShell><AdminPluginsPage /></AdminShell> }
+    view! { <AdminShell><AdminPluginsPage /></AdminShell> }.into_any()
 }
 
 #[component]
 fn AdminHomeRoute() -> impl IntoView {
-    view! { <AdminShell><AdminHomePage /></AdminShell> }
+    view! { <AdminShell><AdminHomePage /></AdminShell> }.into_any()
 }
 
 #[component]
 fn AdminAuditRoute() -> impl IntoView {
-    view! { <AdminShell><AdminAuditPage /></AdminShell> }
+    server_only_admin_route(ServerOnlyAdminSurface::Audit, || {
+        view! { <AdminAuditPage /> }.into_any()
+    })
 }
 
 #[component]
 fn AdminBoundariesRoute() -> impl IntoView {
-    view! { <AdminShell><AdminBoundariesPage /></AdminShell> }
+    view! { <AdminShell><AdminBoundariesPage /></AdminShell> }.into_any()
 }
 
 #[component]
 fn AdminComponentsRoute() -> impl IntoView {
-    view! { <AdminShell><AdminComponentsPage /></AdminShell> }
+    view! { <AdminShell><AdminComponentsPage /></AdminShell> }.into_any()
 }
 
 #[component]
 fn AdminComponentDetailRoute() -> impl IntoView {
-    view! { <AdminShell><AdminComponentDetailPage /></AdminShell> }
+    view! { <AdminShell><AdminComponentDetailPage /></AdminShell> }.into_any()
 }
 
 #[component]
 fn AdminIdentityProvidersRoute() -> impl IntoView {
-    view! { <AdminShell><AdminIdentityProvidersPage /></AdminShell> }
+    server_only_admin_route(ServerOnlyAdminSurface::IdentityProviders, || {
+        view! { <AdminIdentityProvidersPage /> }.into_any()
+    })
 }
 
 #[component]
 fn AdminPeopleRoute() -> impl IntoView {
-    view! { <AdminShell><AdminPeoplePage /></AdminShell> }
+    server_only_admin_route(ServerOnlyAdminSurface::People, || {
+        view! { <AdminPeoplePage /> }.into_any()
+    })
+}
+
+fn server_only_admin_route(surface: ServerOnlyAdminSurface, render: fn() -> AnyView) -> AnyView {
+    view! {
+        <AdminShell>
+            {move || {
+                if server_only_admin_surfaces_visible(crate::api::desktop_transport::is_tauri_host())
+                {
+                    render()
+                } else {
+                    desktop_admin_unavailable_view(surface)
+                }
+            }}
+        </AdminShell>
+    }
+    .into_any()
 }
 
 #[component]
 fn AdminPlaygroundRoute() -> impl IntoView {
-    view! { <AdminShell><SandboxPlaygroundPage /></AdminShell> }
+    view! { <AdminShell><SandboxPlaygroundPage /></AdminShell> }.into_any()
 }
 
 #[component]
@@ -204,11 +229,12 @@ fn SettingsPreferencesRoute() -> impl IntoView {
             <SettingsPage />
         </SettingsShell>
     }
+    .into_any()
 }
 
 #[component]
 fn SettingsModelsRoute() -> impl IntoView {
-    view! { <SettingsShell><ModelServicesPage/></SettingsShell> }
+    view! { <SettingsShell><ModelServicesPage/></SettingsShell> }.into_any()
 }
 
 #[component]
@@ -218,6 +244,7 @@ fn SettingsMemoryRoute() -> impl IntoView {
             <MemoryPage />
         </SettingsShell>
     }
+    .into_any()
 }
 
 #[component]
@@ -227,6 +254,7 @@ fn SettingsConnectedAccountsRoute() -> impl IntoView {
             <ConnectedAccountsPage />
         </SettingsShell>
     }
+    .into_any()
 }
 
 #[component]
@@ -236,6 +264,7 @@ fn SettingsConnectedAccountDetailRoute() -> impl IntoView {
             <ConnectedAccountDetailPage />
         </SettingsShell>
     }
+    .into_any()
 }
 
 #[component]
@@ -245,6 +274,7 @@ fn SettingsComponentsGalleryRoute() -> impl IntoView {
             <ComponentsGalleryPage />
         </SettingsShell>
     }
+    .into_any()
 }
 
 #[component]
@@ -254,6 +284,7 @@ fn SettingsComponentGalleryDetailRoute() -> impl IntoView {
             <ComponentGalleryDetailPage />
         </SettingsShell>
     }
+    .into_any()
 }
 
 #[component]
@@ -268,14 +299,16 @@ fn NotFound() -> impl IntoView {
             <p class="ob-page-intro">{move || t!(i18n, errors.not_found_body)}</p>
         </section>
     }
+    .into_any()
 }
 
 #[component]
 fn AdminSkillsRoute() -> impl IntoView {
-    view! { <AdminShell><DeploymentSkillsPage /></AdminShell> }
+    view! { <AdminShell><DeploymentSkillsPage /></AdminShell> }.into_any()
 }
 
 #[component]
 fn AdminComputersRoute() -> impl IntoView {
     view! { <AdminShell><crate::features::computer::admin::AdminComputersPage/></AdminShell> }
+        .into_any()
 }

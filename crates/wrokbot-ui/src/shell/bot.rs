@@ -16,7 +16,8 @@ use crate::features::bot_threads::{BotWork, use_bot_work};
 use crate::features::channels::conversation::DirectBotConversation;
 use crate::features::layout::{PageShell, PageWidth};
 use crate::i18n::{t, t_string, use_i18n};
-use crate::primitives::{Button, ButtonSize, ButtonVariant, Notice, NoticeTone};
+use crate::icons::Icon;
+use crate::primitives::{Button, ButtonSize, ButtonVariant, EmptyState, Notice, NoticeTone};
 use crate::shell::layout::set_shell_title;
 
 /// Authenticated direct-assistant chat with URL-owned assistant selection.
@@ -62,7 +63,12 @@ pub fn BotChatPage() -> impl IntoView {
                 </Notice>
             </Show>
             <Show when=move || !loading.get() && !load_error.get() && work.agent.with(Option::is_none)>
-                <p class="ob-page-empty">{move || t!(i18n, bot_chat.no_agents)}</p>
+                <EmptyState
+                    heading_id="bot-chat-empty-title"
+                    icon=Icon::MessageSquareText
+                    title=move || t_string!(i18n, agents.empty_title).to_owned()
+                    body=move || t_string!(i18n, bot_chat.no_agents).to_owned()
+                />
             </Show>
             <Show when=move || work.history_unavailable.get()>
                 <Notice tone=NoticeTone::Error>{move || t!(i18n, bot_chat.history_unavailable)}</Notice>

@@ -15,7 +15,7 @@ use omb_store::{
     Decision, migrate,
     testkit::{Fixture, deadline, decide, insert_event_for_run, insert_sender_in, set_terminal},
 };
-use openbot_application::{
+use openmybot_application::{
     ProviderAdapter, ProviderEvent, ProviderExtensionKey, ProviderMessage, ProviderMessageRole,
     ProviderRequest, ProviderRoute, StopOutcome,
 };
@@ -342,7 +342,7 @@ impl ChildEnvironment<'_> {
             .env("LANG", "en_US.UTF-8")
             .env("TERM", "dumb")
             .env("TMPDIR", self.tmp)
-            .env("OPENMYBOT_HOST_DRIVER_CHILD", "1")
+            .env("OPENBOT_HOST_DRIVER_CHILD", "1")
             .envs(self.extra_env)
             .current_dir(cwd)
             .stdin(Stdio::piped())

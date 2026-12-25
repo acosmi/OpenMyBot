@@ -1,6 +1,6 @@
 use crate::{DaemonError, config};
-use openbot_application::tenant::package::{LoadedTenantPackage, TenantPackageEnvironment};
-use openbot_infra::tenant::load_tenant_package;
+use openmybot_application::tenant::package::{LoadedTenantPackage, TenantPackageEnvironment};
+use openmybot_infra::tenant::load_tenant_package;
 use std::path::Path;
 
 // These five inputs describe composition only. Each host's Bot is served by the provider extension
@@ -48,7 +48,7 @@ pub(crate) fn write_and_load(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openbot_application::tenant::package::TenantAgentConfiguration;
+    use openmybot_application::tenant::package::TenantAgentConfiguration;
     #[test]
     fn embedded_package_declares_one_bot_per_host_and_valid_scope() {
         let root = config::test_dir();

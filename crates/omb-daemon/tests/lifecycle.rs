@@ -70,7 +70,7 @@ impl Fixture {
             .write_all(b"\ntimezone='America/Los_Angeles'\ntrack_activity_query_size=16384\n")
             .unwrap();
     }
-    fn spawn(&self, name: &str) -> OwnedDaemon {
+    fn spawn_with_home(&self, name: &str, home: &Path) -> OwnedDaemon {
         let mut random = [0; 4];
         getrandom::fill(&mut random).unwrap();
         let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
@@ -83,7 +83,7 @@ impl Fixture {
             .env_clear()
             .env("OMB_TEST_CHILD_DATA", &self.root)
             .env("OMB_TEST_CHILD", "daemon")
-            .env("HOME", &self.root)
+            .env("HOME", home)
             .stdin(Stdio::null())
             .stdout(fs::OpenOptions::new().append(true).open(&out).unwrap())
             .stderr(fs::OpenOptions::new().append(true).open(&err).unwrap())
@@ -99,6 +99,9 @@ impl Fixture {
             out,
             err,
         }
+    }
+    fn spawn(&self, name: &str) -> OwnedDaemon {
+        self.spawn_with_home(name, &self.root)
     }
     async fn ready(&self) -> StatusSnapshot {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
@@ -1714,14 +1717,14 @@ async fn daemon_serves_status_run_and_refusals_for_approve_deny_cancel_over_the_
 }
 
 #[tokio::test]
-#[ignore = "own PG17.11 and OMB_TEST_OPENMYBOT_BIN; serial"]
+#[ignore = "own PG17.11 and OMB_TEST_OPENBOT_BIN; serial"]
 async fn cli_approve_checks_the_input_fingerprint_on_the_running_daemon() {
     if child_entry().await {
         return;
     }
     let binary = PathBuf::from(
-        std::env::var_os("OMB_TEST_OPENMYBOT_BIN")
-            .expect("OMB_TEST_OPENMYBOT_BIN: absolute path of the test CLI"),
+        std::env::var_os("OMB_TEST_OPENBOT_BIN")
+            .expect("OMB_TEST_OPENBOT_BIN: absolute path of the test CLI"),
     );
     assert!(binary.is_absolute());
     let fixture = Fixture::new();
@@ -2142,6 +2145,490 @@ async fn plugin_telegram_real_binary_happy_line_through_daemon_process() {
 
 #[tokio::test]
 #[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn daemon_sigkill_during_inflight_outbound_marks_unknown_and_never_resends() {
+    use tokio::io::AsyncBufReadExt;
+    if child_entry().await {
+        return;
+    }
+    let fixture = Fixture::new();
+    fixture.initialize().await;
+    let workspace = fixture.root.join("projects");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&workspace)
+        .unwrap();
+    let window: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../openmybot/compat/crabcode/accepted.json"
+    ))
+    .unwrap();
+    let fake_host = PathBuf::from(
+        std::env::var_os("OMB_TEST_FAKE_CRABCODE")
+            .expect("OMB_TEST_FAKE_CRABCODE: absolute path of the fake host binary"),
+    );
+    let host = fixture.root.join("crabcode");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&host)
+        .unwrap()
+        .write_all(
+            format!(
+                "#!/bin/sh\nFAKE_CRABCODE_VERSION={} exec '{}' \"$@\"\n",
+                window["accepted"][0]["version"].as_str().unwrap(),
+                fake_host.display()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    configure_crabcode(
+        &fixture,
+        host.to_str().unwrap(),
+        std::slice::from_ref(&workspace),
+    );
+
+    let mut first =
+        fixture.spawn("daemon_sigkill_during_inflight_outbound_marks_unknown_and_never_resends");
+    fixture.ready().await;
+
+    let mut platform = tokio::process::Command::new(
+        std::env::var_os("OMB_TEST_CHANNEL_PLATFORM")
+            .expect("OMB_TEST_CHANNEL_PLATFORM: absolute path of the fake channel platform"),
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .kill_on_drop(true)
+    .spawn()
+    .unwrap();
+    let mut stdin = platform.stdin.take().unwrap();
+    let mut stdout = tokio::io::BufReader::new(platform.stdout.take().unwrap()).lines();
+    let bases: serde_json::Value =
+        serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap();
+
+    let package = fixture.root.join("package-telegram");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(package.join("bin"))
+        .unwrap();
+    fs::copy(
+        std::env::var_os("OMB_TEST_CHANNEL_TELEGRAM")
+            .expect("OMB_TEST_CHANNEL_TELEGRAM: absolute path of the Telegram plugin"),
+        package.join("bin/openmybot-channel-telegram"),
+    )
+    .unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../openmybot/plugins/telegram/plugin.json"
+    ))
+    .unwrap();
+    manifest["extensions"]["org.openmybot"]["channels"]["telegram"]["args"] =
+        serde_json::json!(["--api-base", bases["telegram_api_base"]]);
+    fs::write(package.join("plugin.json"), manifest.to_string()).unwrap();
+    op(
+        &fixture,
+        "plugins_add",
+        serde_json::json!({"dir": package.to_str().unwrap()}),
+    )
+    .await
+    .unwrap();
+    fs::remove_dir_all(package).unwrap();
+
+    op(
+        &fixture,
+        "bindings_receiver",
+        serde_json::json!({"channel": "telegram", "fields": {"token": "1001:inflight-kill-token"}}),
+    )
+    .await
+    .unwrap();
+    let started = op(
+        &fixture,
+        "pair_start",
+        serde_json::json!({"channel": "telegram", "host": "crabcode", "workspace": workspace}),
+    )
+    .await
+    .unwrap();
+    let update = |id: u64, text: &str| {
+        serde_json::json!({"op": "telegram_push_update", "update": {"update_id": id, "message": {
+            "message_id": id,
+            "date": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+            "from": {"id": 42, "is_bot": false},
+            "chat": {"id": 42, "type": "private"},
+            "text": text,
+        }}})
+    };
+    platform_call(
+        &mut stdin,
+        &mut stdout,
+        update(1, &format!("/pair {}", started["code"].as_str().unwrap())),
+    )
+    .await;
+    let replies = telegram_sent(&mut stdin, &mut stdout, 1).await;
+    assert!(replies[0]["text"].as_str().unwrap().starts_with("绑定成功"));
+
+    // Hold the HTTP answer to the next sendMessage after the fake platform has received it.
+    assert_eq!(
+        platform_call(
+            &mut stdin,
+            &mut stdout,
+            serde_json::json!({"op": "telegram_hang_next_send"}),
+        )
+        .await["ok"],
+        true
+    );
+    platform_call(&mut stdin, &mut stdout, update(2, "please do the work")).await;
+
+    // Wait until the fake platform has received the result sendMessage while still withholding the reply.
+    let inflight = telegram_sent(&mut stdin, &mut stdout, 2).await;
+    assert_eq!(inflight.len(), 2);
+    assert!(
+        inflight[1]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[OpenMyBot] 已完成 · run ")
+    );
+    let sending_rows = query_own(
+        &fixture,
+        "SELECT delivery_id, status, attempts FROM openmybot.deliveries WHERE kind='run_result'",
+    )
+    .await;
+    assert_eq!(sending_rows.len(), 1);
+    let delivery_id: uuid::Uuid = sending_rows[0].get(0);
+    assert_eq!(sending_rows[0].get::<_, String>(1), "sending");
+    assert_eq!(sending_rows[0].get::<_, i32>(2), 1);
+
+    // Abruptly terminate the daemon while the outbound delivery is in flight.
+    first.signal(Signal::KILL);
+    assert_eq!(first.wait().await, -1);
+
+    // Restart the daemon on the same data directory and confirm startup reconciliation settled it.
+    let mut second =
+        fixture.spawn("daemon_sigkill_during_inflight_outbound_marks_unknown_and_never_resends");
+    fixture.ready().await;
+
+    let reconciled = query_own(
+        &fixture,
+        &format!(
+            "SELECT status, last_error_code, attempts, next_attempt_at IS NULL, finished_at IS NOT NULL
+             FROM openmybot.deliveries WHERE delivery_id='{delivery_id}'"
+        ),
+    )
+    .await;
+    assert_eq!(reconciled.len(), 1);
+    assert_eq!(reconciled[0].get::<_, String>(0), "unknown");
+    assert_eq!(
+        reconciled[0].get::<_, Option<String>>(1).as_deref(),
+        Some("daemon_restart")
+    );
+    assert_eq!(reconciled[0].get::<_, i32>(2), 1);
+    assert!(reconciled[0].get::<_, bool>(3));
+    assert!(reconciled[0].get::<_, bool>(4));
+
+    // Wait across multiple production delivery poll cycles (DELIVERY_POLL = 1s): no resend may occur.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let after_wait = platform_call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({"op": "telegram_sent"}),
+    )
+    .await;
+    assert_eq!(
+        after_wait["sent"].as_array().unwrap().len(),
+        2,
+        "restarted daemon must never resend an unknown in-flight delivery: {after_wait}"
+    );
+
+    // Prove the restarted daemon's Telegram channel is live by sending /help and receiving only that reply.
+    platform_call(&mut stdin, &mut stdout, update(3, "/help")).await;
+    let with_help = telegram_sent(&mut stdin, &mut stdout, 3).await;
+    assert_eq!(with_help.len(), 3, "{with_help:?}");
+    assert!(
+        with_help[2]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("OpenMyBot 已就绪。"),
+        "{with_help:?}"
+    );
+
+    // Confirm the original result delivery row remained unchanged.
+    let final_row = query_own(
+        &fixture,
+        &format!(
+            "SELECT status, last_error_code, attempts FROM openmybot.deliveries WHERE delivery_id='{delivery_id}'"
+        ),
+    )
+    .await;
+    assert_eq!(final_row[0].get::<_, String>(0), "unknown");
+    assert_eq!(
+        final_row[0].get::<_, Option<String>>(1).as_deref(),
+        Some("daemon_restart")
+    );
+    assert_eq!(final_row[0].get::<_, i32>(2), 1);
+
+    second.stop(Signal::TERM).await;
+    assert_runtime_released(&fixture);
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn daemon_sigkill_while_awaiting_approval_denies_pending_rejects_late_approve_and_avoids_tool_side_effects()
+ {
+    use tokio::io::AsyncBufReadExt;
+    if child_entry().await {
+        return;
+    }
+    let fixture = Fixture::new();
+    fixture.initialize().await;
+    // Keep the workspace inside HOME yet outside data_dir so OMB-022 sensitive-path checks
+    // prompt for human approval rather than auto-denying writes under data_dir.
+    let parent_home = fixture.root.parent().unwrap().to_path_buf();
+    let mut ws_rand = [0; 4];
+    getrandom::fill(&mut ws_rand).unwrap();
+    let ws_suffix: String = ws_rand.iter().map(|b| format!("{b:02x}")).collect();
+    let workspace = parent_home.join(format!("ombws{ws_suffix}"));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&workspace)
+        .unwrap();
+    let window: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../openmybot/compat/crabcode/accepted.json"
+    ))
+    .unwrap();
+    let fake_host = PathBuf::from(
+        std::env::var_os("OMB_TEST_FAKE_CRABCODE")
+            .expect("OMB_TEST_FAKE_CRABCODE: absolute path of the fake host binary"),
+    );
+    let report = fixture.root.join("host-report.jsonl");
+    let host = fixture.root.join("crabcode");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&host)
+        .unwrap()
+        .write_all(
+            format!(
+                "#!/bin/sh\nFAKE_CRABCODE_VERSION={} FAKE_CRABCODE_SCENARIO=permission FAKE_CRABCODE_TOOL=Write FAKE_CRABCODE_INPUT='{{\"file_path\":\"approved.txt\",\"content\":\"forbidden\"}}' FAKE_CRABCODE_REPORT='{}' exec '{}' \"$@\"\n",
+                window["accepted"][0]["version"].as_str().unwrap(),
+                report.display(),
+                fake_host.display()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    configure_crabcode(
+        &fixture,
+        host.to_str().unwrap(),
+        std::slice::from_ref(&workspace),
+    );
+
+    let mut first = fixture.spawn_with_home(
+        "daemon_sigkill_while_awaiting_approval_denies_pending_rejects_late_approve_and_avoids_tool_side_effects",
+        &parent_home,
+    );
+    fixture.ready().await;
+
+    let mut platform = tokio::process::Command::new(
+        std::env::var_os("OMB_TEST_CHANNEL_PLATFORM")
+            .expect("OMB_TEST_CHANNEL_PLATFORM: absolute path of the fake channel platform"),
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .kill_on_drop(true)
+    .spawn()
+    .unwrap();
+    let mut stdin = platform.stdin.take().unwrap();
+    let mut stdout = tokio::io::BufReader::new(platform.stdout.take().unwrap()).lines();
+    let bases: serde_json::Value =
+        serde_json::from_str(&stdout.next_line().await.unwrap().unwrap()).unwrap();
+
+    let package = fixture.root.join("package-telegram");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(package.join("bin"))
+        .unwrap();
+    fs::copy(
+        std::env::var_os("OMB_TEST_CHANNEL_TELEGRAM")
+            .expect("OMB_TEST_CHANNEL_TELEGRAM: absolute path of the Telegram plugin"),
+        package.join("bin/openmybot-channel-telegram"),
+    )
+    .unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../openmybot/plugins/telegram/plugin.json"
+    ))
+    .unwrap();
+    manifest["extensions"]["org.openmybot"]["channels"]["telegram"]["args"] =
+        serde_json::json!(["--api-base", bases["telegram_api_base"]]);
+    fs::write(package.join("plugin.json"), manifest.to_string()).unwrap();
+    op(
+        &fixture,
+        "plugins_add",
+        serde_json::json!({"dir": package.to_str().unwrap()}),
+    )
+    .await
+    .unwrap();
+    fs::remove_dir_all(package).unwrap();
+
+    op(
+        &fixture,
+        "bindings_receiver",
+        serde_json::json!({"channel": "telegram", "fields": {"token": "1001:approval-kill-token"}}),
+    )
+    .await
+    .unwrap();
+    let started = op(
+        &fixture,
+        "pair_start",
+        serde_json::json!({"channel": "telegram", "host": "crabcode", "workspace": workspace}),
+    )
+    .await
+    .unwrap();
+    let update = |id: u64, text: &str| {
+        serde_json::json!({"op": "telegram_push_update", "update": {"update_id": id, "message": {
+            "message_id": id,
+            "date": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+            "from": {"id": 42, "is_bot": false},
+            "chat": {"id": 42, "type": "private"},
+            "text": text,
+        }}})
+    };
+    platform_call(
+        &mut stdin,
+        &mut stdout,
+        update(1, &format!("/pair {}", started["code"].as_str().unwrap())),
+    )
+    .await;
+    let replies = telegram_sent(&mut stdin, &mut stdout, 1).await;
+    assert!(replies[0]["text"].as_str().unwrap().starts_with("绑定成功"));
+
+    platform_call(
+        &mut stdin,
+        &mut stdout,
+        update(2, "please write approved.txt"),
+    )
+    .await;
+
+    // Wait until the permission notice reaches Telegram AND the live host session is awaiting approval.
+    let notices = telegram_sent(&mut stdin, &mut stdout, 2).await;
+    assert_eq!(notices.len(), 2);
+    let pending_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let (permission_id, input_sha256, host_pid): (String, String, Option<i32>) = loop {
+        let rows = query_own(
+            &fixture,
+            "SELECT p.permission_id, encode(p.input_sha256, 'hex'), s.child_pid
+             FROM openmybot.host_driver_sessions p
+             JOIN openmybot.host_driver_sessions s
+               ON s.run_id=p.run_id AND s.record_kind='session' AND s.ended_at IS NULL
+             WHERE p.record_kind='permission' AND p.decision IS NULL",
+        )
+        .await;
+        if let Some(row) = rows.first() {
+            break (row.get(0), row.get(1), row.get(2));
+        }
+        assert!(
+            tokio::time::Instant::now() < pending_deadline,
+            "waited for undecided host permission request"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(!workspace.join("approved.txt").exists());
+
+    // Kill the daemon abruptly while the host session is blocked awaiting human approval.
+    first.signal(Signal::KILL);
+    assert_eq!(first.wait().await, -1);
+
+    // Restart the daemon on the same data directory.
+    let mut second = fixture.spawn_with_home(
+        "daemon_sigkill_while_awaiting_approval_denies_pending_rejects_late_approve_and_avoids_tool_side_effects",
+        &parent_home,
+    );
+    fixture.ready().await;
+
+    // Startup reconciliation must leave zero undecided permissions and stop the orphaned host session.
+    let remaining: i64 = query_own(
+        &fixture,
+        "SELECT count(*)::bigint FROM openmybot.host_driver_sessions
+         WHERE record_kind='permission' AND decision IS NULL",
+    )
+    .await[0]
+        .get(0);
+    assert_eq!(remaining, 0);
+
+    let perm_row = query_own(
+        &fixture,
+        &format!(
+            "SELECT decision, decided_via, decided_at IS NOT NULL, answered_at IS NULL
+             FROM openmybot.host_driver_sessions
+             WHERE record_kind='permission' AND permission_id='{permission_id}'"
+        ),
+    )
+    .await;
+    assert_eq!(perm_row.len(), 1);
+    assert_eq!(perm_row[0].get::<_, String>(0), "deny");
+    assert_eq!(perm_row[0].get::<_, String>(1), "run_stopped");
+    assert!(perm_row[0].get::<_, bool>(2));
+    assert!(perm_row[0].get::<_, bool>(3));
+
+    let open_sessions: i64 = query_own(
+        &fixture,
+        "SELECT count(*)::bigint FROM openmybot.host_driver_sessions
+         WHERE record_kind='session' AND ended_at IS NULL",
+    )
+    .await[0]
+        .get(0);
+    assert_eq!(open_sessions, 0);
+    if let Some(raw_pid) = host_pid
+        && let Some(pid) = Pid::from_raw(raw_pid)
+    {
+        assert_eq!(
+            rustix::process::test_kill_process(pid),
+            Err(rustix::io::Errno::SRCH),
+            "orphaned host process must be stopped on restart"
+        );
+    }
+
+    // Late approve over the control socket must be rejected and leave the denial row untouched.
+    assert_eq!(
+        op(
+            &fixture,
+            "approve",
+            serde_json::json!({"permission_id": permission_id, "expect_sha256": input_sha256}),
+        )
+        .await,
+        Err(DaemonError::PermissionNotPending)
+    );
+    let perm_after = query_own(
+        &fixture,
+        &format!(
+            "SELECT decision, decided_via, answered_at IS NULL
+             FROM openmybot.host_driver_sessions
+             WHERE record_kind='permission' AND permission_id='{permission_id}'"
+        ),
+    )
+    .await;
+    assert_eq!(perm_after[0].get::<_, String>(0), "deny");
+    assert_eq!(perm_after[0].get::<_, String>(1), "run_stopped");
+    assert!(perm_after[0].get::<_, bool>(2));
+
+    // Zero tool side effects: target file was never written and host never received an allow response.
+    assert!(
+        !workspace.join("approved.txt").exists(),
+        "tool side-effect file must not exist after approval kill and late approve"
+    );
+    if let Ok(contents) = fs::read_to_string(&report) {
+        assert!(
+            !contents.contains("\"allow\""),
+            "fake host must never observe an allow decision: {contents}"
+        );
+    }
+
+    second.stop(Signal::TERM).await;
+    assert_runtime_released(&fixture);
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
 async fn daemon_restore_detected_suspends_bindings_and_expires_pending_events_until_reconfirmed() {
     if child_entry().await {
         return;
@@ -2272,7 +2759,7 @@ async fn daemon_resumed_after_sigstop_records_daemon_suspended_gap_and_resumes_h
 
 // ---- Layer 2: the real CrabCode host under the release binary ---------------------------------
 
-use openbot_contracts::ids::{DeploymentId, thread::ThreadIdentity};
+use openmybot_contracts::ids::{DeploymentId, thread::ThreadIdentity};
 use sha2::Digest as _;
 
 /// The release binary's daemon in a process group of its own, with only `HOME` (the real home:
@@ -2363,7 +2850,7 @@ async fn real_crabcode_daemon_recheck_with_cli_approve_and_cancel() {
         PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} is required")))
     };
     let crabcode = required("OMB_REAL_CRABCODE_BIN");
-    let binary = required("OMB_REAL_OPENMYBOT_BIN");
+    let binary = required("OMB_REAL_OPENBOT_BIN");
     assert!(crabcode.is_absolute() && binary.is_absolute());
     let sandbox = fs::canonicalize(required("OMB_REAL_RECHECK_SANDBOX")).unwrap();
     let report_path = required("OMB_REAL_RECHECK_REPORT");

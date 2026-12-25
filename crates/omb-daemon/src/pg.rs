@@ -242,8 +242,8 @@ impl Postgres {
     pub(crate) fn pid(&self) -> u32 {
         self.pid
     }
-    pub(crate) fn database_config(&self) -> openbot_infra::db::pool::DatabaseConfig {
-        openbot_infra::db::pool::DatabaseConfig::new(
+    pub(crate) fn database_config(&self) -> openmybot_infra::db::pool::DatabaseConfig {
+        openmybot_infra::db::pool::DatabaseConfig::new(
             "127.0.0.1",
             self.port,
             "openmybot",

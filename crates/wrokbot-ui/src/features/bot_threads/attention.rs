@@ -3,7 +3,7 @@
 //! §9.2 forbids a new aggregate API: the count is computed here by matching each listed item's
 //! `run_id` against the foreground Run of a conversation.
 
-use openbot_contracts::ids::RunId;
+use openmybot_contracts::ids::RunId;
 
 /// The Run identities the three existing pending lists mention, one entry per listed item.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

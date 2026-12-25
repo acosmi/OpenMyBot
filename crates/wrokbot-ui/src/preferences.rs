@@ -10,7 +10,7 @@ use crate::{
 };
 use leptos::prelude::*;
 use leptos_i18n::I18nContext;
-use openbot_contracts::{
+use openmybot_contracts::{
     revision::RevisionSnapshot,
     ui::{UiLocale, UiPreferences, UiTheme, UpdateUiPreferences},
 };
@@ -153,7 +153,7 @@ impl UiPreferenceContext {
     }
     /// Apply a deliberate language choice immediately, without persisting a host fallback.
     pub fn select_locale(self, i18n: I18nContext<Locale>, locale: UiLocale) {
-        i18n.set_locale(contract_locale(locale));
+        i18n.set_locale(crate::locale_policy::contract_locale(locale));
         self.enqueue(PreferenceDraft {
             theme: None,
             locale: Some(locale),
@@ -313,7 +313,7 @@ impl UiPreferenceContext {
             self.fallback_locale,
             locale_unedited,
         ) {
-            i18n.set_locale(contract_locale(locale));
+            i18n.set_locale(crate::locale_policy::contract_locale(locale));
         }
     }
     fn read(self, i18n: I18nContext<Locale>, choice: ReadChoice) {
@@ -520,13 +520,6 @@ pub fn PreferenceSaveStatus(
                 <p>{move ||preferences.writes.get().latest.and_then(|row|row.theme).map(|value|value.as_str())}</p><p>{move ||preferences.writes.get().latest.and_then(|row|row.locale).map(|value|value.as_str())}</p>
             </div>
         </Show>
-    }
-}
-
-const fn contract_locale(locale: UiLocale) -> Locale {
-    match locale {
-        UiLocale::En => Locale::en,
-        UiLocale::ZhCn => Locale::zh_CN,
     }
 }
 

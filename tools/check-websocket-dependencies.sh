@@ -7,7 +7,7 @@ fail() {
   exit 1
 }
 
-normal_tree=$(cargo tree -p openbot-server -e normal --prefix none --locked)
+normal_tree=$(cargo tree -p openmybot-server -e normal --prefix none --locked)
 for exact in \
   'sha1 v0.10.7' \
   'tokio-tungstenite v0.29.0' \
@@ -17,14 +17,14 @@ done
 if grep -Eq '^(native-tls|tokio-native-tls) v' <<< "$normal_tree"; then
   fail 'thread WebSocket 图出现未授权 TLS/client 路径'
 fi
-feature_tree=$(cargo tree -p openbot-server -e features --prefix none --locked)
+feature_tree=$(cargo tree -p openmybot-server -e features --prefix none --locked)
 if grep -Eq '^tokio-tungstenite feature ".*tls' <<< "$feature_tree"; then
   fail 'tokio-tungstenite TLS feature 未经 delta audit'
 fi
 
 grep -qF 'axum = { version = "0.8.9", features = ["macros", "ws"] }' Cargo.toml \
   || fail 'Axum 版本或 ws feature 漂移'
-expected_callers=$'crates/openbot-server/src/http/approvals.rs\ncrates/openbot-server/src/http/channels.rs\ncrates/openbot-server/src/http/screen.rs\ncrates/openbot-server/src/http/threads.rs'
+expected_callers=$'crates/openmybot-server/src/http/approvals.rs\ncrates/openmybot-server/src/http/channels.rs\ncrates/openmybot-server/src/http/screen.rs\ncrates/openmybot-server/src/http/threads.rs'
 [[ $(rg -l 'WebSocketUpgrade|drive_thread_websocket' crates --glob '*.rs' | sort) == \
    "$expected_callers" ]] \
   || fail 'WebSocket server 调用面越出 thread/channel/approval/screen typed transports'
@@ -32,42 +32,42 @@ if rg -n 'sha1::|Sha1' crates --glob '*.rs' --glob '!crates/omb-*/**'; then
   fail '第一方代码不得把 RFC6455 handshake SHA-1 复用为凭据/业务摘要'
 fi
 grep -qF 'const THREAD_EVENTS_WS_INPUT_LIMIT: usize = 1024;' \
-  crates/openbot-server/src/http/threads.rs || fail 'WebSocket 1KiB inbound cap 漂移'
+  crates/openmybot-server/src/http/threads.rs || fail 'WebSocket 1KiB inbound cap 漂移'
 grep -qF 'OriginAuthenticated(auth): OriginAuthenticated' \
-  crates/openbot-server/src/http/threads.rs || fail 'WebSocket trusted Origin extractor 缺失'
+  crates/openmybot-server/src/http/threads.rs || fail 'WebSocket trusted Origin extractor 缺失'
 grep -qF 'super::realtime::close(&mut socket, stream, close_code::POLICY, "thread_events_read_only")' \
-  crates/openbot-server/src/http/threads.rs || fail 'read-only 1008 close 边界缺失'
+  crates/openmybot-server/src/http/threads.rs || fail 'read-only 1008 close 边界缺失'
 grep -qF 'const CHANNEL_ACTIVITY_INPUT_LIMIT: usize = 1024;' \
-  crates/openbot-server/src/http/channels.rs || fail 'channel WebSocket 1KiB inbound cap 漂移'
+  crates/openmybot-server/src/http/channels.rs || fail 'channel WebSocket 1KiB inbound cap 漂移'
 grep -qF 'OriginAuthenticated(auth): OriginAuthenticated' \
-  crates/openbot-server/src/http/channels.rs || fail 'channel WebSocket trusted Origin extractor 缺失'
+  crates/openmybot-server/src/http/channels.rs || fail 'channel WebSocket trusted Origin extractor 缺失'
 grep -qF 'super::realtime::close(&mut socket, stream, close_code::POLICY, "channel_activity_read_only")' \
-  crates/openbot-server/src/http/channels.rs || fail 'channel read-only 1008 close 边界缺失'
+  crates/openmybot-server/src/http/channels.rs || fail 'channel read-only 1008 close 边界缺失'
 grep -qF 'const TOOL_APPROVAL_INPUT_LIMIT: usize = 1024;' \
-  crates/openbot-server/src/http/approvals.rs || fail 'approval WebSocket 1KiB inbound cap 漂移'
+  crates/openmybot-server/src/http/approvals.rs || fail 'approval WebSocket 1KiB inbound cap 漂移'
 grep -qF 'OriginAuthenticated(auth): OriginAuthenticated' \
-  crates/openbot-server/src/http/approvals.rs || fail 'approval WebSocket trusted Origin extractor 缺失'
+  crates/openmybot-server/src/http/approvals.rs || fail 'approval WebSocket trusted Origin extractor 缺失'
 grep -qF 'super::realtime::close(&mut socket, stream, close_code::POLICY, "tool_approval_activity_read_only")' \
-  crates/openbot-server/src/http/approvals.rs || fail 'approval read-only 1008 close 边界缺失'
+  crates/openmybot-server/src/http/approvals.rs || fail 'approval read-only 1008 close 边界缺失'
 grep -qF 'const SCREEN_WS_INPUT_LIMIT: usize = 1024;' \
-  crates/openbot-server/src/http/screen.rs || fail 'screen WebSocket 1KiB inbound cap 漂移'
+  crates/openmybot-server/src/http/screen.rs || fail 'screen WebSocket 1KiB inbound cap 漂移'
 grep -qF 'bound: OriginBoundAuthenticated' \
-  crates/openbot-server/src/http/screen.rs || fail 'screen exact verified Origin binding缺失'
+  crates/openmybot-server/src/http/screen.rs || fail 'screen exact verified Origin binding缺失'
 grep -qF 'if uri.query().is_some()' \
-  crates/openbot-server/src/http/screen.rs || fail 'screen ticket URL/query拒绝边界缺失'
+  crates/openmybot-server/src/http/screen.rs || fail 'screen ticket URL/query拒绝边界缺失'
 grep -qF '.protocols([SCREEN_VIEWER_PROTOCOL])' \
-  crates/openbot-server/src/http/screen.rs || fail 'screen upgrade base-only protocol选择漂移'
+  crates/openmybot-server/src/http/screen.rs || fail 'screen upgrade base-only protocol选择漂移'
 grep -qF '"screen_input_not_enabled"' \
-  crates/openbot-server/src/http/screen.rs || fail 'screen read-only 1008 close边界缺失'
-grep -qF '.write_buffer_size(0)' crates/openbot-server/src/http/screen.rs \
+  crates/openmybot-server/src/http/screen.rs || fail 'screen read-only 1008 close边界缺失'
+grep -qF '.write_buffer_size(0)' crates/openmybot-server/src/http/screen.rs \
   || fail 'screen immediate write buffer边界缺失'
 grep -qF '.max_write_buffer_size(SCREEN_VIEWER_MAX_BINARY_BYTES + SCREEN_WS_INPUT_LIMIT)' \
-  crates/openbot-server/src/http/screen.rs || fail 'screen单帧write buffer上限漂移'
+  crates/openmybot-server/src/http/screen.rs || fail 'screen单帧write buffer上限漂移'
 for reason in screen_idle screen_bandwidth screen_control_rate; do
-  grep -qF "\"$reason\"" crates/openbot-server/src/http/screen.rs \
+  grep -qF "\"$reason\"" crates/openmybot-server/src/http/screen.rs \
     || fail "screen transport budget关闭码缺失: $reason"
 done
-grep -qF 'timeout(limit, write)' crates/openbot-server/src/http/screen.rs \
+grep -qF 'timeout(limit, write)' crates/openmybot-server/src/http/screen.rs \
   || fail 'screen write deadline缺失'
 
 metadata=$(cargo metadata --format-version 1 --locked)

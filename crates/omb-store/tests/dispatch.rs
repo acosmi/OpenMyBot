@@ -1319,3 +1319,182 @@ async fn expire_pending_reports_next_due_time() {
     assert_eq!(expired.next_due, Some(accepted + time::Duration::hours(24)));
     env.stop().await;
 }
+
+#[tokio::test]
+#[ignore = "own PG17.11; explicit binary directory; serial"]
+async fn expiry_notice_insert_failure_rolls_back_whole_statement_and_recovers_with_exact_one_notice()
+ {
+    let mut env = Env::new().await;
+    let coalescing = DispatchCoalescing::default();
+
+    // Two expired events in a prepared batch plus one standalone expired event and one fresh event.
+    let batch_oldest = env.message(true, "batch-oldest").await;
+    let batch_member = env.message(true, "batch-member").await;
+    shift_event(&env.session.client, batch_oldest, "accepted_at", -5.0).await;
+    shift_event(&env.session.client, batch_member, "accepted_at", -4.0).await;
+    assert_eq!(env.due(coalescing).await.record_id, batch_oldest);
+    env.record(
+        batch_oldest,
+        coalescing,
+        DispatchOutcome::RetryUncertain(Duration::from_secs(30)),
+    )
+    .await;
+    let standalone_expired = env.message(false, "standalone-expired").await;
+    let fresh = env.message(false, "fresh").await;
+
+    shift_event(
+        &env.session.client,
+        batch_oldest,
+        "accepted_at",
+        -TTL.as_secs_f64() - 60.0,
+    )
+    .await;
+    shift_event(
+        &env.session.client,
+        standalone_expired,
+        "accepted_at",
+        -TTL.as_secs_f64() - 30.0,
+    )
+    .await;
+
+    let oldest_batch_before = event(&env.session.client, batch_oldest).await["batch_run_id"]
+        .as_str()
+        .expect("prepared batch leader retains batch_run_id")
+        .to_owned();
+    let member_batch_before = event(&env.session.client, batch_member).await["batch_run_id"]
+        .as_str()
+        .expect("prepared batch member retains batch_run_id")
+        .to_owned();
+
+    // Inject a failure mid-CTE on the expiry_notice insert for standalone_expired so even an
+    // earlier expiry_notice insert inside the same statement must roll back atomically.
+    let fail_key = format!("expiry_notice:{standalone_expired}");
+    env.session
+        .client
+        .batch_execute(&format!(
+            "CREATE FUNCTION openmybot.fail_expiry_notice_once() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF NEW.kind = 'expiry_notice' AND NEW.idempotency_key = '{fail_key}' THEN
+                     RAISE EXCEPTION 'injected expiry_notice failure';
+                 END IF;
+                 RETURN NEW;
+             END$$;
+             CREATE TRIGGER fail_expiry_notice_trigger
+             BEFORE INSERT ON openmybot.deliveries
+             FOR EACH ROW EXECUTE FUNCTION openmybot.fail_expiry_notice_once();"
+        ))
+        .await
+        .unwrap();
+
+    match expire_pending(&mut env.session.client, TTL, "NOTICE", deadline()).await {
+        Err(omb_store::StoreError::DispatchFailed) => {}
+        Ok(_) => panic!("expiry_notice insert failure must fail expire_pending"),
+        Err(other) => panic!("unexpected error from failed expiry_notice insert: {other:?}"),
+    }
+
+    // Entire SQL statement rolled back: zero events expired, prepared batch intact, zero notices.
+    for id in [batch_oldest, batch_member, standalone_expired, fresh] {
+        assert_eq!(
+            event(&env.session.client, id).await["dispatch_status"],
+            "pending",
+            "event {id} must stay pending after rolled-back expiry"
+        );
+    }
+    assert_eq!(
+        event(&env.session.client, batch_oldest).await["batch_run_id"].as_str(),
+        Some(oldest_batch_before.as_str())
+    );
+    assert_eq!(
+        event(&env.session.client, batch_member).await["batch_run_id"].as_str(),
+        Some(member_batch_before.as_str())
+    );
+    let notice_count: i64 = env
+        .session
+        .client
+        .query_one(
+            "SELECT count(*) FROM openmybot.deliveries WHERE kind='expiry_notice'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(notice_count, 0);
+
+    // Clear the injected fault and retry: all three expired events commit with one notice each.
+    env.session
+        .client
+        .batch_execute(
+            "DROP TRIGGER fail_expiry_notice_trigger ON openmybot.deliveries;
+             DROP FUNCTION openmybot.fail_expiry_notice_once();",
+        )
+        .await
+        .unwrap();
+
+    let expired = expire_pending(&mut env.session.client, TTL, "NOTICE", deadline())
+        .await
+        .unwrap();
+    assert_eq!(expired.count, 3);
+    for id in [batch_oldest, batch_member, standalone_expired] {
+        let row = event(&env.session.client, id).await;
+        assert_eq!(row["dispatch_status"], "expired");
+        assert!(row["batch_run_id"].is_null());
+    }
+    assert_eq!(
+        event(&env.session.client, fresh).await["dispatch_status"],
+        "pending"
+    );
+
+    let notices: Vec<(String, String, String)> = env
+        .session
+        .client
+        .query(
+            "SELECT idempotency_key, body, status FROM openmybot.deliveries
+             WHERE kind='expiry_notice' ORDER BY idempotency_key",
+            &[],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    let mut expected = vec![
+        (
+            format!("expiry_notice:{batch_oldest}"),
+            "NOTICE".to_owned(),
+            "pending".to_owned(),
+        ),
+        (
+            format!("expiry_notice:{batch_member}"),
+            "NOTICE".to_owned(),
+            "pending".to_owned(),
+        ),
+        (
+            format!("expiry_notice:{standalone_expired}"),
+            "NOTICE".to_owned(),
+            "pending".to_owned(),
+        ),
+    ];
+    expected.sort();
+    assert_eq!(notices, expected);
+
+    // Re-running after recovery is a no-op with zero duplicate notices.
+    assert_eq!(
+        expire_pending(&mut env.session.client, TTL, "NOTICE", deadline())
+            .await
+            .unwrap()
+            .count,
+        0
+    );
+    let after_count: i64 = env
+        .session
+        .client
+        .query_one(
+            "SELECT count(*) FROM openmybot.deliveries WHERE kind='expiry_notice'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(after_count, 3);
+    env.stop().await;
+}

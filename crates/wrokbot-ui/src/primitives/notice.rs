@@ -89,6 +89,7 @@ pub fn Notice(
             <div class="ob-notice-body">{children()}</div>
         </div>
     }
+    .into_any()
 }
 
 #[cfg(test)]

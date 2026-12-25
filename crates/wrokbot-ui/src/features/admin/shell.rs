@@ -6,7 +6,6 @@ use leptos::prelude::*;
 use crate::api::ApiError;
 #[cfg(target_arch = "wasm32")]
 use crate::api::require_admin_status;
-use crate::features::layout::{SectionTab, SectionTabs};
 use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;
 use crate::primitives::{IconSize, IconView, Notice, NoticeTone};
@@ -41,9 +40,10 @@ pub fn AdminShell(children: ChildrenFn) -> impl IntoView {
             when=move || gate.get() == AdminGateState::Authorized
             fallback=move || admin_gate_fallback(i18n, gate.get())
         >
-            {move || admin_shell_view(i18n, children.get_value())}
+            {move || admin_shell_view(children.get_value())}
         </Show>
     }
+    .into_any()
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -57,39 +57,13 @@ fn admin_gate_state(result: Result<(), ApiError>) -> AdminGateState {
     }
 }
 
-fn admin_shell_view(
-    i18n: leptos_i18n::I18nContext<crate::i18n::Locale>,
-    children: ChildrenFn,
-) -> impl IntoView {
+fn admin_shell_view(children: ChildrenFn) -> impl IntoView {
     view! {
         <div class="ob-section-shell">
-            <SectionTabs label=move || t_string!(i18n, admin.title).to_owned()>
-                <SectionTab href="/admin/computers" icon=Icon::LayoutGrid
-                    label=move || t_string!(i18n, computer.admin_title).to_owned() />
-                <SectionTab href="/admin" icon=Icon::Landmark
-                    label=move || t_string!(i18n, admin.nav_overview).to_owned() />
-                <SectionTab href="/admin/boundaries" icon=Icon::ShieldCheck
-                    label=move || t_string!(i18n, boundaries.title).to_owned() />
-                <SectionTab href="/admin/components" icon=Icon::LayoutGrid nested=true
-                    label=move || t_string!(i18n, admin.nav_components).to_owned() />
-                <SectionTab href="/admin/identity-providers" icon=Icon::Landmark
-                    label=move || t_string!(i18n, admin.nav_identity_providers).to_owned() />
-                <SectionTab href="/admin/audit" icon=Icon::ListChecks
-                    label=move || t_string!(i18n, admin.nav_audit).to_owned() />
-                <SectionTab href="/admin/people" icon=Icon::Users
-                    label=move || t_string!(i18n, admin.nav_people).to_owned() />
-                <SectionTab href="/admin/playground" icon=Icon::Code
-                    label=move || t_string!(i18n, admin.playground_title).to_owned() />
-                <SectionTab href="/admin/skills" icon=Icon::FileText
-                    label=move || t_string!(i18n, skills.deployment_title).to_owned() />
-                <SectionTab href="/admin/credentials" icon=Icon::Key
-                    label=move || t_string!(i18n, credentials.title).to_owned() />
-                <SectionTab href="/admin/plugins" icon=Icon::Plug nested=true
-                    label=move || t_string!(i18n, plugins.title).to_owned() />
-            </SectionTabs>
             <div class="ob-section-content">{children()}</div>
         </div>
     }
+    .into_any()
 }
 
 fn admin_gate_fallback(

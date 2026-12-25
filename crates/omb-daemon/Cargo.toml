@@ -10,13 +10,13 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-openbot-infra = { path = "../openbot-infra" }
-openbot-server = { path = "../openbot-server" }
-openbot-application = { path = "../openbot-application" }
-openbot-contracts = { path = "../openbot-contracts" }
-openbot-domain = { path = "../openbot-domain" }
-openbot-computer = { path = "../openbot-computer" }
-openbot-agent = { path = "../openbot-agent" }
+openmybot-infra = { path = "../openmybot-infra" }
+openmybot-server = { path = "../openmybot-server" }
+openmybot-application = { path = "../openmybot-application" }
+openmybot-contracts = { path = "../openmybot-contracts" }
+openmybot-domain = { path = "../openmybot-domain" }
+openmybot-computer = { path = "../openmybot-computer" }
+openmybot-agent = { path = "../openmybot-agent" }
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -39,6 +39,6 @@ sha2.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-openbot-contracts = { path = "../openbot-contracts", features = ["testkit"] }
+openmybot-contracts = { path = "../openmybot-contracts", features = ["testkit"] }
 omb-channel-sdk = { path = "../omb-channel-sdk", features = ["testkit"] }
 omb-store = { path = "../omb-store", features = ["testkit"] }

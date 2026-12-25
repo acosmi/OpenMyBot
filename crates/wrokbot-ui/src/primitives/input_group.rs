@@ -36,6 +36,7 @@ pub fn InputGroup(
             {children()}
         </div>
     }
+    .into_any()
 }
 
 /// Non-interactive content slot around an Input/Textarea.
@@ -46,4 +47,5 @@ pub fn InputGroupAffix(position: InputGroupAffixPosition, children: Children) ->
             {children()}
         </span>
     }
+    .into_any()
 }

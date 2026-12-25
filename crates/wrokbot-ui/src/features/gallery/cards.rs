@@ -48,32 +48,34 @@ pub fn RecordCard(
     status_tone: GalleryTone,
     fields: Vec<RecordField>,
 ) -> impl IntoView {
-    let fields = RwSignal::new(fields);
-    let status = RwSignal::new(status);
-    let action = view! {
-        <Show when=move || status.get().is_some()>
-            <GalleryBadge tone=status_tone>
-                {move || status.get().unwrap_or_default()}
-            </GalleryBadge>
-        </Show>
-    }
-    .into_any();
+    let action = status
+        .map(|status| {
+            view! {
+                <GalleryBadge tone=status_tone>
+                    {status}
+                </GalleryBadge>
+            }
+        })
+        .into_any();
+    let rows = fields
+        .into_iter()
+        .map(|field| {
+            view! {
+                <div>
+                    <dt>{field.label}</dt>
+                    <dd>{field.value}</dd>
+                </div>
+            }
+        })
+        .collect_view();
     view! {
         <GalleryFrame title=title caption=subtitle.unwrap_or_default() action=action>
             <dl class="ob-gallery-record-fields">
-                <For
-                    each=move || fields.get().into_iter().enumerate()
-                    key=|(index, _)| *index
-                    children=move |(_, field)| view! {
-                        <div>
-                            <dt>{field.label}</dt>
-                            <dd>{field.value}</dd>
-                        </div>
-                    }
-                />
+                {rows}
             </dl>
         </GalleryFrame>
     }
+    .into_any()
 }
 
 /// Show at most six headline figures with optional semantic movement.
@@ -83,32 +85,34 @@ pub fn MetricsCard(
     caption: Option<String>,
     metrics: Vec<HeadlineMetric>,
 ) -> impl IntoView {
-    let metrics = RwSignal::new(metrics.into_iter().take(6).collect::<Vec<_>>());
+    let items = metrics
+        .into_iter()
+        .take(6)
+        .map(|metric| {
+            let change = metric.change.map(|text| {
+                view! {
+                    <GalleryBadge tone=metric.change_tone>
+                        {text}
+                    </GalleryBadge>
+                }
+            });
+            view! {
+                <div>
+                    <span>{metric.label}</span>
+                    <strong>{metric.value}</strong>
+                    {change}
+                </div>
+            }
+        })
+        .collect_view();
     view! {
         <GalleryFrame title=title caption=caption.unwrap_or_default()>
             <div class="ob-gallery-metrics">
-                <For
-                    each=move || metrics.get().into_iter().enumerate()
-                    key=|(index, _)| *index
-                    children=move |(_, metric)| {
-                        let has_change = metric.change.is_some();
-                        let change = StoredValue::new(metric.change.unwrap_or_default());
-                        view! {
-                            <div>
-                                <span>{metric.label}</span>
-                                <strong>{metric.value}</strong>
-                                <Show when=move || has_change>
-                                    <GalleryBadge tone=metric.change_tone>
-                                        {move || change.get_value()}
-                                    </GalleryBadge>
-                                </Show>
-                            </div>
-                        }
-                    }
-                />
+                {items}
             </div>
         </GalleryFrame>
     }
+    .into_any()
 }
 
 /// Show a reporting-only checklist; no row is interactive.
@@ -122,40 +126,37 @@ pub fn ChecklistCard(
     let done = items.iter().filter(|item| item.done).count();
     let total = items.len();
     let all_done = total > 0 && done == total;
-    let items = RwSignal::new(items);
     let action = view! {
         <GalleryBadge tone=if all_done { GalleryTone::Positive } else { GalleryTone::Neutral }>
             {move || t_string!(i18n, gallery.checklist_progress, done = done, total = total).to_owned()}
         </GalleryBadge>
     }
     .into_any();
+    let rows = items
+        .into_iter()
+        .map(|item| {
+            let note = item.note.map(|text| view! { <small>{text}</small> });
+            view! {
+                <li data-done=if item.done { "true" } else { "false" }>
+                    <span class="ob-gallery-check" aria-hidden="true">
+                        {if item.done { "✓" } else { "○" }}
+                    </span>
+                    <span>
+                        <span>{item.text}</span>
+                        {note}
+                    </span>
+                </li>
+            }
+        })
+        .collect_view();
     view! {
         <GalleryFrame title=title caption=caption.unwrap_or_default() action=action>
             <ul class="ob-gallery-checklist">
-                <For
-                    each=move || items.get().into_iter().enumerate()
-                    key=|(index, _)| *index
-                    children=move |(_, item)| {
-                        let has_note = item.note.is_some();
-                        let note = StoredValue::new(item.note.unwrap_or_default());
-                        view! {
-                            <li data-done=if item.done { "true" } else { "false" }>
-                                <span class="ob-gallery-check" aria-hidden="true">
-                                    {if item.done { "✓" } else { "○" }}
-                                </span>
-                                <span>
-                                    <span>{item.text}</span>
-                                    <Show when=move || has_note>
-                                        <small>{move || note.get_value()}</small>
-                                    </Show>
-                                </span>
-                            </li>
-                        }
-                    }
-                />
+                {rows}
             </ul>
         </GalleryFrame>
     }
+    .into_any()
 }
 
 /// Show a short notice and ordered supporting points.
@@ -167,31 +168,37 @@ pub fn NoticeCard(
     points: Vec<String>,
 ) -> impl IntoView {
     let i18n = use_i18n();
-    let points = RwSignal::new(points);
-    let action = view! {
-        <Show when=move || tone != GalleryTone::Neutral>
-            <GalleryBadge tone>
-                {move || tone_label(i18n, tone)}
-            </GalleryBadge>
-        </Show>
-    }
-    .into_any();
+    let action = (tone != GalleryTone::Neutral)
+        .then(|| {
+            view! {
+                <GalleryBadge tone>
+                    {move || tone_label(i18n, tone)}
+                </GalleryBadge>
+            }
+        })
+        .into_any();
+    let point_list = (!points.is_empty()).then(|| {
+        let rows = points
+            .into_iter()
+            .map(|point| {
+                view! {
+                    <li><span aria-hidden="true">"·"</span><span>{point}</span></li>
+                }
+            })
+            .collect_view();
+        view! {
+            <ul class="ob-gallery-notice-points">
+                {rows}
+            </ul>
+        }
+    });
     view! {
         <GalleryFrame title action=action>
             <p class="ob-gallery-notice-body">{body}</p>
-            <Show when=move || !points.get().is_empty()>
-                <ul class="ob-gallery-notice-points">
-                    <For
-                        each=move || points.get().into_iter().enumerate()
-                        key=|(index, _)| *index
-                        children=move |(_, point)| view! {
-                            <li><span aria-hidden="true">"·"</span><span>{point}</span></li>
-                        }
-                    />
-                </ul>
-            </Show>
+            {point_list}
         </GalleryFrame>
     }
+    .into_any()
 }
 
 fn tone_label(i18n: leptos_i18n::I18nContext<crate::i18n::Locale>, tone: GalleryTone) -> String {

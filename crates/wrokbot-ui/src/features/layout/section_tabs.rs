@@ -1,6 +1,8 @@
 //! Section navigation of the settings and administration families (UI spec v5.2 §6.2): one row
 //! of tabs under the top bar; the current tab carries `aria-current="page"`.
 
+#![cfg_attr(not(feature = "design-gallery"), allow(dead_code))]
+
 use leptos::prelude::*;
 use leptos_router::hooks::use_location;
 
@@ -22,6 +24,7 @@ pub fn SectionTabs(
             </nav>
         </div>
     }
+    .into_any()
 }
 
 /// One tab. A `nested` tab stays current on the pages beneath its destination.
@@ -45,9 +48,10 @@ pub(crate) fn SectionTab(
             </a>
         </li>
     }
+    .into_any()
 }
 
-fn tab_current(pathname: &str, href: &str, nested: bool) -> bool {
+pub(crate) fn tab_current(pathname: &str, href: &str, nested: bool) -> bool {
     pathname == href
         || (nested
             && pathname

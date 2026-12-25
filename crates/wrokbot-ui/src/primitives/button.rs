@@ -149,6 +149,7 @@ pub fn Button(
             {children()}
         </button>
     }
+    .into_any()
 }
 
 fn button_state_tokens(

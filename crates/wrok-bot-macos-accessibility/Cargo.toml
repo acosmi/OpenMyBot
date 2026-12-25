@@ -1,0 +1,15 @@
+[package]
+name = "wrok-bot-macos-accessibility"
+description = "Narrow macOS Accessibility, window identity, code signing, and session fact FFI boundary"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation-sys.workspace = true
+libc.workspace = true

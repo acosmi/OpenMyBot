@@ -1,6 +1,6 @@
 //! Only current-run output learned from an authoritative active snapshot or typed live events.
 use leptos::prelude::*;
-use openbot_contracts::ids::{RunId, ThreadId};
+use openmybot_contracts::ids::{RunId, ThreadId};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

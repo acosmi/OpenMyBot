@@ -30,6 +30,12 @@ pub(crate) mod artifacts;
 #[path = "credentials_api.rs"]
 pub(crate) mod credentials;
 
+#[path = "native_control_api.rs"]
+pub(crate) mod native_control;
+
+#[path = "screen_control_api.rs"]
+pub(crate) mod screen_control;
+
 /// Serialize a sensitive request without a serde_json::Value copy. The temporary Rust JSON buffer
 /// is zeroized before awaiting the browser request; JS/network buffers remain browser-owned.
 #[cfg(target_arch = "wasm32")]
@@ -46,101 +52,134 @@ fn secret_json<T: serde::Serialize>(
         .map_err(|_| ApiError::InvalidResponse)
 }
 
-use openbot_contracts::agent::{
+#[cfg(any(target_arch = "wasm32", test))]
+use openmybot_contracts::account_bridge::valid_account_bridge_catalog_cursor;
+use openmybot_contracts::account_bridge::{
+    AccountBridgeConnectionDisconnected, AccountBridgeConnectionList, AccountBridgeLoginAttempt,
+    AccountBridgeModelCatalogEntry, AccountBridgeModelCatalogPage,
+    AccountBridgeModelCatalogRefresh, BeginAccountBridgeLogin,
+};
+#[cfg(target_arch = "wasm32")]
+use openmybot_contracts::account_bridge::{
+    DisconnectAccountBridgeConnectionBody, RefreshAccountBridgeModelCatalogBody,
+};
+use openmybot_contracts::agent::{
     AgentConnectionTestRequest, AgentConnectionVerdict, AgentMutationRequest, AgentProfile,
     CallbackTokenIssued,
 };
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::agent::{AgentProfileResponse, AgentProfilesResponse};
+use openmybot_contracts::agent::{AgentProfileResponse, AgentProfilesResponse};
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::audit::AuditEventView;
-use openbot_contracts::audit::AuditPage;
-use openbot_contracts::auth::{AuthProviderId, AuthenticationCapabilities};
+use openmybot_contracts::audit::AuditEventView;
+use openmybot_contracts::audit::AuditPage;
+use openmybot_contracts::auth::{AuthProviderId, AuthenticationCapabilities};
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::auth::{
+use openmybot_contracts::auth::{
     AuthenticationStartResponse, EnterpriseSsoRoutingAccepted, EnterpriseSsoStartRequest,
     MAX_SSO_ROUTING_EMAIL_BYTES,
 };
-use openbot_contracts::budget::{RunCostBudgetPreference, RunCostCapInput};
+use openmybot_contracts::budget::{RunCostBudgetPreference, RunCostCapInput};
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::command::MAX_CHANNEL_ROUTING_REASON_CODE_POINTS;
+use openmybot_contracts::command::MAX_CHANNEL_ROUTING_REASON_CODE_POINTS;
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::command::ThreadRunCancellationState;
+use openmybot_contracts::command::ThreadRunCancellationState;
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::command::{
+use openmybot_contracts::command::{
     BeginThreadRunBody, CreateChannelRequest, PendingInputReceipt, PendingInputState,
     RouteChannelRequest, SetThreadTitleBody, StopThreadWorkBody, ThreadCompleted, ThreadMinted,
     ThreadStatus, ThreadTitleSet,
 };
-use openbot_contracts::command::{
+use openmybot_contracts::command::{
     BeginThreadRunV2Body, BotThreadPage, PendingInputs, ThreadForegroundRunState,
     ThreadInputOutcome, ThreadStatusFilter, ThreadWorkStopped,
 };
-use openbot_contracts::command::{
+use openmybot_contracts::command::{
     ChannelDetail, ChannelPage, ChannelRoutingDecision, MAX_THREAD_MESSAGE_BYTES,
     ThreadConversationSnapshot, ThreadRunAnchor, ThreadRunCancellation, ThreadRunStarted,
 };
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::components::{
+use openmybot_contracts::components::{
     BOT_ACTIVITY_FUNCTION_NAME, ComponentDecisionRefusal, ComponentFunctionData,
     RECENT_REFUSALS_FUNCTION_NAME, is_component_human_decision_name,
     validate_component_human_decision_arguments,
 };
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::components::{
+use openmybot_contracts::components::{
     ComponentAgentGrantRequest, ComponentDraftRequest, ComponentFunctionGrantRequest,
     ComponentGovernanceReceipt, ComponentPublicationRequest,
 };
-use openbot_contracts::components::{
+use openmybot_contracts::components::{
     ComponentCatalogueAdded, ComponentCatalogueRequest, ComponentDataFunctions, ComponentDecision,
     ComponentDecisionRequest, ComponentFunctionCall, ComponentFunctionCallRequest,
     ComponentHumanDecisionAnswer, ComponentHumanDecisionResolved, ComponentRecord,
     ComponentRecords, GrantedCompiledComponents, MAX_COMPONENT_DESCRIPTION_BYTES,
     PendingComponentHumanDecisions, compiled_component_manifest, component_data_function_manifest,
 };
-use openbot_contracts::custom_model_catalog::CustomModelCatalogPage;
-#[cfg(target_arch = "wasm32")]
-use openbot_contracts::identity_provider::{IdentityProviderRemoved, IdentityProvidersResponse};
-use openbot_contracts::identity_provider::{
-    MAX_IDENTITY_PROVIDER_DOMAINS, MAX_IDENTITY_PROVIDER_ID_BYTES, RegisterIdentityProviderRequest,
+#[cfg(any(target_arch = "wasm32", test))]
+use openmybot_contracts::custom_model_catalog::CustomModelCatalogPageRequest;
+use openmybot_contracts::custom_model_catalog::{CustomModelCatalogEntry, CustomModelCatalogPage};
+use openmybot_contracts::identity_provider::{
+    IdentityProviderEditContext, MAX_IDENTITY_PROVIDER_DOMAINS, MAX_IDENTITY_PROVIDER_ID_BYTES,
+    MAX_IDENTITY_PROVIDER_VERSION_BYTES, RegisterIdentityProviderRequest,
     RegisteredIdentityProvider,
 };
-#[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::identity_provider::{
-    MAX_IDENTITY_PROVIDER_URL_BYTES, MAX_IDENTITY_PROVIDERS,
-};
-use openbot_contracts::ids::{BotId, ChannelId, RunId, ThreadId};
-use openbot_contracts::mcp::{McpConnectionDisconnected, McpConnections, McpOAuthAuthorization};
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::memory::UpdateMemoryControl;
-use openbot_contracts::memory::{
+use openmybot_contracts::identity_provider::{IdentityProviderRemoved, IdentityProvidersResponse};
+#[cfg(any(target_arch = "wasm32", test))]
+use openmybot_contracts::identity_provider::{
+    MAX_IDENTITY_PROVIDER_ATTRIBUTE_NAME_BYTES, MAX_IDENTITY_PROVIDER_CLIENT_ID_BYTES,
+    MAX_IDENTITY_PROVIDER_METADATA_BYTES, MAX_IDENTITY_PROVIDER_URL_BYTES, MAX_IDENTITY_PROVIDERS,
+    SsoProtocol,
+};
+use openmybot_contracts::ids::{BotId, ChannelId, RunId, ThreadId};
+use openmybot_contracts::mcp::{McpConnectionDisconnected, McpConnections, McpOAuthAuthorization};
+#[cfg(target_arch = "wasm32")]
+use openmybot_contracts::memory::UpdateMemoryControl;
+use openmybot_contracts::memory::{
     CorrectMemory, MemoryControl, MemoryMutation, MemoryPage, MemoryRecord,
 };
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::memory::{MemoryScope, MemoryStatus};
+use openmybot_contracts::memory::{MemoryScope, MemoryStatus};
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::people::{
+use openmybot_contracts::people::{
     AdminState, AdminStatus, ChangePersonAccess, ChangePersonRole, CurrentUserResponse,
     PersonResponse,
 };
-use openbot_contracts::people::{CurrentUser, PeoplePage, Person};
-use openbot_contracts::policy::ActionPolicyDocument;
+use openmybot_contracts::people::{CurrentUser, PeoplePage, Person};
+use openmybot_contracts::policy::ActionPolicyDocument;
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::policy::ActionPolicyResponse;
-use openbot_contracts::remote_interrupt::{
+use openmybot_contracts::policy::ActionPolicyResponse;
+use openmybot_contracts::remote_interrupt::{
     PendingRemoteInterrupts, RemoteInterruptAnswer, RemoteInterruptResolved,
     is_remote_interrupt_request_id,
 };
+use openmybot_contracts::runtime_capabilities::RuntimeCapabilitiesResponse;
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::sandboxed::SandboxedComponentDeleted;
+use openmybot_contracts::sandboxed::SandboxedComponentDeleted;
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::sandboxed::{PublishedSandboxedComponent, SandboxedComponentRecord};
-use openbot_contracts::sandboxed::{
+use openmybot_contracts::sandboxed::{PublishedSandboxedComponent, SandboxedComponentRecord};
+use openmybot_contracts::sandboxed::{
     PublishedSandboxedComponents, SandboxedComponentResponse, SandboxedComponents,
     SaveSandboxedComponentRequest, is_sandboxed_component_name,
 };
-use openbot_contracts::tool::{PendingToolApprovals, ToolApprovalDecision, ToolApprovalResolved};
-use openbot_contracts::ui::{SessionStatus, UiPreferences, UpdateUiPreferences};
+#[cfg(target_arch = "wasm32")]
+use openmybot_contracts::sdk_gateway_login::{
+    BeginSdkGatewayLogin, DisconnectSdkGatewayConnectionBody,
+};
+use openmybot_contracts::sdk_gateway_login::{
+    SdkGatewayConnectionList, SdkGatewayDisconnected, SdkGatewayLogin,
+    valid_sdk_gateway_connection_name, valid_sdk_gateway_uuid,
+};
+#[cfg(target_arch = "wasm32")]
+use openmybot_contracts::sdk_gateway_model_catalog::RefreshSdkGatewayModelCatalogBody;
+#[cfg(any(target_arch = "wasm32", test))]
+use openmybot_contracts::sdk_gateway_model_catalog::valid_sdk_gateway_catalog_cursor;
+use openmybot_contracts::sdk_gateway_model_catalog::{
+    SdkGatewayModelCatalogEntry, SdkGatewayModelCatalogPage, SdkGatewayModelCatalogRefresh,
+};
+use openmybot_contracts::tool::{PendingToolApprovals, ToolApprovalDecision, ToolApprovalResolved};
+use openmybot_contracts::ui::{SessionStatus, UiPreferences, UpdateUiPreferences};
+use openmybot_contracts::versioned_model_selection::RunModelSelectionV2;
 
 /// Stable, payload-free failure categories suitable for localized presentation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +190,8 @@ pub enum ApiError {
     Network,
     /// The current session is absent or expired.
     Unauthorized,
+    /// The desktop window needs fresh local system confirmation before this sensitive write (401).
+    LocalConfirmationRequired,
     /// The actor is not allowed to access the approval.
     Forbidden,
     /// The authenticated actor cannot see the requested resource.
@@ -180,6 +221,10 @@ pub enum ApiError {
     PendingInputState,
     /// The conversation anchor does not support this command (400).
     AnchorUnsupported,
+    /// The selected model has no published unit price while a per-run cost budget is active (400).
+    RunCostBudgetUnpriced,
+    /// The host rejected the command payload deterministically before commit (400).
+    BadRequest,
 }
 
 // Only pure preflight call sites use this classification. HTTP receipts never do.
@@ -428,7 +473,7 @@ async fn save_component_draft_write(
     description: &str,
 ) -> Result<ComponentRecord, ApiError> {
     validate_component_name(name).map_err(not_submitted)?;
-    let description = openbot_contracts::text::trim_ecmascript(description);
+    let description = openmybot_contracts::text::trim_ecmascript(description);
     if description.is_empty()
         || description.len() > MAX_COMPONENT_DESCRIPTION_BYTES
         || description.as_bytes().contains(&0)
@@ -466,7 +511,7 @@ async fn component_governance_response(
     expected_name: &str,
 ) -> Result<ComponentRecord, ApiError> {
     if response.status() != 200 {
-        return Err(status_error(response.status()));
+        return Err(response_error(&response).await);
     }
     let receipt = crate::api::request::Request::decode::<ComponentGovernanceReceipt>(&response)
         .await
@@ -561,7 +606,7 @@ pub(crate) async fn save_sandboxed_component_draft_cas(
             .map_err(CasWriteError::Unknown)?;
             if response.status() == 409 {
                 let snapshot =
-                    Request::decode::<openbot_contracts::revision::RevisionSnapshot>(&response)
+                    Request::decode::<openmybot_contracts::revision::RevisionSnapshot>(&response)
                         .await
                         .map_err(|_| CasWriteError::Unknown(ApiError::InvalidResponse))?;
                 if snapshot.current_revision() <= expected {
@@ -570,11 +615,14 @@ pub(crate) async fn save_sandboxed_component_draft_cas(
                 return Err(CasWriteError::Conflict(snapshot));
             }
             if response.status() != 200 {
-                let error = status_error(response.status());
+                let error = response_error(&response).await;
                 return Err(
                     if matches!(
                         error,
-                        ApiError::Unauthorized | ApiError::Forbidden | ApiError::NotFound
+                        ApiError::Unauthorized
+                            | ApiError::LocalConfirmationRequired
+                            | ApiError::Forbidden
+                            | ApiError::NotFound
                     ) {
                         CasWriteError::Rejected(error)
                     } else {
@@ -613,7 +661,7 @@ async fn save_sandboxed_component_draft_write(
         )
         .await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let saved = crate::api::request::Request::decode::<SandboxedComponentResponse>(&response)
             .await
@@ -659,7 +707,7 @@ async fn publish_sandboxed_component_write(
         let response = Request::send(
             Request::post(&path)
                 .json(
-                    &openbot_contracts::sandboxed::SandboxedComponentRevisionRequest {
+                    &openmybot_contracts::sandboxed::SandboxedComponentRevisionRequest {
                         expected_revision,
                     },
                 )
@@ -667,7 +715,7 @@ async fn publish_sandboxed_component_write(
         )
         .await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let published =
             crate::api::request::Request::decode::<SandboxedComponentResponse>(&response)
@@ -763,7 +811,7 @@ async fn delete_sandboxed_component_write(
         let response = Request::send(
             Request::delete(&path)
                 .json(
-                    &openbot_contracts::sandboxed::SandboxedComponentRevisionRequest {
+                    &openmybot_contracts::sandboxed::SandboxedComponentRevisionRequest {
                         expected_revision,
                     },
                 )
@@ -771,7 +819,7 @@ async fn delete_sandboxed_component_write(
         )
         .await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let deleted = crate::api::request::Request::decode::<SandboxedComponentDeleted>(&response)
             .await
@@ -1086,7 +1134,7 @@ async fn begin_mcp_connection_write(server_id: &str) -> Result<McpOAuthAuthoriza
         let path = mcp_connect_path(server_id).map_err(not_submitted)?;
         let response = Request::send(Request::post(&path)).await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let authorization =
             crate::api::request::Request::decode::<McpOAuthAuthorization>(&response)
@@ -1125,7 +1173,7 @@ async fn disconnect_mcp_connection_write(
         let path = mcp_disconnect_path(server_id).map_err(not_submitted)?;
         let response = Request::send(Request::delete(&path)).await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let receipt = crate::api::request::Request::decode::<McpConnectionDisconnected>(&response)
             .await
@@ -1159,7 +1207,7 @@ pub async fn create_channel(agent_id: &BotId) -> Result<ChannelDetail, ApiError>
             return Err(status_error(response.status()));
         }
         let channel = crate::api::request::Request::decode::<
-            openbot_contracts::command::ChannelDetailResponse,
+            openmybot_contracts::command::ChannelDetailResponse,
         >(&response)
         .await
         .map(|response| response.channel)
@@ -1184,7 +1232,7 @@ pub async fn route_channel_message(
     text: &str,
     agent_id: Option<&BotId>,
 ) -> Result<ChannelRoutingDecision, ApiError> {
-    let text = openbot_contracts::text::trim_ecmascript(text);
+    let text = openmybot_contracts::text::trim_ecmascript(text);
     if text.is_empty() || text.len() > MAX_THREAD_MESSAGE_BYTES || text.as_bytes().contains(&0) {
         return Err(ApiError::InvalidResponse);
     }
@@ -1284,9 +1332,9 @@ pub async fn begin_thread_run_with_skills_and_model(
     anchor: ThreadRunAnchor,
     message: &str,
     selected_skill_slugs: &[String],
-    model_selection: Option<&openbot_contracts::model_connections::RunModelSelection>,
+    model_selection: Option<&openmybot_contracts::model_connections::RunModelSelection>,
 ) -> Result<ThreadRunStarted, ApiError> {
-    if !openbot_contracts::command::valid_selected_skill_slugs(selected_skill_slugs) {
+    if !openmybot_contracts::command::valid_selected_skill_slugs(selected_skill_slugs) {
         return Err(ApiError::InvalidResponse);
     }
     if model_selection.is_some_and(|selection| !selection.is_valid()) {
@@ -1315,7 +1363,72 @@ pub async fn begin_thread_run_with_skills_and_model(
         let response = Request::send(request).await?;
         let status = response.status();
         if !matches!(status, 200 | 201) {
-            return Err(status_error(status));
+            return Err(command_response_error(&response).await);
+        }
+        let started = crate::api::request::Request::decode::<ThreadRunStarted>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)?;
+        if started.thread_id != *thread_id
+            || started.run_id != *run_id
+            || started.replayed != (status == 200)
+        {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(started)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (
+            thread_id,
+            agent_id,
+            run_id,
+            anchor,
+            message,
+            selected_skill_slugs,
+            model_selection,
+        );
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Begin a channel run with ordered skills and one explicitly frozen v2 model selection on the
+/// unified `POST /api/threads/{thread_id}/runs` route (`spec revision R489`).
+pub async fn begin_thread_run_v2(
+    thread_id: &ThreadId,
+    agent_id: &BotId,
+    run_id: &RunId,
+    anchor: ThreadRunAnchor,
+    message: &str,
+    selected_skill_slugs: &[String],
+    model_selection: &RunModelSelectionV2,
+) -> Result<ThreadRunStarted, ApiError> {
+    if !openmybot_contracts::command::valid_selected_skill_slugs(selected_skill_slugs) {
+        return Err(ApiError::InvalidResponse);
+    }
+    validate_agent_id(agent_id.as_str())?;
+    if let ThreadRunAnchor::Channel { channel_id } = &anchor {
+        validate_channel_id(channel_id.as_str())?;
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = thread_run_path(thread_id.as_str())?;
+        let request = Request::post(&path)
+            .json(&BeginThreadRunV2Body {
+                model_selection: model_selection.clone(),
+                run_id: run_id.clone(),
+                bot_id: agent_id.clone(),
+                anchor,
+                message: message.to_owned(),
+                selected_skill_slugs: selected_skill_slugs.to_vec(),
+                artifact_refs: Vec::new(),
+            })
+            .map_err(|_| ApiError::InvalidResponse)?;
+        let response = Request::send(request).await?;
+        let status = response.status();
+        if !matches!(status, 200 | 201) {
+            return Err(command_response_error(&response).await);
         }
         let started = crate::api::request::Request::decode::<ThreadRunStarted>(&response)
             .await
@@ -1446,10 +1559,7 @@ pub async fn submit_thread_input(
         let response = Request::send(request).await?;
         let status = response.status();
         if status != 200 {
-            return Err(command_error(
-                status,
-                &response.text().await.unwrap_or_default(),
-            ));
+            return Err(command_response_error(&response).await);
         }
         let outcome = crate::api::request::Request::decode::<ThreadInputOutcome>(&response)
             .await
@@ -1487,7 +1597,7 @@ pub async fn list_pending_inputs(thread_id: &ThreadId) -> Result<PendingInputs, 
         let inputs = crate::api::request::Request::decode::<PendingInputs>(&response)
             .await
             .map_err(|_| ApiError::InvalidResponse)?;
-        if inputs.items.len() > openbot_contracts::command::THREAD_PENDING_INPUTS_MAX as usize {
+        if inputs.items.len() > openmybot_contracts::command::THREAD_PENDING_INPUTS_MAX as usize {
             return Err(ApiError::InvalidResponse);
         }
         Ok(inputs)
@@ -1574,10 +1684,7 @@ pub async fn complete_thread(thread_id: &ThreadId) -> Result<(), ApiError> {
         let response = Request::send(Request::post(&path)).await?;
         let status = response.status();
         if status != 200 {
-            return Err(command_error(
-                status,
-                &response.text().await.unwrap_or_default(),
-            ));
+            return Err(command_response_error(&response).await);
         }
         let completed = crate::api::request::Request::decode::<ThreadCompleted>(&response)
             .await
@@ -1594,14 +1701,164 @@ pub async fn complete_thread(thread_id: &ThreadId) -> Result<(), ApiError> {
     }
 }
 
-/// Read the first page of the owner's custom model catalog; each entry carries the frozen v2
-/// selection values. Decoding the page already checks every entry, the order and the cursor.
-pub async fn list_custom_model_catalog() -> Result<CustomModelCatalogPage, ApiError> {
+/// One bounded step of thread history deletion (`POST /api/threads/{thread_id}/history/deletions`).
+///
+/// The caller mints one canonical lowercase UUIDv7 `request_id` per deletion intent and reuses
+/// that same `request_id` across `202 Pending` or `202 reconciliation_required` retries.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+#[inline(never)]
+pub(crate) fn delete_thread_history(
+    thread_id: ThreadId,
+    request_id: String,
+) -> std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<
+                    openmybot_contracts::command::ThreadHistoryDeletionReceipt,
+                    ApiError,
+                >,
+            >,
+    >,
+> {
+    Box::pin(async move {
+        if openmybot_contracts::artifacts::canonical_artifact_uuid_v7(&request_id).as_deref()
+            != Some(request_id.as_str())
+        {
+            return Err(ApiError::NotSubmitted);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            use crate::api::request::{Request, has_no_store, read_body};
+            let path = thread_history_deletions_path(&thread_id)?;
+            let request = Request::post(&path)
+                .json(&openmybot_contracts::command::DeleteThreadHistoryBody {
+                    request_id: request_id.clone(),
+                })
+                .map_err(|_| ApiError::NotSubmitted)?;
+            let response = Request::send(request).await?;
+            let status = response.status();
+            let no_store = has_no_store(&response);
+            if status != 200 && status != 202 {
+                return Err(status_error(status));
+            }
+            let body = read_body(&response).await?;
+            decode_thread_history_deletion(status, no_store, &body, &thread_id, &request_id)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = thread_id;
+            Err(ApiError::Unavailable)
+        }
+    })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(never)]
+fn thread_history_deletions_path(thread_id: &ThreadId) -> Result<String, ApiError> {
+    validate_thread_id(thread_id.as_str())?;
+    Ok(format!(
+        "/api/threads/{}/history/deletions",
+        encode_url_component(thread_id.as_str())
+    ))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(never)]
+fn decode_thread_history_deletion(
+    status: u16,
+    no_store: bool,
+    body: &str,
+    expected_thread: &ThreadId,
+    expected_request_id: &str,
+) -> Result<openmybot_contracts::command::ThreadHistoryDeletionReceipt, ApiError> {
+    use openmybot_contracts::command::{ThreadHistoryDeletionReceipt, ThreadHistoryDeletionState};
+
+    const MAX_RECEIPT_BODY_BYTES: usize = 64 * 1024;
+    match status {
+        200 => {
+            if !no_store || body.len() > MAX_RECEIPT_BODY_BYTES {
+                return Err(ApiError::InvalidResponse);
+            }
+            let receipt = serde_json::from_str::<ThreadHistoryDeletionReceipt>(body)
+                .map_err(|_| ApiError::InvalidResponse)?;
+            if receipt.thread_id != *expected_thread
+                || receipt.request_id != expected_request_id
+                || receipt.state != ThreadHistoryDeletionState::Cleared
+            {
+                return Err(ApiError::InvalidResponse);
+            }
+            Ok(receipt)
+        }
+        202 => {
+            if !no_store || body.len() > MAX_RECEIPT_BODY_BYTES {
+                return Err(ApiError::InvalidResponse);
+            }
+            if let Ok(receipt) = serde_json::from_str::<ThreadHistoryDeletionReceipt>(body) {
+                if receipt.thread_id == *expected_thread
+                    && receipt.request_id == expected_request_id
+                    && receipt.state == ThreadHistoryDeletionState::Pending
+                {
+                    return Ok(receipt);
+                }
+                return Err(ApiError::InvalidResponse);
+            }
+            #[derive(serde::Deserialize)]
+            struct CodeEnvelope {
+                code: String,
+            }
+            if body.len() <= MAX_ERROR_CODE_BODY_BYTES
+                && serde_json::from_str::<CodeEnvelope>(body).is_ok_and(|envelope| {
+                    envelope.code
+                        == openmybot_contracts::error::ErrorCode::RECONCILIATION_REQUIRED.as_str()
+                })
+            {
+                return Err(ApiError::ReconciliationRequired);
+            }
+            Err(ApiError::InvalidResponse)
+        }
+        _ => Err(status_error(status)),
+    }
+}
+
+/// Hard upper bound on catalog pages fetched per reload (20 pages = 2,000 entries max).
+pub const MAX_MODEL_CATALOG_PAGES: usize = 20;
+
+/// Read the authenticated actor's closed runtime-capability projection (`GET /api/me/capabilities`).
+pub async fn load_runtime_capabilities() -> Result<RuntimeCapabilitiesResponse, ApiError> {
     #[cfg(target_arch = "wasm32")]
     {
         use crate::api::request::Request;
 
-        let response = Request::send(Request::get("/api/me/custom-model-catalog")).await?;
+        let response = Request::send(Request::get("/api/me/capabilities")).await?;
+        if response.status() != 200 {
+            return Err(status_error(response.status()));
+        }
+        crate::api::request::Request::decode::<RuntimeCapabilitiesResponse>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Read the first page of the owner's custom model catalog; each entry carries the frozen v2
+/// selection values. Decoding the page already checks every entry, the order and the cursor.
+pub async fn list_custom_model_catalog() -> Result<CustomModelCatalogPage, ApiError> {
+    list_custom_model_catalog_page(None).await
+}
+
+/// Read one page of the owner's custom model catalog.
+pub async fn list_custom_model_catalog_page(
+    cursor: Option<&str>,
+) -> Result<CustomModelCatalogPage, ApiError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = custom_model_catalog_path(cursor)?;
+        let response = Request::send(Request::get(&path)).await?;
         if response.status() != 200 {
             return Err(status_error(response.status()));
         }
@@ -1611,8 +1868,682 @@ pub async fn list_custom_model_catalog() -> Result<CustomModelCatalogPage, ApiEr
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let _ = cursor;
         Err(ApiError::Unavailable)
     }
+}
+
+/// Read up to `MAX_MODEL_CATALOG_PAGES` pages of the owner's custom model catalog with cycle guard.
+pub async fn list_all_custom_model_catalog() -> Result<Vec<CustomModelCatalogEntry>, ApiError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::collections::BTreeSet;
+
+        let mut entries = Vec::new();
+        let mut cursor = None::<String>;
+        let mut seen = BTreeSet::new();
+        let mut last_model_id = None::<String>;
+        for _ in 0..MAX_MODEL_CATALOG_PAGES {
+            let page = list_custom_model_catalog_page(cursor.as_deref()).await?;
+            if let (Some(prev), Some(first)) = (last_model_id.as_deref(), page.models.first())
+                && first.model_id.as_bytes() <= prev.as_bytes()
+            {
+                return Err(ApiError::InvalidResponse);
+            }
+            if let Some(last) = page.models.last() {
+                last_model_id = Some(last.model_id.clone());
+            }
+            entries.extend(page.models);
+            let Some(next) = page.next_cursor else {
+                return Ok(entries);
+            };
+            if !seen.insert(next.clone()) {
+                return Err(ApiError::InvalidResponse);
+            }
+            cursor = Some(next);
+        }
+        Ok(entries)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Read one page of the actor's persisted SDK gateway model catalog (`spec revision R489`).
+pub async fn list_sdk_gateway_model_catalog_page(
+    cursor: Option<&str>,
+) -> Result<SdkGatewayModelCatalogPage, ApiError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = sdk_gateway_model_catalog_path(cursor)?;
+        let response = Request::send(Request::get(&path)).await?;
+        if response.status() != 200 {
+            return Err(status_error(response.status()));
+        }
+        crate::api::request::Request::decode::<SdkGatewayModelCatalogPage>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = cursor;
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Read up to `MAX_MODEL_CATALOG_PAGES` pages of the actor's SDK gateway model catalog with cycle guard.
+pub async fn list_all_sdk_gateway_model_catalog()
+-> Result<Vec<SdkGatewayModelCatalogEntry>, ApiError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::collections::BTreeSet;
+
+        let mut entries = Vec::new();
+        let mut cursor = None::<String>;
+        let mut seen = BTreeSet::new();
+        let mut last_model_id = None::<String>;
+        for _ in 0..MAX_MODEL_CATALOG_PAGES {
+            let page = list_sdk_gateway_model_catalog_page(cursor.as_deref()).await?;
+            if let (Some(prev), Some(first)) = (last_model_id.as_deref(), page.models.first())
+                && first.model_id.as_bytes() <= prev.as_bytes()
+            {
+                return Err(ApiError::InvalidResponse);
+            }
+            if let Some(last) = page.models.last() {
+                last_model_id = Some(last.model_id.clone());
+            }
+            entries.extend(page.models);
+            let Some(next) = page.next_cursor else {
+                return Ok(entries);
+            };
+            if !seen.insert(next.clone()) {
+                return Err(ApiError::InvalidResponse);
+            }
+            cursor = Some(next);
+        }
+        Ok(entries)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Read the actor's bounded list of non-deleted SDK gateway connections (`spec revision R490`).
+pub async fn list_sdk_gateway_connections() -> Result<SdkGatewayConnectionList, ApiError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let response = Request::send(Request::get("/api/me/sdk-gateway-connections")).await?;
+        if response.status() != 200 {
+            return Err(status_error(response.status()));
+        }
+        let list = crate::api::request::Request::decode::<SdkGatewayConnectionList>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)?;
+        if !list.is_valid() {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(list)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Begin one host-memory SDK gateway OAuth login task (`POST /api/me/sdk-gateway-logins`).
+pub async fn begin_sdk_gateway_login(name: &str) -> Result<SdkGatewayLogin, ApiError> {
+    let trimmed = name.trim();
+    if !valid_sdk_gateway_connection_name(trimmed) {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let request = Request::post("/api/me/sdk-gateway-logins")
+            .json(&BeginSdkGatewayLogin {
+                name: trimmed.to_owned(),
+            })
+            .map_err(|_| ApiError::NotSubmitted)?;
+        let response = Request::send(request).await?;
+        let status = response.status();
+        if status != 201 {
+            return Err(command_response_error(&response).await);
+        }
+        let login = crate::api::request::Request::decode::<SdkGatewayLogin>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)?;
+        if !login.is_valid() {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(login)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = trimmed;
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Poll one host-memory SDK gateway login task (`GET /api/me/sdk-gateway-logins/{login_id}`).
+pub async fn get_sdk_gateway_login(login_id: &str) -> Result<SdkGatewayLogin, ApiError> {
+    if !valid_sdk_gateway_uuid(login_id) {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = sdk_gateway_login_path(login_id)?;
+        let response = Request::send(Request::get(&path)).await?;
+        if response.status() != 200 {
+            return Err(status_error(response.status()));
+        }
+        let login = crate::api::request::Request::decode::<SdkGatewayLogin>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)?;
+        if !login.is_valid() || login.login_id != login_id {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(login)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = login_id;
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Cancel one in-flight SDK gateway login task (`POST /api/me/sdk-gateway-logins/{login_id}/cancel`).
+pub async fn cancel_sdk_gateway_login(login_id: &str) -> Result<SdkGatewayLogin, ApiError> {
+    if !valid_sdk_gateway_uuid(login_id) {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = sdk_gateway_login_cancel_path(login_id)?;
+        let response = Request::send(Request::post(&path)).await?;
+        let status = response.status();
+        if status != 200 {
+            return Err(command_response_error(&response).await);
+        }
+        let login = crate::api::request::Request::decode::<SdkGatewayLogin>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)?;
+        if !login.is_valid() || login.login_id != login_id {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(login)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = login_id;
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Refresh one ready SDK gateway connection's persisted model catalog (`spec revision R489`).
+pub async fn refresh_sdk_gateway_model_catalog(
+    connection_id: &str,
+    expected_connection_revision: i64,
+) -> Result<SdkGatewayModelCatalogRefresh, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) || expected_connection_revision <= 0 {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = sdk_gateway_catalog_refresh_path(connection_id)?;
+        let request = Request::post(&path)
+            .json(&RefreshSdkGatewayModelCatalogBody {
+                expected_connection_revision,
+            })
+            .map_err(|_| ApiError::NotSubmitted)?;
+        let response = Request::send(request).await?;
+        let status = response.status();
+        if status != 200 {
+            return Err(command_response_error(&response).await);
+        }
+        let receipt =
+            crate::api::request::Request::decode::<SdkGatewayModelCatalogRefresh>(&response)
+                .await
+                .map_err(|_| ApiError::InvalidResponse)?;
+        if !receipt.is_valid() || !receipt.connection_id.eq_ignore_ascii_case(connection_id) {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(receipt)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (connection_id, expected_connection_revision);
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Disconnect one SDK gateway connection locally (`POST /api/me/sdk-gateway-connections/{id}/disconnect`).
+pub async fn disconnect_sdk_gateway_connection(
+    connection_id: &str,
+    expected_revision: i64,
+) -> Result<SdkGatewayDisconnected, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) || expected_revision <= 0 {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = sdk_gateway_disconnect_path(connection_id)?;
+        let request = Request::post(&path)
+            .json(&DisconnectSdkGatewayConnectionBody { expected_revision })
+            .map_err(|_| ApiError::NotSubmitted)?;
+        let response = Request::send(request).await?;
+        let status = response.status();
+        if status != 200 {
+            return Err(command_response_error(&response).await);
+        }
+        let disconnected =
+            crate::api::request::Request::decode::<SdkGatewayDisconnected>(&response)
+                .await
+                .map_err(|_| ApiError::InvalidResponse)?;
+        if !disconnected.is_valid()
+            || !disconnected
+                .connection_id
+                .eq_ignore_ascii_case(connection_id)
+        {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(disconnected)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (connection_id, expected_revision);
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Read the actor's bounded list of non-deleted account bridge connections (`spec revision R486`).
+pub async fn list_account_bridge_connections() -> Result<AccountBridgeConnectionList, ApiError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let response = Request::send(Request::get("/api/me/account-bridge-connections")).await?;
+        if response.status() != 200 {
+            return Err(status_error(response.status()));
+        }
+        let list = crate::api::request::Request::decode::<AccountBridgeConnectionList>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)?;
+        if !list.is_valid() {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(list)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Begin one built-in account bridge login attempt (`POST /api/me/account-bridge-logins`).
+pub async fn begin_account_bridge_login(
+    input: BeginAccountBridgeLogin,
+) -> Result<AccountBridgeLoginAttempt, ApiError> {
+    if !input.is_valid() {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let connector = input.connector;
+        let request = Request::post("/api/me/account-bridge-logins")
+            .json(&input)
+            .map_err(|_| ApiError::NotSubmitted)?;
+        let response = Request::send(request).await?;
+        let status = response.status();
+        if status != 201 {
+            return Err(command_response_error(&response).await);
+        }
+        let attempt = crate::api::request::Request::decode::<AccountBridgeLoginAttempt>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)?;
+        if !attempt.is_valid() || attempt.connector != connector {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(attempt)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = input;
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Poll one built-in account bridge login attempt (`GET /api/me/account-bridge-logins/{attempt_id}`).
+pub async fn get_account_bridge_login(
+    attempt_id: &str,
+) -> Result<AccountBridgeLoginAttempt, ApiError> {
+    if !valid_sdk_gateway_uuid(attempt_id) {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = account_bridge_login_path(attempt_id)?;
+        let response = Request::send(Request::get(&path)).await?;
+        if response.status() != 200 {
+            return Err(status_error(response.status()));
+        }
+        let attempt = crate::api::request::Request::decode::<AccountBridgeLoginAttempt>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)?;
+        if !attempt.is_valid() || !attempt.attempt_id.eq_ignore_ascii_case(attempt_id) {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(attempt)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = attempt_id;
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Cancel one in-flight account bridge login attempt (`POST /api/me/account-bridge-logins/{attempt_id}/cancel`).
+pub async fn cancel_account_bridge_login(
+    attempt_id: &str,
+) -> Result<AccountBridgeLoginAttempt, ApiError> {
+    if !valid_sdk_gateway_uuid(attempt_id) {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = account_bridge_login_cancel_path(attempt_id)?;
+        let response = Request::send(Request::post(&path)).await?;
+        let status = response.status();
+        if status != 200 {
+            return Err(command_response_error(&response).await);
+        }
+        let attempt = crate::api::request::Request::decode::<AccountBridgeLoginAttempt>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)?;
+        if !attempt.is_valid() || !attempt.attempt_id.eq_ignore_ascii_case(attempt_id) {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(attempt)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = attempt_id;
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Refresh one ready account bridge connection's persisted model catalog (`spec revision R486`).
+pub async fn refresh_account_bridge_model_catalog(
+    connection_id: &str,
+    expected_connection_revision: i64,
+) -> Result<AccountBridgeModelCatalogRefresh, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) || expected_connection_revision <= 0 {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = account_bridge_catalog_refresh_path(connection_id)?;
+        let request = Request::post(&path)
+            .json(&RefreshAccountBridgeModelCatalogBody {
+                expected_connection_revision,
+            })
+            .map_err(|_| ApiError::NotSubmitted)?;
+        let response = Request::send(request).await?;
+        let status = response.status();
+        if status != 200 {
+            return Err(command_response_error(&response).await);
+        }
+        let receipt =
+            crate::api::request::Request::decode::<AccountBridgeModelCatalogRefresh>(&response)
+                .await
+                .map_err(|_| ApiError::InvalidResponse)?;
+        if !receipt.is_valid() || !receipt.connection_id.eq_ignore_ascii_case(connection_id) {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(receipt)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (connection_id, expected_connection_revision);
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Disconnect one account bridge connection locally and report independent vendor revocation
+/// (`DELETE /api/me/account-bridge-connections/{id}`).
+pub async fn disconnect_account_bridge_connection(
+    connection_id: &str,
+    expected_connection_revision: i64,
+) -> Result<AccountBridgeConnectionDisconnected, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) || expected_connection_revision <= 0 {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = account_bridge_disconnect_path(connection_id)?;
+        let request = Request::delete(&path)
+            .json(&DisconnectAccountBridgeConnectionBody {
+                expected_connection_revision,
+            })
+            .map_err(|_| ApiError::NotSubmitted)?;
+        let response = Request::send(request).await?;
+        let status = response.status();
+        if status != 200 {
+            return Err(command_response_error(&response).await);
+        }
+        let disconnected =
+            crate::api::request::Request::decode::<AccountBridgeConnectionDisconnected>(&response)
+                .await
+                .map_err(|_| ApiError::InvalidResponse)?;
+        if !disconnected.is_valid()
+            || !disconnected
+                .connection_id
+                .eq_ignore_ascii_case(connection_id)
+        {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(disconnected)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (connection_id, expected_connection_revision);
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Read one page of the actor's persisted account bridge model catalog (`spec revision R486`).
+pub async fn list_account_bridge_model_catalog_page(
+    cursor: Option<&str>,
+) -> Result<AccountBridgeModelCatalogPage, ApiError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = account_bridge_model_catalog_path(cursor)?;
+        let response = Request::send(Request::get(&path)).await?;
+        if response.status() != 200 {
+            return Err(status_error(response.status()));
+        }
+        crate::api::request::Request::decode::<AccountBridgeModelCatalogPage>(&response)
+            .await
+            .map_err(|_| ApiError::InvalidResponse)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = cursor;
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Read up to `MAX_MODEL_CATALOG_PAGES` pages of the actor's account bridge model catalog with
+/// cursor-cycle and cross-page monotonic `model_id` guards.
+pub async fn list_all_account_bridge_model_catalog()
+-> Result<Vec<AccountBridgeModelCatalogEntry>, ApiError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::collections::BTreeSet;
+
+        let mut entries = Vec::new();
+        let mut cursor = None::<String>;
+        let mut seen = BTreeSet::new();
+        let mut last_model_id = None::<String>;
+        for _ in 0..MAX_MODEL_CATALOG_PAGES {
+            let page = list_account_bridge_model_catalog_page(cursor.as_deref()).await?;
+            if let (Some(prev), Some(first)) = (last_model_id.as_deref(), page.models.first())
+                && first.model_id.as_bytes() <= prev.as_bytes()
+            {
+                return Err(ApiError::InvalidResponse);
+            }
+            if let Some(last) = page.models.last() {
+                last_model_id = Some(last.model_id.clone());
+            }
+            entries.extend(page.models);
+            let Some(next) = page.next_cursor else {
+                return Ok(entries);
+            };
+            if !seen.insert(next.clone()) {
+                return Err(ApiError::InvalidResponse);
+            }
+            cursor = Some(next);
+        }
+        Ok(entries)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Err(ApiError::Unavailable)
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn custom_model_catalog_path(cursor: Option<&str>) -> Result<String, ApiError> {
+    let request = CustomModelCatalogPageRequest {
+        cursor: cursor.map(str::to_owned),
+    };
+    if !request.is_valid() {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(match request.cursor {
+        Some(cursor) => format!("/api/me/custom-model-catalog?cursor={cursor}"),
+        None => "/api/me/custom-model-catalog".to_owned(),
+    })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn sdk_gateway_model_catalog_path(cursor: Option<&str>) -> Result<String, ApiError> {
+    if cursor.is_some_and(|hex| !valid_sdk_gateway_catalog_cursor(hex)) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(match cursor {
+        Some(hex) => format!("/api/me/sdk-gateway-model-catalog?cursor={hex}"),
+        None => "/api/me/sdk-gateway-model-catalog".to_owned(),
+    })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn sdk_gateway_login_path(login_id: &str) -> Result<String, ApiError> {
+    if !valid_sdk_gateway_uuid(login_id) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(format!("/api/me/sdk-gateway-logins/{login_id}"))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn sdk_gateway_login_cancel_path(login_id: &str) -> Result<String, ApiError> {
+    if !valid_sdk_gateway_uuid(login_id) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(format!("/api/me/sdk-gateway-logins/{login_id}/cancel"))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn sdk_gateway_catalog_refresh_path(connection_id: &str) -> Result<String, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(format!(
+        "/api/me/sdk-gateway-connections/{connection_id}/model-catalog/refresh"
+    ))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn sdk_gateway_disconnect_path(connection_id: &str) -> Result<String, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(format!(
+        "/api/me/sdk-gateway-connections/{connection_id}/disconnect"
+    ))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn account_bridge_model_catalog_path(cursor: Option<&str>) -> Result<String, ApiError> {
+    if cursor.is_some_and(|hex| !valid_account_bridge_catalog_cursor(hex)) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(match cursor {
+        Some(hex) => format!("/api/me/account-bridge-model-catalog?cursor={hex}"),
+        None => "/api/me/account-bridge-model-catalog".to_owned(),
+    })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn account_bridge_login_path(attempt_id: &str) -> Result<String, ApiError> {
+    if !valid_sdk_gateway_uuid(attempt_id) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(format!("/api/me/account-bridge-logins/{attempt_id}"))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn account_bridge_login_cancel_path(attempt_id: &str) -> Result<String, ApiError> {
+    if !valid_sdk_gateway_uuid(attempt_id) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(format!("/api/me/account-bridge-logins/{attempt_id}/cancel"))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn account_bridge_catalog_refresh_path(connection_id: &str) -> Result<String, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(format!(
+        "/api/me/account-bridge-connections/{connection_id}/model-catalog/refresh"
+    ))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn account_bridge_disconnect_path(connection_id: &str) -> Result<String, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(format!(
+        "/api/me/account-bridge-connections/{connection_id}"
+    ))
 }
 
 /// Send one withdraw or release and accept only the receipt for the same input and state.
@@ -1627,10 +2558,7 @@ async fn pending_input_receipt(
     let response = Request::send(Request::post(path)).await?;
     let status = response.status();
     if status != 200 {
-        return Err(command_error(
-            status,
-            &response.text().await.unwrap_or_default(),
-        ));
+        return Err(command_response_error(&response).await);
     }
     let receipt = crate::api::request::Request::decode::<PendingInputReceipt>(&response)
         .await
@@ -1641,16 +2569,24 @@ async fn pending_input_receipt(
     Ok(())
 }
 
-/// Classify one R484 command refusal from its status and body.
+/// Classify one command refusal from its status and body.
 ///
 /// Only the stable codes that carry a fact the UI must show get their own error. A
 /// `thread_not_idle` body that does not decode into both facts is an invalid reply, never an
-/// idle foreground or an empty count; every other refusal keeps the generic classification.
+/// idle foreground or an empty count. Every HTTP `400` on command writes is a deterministic
+/// pre-commit refusal (`RunCostBudgetUnpriced`, `AnchorUnsupported`, or `BadRequest`), never
+/// an unknown-write `Server` failure.
 #[cfg(any(target_arch = "wasm32", test))]
+#[inline(never)]
 fn command_error(status: u16, body: &str) -> ApiError {
+    if status == 401 && is_sensitive_write_session_not_fresh(body) {
+        return ApiError::LocalConfirmationRequired;
+    }
     #[derive(serde::Deserialize)]
     struct Refusal {
         code: String,
+        #[serde(default)]
+        field: Option<String>,
     }
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -1658,11 +2594,15 @@ fn command_error(status: u16, body: &str) -> ApiError {
         foreground: Option<ThreadForegroundRunState>,
         pending_inputs: u32,
     }
-    let Ok(Refusal { code }) = serde_json::from_str(body) else {
-        return status_error(status);
+    let Ok(Refusal { code, field }) = serde_json::from_str(body) else {
+        return if status == 400 {
+            ApiError::BadRequest
+        } else {
+            status_error(status)
+        };
     };
-    match (status, code.as_str()) {
-        (409, "thread_not_idle") => {
+    match (status, code.as_str(), field.as_deref()) {
+        (409, "thread_not_idle", _) => {
             serde_json::from_str::<NotIdle>(body).map_or(ApiError::InvalidResponse, |reply| {
                 ApiError::ThreadNotIdle {
                     foreground: reply.foreground,
@@ -1670,9 +2610,15 @@ fn command_error(status: u16, body: &str) -> ApiError {
                 }
             })
         }
-        (409, "pending_input_state") => ApiError::PendingInputState,
-        (429, "pending_input_limit") => ApiError::PendingInputLimit,
-        (400, "anchor_unsupported") => ApiError::AnchorUnsupported,
+        (409, "pending_input_state", _) => ApiError::PendingInputState,
+        (429, "pending_input_limit", _) => ApiError::PendingInputLimit,
+        (400, "anchor_unsupported", _) => ApiError::AnchorUnsupported,
+        (
+            400,
+            "malformed_payload",
+            Some("custom_model_unpriced" | "sdk_gateway_unpriced" | "account_bridge_unpriced"),
+        ) => ApiError::RunCostBudgetUnpriced,
+        (400, _, _) => ApiError::BadRequest,
         _ => status_error(status),
     }
 }
@@ -1787,7 +2733,7 @@ pub async fn load_thread_conversation(
         let cancellable_matches = !snapshot.active_run_cancellable
             || matches!(
                 snapshot.active_run_state,
-                Some(openbot_contracts::command::ThreadForegroundRunState::Running)
+                Some(openmybot_contracts::command::ThreadForegroundRunState::Running)
             );
         if !active_shape_matches
             || !cancellable_matches
@@ -2011,7 +2957,7 @@ async fn issue_agent_callback_token_write(agent_id: &str) -> Result<CallbackToke
         use crate::api::request::Request;
         let response = Request::send(Request::post(&path)).await?;
         if response.status() != 201 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         crate::api::request::Request::decode::<CallbackTokenIssued>(&response)
             .await
@@ -2051,7 +2997,7 @@ pub async fn test_agent_connection(
         drop(request);
         let response = Request::send(outgoing).await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let verdict = crate::api::request::Request::decode::<AgentConnectionVerdict>(&response)
             .await
@@ -2108,7 +3054,7 @@ async fn agent_profile_response(
     expected_status: u16,
 ) -> Result<AgentProfile, ApiError> {
     if response.status() != expected_status {
-        return Err(status_error(response.status()));
+        return Err(response_error(&response).await);
     }
     crate::api::request::Request::decode::<AgentProfileResponse>(&response)
         .await
@@ -2122,7 +3068,7 @@ struct AgentWriteIntent {
     name: String,
     title: String,
     role_description: String,
-    visibility: openbot_contracts::agent::AgentVisibility,
+    visibility: openmybot_contracts::agent::AgentVisibility,
     endpoint: Option<String>,
     replacement_auth: bool,
 }
@@ -2130,11 +3076,11 @@ struct AgentWriteIntent {
 #[cfg(any(target_arch = "wasm32", test))]
 impl AgentWriteIntent {
     fn new(request: &AgentMutationRequest) -> Result<Self, ApiError> {
-        use openbot_contracts::agent::{
+        use openmybot_contracts::agent::{
             MAX_AGENT_ENDPOINT_BYTES, MAX_AGENT_NAME_BYTES, MAX_AGENT_ROLE_DESCRIPTION_BYTES,
             MAX_AGENT_TITLE_BYTES,
         };
-        use openbot_contracts::text::trim_ecmascript;
+        use openmybot_contracts::text::trim_ecmascript;
         let name = trim_ecmascript(&request.name);
         let title = trim_ecmascript(&request.title);
         let role_description = trim_ecmascript(&request.role_description);
@@ -2206,7 +3152,7 @@ fn validate_agent_duplicate_receipt(
 ) -> Result<(), ApiError> {
     validate_agent_id(profile.id.as_str())?;
     if profile.id.as_str() == source_id
-        || profile.visibility != openbot_contracts::agent::AgentVisibility::Private
+        || profile.visibility != openmybot_contracts::agent::AgentVisibility::Private
         || profile.endpoint.is_some()
         || profile.has_auth
         || profile.has_callback_token
@@ -2231,7 +3177,7 @@ async fn agent_empty_mutation(path: &str, method: &'static str) -> Result<(), Ap
         };
         let response = Request::send(builder).await?;
         if response.status() != 204 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         Ok(())
     }
@@ -2279,7 +3225,7 @@ pub async fn load_channel(channel_id: &str) -> Result<ChannelDetail, ApiError> {
         if !response.ok() {
             return Err(status_error(response.status()));
         }
-        crate::api::request::Request::decode::<openbot_contracts::command::ChannelDetailResponse>(
+        crate::api::request::Request::decode::<openmybot_contracts::command::ChannelDetailResponse>(
             &response,
         )
         .await
@@ -2377,14 +3323,16 @@ pub async fn list_memories(cursor: Option<&str>) -> Result<MemoryPage, ApiError>
 /// Recall only the current actor's User-scope entries through the existing read-only endpoint.
 pub async fn recall_user_memories(
     query: &str,
-) -> Result<openbot_contracts::memory::MemoryRecall, ApiError> {
+) -> Result<openmybot_contracts::memory::MemoryRecall, ApiError> {
     if query.trim().is_empty() || query.len() > 4096 || query.as_bytes().contains(&0) {
         return Err(ApiError::NotSubmitted);
     }
     #[cfg(target_arch = "wasm32")]
     {
         use crate::api::request::Request;
-        use openbot_contracts::memory::{MemoryRecall, MemoryScope, MemoryStatus, RecallMemories};
+        use openmybot_contracts::memory::{
+            MemoryRecall, MemoryScope, MemoryStatus, RecallMemories,
+        };
         let input = RecallMemories {
             query: query.to_owned(),
             tags: Vec::new(),
@@ -2424,7 +3372,7 @@ pub async fn recall_user_memories(
 
 /// Persist an explicitly reviewed message memory. No owner or origin is accepted from the renderer.
 pub async fn remember_memory_record(
-    input: openbot_contracts::memory::RememberMemory,
+    input: openmybot_contracts::memory::RememberMemory,
 ) -> Result<MemoryRecord, ApiError> {
     if input.content.trim().is_empty()
         || input.content.len() > 64 * 1024
@@ -2449,7 +3397,7 @@ pub async fn remember_memory_record(
             .map_err(|_| ApiError::InvalidResponse)?;
         validate_memory_record(&record)?;
         if record.status != MemoryStatus::Active
-            || record.origin != openbot_contracts::memory::MemoryOrigin::UserAction
+            || record.origin != openmybot_contracts::memory::MemoryOrigin::UserAction
             || record.content.as_deref() != Some(input.content.as_str())
             || record.scope != input.scope
             || record.memory_kind != input.memory_kind
@@ -2766,7 +3714,7 @@ async fn save_action_policy_write(
         )
         .await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(action_policy_save_response_error(&response).await);
         }
         let response = crate::api::request::Request::decode::<ActionPolicyResponse>(&response)
             .await
@@ -2848,7 +3796,7 @@ async fn register_identity_provider_write(
         drop(request);
         let response = Request::send(outgoing).await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let provider =
             crate::api::request::Request::decode::<RegisteredIdentityProvider>(&response)
@@ -2871,6 +3819,118 @@ async fn register_identity_provider_write(
     }
 }
 
+/// Load the pure read-only non-secret edit context for one deployment-owned dynamic provider.
+pub async fn load_identity_provider_edit_context(
+    provider_id: &str,
+) -> Result<IdentityProviderEditContext, ApiError> {
+    let path = identity_provider_item_path(provider_id).map_err(not_submitted)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let response = Request::send(Request::get(&path)).await?;
+        if response.status() != 200 {
+            return Err(status_error(response.status()));
+        }
+        let context =
+            crate::api::request::Request::decode::<IdentityProviderEditContext>(&response)
+                .await
+                .map_err(|_| ApiError::InvalidResponse)?;
+        validate_identity_provider_edit_context(&context, provider_id)?;
+        Ok(context)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = path;
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Update one SAML/OIDC provider with CAS `expectedVersion` and bind the public receipt.
+pub async fn update_identity_provider(
+    request: RegisterIdentityProviderRequest,
+) -> Result<RegisteredIdentityProvider, ApiError> {
+    crate::configuration_writes::track_definite_conflict(
+        crate::configuration_writes::ConfigurationKind::IdentityProviders,
+        request.provider_id().to_owned(),
+        update_identity_provider_write(request),
+    )
+    .await
+}
+
+async fn update_identity_provider_write(
+    request: RegisterIdentityProviderRequest,
+) -> Result<RegisteredIdentityProvider, ApiError> {
+    let expected_domain =
+        canonical_identity_provider_domains(request.domain()).map_err(not_submitted)?;
+    if !valid_identity_provider_id(request.provider_id())
+        || !request.expected_version().is_some_and(|version| {
+            !version.trim().is_empty()
+                && version.len() <= MAX_IDENTITY_PROVIDER_VERSION_BYTES
+                && !version.chars().any(char::is_control)
+        })
+    {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let builder = Request::post("/api/auth/sso/update-provider");
+        let expected = (
+            request.provider_id().to_owned(),
+            request.issuer().to_owned(),
+            request.protocol(),
+        );
+        let outgoing = secret_json(builder, &request).map_err(not_submitted)?;
+        drop(request);
+        let response = Request::send(outgoing).await?;
+        if response.status() != 200 {
+            return Err(identity_provider_update_response_error(&response).await);
+        }
+        let provider =
+            crate::api::request::Request::decode::<RegisteredIdentityProvider>(&response)
+                .await
+                .map_err(|_| ApiError::InvalidResponse)?;
+        validate_identity_provider(&provider)?;
+        if provider.provider_id != expected.0
+            || provider.issuer != expected.1
+            || provider.domain != expected_domain
+            || provider.protocol != expected.2
+        {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(provider)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (request, expected_domain);
+        Err(ApiError::Unavailable)
+    }
+}
+
+/// Load read-only SAML SP metadata XML for one registered SAML provider as plain text.
+pub async fn load_saml_sp_metadata(provider_id: &str) -> Result<String, ApiError> {
+    let path = saml_sp_metadata_path(provider_id).map_err(not_submitted)?;
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let response = Request::send(Request::get(&path)).await?;
+        if response.status() != 200 {
+            return Err(status_error(response.status()));
+        }
+        let xml = crate::api::request::read_body(&response).await?;
+        validate_saml_sp_metadata_xml(&xml)?;
+        Ok(xml.to_string())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = path;
+        Err(ApiError::Unavailable)
+    }
+}
+
 /// Remove one provider by a validated path segment and require an exact positive receipt.
 pub async fn remove_identity_provider(provider_id: &str) -> Result<(), ApiError> {
     crate::configuration_writes::track(
@@ -2889,7 +3949,7 @@ async fn remove_identity_provider_write(provider_id: &str) -> Result<(), ApiErro
 
         let response = Request::send(Request::delete(&path)).await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let receipt = crate::api::request::Request::decode::<IdentityProviderRemoved>(&response)
             .await
@@ -2906,12 +3966,26 @@ async fn remove_identity_provider_write(provider_id: &str) -> Result<(), ApiErro
     }
 }
 
-fn identity_provider_remove_path(provider_id: &str) -> Result<String, ApiError> {
+fn identity_provider_item_path(provider_id: &str) -> Result<String, ApiError> {
     if !valid_identity_provider_id(provider_id) {
         return Err(ApiError::InvalidResponse);
     }
     Ok(format!(
         "/api/admin/identity-providers/{}",
+        encode_url_component(provider_id)
+    ))
+}
+
+fn identity_provider_remove_path(provider_id: &str) -> Result<String, ApiError> {
+    identity_provider_item_path(provider_id)
+}
+
+fn saml_sp_metadata_path(provider_id: &str) -> Result<String, ApiError> {
+    if !valid_identity_provider_id(provider_id) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(format!(
+        "/api/auth/sso/saml2/sp/metadata/{}",
         encode_url_component(provider_id)
     ))
 }
@@ -2943,7 +4017,7 @@ pub async fn load_people_page(search: &str, cursor: Option<&str>) -> Result<Peop
 /// Commit one role mutation for a Server-selected person row.
 pub async fn change_person_role(
     user_id: &str,
-    role: openbot_contracts::auth::Role,
+    role: openmybot_contracts::auth::Role,
 ) -> Result<Person, ApiError> {
     crate::configuration_writes::track(
         crate::configuration_writes::ConfigurationKind::People,
@@ -2955,7 +4029,7 @@ pub async fn change_person_role(
 
 async fn change_person_role_write(
     user_id: &str,
-    role: openbot_contracts::auth::Role,
+    role: openmybot_contracts::auth::Role,
 ) -> Result<Person, ApiError> {
     let path = person_mutation_path(user_id, "role").map_err(not_submitted)?;
     #[cfg(target_arch = "wasm32")]
@@ -2969,7 +4043,7 @@ async fn change_person_role_write(
         )
         .await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let response = crate::api::request::Request::decode::<PersonResponse>(&response)
             .await
@@ -3010,7 +4084,7 @@ async fn change_person_access_write(user_id: &str, revoked: bool) -> Result<Pers
         )
         .await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let response = crate::api::request::Request::decode::<PersonResponse>(&response)
             .await
@@ -3092,7 +4166,7 @@ pub async fn decide_tool_approval(
             .map_err(|_| ApiError::InvalidResponse)?;
         let response = Request::send(request).await?;
         if response.status() != 200 {
-            return Err(status_error(response.status()));
+            return Err(response_error(&response).await);
         }
         let receipt = crate::api::request::Request::decode::<ToolApprovalResolved>(&response)
             .await
@@ -3204,7 +4278,7 @@ fn validate_ui_preference_receipt(
 #[cfg(test)]
 mod ui_preference_receipt_tests {
     use super::*;
-    use openbot_contracts::ui::UiTheme;
+    use openmybot_contracts::ui::UiTheme;
 
     #[test]
     fn preference_get_and_save_require_committed_metadata_and_exact_expected_revision() {
@@ -3587,7 +4661,7 @@ fn validate_published_sandboxed_component(
 #[cfg(any(target_arch = "wasm32", test))]
 fn validate_component_record(record: &ComponentRecord) -> Result<(), ApiError> {
     validate_component_name(&record.name)?;
-    if record.kind == openbot_contracts::components::CompiledComponentKind::Sandboxed
+    if record.kind == openmybot_contracts::components::CompiledComponentKind::Sandboxed
         && (!is_sandboxed_component_name(&record.name) || !record.functions.is_empty())
     {
         return Err(ApiError::InvalidResponse);
@@ -4130,6 +5204,99 @@ fn validate_identity_provider(provider: &RegisteredIdentityProvider) -> Result<(
     Ok(())
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+fn validate_identity_provider_edit_context(
+    context: &IdentityProviderEditContext,
+    expected_provider_id: &str,
+) -> Result<(), ApiError> {
+    if context.provider_id != expected_provider_id
+        || !valid_identity_provider_id(&context.provider_id)
+        || context.issuer.is_empty()
+        || context.issuer.len() > MAX_IDENTITY_PROVIDER_URL_BYTES
+        || context.issuer.chars().any(char::is_control)
+        || canonical_identity_provider_domains(&context.domain)? != context.domain
+        || context.registered_by.as_deref().is_some_and(|actor| {
+            actor.is_empty() || actor.len() > 512 || actor.chars().any(char::is_control)
+        })
+        || context.version.trim().is_empty()
+        || context.version.len() > MAX_IDENTITY_PROVIDER_VERSION_BYTES
+        || context.version.chars().any(char::is_control)
+    {
+        return Err(ApiError::InvalidResponse);
+    }
+    match (context.protocol, &context.oidc, &context.saml) {
+        (SsoProtocol::Oidc, Some(oidc), None) => {
+            if oidc.client_id.is_empty()
+                || oidc.client_id.len() > MAX_IDENTITY_PROVIDER_CLIENT_ID_BYTES
+                || oidc.client_id.chars().any(char::is_control)
+            {
+                return Err(ApiError::InvalidResponse);
+            }
+            if let Some(path) = &oidc.group_claim_path
+                && !valid_identity_provider_group_claim_path(path)
+            {
+                return Err(ApiError::InvalidResponse);
+            }
+            match (&oidc.group_claim_path, &oidc.group_normalization) {
+                (None, Some(_)) => return Err(ApiError::InvalidResponse),
+                (_, Some(norm)) if !matches!(norm.as_str(), "exact" | "trim_lowercase") => {
+                    return Err(ApiError::InvalidResponse);
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        (SsoProtocol::Saml, None, Some(saml)) => {
+            if saml.entry_point.is_empty()
+                || saml.entry_point.len() > MAX_IDENTITY_PROVIDER_URL_BYTES
+                || saml.entry_point.chars().any(char::is_control)
+                || saml.email_attribute.is_empty()
+                || saml.email_attribute.len() > MAX_IDENTITY_PROVIDER_ATTRIBUTE_NAME_BYTES
+                || saml.email_attribute.chars().any(char::is_control)
+            {
+                return Err(ApiError::InvalidResponse);
+            }
+            if let Some(attr) = &saml.group_attribute
+                && (attr.is_empty()
+                    || attr.len() > MAX_IDENTITY_PROVIDER_ATTRIBUTE_NAME_BYTES
+                    || attr.chars().any(char::is_control))
+            {
+                return Err(ApiError::InvalidResponse);
+            }
+            match (&saml.group_attribute, &saml.group_normalization) {
+                (None, Some(_)) => return Err(ApiError::InvalidResponse),
+                (_, Some(norm)) if !matches!(norm.as_str(), "exact" | "trim_lowercase") => {
+                    return Err(ApiError::InvalidResponse);
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        _ => Err(ApiError::InvalidResponse),
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn validate_saml_sp_metadata_xml(xml: &str) -> Result<(), ApiError> {
+    let trimmed = xml.trim();
+    if trimmed.is_empty()
+        || xml.len() > MAX_IDENTITY_PROVIDER_METADATA_BYTES
+        || !trimmed.starts_with('<')
+        || !trimmed.contains("EntityDescriptor")
+    {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(())
+}
+
+pub(crate) fn valid_identity_provider_group_claim_path(value: &str) -> bool {
+    !value.is_empty()
+        && value.len()
+            <= openmybot_contracts::identity_provider::MAX_IDENTITY_PROVIDER_ATTRIBUTE_NAME_BYTES
+        && !value.chars().any(char::is_control)
+        && value.split('.').all(|segment| !segment.is_empty())
+}
+
 pub(crate) fn valid_identity_provider_id(value: &str) -> bool {
     if value.is_empty() || value.len() > MAX_IDENTITY_PROVIDER_ID_BYTES {
         return false;
@@ -4538,6 +5705,157 @@ fn encode_url_component(value: &str) -> String {
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
+const MAX_ERROR_CODE_BODY_BYTES: usize = 4 * 1024;
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(never)]
+pub(crate) fn is_sensitive_write_session_not_fresh(body: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct RefusalCode {
+        code: String,
+    }
+    body.len() <= MAX_ERROR_CODE_BODY_BYTES
+        && serde_json::from_str::<RefusalCode>(body).is_ok_and(|envelope| {
+            envelope.code
+                == openmybot_contracts::error::ErrorCode::SENSITIVE_WRITE_SESSION_NOT_FRESH.as_str()
+        })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(never)]
+fn is_authentication_configuration_conflict(body: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ConflictCode {
+        code: String,
+    }
+    body.len() <= MAX_ERROR_CODE_BODY_BYTES
+        && serde_json::from_str::<ConflictCode>(body)
+            .is_ok_and(|envelope| envelope.code == "authentication_configuration_conflict")
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(never)]
+fn is_deterministic_policy_bad_request(body: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct PolicyRefusalCode {
+        code: String,
+    }
+    body.len() <= MAX_ERROR_CODE_BODY_BYTES
+        && serde_json::from_str::<PolicyRefusalCode>(body).is_ok_and(|envelope| {
+            matches!(
+                envelope.code.as_str(),
+                "malformed_payload" | "invalid_input"
+            )
+        })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(never)]
+pub(crate) fn action_policy_save_status_error(status: u16, body: &str) -> ApiError {
+    if status == 401 {
+        return status_error_with_body(status, body);
+    }
+    if status == 400 {
+        return if is_deterministic_policy_bad_request(body) {
+            ApiError::BadRequest
+        } else {
+            ApiError::Server
+        };
+    }
+    status_error(status)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn action_policy_save_response_error<'a>(
+    response: &'a gloo_net::http::Response,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ApiError> + 'a>> {
+    Box::pin(async move {
+        let status = response.status();
+        if matches!(status, 400 | 401) {
+            let body = crate::api::request::read_body(response)
+                .await
+                .unwrap_or_default();
+            return action_policy_save_status_error(status, &body);
+        }
+        status_error(status)
+    })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(never)]
+pub(crate) fn identity_provider_update_status_error(status: u16, body: &str) -> ApiError {
+    if status == 401 {
+        return status_error_with_body(status, body);
+    }
+    if status == 409 {
+        return if is_authentication_configuration_conflict(body) {
+            ApiError::Conflict
+        } else {
+            ApiError::Server
+        };
+    }
+    status_error(status)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn identity_provider_update_response_error<'a>(
+    response: &'a gloo_net::http::Response,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ApiError> + 'a>> {
+    Box::pin(async move {
+        let status = response.status();
+        if matches!(status, 401 | 409) {
+            let body = crate::api::request::read_body(response)
+                .await
+                .unwrap_or_default();
+            return identity_provider_update_status_error(status, &body);
+        }
+        status_error(status)
+    })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline(never)]
+pub(crate) fn status_error_with_body(status: u16, body: &str) -> ApiError {
+    if status == 401 && is_sensitive_write_session_not_fresh(body) {
+        return ApiError::LocalConfirmationRequired;
+    }
+    status_error(status)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+pub(crate) fn response_error<'a>(
+    response: &'a gloo_net::http::Response,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ApiError> + 'a>> {
+    Box::pin(async move {
+        let status = response.status();
+        if status == 401 {
+            let body = crate::api::request::read_body(response)
+                .await
+                .unwrap_or_default();
+            return status_error_with_body(status, &body);
+        }
+        status_error(status)
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn command_response_error<'a>(
+    response: &'a gloo_net::http::Response,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ApiError> + 'a>> {
+    Box::pin(async move {
+        let body = crate::api::request::read_body(response)
+            .await
+            .unwrap_or_default();
+        command_error(response.status(), &body)
+    })
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
 fn status_error(status: u16) -> ApiError {
     match status {
         202 => ApiError::ReconciliationRequired,
@@ -4553,11 +5871,11 @@ fn status_error(status: u16) -> ApiError {
 mod tests {
     use std::collections::BTreeMap;
 
-    use openbot_contracts::components::{
+    use openmybot_contracts::components::{
         ASK_APPROVAL_COMPONENT_NAME, CompiledComponentKind, PendingComponentHumanDecision,
         SHOW_QUOTE_COMPONENT_NAME,
     };
-    use openbot_contracts::memory::{MemoryKind, MemoryOrigin, MemorySensitivity};
+    use openmybot_contracts::memory::{MemoryKind, MemoryOrigin, MemorySensitivity};
     use time::OffsetDateTime;
 
     use super::*;
@@ -4603,7 +5921,7 @@ mod tests {
             "/api/me/remote-interrupts/018f6f8a-5f4b-7c2d-8a31-111111111111"
         );
         assert!(remote_interrupt_answer_path("").is_err());
-        let interrupt = openbot_contracts::remote_interrupt::PendingRemoteInterrupt {
+        let interrupt = openmybot_contracts::remote_interrupt::PendingRemoteInterrupt {
             request_id: "018f6f8a-5f4b-7c2d-8a31-111111111111".to_owned(),
             run_id: "run-1".to_owned(),
             agent_id: "bot-1".to_owned(),
@@ -4679,7 +5997,7 @@ mod tests {
     fn mcp_page() -> McpConnections {
         McpConnections {
             available_server_ids: vec!["google-drive".to_owned()],
-            connections: vec![openbot_contracts::mcp::McpConnection {
+            connections: vec![openmybot_contracts::mcp::McpConnection {
                 server_id: "google-drive".to_owned(),
                 scope: "https://www.googleapis.com/auth/drive.readonly".to_owned(),
                 connected_at: OffsetDateTime::UNIX_EPOCH,
@@ -4761,7 +6079,7 @@ mod tests {
         );
 
         let grants = GrantedCompiledComponents {
-            components: vec![openbot_contracts::components::GrantedCompiledComponent {
+            components: vec![openmybot_contracts::components::GrantedCompiledComponent {
                 name: SHOW_QUOTE_COMPONENT_NAME.to_owned(),
                 description: "published quote".to_owned(),
             }],
@@ -4812,9 +6130,9 @@ mod tests {
         };
         assert!(validate_component_data_functions(&functions).is_ok());
         let valid_call = ComponentFunctionCall::succeeded(ComponentFunctionData::BotActivity(
-            openbot_contracts::components::BotActivityReport {
+            openmybot_contracts::components::BotActivityReport {
                 days: 7,
-                rows: vec![openbot_contracts::components::BotActivityRow {
+                rows: vec![openmybot_contracts::components::BotActivityRow {
                     bot: "agent-one".to_owned(),
                     actions: 3,
                 }],
@@ -4831,7 +6149,7 @@ mod tests {
         assert_eq!(
             validate_component_function_call(
                 &ComponentFunctionCall::failed(
-                    openbot_contracts::components::ComponentFunctionError::ReadFailed,
+                    openmybot_contracts::components::ComponentFunctionError::ReadFailed,
                 ),
                 BOT_ACTIVITY_FUNCTION_NAME,
                 200,
@@ -5182,8 +6500,8 @@ mod tests {
             ApiError::InvalidResponse
         );
         let event = AuditEventView {
-            id: openbot_contracts::ids::AuditEventId::new("event-1"),
-            actor_user_id: Some(openbot_contracts::ids::ActorId::new("actor-1")),
+            id: openmybot_contracts::ids::AuditEventId::new("event-1"),
+            actor_user_id: Some(openmybot_contracts::ids::ActorId::new("actor-1")),
             event_type: "tool.approval_granted".to_owned(),
             target_type: "tool_approval".to_owned(),
             target_id: Some("approval-1".to_owned()),
@@ -5225,11 +6543,11 @@ mod tests {
         );
 
         let person = Person {
-            id: openbot_contracts::ids::ActorId::new("person-1"),
+            id: openmybot_contracts::ids::ActorId::new("person-1"),
             email: "person-1@example.test".to_owned(),
             name: Some("Person One".to_owned()),
             image: None,
-            role: openbot_contracts::auth::Role::User,
+            role: openmybot_contracts::auth::Role::User,
             providers: vec!["google".to_owned(), "okta".to_owned()],
             last_signed_in_at: Some(OffsetDateTime::UNIX_EPOCH),
             revoked: false,
@@ -5273,7 +6591,7 @@ mod tests {
             provider_id: "acme-saml".to_owned(),
             issuer: "urn:acme:idp".to_owned(),
             domain: "acme.example,second.example".to_owned(),
-            protocol: openbot_contracts::identity_provider::SsoProtocol::Saml,
+            protocol: openmybot_contracts::identity_provider::SsoProtocol::Saml,
             registered_by: Some("actor".to_owned()),
         };
         assert!(validate_identity_providers(core::slice::from_ref(&provider)).is_ok());
@@ -5286,14 +6604,14 @@ mod tests {
             provider_id: "other-saml".to_owned(),
             issuer: "urn:other:idp".to_owned(),
             domain: "second.example".to_owned(),
-            protocol: openbot_contracts::identity_provider::SsoProtocol::Saml,
+            protocol: openmybot_contracts::identity_provider::SsoProtocol::Saml,
             registered_by: None,
         };
         let first = RegisteredIdentityProvider {
             provider_id: "acme-saml".to_owned(),
             issuer: "urn:acme:idp".to_owned(),
             domain: "acme.example,second.example".to_owned(),
-            protocol: openbot_contracts::identity_provider::SsoProtocol::Saml,
+            protocol: openmybot_contracts::identity_provider::SsoProtocol::Saml,
             registered_by: None,
         };
         assert_eq!(
@@ -5303,9 +6621,109 @@ mod tests {
     }
 
     #[test]
+    fn identity_provider_edit_context_sp_metadata_and_update_errors_are_closed() {
+        assert_eq!(
+            identity_provider_item_path("acme-saml").unwrap(),
+            "/api/admin/identity-providers/acme-saml"
+        );
+        assert_eq!(
+            saml_sp_metadata_path("acme-saml").unwrap(),
+            "/api/auth/sso/saml2/sp/metadata/acme-saml"
+        );
+        assert_eq!(
+            saml_sp_metadata_path("Acme/saml").unwrap_err(),
+            ApiError::InvalidResponse
+        );
+
+        let valid_saml = IdentityProviderEditContext {
+            provider_id: "acme-saml".to_owned(),
+            protocol: SsoProtocol::Saml,
+            issuer: "urn:acme:idp".to_owned(),
+            domain: "acme.example".to_owned(),
+            registered_by: Some("admin".to_owned()),
+            version: "019a7778-abcd-7abc-8abc-0123456789ab".to_owned(),
+            oidc: None,
+            saml: Some(openmybot_contracts::identity_provider::SamlEditContext {
+                entry_point: "https://idp.acme.example/sso".to_owned(),
+                email_attribute: "email".to_owned(),
+                group_attribute: Some("groups".to_owned()),
+                group_normalization: Some("trim_lowercase".to_owned()),
+            }),
+        };
+        assert!(validate_identity_provider_edit_context(&valid_saml, "acme-saml").is_ok());
+        assert_eq!(
+            validate_identity_provider_edit_context(&valid_saml, "other-saml").unwrap_err(),
+            ApiError::InvalidResponse
+        );
+
+        let mut bad_norm = IdentityProviderEditContext {
+            provider_id: "acme-oidc".to_owned(),
+            protocol: SsoProtocol::Oidc,
+            issuer: "https://idp.acme.example".to_owned(),
+            domain: "acme.example".to_owned(),
+            registered_by: None,
+            version: "019a7778-abcd-7abc-8abc-0123456789ac".to_owned(),
+            oidc: Some(openmybot_contracts::identity_provider::OidcEditContext {
+                client_id: "client-1".to_owned(),
+                group_claim_path: None,
+                group_normalization: Some("exact".to_owned()),
+            }),
+            saml: None,
+        };
+        assert_eq!(
+            validate_identity_provider_edit_context(&bad_norm, "acme-oidc").unwrap_err(),
+            ApiError::InvalidResponse
+        );
+        bad_norm.oidc.as_mut().unwrap().group_normalization = None;
+        assert!(validate_identity_provider_edit_context(&bad_norm, "acme-oidc").is_ok());
+
+        assert!(
+            validate_saml_sp_metadata_xml(
+                r#"<?xml version="1.0"?><md:EntityDescriptor entityID="https://app.example"/>"#
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            validate_saml_sp_metadata_xml("<html>502 Bad Gateway</html>").unwrap_err(),
+            ApiError::InvalidResponse
+        );
+
+        assert_eq!(
+            identity_provider_update_status_error(
+                401,
+                r#"{"code":"identity_sensitive_write_session_not_fresh"}"#
+            ),
+            ApiError::LocalConfirmationRequired
+        );
+        assert_eq!(
+            identity_provider_update_status_error(401, r#"{"code":"unauthenticated"}"#),
+            ApiError::Unauthorized
+        );
+        assert_eq!(
+            identity_provider_update_status_error(
+                409,
+                r#"{"code":"authentication_configuration_conflict"}"#
+            ),
+            ApiError::Conflict
+        );
+        assert_eq!(
+            identity_provider_update_status_error(409, "<html>proxy conflict</html>"),
+            ApiError::Server
+        );
+        assert_eq!(
+            identity_provider_update_status_error(404, r#"{"code":"authentication_failed"}"#),
+            ApiError::NotFound
+        );
+        assert_eq!(
+            identity_provider_update_status_error(403, ""),
+            ApiError::Forbidden
+        );
+    }
+
+    #[test]
     fn action_policy_receipt_must_be_present_and_exact() {
         let requested = ActionPolicyDocument {
-            mode: openbot_contracts::policy::ActionPolicyMode::DryRun,
+            mode: openmybot_contracts::policy::ActionPolicyMode::DryRun,
             deny: vec!["intent == \"activate\"".to_owned()],
             allow: vec!["true".to_owned()],
         };
@@ -5340,7 +6758,7 @@ mod tests {
 
     #[test]
     fn agent_write_ack_must_bind_target_and_normalized_public_intent() {
-        use openbot_contracts::agent::AgentVisibility;
+        use openmybot_contracts::agent::AgentVisibility;
         let request = AgentMutationRequest {
             name: "\u{FEFF}Ada ".into(),
             title: " Assistant ".into(),
@@ -5532,5 +6950,302 @@ mod tests {
         );
         assert_eq!(command_error(429, ""), ApiError::Server);
         assert_eq!(status_error(429), ApiError::Server);
+    }
+
+    #[test]
+    fn command_error_classifies_all_400_refusals_deterministically_without_mutating_status_error() {
+        for field in [
+            "custom_model_unpriced",
+            "sdk_gateway_unpriced",
+            "account_bridge_unpriced",
+        ] {
+            let body = format!(r#"{{"code":"malformed_payload","field":"{field}"}}"#);
+            assert_eq!(
+                command_error(400, &body),
+                ApiError::RunCostBudgetUnpriced,
+                "{field}"
+            );
+        }
+        assert_eq!(
+            command_error(
+                400,
+                r#"{"code":"malformed_payload","field":"model_selection"}"#
+            ),
+            ApiError::BadRequest
+        );
+        assert_eq!(
+            command_error(400, r#"{"code":"invalid_input"}"#),
+            ApiError::BadRequest
+        );
+        assert_eq!(command_error(400, "not-json"), ApiError::BadRequest);
+        assert_eq!(command_error(202, ""), ApiError::ReconciliationRequired);
+        // Generic read status_error retains existing behavior for read routes.
+        assert_eq!(status_error(400), ApiError::Server);
+    }
+
+    #[test]
+    fn action_policy_save_error_distinguishes_bounded_cel_400_from_html_proxy_400() {
+        assert_eq!(
+            action_policy_save_status_error(400, r#"{"code":"malformed_payload"}"#),
+            ApiError::BadRequest
+        );
+        assert_eq!(
+            action_policy_save_status_error(
+                400,
+                r#"{"code":"malformed_payload","field":"deny[0]"}"#
+            ),
+            ApiError::BadRequest
+        );
+        assert_eq!(
+            action_policy_save_status_error(400, r#"{"code":"invalid_input"}"#),
+            ApiError::BadRequest
+        );
+        // Unverified proxy/HTML 400 or unknown/oversize bodies must remain fail-closed Server.
+        assert_eq!(
+            action_policy_save_status_error(400, "<html>Bad Request</html>"),
+            ApiError::Server
+        );
+        assert_eq!(
+            action_policy_save_status_error(400, r#"{"code":"unknown"}"#),
+            ApiError::Server
+        );
+        assert_eq!(action_policy_save_status_error(400, "{}"), ApiError::Server);
+        let oversized = format!(
+            r#"{{"code":"malformed_payload","pad":"{}"}}"#,
+            "x".repeat(MAX_ERROR_CODE_BODY_BYTES + 16)
+        );
+        assert_eq!(
+            action_policy_save_status_error(400, &oversized),
+            ApiError::Server
+        );
+        assert_eq!(
+            action_policy_save_status_error(
+                401,
+                r#"{"code":"identity_sensitive_write_session_not_fresh"}"#
+            ),
+            ApiError::LocalConfirmationRequired
+        );
+        assert_eq!(
+            action_policy_save_status_error(401, "{}"),
+            ApiError::Unauthorized
+        );
+    }
+
+    #[test]
+    fn sensitive_write_session_not_fresh_only_matches_bounded_401_exact_code() {
+        let exact = r#"{"code":"identity_sensitive_write_session_not_fresh"}"#;
+        assert_eq!(
+            status_error_with_body(401, exact),
+            ApiError::LocalConfirmationRequired
+        );
+        assert_eq!(
+            command_error(401, exact),
+            ApiError::LocalConfirmationRequired
+        );
+        // Never match 403 or fabricated codes.
+        assert_eq!(status_error_with_body(403, exact), ApiError::Forbidden);
+        assert_eq!(command_error(403, exact), ApiError::Forbidden);
+        assert_eq!(
+            status_error_with_body(401, r#"{"code":"sensitive_write_refused"}"#),
+            ApiError::Unauthorized
+        );
+        assert_eq!(
+            status_error_with_body(401, "not-json"),
+            ApiError::Unauthorized
+        );
+        // Reject oversized 401 bodies (> 4 KiB) back to plain Unauthorized.
+        let padded = format!(
+            r#"{{"code":"identity_sensitive_write_session_not_fresh","pad":"{}"}}"#,
+            "x".repeat(MAX_ERROR_CODE_BODY_BYTES + 16)
+        );
+        assert_eq!(status_error_with_body(401, &padded), ApiError::Unauthorized);
+        assert_eq!(command_error(401, &padded), ApiError::Unauthorized);
+    }
+
+    #[test]
+    fn sdk_gateway_and_catalog_paths_validate_strict_uuids_and_cursors() {
+        let uuid = "01234567-89ab-4def-8123-456789abcdef";
+        assert_eq!(
+            sdk_gateway_login_path(uuid).unwrap(),
+            format!("/api/me/sdk-gateway-logins/{uuid}")
+        );
+        assert_eq!(
+            sdk_gateway_login_cancel_path(uuid).unwrap(),
+            format!("/api/me/sdk-gateway-logins/{uuid}/cancel")
+        );
+        assert_eq!(
+            sdk_gateway_catalog_refresh_path(uuid).unwrap(),
+            format!("/api/me/sdk-gateway-connections/{uuid}/model-catalog/refresh")
+        );
+        assert_eq!(
+            sdk_gateway_disconnect_path(uuid).unwrap(),
+            format!("/api/me/sdk-gateway-connections/{uuid}/disconnect")
+        );
+        assert_eq!(
+            custom_model_catalog_path(None).unwrap(),
+            "/api/me/custom-model-catalog"
+        );
+        assert_eq!(
+            custom_model_catalog_path(Some(uuid)).unwrap(),
+            format!("/api/me/custom-model-catalog?cursor={uuid}")
+        );
+        let hex_cursor =
+            openmybot_contracts::sdk_gateway_model_catalog::encode_sdk_gateway_catalog_cursor(
+                &format!("sdk_gateway:{uuid}:gpt-5"),
+            );
+        assert_eq!(
+            sdk_gateway_model_catalog_path(None).unwrap(),
+            "/api/me/sdk-gateway-model-catalog"
+        );
+        assert_eq!(
+            sdk_gateway_model_catalog_path(Some(&hex_cursor)).unwrap(),
+            format!("/api/me/sdk-gateway-model-catalog?cursor={hex_cursor}")
+        );
+
+        assert_eq!(
+            sdk_gateway_login_path("not-a-uuid").unwrap_err(),
+            ApiError::InvalidResponse
+        );
+        assert_eq!(
+            sdk_gateway_disconnect_path("../escape").unwrap_err(),
+            ApiError::InvalidResponse
+        );
+        assert_eq!(
+            custom_model_catalog_path(Some("UPPER-NOT-CANONICAL")).unwrap_err(),
+            ApiError::InvalidResponse
+        );
+        assert_eq!(
+            sdk_gateway_model_catalog_path(Some("zzzz")).unwrap_err(),
+            ApiError::InvalidResponse
+        );
+    }
+
+    #[test]
+    fn account_bridge_paths_validate_strict_uuids_and_cursors() {
+        let uuid = "01234567-89ab-4def-8123-456789abcdef";
+        assert_eq!(
+            account_bridge_login_path(uuid).unwrap(),
+            format!("/api/me/account-bridge-logins/{uuid}")
+        );
+        assert_eq!(
+            account_bridge_login_cancel_path(uuid).unwrap(),
+            format!("/api/me/account-bridge-logins/{uuid}/cancel")
+        );
+        assert_eq!(
+            account_bridge_catalog_refresh_path(uuid).unwrap(),
+            format!("/api/me/account-bridge-connections/{uuid}/model-catalog/refresh")
+        );
+        assert_eq!(
+            account_bridge_disconnect_path(uuid).unwrap(),
+            format!("/api/me/account-bridge-connections/{uuid}")
+        );
+        let hex_cursor = openmybot_contracts::account_bridge::encode_account_bridge_catalog_cursor(
+            &format!("account_bridge:{uuid}:gpt-5"),
+        );
+        assert_eq!(
+            account_bridge_model_catalog_path(None).unwrap(),
+            "/api/me/account-bridge-model-catalog"
+        );
+        assert_eq!(
+            account_bridge_model_catalog_path(Some(&hex_cursor)).unwrap(),
+            format!("/api/me/account-bridge-model-catalog?cursor={hex_cursor}")
+        );
+
+        assert_eq!(
+            account_bridge_login_path("not-a-uuid").unwrap_err(),
+            ApiError::InvalidResponse
+        );
+        assert_eq!(
+            account_bridge_disconnect_path("../escape").unwrap_err(),
+            ApiError::InvalidResponse
+        );
+        assert_eq!(
+            account_bridge_model_catalog_path(Some("zzzz")).unwrap_err(),
+            ApiError::InvalidResponse
+        );
+    }
+
+    #[test]
+    fn thread_history_deletion_decoder_distinguishes_cleared_pending_and_reconciliation() {
+        use openmybot_contracts::command::ThreadHistoryDeletionState;
+
+        let thread = ThreadId::new("019a0300-0000-7000-8000-000000000010");
+        let request_id = "019a0300-0000-7000-8000-000000000099";
+
+        assert_eq!(
+            thread_history_deletions_path(&thread).unwrap(),
+            "/api/threads/019a0300-0000-7000-8000-000000000010/history/deletions"
+        );
+        assert_eq!(
+            thread_history_deletions_path(&ThreadId::new("opaque/thread?x=1")).unwrap(),
+            "/api/threads/opaque%2Fthread%3Fx%3D1/history/deletions"
+        );
+
+        let cleared_body = format!(
+            r#"{{"threadId":"{}","requestId":"{}","state":"cleared"}}"#,
+            thread.as_str(),
+            request_id
+        );
+        let cleared =
+            decode_thread_history_deletion(200, true, &cleared_body, &thread, request_id).unwrap();
+        assert_eq!(cleared.state, ThreadHistoryDeletionState::Cleared);
+        assert_eq!(
+            decode_thread_history_deletion(200, false, &cleared_body, &thread, request_id),
+            Err(ApiError::InvalidResponse)
+        );
+        assert_eq!(
+            decode_thread_history_deletion(202, true, &cleared_body, &thread, request_id),
+            Err(ApiError::InvalidResponse)
+        );
+
+        let pending_body = format!(
+            r#"{{"threadId":"{}","requestId":"{}","state":"pending"}}"#,
+            thread.as_str(),
+            request_id
+        );
+        let pending =
+            decode_thread_history_deletion(202, true, &pending_body, &thread, request_id).unwrap();
+        assert_eq!(pending.state, ThreadHistoryDeletionState::Pending);
+        assert_eq!(
+            decode_thread_history_deletion(200, true, &pending_body, &thread, request_id),
+            Err(ApiError::InvalidResponse)
+        );
+
+        // Second 202 shape: CommitUnknown reconciliation_required.
+        assert_eq!(
+            decode_thread_history_deletion(
+                202,
+                true,
+                r#"{"code":"reconciliation_required"}"#,
+                &thread,
+                request_id
+            ),
+            Err(ApiError::ReconciliationRequired)
+        );
+        assert_eq!(
+            decode_thread_history_deletion(202, true, r#"{"code":"other"}"#, &thread, request_id),
+            Err(ApiError::InvalidResponse)
+        );
+        // Mismatched requestId or threadId is rejected.
+        let wrong_req = format!(
+            r#"{{"threadId":"{}","requestId":"019a0300-0000-7000-8000-0000000000aa","state":"cleared"}}"#,
+            thread.as_str()
+        );
+        assert_eq!(
+            decode_thread_history_deletion(200, true, &wrong_req, &thread, request_id),
+            Err(ApiError::InvalidResponse)
+        );
+        assert_eq!(
+            decode_thread_history_deletion(404, true, "", &thread, request_id),
+            Err(ApiError::NotFound)
+        );
+        assert_eq!(
+            decode_thread_history_deletion(409, true, "", &thread, request_id),
+            Err(ApiError::Conflict)
+        );
+        assert_eq!(
+            decode_thread_history_deletion(503, true, "", &thread, request_id),
+            Err(ApiError::Server)
+        );
     }
 }

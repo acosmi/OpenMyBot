@@ -1,9 +1,9 @@
 //! Administrator audit keyset page backed by the existing typed production API.
 
 use leptos::prelude::*;
-use openbot_contracts::audit::AuditEventView;
+use openmybot_contracts::audit::AuditEventView;
 #[cfg(any(target_arch = "wasm32", test))]
-use openbot_contracts::audit::AuditPage;
+use openmybot_contracts::audit::AuditPage;
 
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::api::ApiError;
@@ -171,7 +171,7 @@ fn AuditRow(event: AuditEventView) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openbot_contracts::ids::AuditEventId;
+    use openmybot_contracts::ids::AuditEventId;
 
     fn event(id: &str) -> AuditEventView {
         AuditEventView {

@@ -40,4 +40,5 @@ pub fn IconView(
             inner_html=icon.svg()
         ></span>
     }
+    .into_any()
 }

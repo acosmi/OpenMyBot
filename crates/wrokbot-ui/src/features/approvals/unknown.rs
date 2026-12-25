@@ -7,8 +7,8 @@ use crate::primitives::{
     Button, ButtonSize, ButtonVariant, Notice, NoticeTone, TechnicalDetails, Timestamp,
 };
 use leptos::prelude::*;
-use openbot_contracts::ids::{RunId, ThreadId};
-use openbot_contracts::reconciliation::{
+use openmybot_contracts::ids::{RunId, ThreadId};
+use openmybot_contracts::reconciliation::{
     RunEffectReceiptsSnapshot, RunReconciliationCursor, RunReconciliationSnapshot,
 };
 

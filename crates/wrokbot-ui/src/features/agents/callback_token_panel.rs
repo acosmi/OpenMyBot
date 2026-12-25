@@ -1,8 +1,8 @@
 //! One-time remote Agent callback credential presentation.
 
 use leptos::prelude::*;
-use openbot_contracts::agent::CallbackTokenIssued;
-use openbot_contracts::ids::BotId;
+use openmybot_contracts::agent::CallbackTokenIssued;
+use openmybot_contracts::ids::BotId;
 
 #[cfg(target_arch = "wasm32")]
 use crate::api::{issue_agent_callback_token, revoke_agent_callback_token};

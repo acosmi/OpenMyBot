@@ -1,5 +1,5 @@
 use leptos::prelude::*;
-use openbot_contracts::mcp::{
+use openmybot_contracts::mcp::{
     McpCustomServerRegistration, McpOAuthClientAuthMethod, McpOAuthClientRegistration,
 };
 
@@ -8,9 +8,10 @@ use crate::features::layout::{
     editor_location::EditorLocation, library_editor::LibraryEditorFrame,
 };
 use crate::i18n::{t, t_string, use_i18n};
+use crate::icons::Icon;
 use crate::primitives::{
-    Button, ButtonVariant, Field, Input, InputType, Notice, NoticePresentation, NoticeTone,
-    SecretInput, SecretInputController, SecretInputPolicy, Textarea,
+    Button, ButtonVariant, Field, IconSize, IconView, Input, InputType, Notice, NoticePresentation,
+    NoticeTone, SecretInput, SecretInputController, SecretInputPolicy, Textarea,
 };
 use crate::primitives::{Select, SelectContent, SelectItem, SelectTrigger};
 
@@ -38,6 +39,7 @@ pub fn PluginDialogs(
     let cidrs = RwSignal::new(String::new());
     let client_id = RwSignal::new(String::new());
     let client_secret = SecretInputController::new(16 * 1024, SecretInputPolicy::OpaqueToken);
+    crate::local_confirmation::clear_secret_on_local_confirmation(client_secret);
     let issuer = RwSignal::new(String::new());
     let resource_metadata = RwSignal::new(String::new());
     let invalid = RwSignal::new(false);
@@ -177,8 +179,34 @@ pub fn PluginDialogs(
                     <Show when=move || matches!(dialog.get(), Some(PluginDialog::Custom))>
                         <Field control_id="plugin-id" label=move || t_string!(i18n, plugins.id).to_owned() disabled=actions.busy><Input value=id /></Field>
                         <Field control_id="plugin-title" label=move || t_string!(i18n, plugins.name).to_owned() disabled=actions.busy><Input value=title /></Field>
-                        <Field control_id="plugin-endpoint" label=move || t_string!(i18n, plugins.endpoint).to_owned() disabled=actions.busy><Input value=endpoint input_type=InputType::Url /></Field>
-                        <Field control_id="plugin-credential" label=move || t_string!(i18n, plugins.credential_id).to_owned() disabled=actions.busy><Input value=credential /></Field>
+                        <Field
+                            control_id="plugin-endpoint"
+                            label=move || t_string!(i18n, plugins.endpoint).to_owned()
+                            description=move || t_string!(i18n, plugins.endpoint_help).to_owned()
+                            disabled=actions.busy
+                        >
+                            <Input
+                                value=endpoint
+                                input_type=InputType::Url
+                                placeholder="https://connectors.example.com/mcp"
+                            />
+                        </Field>
+                        <Field
+                            control_id="plugin-credential"
+                            label=move || t_string!(i18n, plugins.credential_id).to_owned()
+                            description=move || t_string!(i18n, plugins.credential_id_help).to_owned()
+                            disabled=actions.busy
+                        >
+                            <Input value=credential />
+                        </Field>
+                        <a
+                            id="plugin-credentials-shortcut"
+                            class="ob-bot-template-ext"
+                            href="/admin/credentials"
+                        >
+                            <span>{move || t!(i18n, plugins.manage_credentials_link)}</span>
+                            <IconView icon=Icon::ChevronRight size=IconSize::Inline />
+                        </a>
                         <Field control_id="plugin-cidrs" label=move || t_string!(i18n, plugins.private_egress).to_owned() description=move || t_string!(i18n, plugins.egress_help).to_owned() disabled=actions.busy><Textarea value=cidrs /></Field>
                     </Show>
                     <Show when=move || matches!(dialog.get(), Some(PluginDialog::OAuth(_)))>

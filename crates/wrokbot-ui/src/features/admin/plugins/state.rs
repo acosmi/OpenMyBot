@@ -1,6 +1,6 @@
 use leptos::prelude::*;
-use openbot_contracts::agent::AgentProfile;
-use openbot_contracts::mcp::{McpAdminPage, McpConnections};
+use openmybot_contracts::agent::AgentProfile;
+use openmybot_contracts::mcp::{McpAdminPage, McpConnections};
 
 use crate::api::ApiError;
 use crate::api::skills::SkillBinding;
@@ -36,6 +36,7 @@ pub(crate) struct PluginActions {
     skill_current: RwSignal<Option<SkillCasCurrent>>,
     skill_unknown: RwSignal<Option<SkillBinding>>,
     skill_holds: RwSignal<std::collections::BTreeMap<SkillBinding, SkillCasHold>>,
+    local_confirmation: Option<crate::local_confirmation::LocalConfirmationControl>,
     #[cfg(target_arch = "wasm32")]
     focus: RwSignal<Option<(String, String)>>,
 }
@@ -52,9 +53,15 @@ impl PluginActions {
             skill_current: RwSignal::new(None),
             skill_unknown: RwSignal::new(None),
             skill_holds: RwSignal::new(std::collections::BTreeMap::new()),
+            local_confirmation: use_context::<crate::local_confirmation::LocalConfirmationControl>(
+            ),
             #[cfg(target_arch = "wasm32")]
             focus: RwSignal::new(None),
         }
+    }
+
+    pub(crate) fn prompt_local_confirmation(self, error: ApiError) {
+        crate::local_confirmation::prompt_if_required(self.local_confirmation, error);
     }
 
     pub(crate) fn skill_paused(self, binding: &SkillBinding) -> bool {
@@ -243,6 +250,9 @@ impl PluginActions {
         if self.busy.try_get_untracked().is_none() {
             return;
         }
+        if let Err(error) = result {
+            self.prompt_local_confirmation(error);
+        }
         let unknown = result.is_err_and(plugin_write_unknown);
         self.failed.try_set(result.is_err());
         self.unknown.try_set(unknown);
@@ -320,7 +330,11 @@ impl PluginActions {
 fn plugin_write_unknown(error: ApiError) -> bool {
     !matches!(
         error,
-        ApiError::Unauthorized | ApiError::Forbidden | ApiError::NotFound | ApiError::Conflict
+        ApiError::Unauthorized
+            | ApiError::LocalConfirmationRequired
+            | ApiError::Forbidden
+            | ApiError::NotFound
+            | ApiError::Conflict
     )
 }
 
@@ -340,6 +354,7 @@ mod tests {
         }
         for error in [
             ApiError::Unauthorized,
+            ApiError::LocalConfirmationRequired,
             ApiError::Forbidden,
             ApiError::NotFound,
             ApiError::Conflict,

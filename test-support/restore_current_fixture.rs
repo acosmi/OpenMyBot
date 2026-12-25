@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use openbot_contracts::recovery::RestoreCohortRef;
-use openbot_domain::vault::{DesktopVaultCanaryBinding, KeyVersion, Nonce, SecretBytes, seal_desktop_vault_canary};
-use openbot_infra::auth::single_user::desktop_local::{CurrentOsUserAppDataRoot, DesktopLocalAuthorityStore};
-use openbot_infra::db::{baseline, desktop_local, desktop_vault_canary, native, pool};
-use openbot_infra::recovery_control::{ActivationBinding, RecoveryControl, RecoveryControlConfig, RecoveryFileIdentity,
+use openmybot_contracts::recovery::RestoreCohortRef;
+use openmybot_domain::vault::{DesktopVaultCanaryBinding, KeyVersion, Nonce, SecretBytes, seal_desktop_vault_canary};
+use openmybot_infra::auth::single_user::desktop_local::{CurrentOsUserAppDataRoot, DesktopLocalAuthorityStore};
+use openmybot_infra::db::{baseline, desktop_local, desktop_vault_canary, native, pool};
+use openmybot_infra::recovery_control::{ActivationBinding, RecoveryControl, RecoveryControlConfig, RecoveryFileIdentity,
     RecoveryRuntimeOwner, RestoreOperationProfile, RuntimeOwner, TrustedHostRecoveryLimits};
 use serde::Serialize;
 use serde_json::json;
@@ -144,11 +144,11 @@ impl CurrentFixture {
             }
         };
         let driver = tokio::spawn(driver);
-        admin.batch_execute("CREATE DATABASE openbot WITH OWNER=desktop_admin TEMPLATE=template0 ENCODING='UTF8' LC_COLLATE='C' LC_CTYPE='C'").await.unwrap();
+        admin.batch_execute("CREATE DATABASE openmybot WITH OWNER=desktop_admin TEMPLATE=template0 ENCODING='UTF8' LC_COLLATE='C' LC_CTYPE='C'").await.unwrap();
         drop(admin);
         driver.await.unwrap().unwrap();
         let source = pool::connect(&pool::DatabaseConfig {
-            host:"127.0.0.1".into(),port,user:"desktop_admin".into(),password:Some(password.clone()),dbname:"openbot".into(),
+            host:"127.0.0.1".into(),port,user:"desktop_admin".into(),password:Some(password.clone()),dbname:"openmybot".into(),
             application_name:Some("owned-current-source".into()),max_pool_size:4,connect_timeout:Duration::from_secs(10),
         }).await.unwrap();
         let mut client = source.get().await.unwrap();

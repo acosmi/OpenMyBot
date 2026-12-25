@@ -51,41 +51,45 @@ pub fn BarChartCard(
         .iter()
         .map(|point| point.value)
         .fold(0.0_f64, f64::max);
-    let points = RwSignal::new(points);
+    let body = if points.is_empty() {
+        view! { <ChartEmpty /> }.into_any()
+    } else {
+        let bars = points
+            .into_iter()
+            .enumerate()
+            .map(|(index, point)| {
+                let height = if max > 0.0 {
+                    ((point.value / max) * 100.0).clamp(2.0, 100.0)
+                } else {
+                    2.0
+                };
+                view! {
+                    <div>
+                        <span>{format_number(point.value)}</span>
+                        <div class="ob-gallery-bar-track">
+                            <span
+                                data-series=(index % 5).to_string()
+                                style:height=format!("{height}%")
+                            ></span>
+                        </div>
+                        <small>{point.label}</small>
+                    </div>
+                }
+            })
+            .collect_view();
+        view! {
+            <div class="ob-gallery-bar-chart" aria-label=move || t_string!(i18n, gallery.chart_data).to_owned()>
+                {bars}
+            </div>
+        }
+        .into_any()
+    };
     view! {
         <GalleryFrame title caption=caption.unwrap_or_default()>
-            <Show
-                when=move || !points.get().is_empty()
-                fallback=move || view! { <ChartEmpty /> }
-            >
-                <div class="ob-gallery-bar-chart" aria-label=move || t_string!(i18n, gallery.chart_data).to_owned()>
-                    <For
-                        each=move || points.get().into_iter().enumerate()
-                        key=|(index, _)| *index
-                        children=move |(index, point)| {
-                            let height = if max > 0.0 {
-                                ((point.value / max) * 100.0).clamp(2.0, 100.0)
-                            } else {
-                                2.0
-                            };
-                            view! {
-                                <div>
-                                    <span>{format_number(point.value)}</span>
-                                    <div class="ob-gallery-bar-track">
-                                        <span
-                                            data-series=(index % 5).to_string()
-                                            style:height=format!("{height}%")
-                                        ></span>
-                                    </div>
-                                    <small>{point.label}</small>
-                                </div>
-                            }
-                        }
-                    />
-                </div>
-            </Show>
+            {body}
         </GalleryFrame>
     }
+    .into_any()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -129,49 +133,56 @@ pub fn PieChartCard(
         })
         .collect::<Vec<_>>();
     let has_data = !slices.is_empty() && total > 0.0;
-    let slices = RwSignal::new(slices);
+    let body = if !has_data {
+        view! { <ChartEmpty /> }.into_any()
+    } else {
+        let circles = slices
+            .iter()
+            .map(|slice| {
+                view! {
+                    <circle
+                        cx="80"
+                        cy="80"
+                        fill="none"
+                        r=radius.to_string()
+                        data-series=slice.series.to_string()
+                        stroke-dasharray=format!("{} {}", slice.arc, circumference - slice.arc)
+                        stroke-dashoffset=slice.offset.to_string()
+                        stroke-width="28"
+                    ></circle>
+                }
+            })
+            .collect_view();
+        let legend = slices
+            .into_iter()
+            .map(|slice| {
+                view! {
+                    <li>
+                        <span data-series=slice.series.to_string() aria-hidden="true"></span>
+                        <span>{slice.label}</span>
+                        <strong>{format!("{}%", ((slice.value / total) * 100.0).round())}</strong>
+                    </li>
+                }
+            })
+            .collect_view();
+        view! {
+            <div class="ob-gallery-pie-chart">
+                <svg aria-hidden="true" viewBox="0 0 160 160">
+                    {circles}
+                </svg>
+                <ul>
+                    {legend}
+                </ul>
+            </div>
+        }
+        .into_any()
+    };
     view! {
         <GalleryFrame title caption=caption.unwrap_or_default()>
-            <Show
-                when=move || has_data
-                fallback=move || view! { <ChartEmpty /> }
-            >
-                <div class="ob-gallery-pie-chart">
-                    <svg aria-hidden="true" viewBox="0 0 160 160">
-                        <For
-                            each=move || slices.get().into_iter().enumerate()
-                            key=|(index, _)| *index
-                            children=move |(_, slice)| view! {
-                                <circle
-                                    cx="80"
-                                    cy="80"
-                                    fill="none"
-                                    r=radius.to_string()
-                                    data-series=slice.series.to_string()
-                                    stroke-dasharray=format!("{} {}", slice.arc, circumference - slice.arc)
-                                    stroke-dashoffset=slice.offset.to_string()
-                                    stroke-width="28"
-                                ></circle>
-                            }
-                        />
-                    </svg>
-                    <ul>
-                        <For
-                            each=move || slices.get().into_iter().enumerate()
-                            key=|(index, _)| *index
-                            children=move |(_, slice)| view! {
-                                <li>
-                                    <span data-series=slice.series.to_string() aria-hidden="true"></span>
-                                    <span>{slice.label}</span>
-                                    <strong>{format!("{}%", ((slice.value / total) * 100.0).round())}</strong>
-                                </li>
-                            }
-                        />
-                    </ul>
-                </div>
-            </Show>
+            {body}
         </GalleryFrame>
     }
+    .into_any()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -190,7 +201,7 @@ pub fn LineChartCard(
     labels: Vec<String>,
     series: Vec<ChartSeries>,
 ) -> impl IntoView {
-    view! { <PlotCard title caption labels series filled=false /> }
+    view! { <PlotCard title caption labels series filled=false /> }.into_any()
 }
 
 /// Ordered area chart sharing the exact Line geometry.
@@ -201,7 +212,7 @@ pub fn AreaChartCard(
     labels: Vec<String>,
     series: Vec<ChartSeries>,
 ) -> impl IntoView {
-    view! { <PlotCard title caption labels series filled=true /> }
+    view! { <PlotCard title caption labels series filled=true /> }.into_any()
 }
 
 #[component]
@@ -215,50 +226,58 @@ fn PlotCard(
     let empty = labels.is_empty() || series.is_empty();
     let (lines, labels) = plot_geometry(&labels, &series);
     let multiple_lines = lines.len() > 1;
-    let lines = RwSignal::new(lines);
-    let labels = RwSignal::new(labels);
+    let body = if empty {
+        view! { <ChartEmpty /> }.into_any()
+    } else {
+        let paths = lines
+            .iter()
+            .map(|line| {
+                let area =
+                    filled.then(|| view! { <polygon points=line.area_points.clone()></polygon> });
+                view! {
+                    <g data-series=line.series.to_string()>
+                        {area}
+                        <polyline points=line.points.clone()></polyline>
+                    </g>
+                }
+            })
+            .collect_view();
+        let axis_labels = labels
+            .into_iter()
+            .map(|label| view! { <span>{label}</span> })
+            .collect_view();
+        let legend = multiple_lines.then(|| {
+            let items = lines
+                .into_iter()
+                .map(|line| {
+                    view! {
+                        <li><span data-series=line.series.to_string() aria-hidden="true"></span>{line.name}</li>
+                    }
+                })
+                .collect_view();
+            view! { <ul class="ob-gallery-chart-legend">{items}</ul> }
+        });
+        view! {
+            <div class="ob-gallery-plot">
+                <svg aria-hidden="true" viewBox="0 0 520 180" preserveAspectRatio="none">
+                    <line x1="8" x2="512" y1="85" y2="85"></line>
+                    <line x1="8" x2="512" y1="162" y2="162"></line>
+                    {paths}
+                </svg>
+                <div class="ob-gallery-axis-labels">
+                    {axis_labels}
+                </div>
+                {legend}
+            </div>
+        }
+        .into_any()
+    };
     view! {
         <GalleryFrame title caption=caption.unwrap_or_default()>
-            <Show when=move || !empty fallback=move || view! { <ChartEmpty /> }>
-                <div class="ob-gallery-plot">
-                    <svg aria-hidden="true" viewBox="0 0 520 180" preserveAspectRatio="none">
-                        <line x1="8" x2="512" y1="85" y2="85"></line>
-                        <line x1="8" x2="512" y1="162" y2="162"></line>
-                        <For
-                            each=move || lines.get().into_iter().enumerate()
-                            key=|(index, _)| *index
-                            children=move |(_, line)| view! {
-                                <g data-series=line.series.to_string()>
-                                    <Show when=move || filled>
-                                        <polygon points=line.area_points.clone()></polygon>
-                                    </Show>
-                                    <polyline points=line.points></polyline>
-                                </g>
-                            }
-                        />
-                    </svg>
-                    <div class="ob-gallery-axis-labels">
-                        <For
-                            each=move || labels.get().into_iter().enumerate()
-                            key=|(index, _)| *index
-                            children=move |(_, label)| view! { <span>{label}</span> }
-                        />
-                    </div>
-                    <Show when=move || multiple_lines>
-                        <ul class="ob-gallery-chart-legend">
-                            <For
-                                each=move || lines.get().into_iter().enumerate()
-                                key=|(index, _)| *index
-                                children=move |(_, line)| view! {
-                                    <li><span data-series=line.series.to_string() aria-hidden="true"></span>{line.name}</li>
-                                }
-                            />
-                        </ul>
-                    </Show>
-                </div>
-            </Show>
+            {body}
         </GalleryFrame>
     }
+    .into_any()
 }
 
 /// Show values against targets; target<=0 produces an empty track.
@@ -268,41 +287,46 @@ pub fn ProgressChartCard(
     caption: Option<String>,
     points: Vec<ProgressPoint>,
 ) -> impl IntoView {
-    let points = RwSignal::new(points);
+    let body = if points.is_empty() {
+        view! { <ChartEmpty /> }.into_any()
+    } else {
+        let rows = points
+            .into_iter()
+            .enumerate()
+            .map(|(index, point)| {
+                let share = if point.target > 0.0 {
+                    ((point.value / point.target) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                view! {
+                    <li>
+                        <div><span>{point.label}</span><strong>{format!("{} / {}", format_number(point.value), format_number(point.target))}</strong></div>
+                        <div><span data-series=(index % 5).to_string() style:width=format!("{share}%")></span></div>
+                    </li>
+                }
+            })
+            .collect_view();
+        view! {
+            <ul class="ob-gallery-progress-chart">
+                {rows}
+            </ul>
+        }
+        .into_any()
+    };
     view! {
         <GalleryFrame title caption=caption.unwrap_or_default()>
-            <Show
-                when=move || !points.get().is_empty()
-                fallback=move || view! { <ChartEmpty /> }
-            >
-                <ul class="ob-gallery-progress-chart">
-                    <For
-                        each=move || points.get().into_iter().enumerate()
-                        key=|(index, _)| *index
-                        children=move |(index, point)| {
-                            let share = if point.target > 0.0 {
-                                ((point.value / point.target) * 100.0).clamp(0.0, 100.0)
-                            } else {
-                                0.0
-                            };
-                            view! {
-                                <li>
-                                    <div><span>{point.label}</span><strong>{format!("{} / {}", format_number(point.value), format_number(point.target))}</strong></div>
-                                    <div><span data-series=(index % 5).to_string() style:width=format!("{share}%")></span></div>
-                                </li>
-                            }
-                        }
-                    />
-                </ul>
-            </Show>
+            {body}
         </GalleryFrame>
     }
+    .into_any()
 }
 
 #[component]
 fn ChartEmpty() -> impl IntoView {
     let i18n = use_i18n();
     view! { <p class="ob-gallery-chart-empty">{move || t!(i18n, gallery.no_chart_data)}</p> }
+        .into_any()
 }
 
 fn plot_geometry(labels: &[String], series: &[ChartSeries]) -> (Vec<PlotLine>, Vec<String>) {

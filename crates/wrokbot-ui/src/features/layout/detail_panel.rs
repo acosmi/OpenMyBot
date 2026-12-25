@@ -20,7 +20,7 @@ pub fn DetailPanelLayout(
     children: Children,
 ) -> impl IntoView {
     provide_context(DetailPageVisibility(open));
-    view! { <div class="ob-library-route">{children()}</div> }
+    view! { <div class="ob-library-route">{children()}</div> }.into_any()
 }
 
 /// Keep the list's read state, but exclude its controls and heading while inspecting a detail.
@@ -32,6 +32,7 @@ pub fn DetailPanelMain(children: Children) -> impl IntoView {
             {children()}
         </div>
     }
+    .into_any()
 }
 
 /// Full route detail for the existing Agent selection and configuration queries.
@@ -129,6 +130,7 @@ pub fn DetailPanel(
             </section>
         </Show>
     }
+    .into_any()
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -10,7 +10,7 @@ use crate::primitives::{
     SecretInputStatus, Select, SelectContent, SelectItem, SelectTrigger, TechnicalDetails,
 };
 use leptos::prelude::*;
-use openbot_contracts::credential_admin::{
+use openmybot_contracts::credential_admin::{
     CredentialExternalRevocation, CredentialModelReference, CredentialPage, CredentialRecordKind,
     CredentialStatus, CredentialWrite, MAX_CREDENTIAL_SECRET_BYTES, ManualCredentialKind,
 };
@@ -184,6 +184,7 @@ fn CredentialForm(
     let label = RwSignal::new(String::new());
     let secret =
         SecretInputController::new(MAX_CREDENTIAL_SECRET_BYTES, SecretInputPolicy::OpaqueToken);
+    crate::local_confirmation::clear_secret_on_local_confirmation(secret);
     let invalid = RwSignal::new(false);
     let attempted = RwSignal::new(false);
     let authentication_needed = RwSignal::new(false);

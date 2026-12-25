@@ -1,7 +1,7 @@
 //! Agent profile panel with real lifecycle controls and authoritative reloads.
 
 use leptos::prelude::*;
-use openbot_contracts::agent::{AgentProfile as AgentProfileDto, AgentVisibility};
+use openmybot_contracts::agent::{AgentProfile as AgentProfileDto, AgentVisibility};
 
 use crate::api::channel_new_href;
 #[cfg(target_arch = "wasm32")]
@@ -9,6 +9,7 @@ use crate::api::{delete_agent, duplicate_agent, load_agent_with_abort_signal, se
 use crate::i18n::{t, t_string, use_i18n};
 use crate::primitives::{
     Avatar, AvatarSize, Badge, Button, ButtonSize, ButtonVariant, Notice, NoticeTone,
+    bot_mascot_src,
 };
 
 use super::{AgentEditor, CallbackTokenPanel};
@@ -146,6 +147,7 @@ pub fn AgentProfilePanel(
             }
             let avatar_seed = current.avatar_seed.clone();
             let avatar_name = current.name.clone();
+            let mascot = bot_mascot_src(&avatar_seed, Some(&avatar_name));
             let name = current.name.clone();
             let title = current.title.clone();
             let role_description = current.role_description.clone();
@@ -172,6 +174,7 @@ pub fn AgentProfilePanel(
                             <Avatar
                                 principal_id=avatar_seed
                                 name=avatar_name
+                                image_src=mascot
                                 size=AvatarSize::Large
                             />
                         </span>
@@ -217,97 +220,99 @@ pub fn AgentProfilePanel(
                         <a
                             class="ob-button"
                             data-variant="primary"
-                            data-size="md"
+                            data-size="sm"
                             href=start_href
                         >{move || t!(i18n, agents.start_channel)}</a>
-                        <Button
-                            variant=ButtonVariant::Chip
-                            size=ButtonSize::Small
-                            disabled=Signal::derive(move || action_pending.get() || write_lock.get())
-                            on_activate=move |_| {
-                                action_pending.set(true);
-                                action_error.set(false);
-                                let request_generation = generation.get_untracked();
-                                #[cfg(target_arch = "wasm32")]
-                                {
-                                    let id = duplicate_id.get_value();
-                                    leptos::task::spawn_local_scoped_with_cancellation(async move {
-                                        let outcome = duplicate_agent(id.as_str()).await;
-                                        if generation.get_untracked() != request_generation {
-                                            return;
-                                        }
-                                        match outcome {
-                                            Ok(copy) => changed_callback.get_value().run(copy),
-                                            Err(_) => action_error.set(true),
-                                        }
-                                        action_pending.set(false);
-                                    });
-                                }
-                                #[cfg(not(target_arch = "wasm32"))]
-                                {
-                                    let _ = request_generation;
-                                    action_pending.set(false);
-                                }
-                            }
-                        >{move || t!(i18n, agents.duplicate)}</Button>
-                        <Button
-                            variant=ButtonVariant::Chip
-                            size=ButtonSize::Small
-                            disabled=Signal::derive(move || action_pending.get() || write_lock.get())
-                            on_activate=move |_| {
-                                action_pending.set(true);
-                                action_error.set(false);
-                                let request_generation = generation.get_untracked();
-                                #[cfg(target_arch = "wasm32")]
-                                {
-                                    let id = hide_id.get_value();
-                                    leptos::task::spawn_local_scoped_with_cancellation(async move {
-                                        let outcome = set_agent_hidden(id.as_str(), !hidden).await;
-                                        if generation.get_untracked() != request_generation {
-                                            return;
-                                        }
-                                        match outcome {
-                                            Ok(()) => closed_callback.get_value().run(()),
-                                            Err(_) => action_error.set(true),
-                                        }
-                                        action_pending.set(false);
-                                    });
-                                }
-                                #[cfg(not(target_arch = "wasm32"))]
-                                {
-                                    let _ = request_generation;
-                                    action_pending.set(false);
-                                }
-                            }
-                        >
-                            {move || if hidden {
-                                t_string!(i18n, agents.unhide).to_owned()
-                            } else {
-                                t_string!(i18n, agents.hide).to_owned()
-                            }}
-                        </Button>
-                        <Show when=move || can_manage>
+                        <div class="ob-compact-row-actions flex-wrap">
                             <Button
                                 variant=ButtonVariant::Chip
                                 size=ButtonSize::Small
                                 disabled=Signal::derive(move || action_pending.get() || write_lock.get())
-                                on_activate=move |_| editing.set(true)
-                            >{move || t!(i18n, common.edit)}</Button>
-                            <Show
-                                when=move || confirming_delete.get()
-                                fallback=move || view! {
+                                on_activate=move |_| {
+                                    action_pending.set(true);
+                                    action_error.set(false);
+                                    let request_generation = generation.get_untracked();
+                                    #[cfg(target_arch = "wasm32")]
+                                    {
+                                        let id = duplicate_id.get_value();
+                                        leptos::task::spawn_local_scoped_with_cancellation(async move {
+                                            let outcome = duplicate_agent(id.as_str()).await;
+                                            if generation.get_untracked() != request_generation {
+                                                return;
+                                            }
+                                            match outcome {
+                                                Ok(copy) => changed_callback.get_value().run(copy),
+                                                Err(_) => action_error.set(true),
+                                            }
+                                            action_pending.set(false);
+                                        });
+                                    }
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    {
+                                        let _ = request_generation;
+                                        action_pending.set(false);
+                                    }
+                                }
+                            >{move || t!(i18n, agents.duplicate)}</Button>
+                            <Button
+                                variant=ButtonVariant::Chip
+                                size=ButtonSize::Small
+                                disabled=Signal::derive(move || action_pending.get() || write_lock.get())
+                                on_activate=move |_| {
+                                    action_pending.set(true);
+                                    action_error.set(false);
+                                    let request_generation = generation.get_untracked();
+                                    #[cfg(target_arch = "wasm32")]
+                                    {
+                                        let id = hide_id.get_value();
+                                        leptos::task::spawn_local_scoped_with_cancellation(async move {
+                                            let outcome = set_agent_hidden(id.as_str(), !hidden).await;
+                                            if generation.get_untracked() != request_generation {
+                                                return;
+                                            }
+                                            match outcome {
+                                                Ok(()) => closed_callback.get_value().run(()),
+                                                Err(_) => action_error.set(true),
+                                            }
+                                            action_pending.set(false);
+                                        });
+                                    }
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    {
+                                        let _ = request_generation;
+                                        action_pending.set(false);
+                                    }
+                                }
+                            >
+                                {move || if hidden {
+                                    t_string!(i18n, agents.unhide).to_owned()
+                                } else {
+                                    t_string!(i18n, agents.hide).to_owned()
+                                }}
+                            </Button>
+                            <Show when=move || can_manage>
+                                <Button
+                                    variant=ButtonVariant::Chip
+                                    size=ButtonSize::Small
+                                    disabled=Signal::derive(move || action_pending.get() || write_lock.get())
+                                    on_activate=move |_| editing.set(true)
+                                >{move || t!(i18n, common.edit)}</Button>
+                                <Show when=move || !confirming_delete.get()>
                                     <Button
                                         variant=ButtonVariant::DangerText
                                         size=ButtonSize::Small
                                         disabled=Signal::derive(move || action_pending.get() || write_lock.get())
                                         on_activate=move |_| confirming_delete.set(true)
                                     >{move || t!(i18n, common.delete)}</Button>
-                                }
-                            >
-                                <div class="ob-agent-delete-confirm" role="group" aria-label=move || {
-                                    t_string!(i18n, agents.delete_confirm_label, name = delete_name.get_value()).to_owned()
-                                }>
-                                    <p>{move || t!(i18n, agents.delete_confirm, name = delete_name.get_value())}</p>
+                                </Show>
+                            </Show>
+                        </div>
+                        <Show when=move || can_manage && confirming_delete.get()>
+                            <div class="ob-agent-delete-confirm" role="group" aria-label=move || {
+                                t_string!(i18n, agents.delete_confirm_label, name = delete_name.get_value()).to_owned()
+                            }>
+                                <p>{move || t!(i18n, agents.delete_confirm, name = delete_name.get_value())}</p>
+                                <div class="ob-compact-row-actions">
                                     <Button
                                         variant=ButtonVariant::Ghost
                                         size=ButtonSize::Small
@@ -345,7 +350,7 @@ pub fn AgentProfilePanel(
                                         }
                                     >{move || t!(i18n, agents.delete_action)}</Button>
                                 </div>
-                            </Show>
+                            </div>
                         </Show>
                     </div>
                 </article>
@@ -373,9 +378,8 @@ impl AgentDetailReadAbort {
             .map_err(unavailable)?
             .dyn_into::<js_sys::Function>()
             .map_err(unavailable)?;
-        let controller: JsValue = js_sys::Reflect::construct(&constructor, &js_sys::Array::new())
-            .map_err(unavailable)?
-            .into();
+        let controller: JsValue =
+            js_sys::Reflect::construct(&constructor, &js_sys::Array::new()).map_err(unavailable)?;
         let signal = js_sys::Reflect::get(&controller, &"signal".into())
             .map_err(unavailable)?
             .dyn_into::<web_sys::AbortSignal>()

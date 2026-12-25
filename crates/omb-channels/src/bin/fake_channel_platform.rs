@@ -1,7 +1,10 @@
 //! Fake Telegram and Feishu platforms for the daemon's end-to-end tests (testkit only). Starts both
 //! loopback fakes in this process and prints their API bases as the first stdout line; then answers
 //! each JSON command line on stdin with one JSON line on stdout until stdin ends.
-use omb_channels::{fake_feishu::FakeFeishu, testkit::FakeTelegram};
+use omb_channels::{
+    fake_feishu::FakeFeishu,
+    testkit::{FakeTelegram, Reply},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -12,6 +15,8 @@ enum Command {
     TelegramPushUpdate {
         update: Value,
     },
+    /// Records the next `sendMessage` request on the fake platform and withholds its HTTP answer.
+    TelegramHangNextSend,
     TelegramSent,
     /// The `offset` parameter of every `getUpdates` call, in arrival order.
     TelegramOffsets,
@@ -46,6 +51,10 @@ async fn main() {
         let reply = match serde_json::from_str::<Command>(&line).expect("command line") {
             Command::TelegramPushUpdate { update } => {
                 telegram.push_update(update);
+                json!({"ok": true})
+            }
+            Command::TelegramHangNextSend => {
+                telegram.script_reply("sendMessage", Reply::Hang);
                 json!({"ok": true})
             }
             Command::TelegramSent => {
