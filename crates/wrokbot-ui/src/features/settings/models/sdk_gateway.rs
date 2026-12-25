@@ -844,6 +844,13 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
             // On-demand quota summary fetch for operable ready connections only (V53-11 rule 7).
             if let Some(conns) = loaded_connections {
                 let quota_targets = select_quota_summary_targets(&conns);
+                quota_epochs.update(|epochs| {
+                    for (id, epoch) in epochs.iter_mut() {
+                        if !quota_targets.iter().any(|target| target == id) {
+                            *epoch = epoch.saturating_add(1);
+                        }
+                    }
+                });
                 quota_summaries.update(|map| {
                     map.retain(|id, _| quota_targets.iter().any(|target| target == id));
                 });
@@ -1493,7 +1500,18 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                                             <Button
                                                 variant=ButtonVariant::Chip
                                                 size=ButtonSize::Small
-                                                disabled=Signal::derive(move || write_busy.get())
+                                                disabled=Signal::derive({
+                                                    let loading_check_id = quota_btn_id.clone();
+                                                    move || {
+                                                        write_busy.get()
+                                                            || quota_summaries.with(|map| {
+                                                                matches!(
+                                                                    map.get(&loading_check_id),
+                                                                    Some(ConnectionQuotaState::Loading)
+                                                                )
+                                                            })
+                                                    }
+                                                })
                                                 on_activate=move |_| load_connection_quota.run(quota_btn_id.clone())
                                             >
                                                 <IconView icon=Icon::RefreshCw size=IconSize::Inline />
@@ -1965,6 +1983,55 @@ mod tests {
             assert!(line.contains('2'), "{locale:?}: {line}");
             assert!(line.contains("2027-02-01T00:00:00Z"), "{locale:?}: {line}");
         }
+
+        // Missing booster_remaining, missing booster_count, or blank expires_at MUST omit booster row.
+        let mut missing_rem = complete_booster.clone();
+        missing_rem.booster_remaining = None;
+        assert!(format_booster_line(Locale::en, &missing_rem).is_none());
+        let mut missing_cnt = complete_booster.clone();
+        missing_cnt.booster_count = None;
+        assert!(format_booster_line(Locale::en, &missing_cnt).is_none());
+        let mut blank_exp = complete_booster.clone();
+        blank_exp.booster_next_expires_at = Some("   ".to_owned());
+        assert!(format_booster_line(Locale::en, &blank_exp).is_none());
+
+        // Non-MICRO_CREDIT booster unit MUST NOT divide by 1000.
+        let mut raw_unit_booster = complete_booster;
+        raw_unit_booster.unit = "POINTS".to_owned();
+        let raw_booster_line =
+            format_booster_line(Locale::en, &raw_unit_booster).expect("raw unit booster");
+        assert!(
+            raw_booster_line.contains("15500 (POINTS)"),
+            "{raw_booster_line}"
+        );
+        assert!(!raw_booster_line.contains("15.5"), "{raw_booster_line}");
+
+        // `five_hour_soft_continuing == Some(true)` renders distinct active text.
+        let active_soft = SdkGatewayQuotaSummaryResponse {
+            schema_version: 1,
+            connection_id: CONN_A.to_owned(),
+            free_total_etu: 0,
+            credit_unit: None,
+            subscription_pool: None,
+            free_pool: None,
+            window_limits: Some(vec![SdkGatewayWindowLimit {
+                kind: "FIVE_HOUR".to_owned(),
+                limit_credits: 10_000,
+                used_credits: 10_000,
+                reset_at: None,
+                overridable: None,
+                five_hour_soft_continuing: Some(true),
+                inflight_held_credits: Some(500),
+            }]),
+            window_five_hour_continue_enabled: Some(true),
+        };
+        let active_view = build_quota_summary_view(Locale::en, &active_soft);
+        let active_win = &active_view.window_section.expect("window section").items[0];
+        assert_eq!(
+            active_win.soft_continuing_line.as_deref(),
+            Some("5h soft-continuing: active")
+        );
+        assert_eq!(active_win.inflight_line, "In-flight held: 0.5 Credits");
     }
 
     #[test]
@@ -2001,6 +2068,14 @@ mod tests {
                 state: SdkGatewayConnectionState::RotationPending,
                 enabled: true,
                 needs_login: false,
+            },
+            SdkGatewayConnectionSummary {
+                connection_id: "51234567-89ab-4def-8123-456789abcdef".to_owned(),
+                revision: 1,
+                name: "Ready Needs Login".to_owned(),
+                state: SdkGatewayConnectionState::Ready,
+                enabled: true,
+                needs_login: true,
             },
         ];
         assert_eq!(select_quota_summary_targets(&rows), vec![CONN_A.to_owned()]);
