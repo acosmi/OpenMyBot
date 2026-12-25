@@ -1,6 +1,30 @@
 
 # cargo-vet audits file
 
+[[audits.chacha20]]
+who = "acosmi-fushihua <260217010+acosmi-fushihua@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+delta = "0.10.1 -> 0.10.2"
+notes = "AI-assisted multi-model blind .crate diff audit + human admin review and sign-off (crate-sha256:65c35e4b699c7e15; VCS 6b236b75 clean; 6 files +46/-50; unsafe-delta=+3/-1 SSE2 unaligned load/store on [u32;16] verified; build=false). Fixes yanked 0.10.1 SSE4.1 intrinsic in SSE2 backend; OpenMyBot enables rng only. Delta over historical bootstrap exact-version exemption only, not a full source audit of 0.10.1; G2/G8 external security audit remains required."
+
+[[audits.ctutils]]
+who = "acosmi-fushihua <260217010+acosmi-fushihua@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+delta = "0.4.2 -> 0.4.4"
+notes = "AI-assisted multi-model blind .crate diff audit + human admin review and sign-off (crate-sha256:12218662ccac37d9; VCS a993c0ba clean; 12 files +203/-385; unsafe-delta=0 forbid(unsafe_code); build=false). Fixes RUSTSEC-2026-0385 (const black_box in Choice::to_*_mask and 32-bit constant-time u128 comparisons); OpenMyBot enables no optional features. Delta over historical bootstrap exact-version exemption only, not a full source audit of 0.4.2; G2/G8 external security audit remains required."
+
+[[audits.form_urlencoded]]
+who = "acosmi-fushihua <260217010+acosmi-fushihua@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+delta = "1.2.2 -> 1.2.3"
+notes = "AI-assisted multi-model blind .crate diff audit + human admin review and sign-off (crate-sha256:afa489199eaffb12; VCS ad1c66cb clean; 5 files +8/-16; unsafe-delta=0; build=false). Clamps Serializer::for_suffix start_position to target.len() instead of panicking and raises percent-encoding floor to 2.3.2; OpenMyBot enables alloc/default/std. Delta over historical bootstrap exact-version exemption only, not a full source audit of 1.2.2; G2/G8 external security audit remains required."
+
+[[audits.pin-project-lite]]
+who = "acosmi-fushihua <260217010+acosmi-fushihua@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+delta = "0.2.17 -> 0.2.19"
+notes = "AI-assisted multi-model blind .crate diff audit + human admin review and sign-off (crate-sha256:f120c8d5021b34ab; VCS 84b4841c clean; 46 files +712/-242; src unsafe-delta=+4/-1 GeneratedDrop guard verified; pure macro_rules!; build=false). Fixes yanked 0.2.17/0.2.18 Pin soundness bugs (project_replace+PinnedDrop exclusion, ?Sized Drop, cfg-disabled and wrong-type PinnedDrop, literal Unpin); OpenMyBot enables no optional features. Delta over historical bootstrap exact-version exemption only, not a full source audit of 0.2.17; G2/G8 external security audit remains required."
+
 [[audits.rustls]]
 who = "acosmi-fushihua <260217010+acosmi-fushihua@users.noreply.github.com>"
 criteria = "safe-to-deploy"
@@ -12,6 +36,42 @@ who = "acosmi-fushihua <260217010+acosmi-fushihua@users.noreply.github.com>"
 criteria = "safe-to-deploy"
 delta = "0.103.15 -> 0.103.16"
 notes = "AI-assisted multi-model blind .crate diff audit + human admin review and sign-off (crate-sha256:4443b1b6d39d7c66; VCS 8ecdcc76 clean; 7 text files +163/-6 and 8 new 118-byte P-384 .spki.der distrust files; unsafe-delta=0; build=false). Verified RUSTSEC-2026-0382 (Error::CertDistrusted on leaf/intermediate/anchor SPKIs); OpenMyBot locks alloc/ring/std with ring 0.17.14 only. Delta over W-7 R29 exact-version base exemption only, not a full source audit of 0.103.15; G2/G8 external security audit remains required."
+
+[[audits.serde]]
+who = "acosmi-fushihua <260217010+acosmi-fushihua@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+delta = "1.0.229 -> 1.0.230"
+notes = "AI-assisted multi-model blind .crate diff audit + human admin review and sign-off (crate-sha256:8437a8b4601ee770; VCS 0233d417 clean; 17 files +68/-118; unsafe-delta=0; build.rs shrunk to OUT_DIR private.rs + RUSTC --version). Fixes yanked 1.0.229 MSRV 1.56->1.71 alignment; OpenMyBot enables alloc/default/derive/rc/serde_derive/std. Delta over historical bootstrap exact-version exemption only, not a full source audit of 1.0.229; G2/G8 external security audit remains required."
+
+[[audits.serde_core]]
+who = "acosmi-fushihua <260217010+acosmi-fushihua@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+delta = "1.0.229 -> 1.0.230"
+notes = "AI-assisted multi-model blind .crate diff audit + human admin review and sign-off (crate-sha256:10d1b8f4d9b0d838; VCS 0233d417 clean; 11 files +54/-121; unsafe-delta=0; build.rs shrunk and removed TARGET env read). Fixes yanked 1.0.229 MSRV 1.56->1.71 alignment; OpenMyBot enables alloc/default/rc/result/std. Delta over historical bootstrap exact-version exemption only, not a full source audit of 1.0.229; G2/G8 external security audit remains required."
+
+[[audits.serde_derive]]
+who = "acosmi-fushihua <260217010+acosmi-fushihua@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+delta = "1.0.229 -> 1.0.230"
+notes = "AI-assisted multi-model blind .crate diff audit + human admin review and sign-off (crate-sha256:b0ae7ca74a3d1f19; VCS 0233d417 clean; 8 files +24/-39; unsafe-delta=0; build=false; proc-macro code diff strictly drops automatically_derived on inherent remote impls with zero host fs/net/process/env side effects). Lockstep with yanked 1.0.229 fix; OpenMyBot enables default only. Delta over historical bootstrap exact-version exemption only, not a full source audit of 1.0.229; G2/G8 external security audit remains required."
+
+[[audits.serde_json]]
+who = "acosmi-fushihua <260217010+acosmi-fushihua@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+delta = "1.0.151 -> 1.0.157"
+notes = "AI-assisted multi-model blind .crate diff audit + human admin review and sign-off (crate-sha256:debc07d7854b58df; VCS fb0e0849 clean; 20 files +689/-138; unsafe-delta=+1/-1 buffered Value::fmt UTF-8 invariant verified; build.rs writes OUT_DIR private modules only). Fixes RUSTSEC-2026-0649/0650/0659; OpenMyBot enables alloc/default/float_roundtrip/raw_value/std/unbounded_depth (zero disable_recursion_limit callers; serde_json_canonicalizer compatible). Delta over historical bootstrap exact-version exemption only, not a full source audit of 1.0.151; G2/G8 external security audit remains required."
+
+[[audits.tokio]]
+who = "acosmi-fushihua <260217010+acosmi-fushihua@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+delta = "1.53.1 -> 1.53.3"
+notes = "AI-assisted multi-model blind .crate diff audit + human admin review and sign-off (crate-sha256:ce3335fa71841cda; VCS a85c3f5b clean; 85 files +2755/-1009; src unsafe-delta=+14/-6 and all ambient hits test-only; build=false). Fixes RUSTSEC-2026-0386 (AsyncFd I/O safety and fail-closed epoll deregister), Windows handle drop order, mpsc wraparound/permit, semaphore MAX_PERMITS/close; OpenMyBot disables io-uring/taskdump/tracing/tokio_unstable and has zero AsyncFd callers. Delta over historical bootstrap exact-version exemption only, not a full source audit of 1.53.1; G2/G8 external security audit remains required."
+
+[[audits.url]]
+who = "acosmi-fushihua <260217010+acosmi-fushihua@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+delta = "2.5.8 -> 2.5.9"
+notes = "AI-assisted multi-model blind .crate diff audit + human admin review and sign-off (crate-sha256:f00cd2407bb42c0e; VCS ad1c66cb clean; 13 files +1450/-200; unsafe-delta=0; build=false). Fixes RUSTSEC-2026-0592 (bounded blob: Url::origin recursion), file:// host preservation, non-special port backslash rejection, and O(n^2) path traversal DoS; OpenMyBot enables default/serde/std. Delta over historical bootstrap exact-version exemption only, not a full source audit of 2.5.8; G2/G8 external security audit remains required."
 
 [[audits.webpki-roots]]
 who = "acosmi-fushihua <260217010+acosmi-fushihua@users.noreply.github.com>"
