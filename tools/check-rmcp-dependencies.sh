@@ -106,7 +106,7 @@ expected={
  "SPDXRef-Package-ag-ui-core-schema-0-0-57":("0.0.57","MIT"),
  "SPDXRef-Package-anthropic-go-recorded-trace":("e9c104e7e5fb80a26ff26e398c0e4e3fe1fe7f33","MIT"),
  "SPDXRef-Package-anthropic-php-recorded-trace":("93aa419595dceeb7062292e09406b4e2a63b96e1","MIT"),
- "SPDXRef-Package-acosmi-sdk-5-0-0":("5.0.0","MIT"),
+ "SPDXRef-Package-acosmi-sdk-6-0-0":("6.0.0","MIT"),
  "SPDXRef-Package-async-stream-0-3-6":("0.3.6","MIT"),
  "SPDXRef-Package-async-stream-impl-0-3-6":("0.3.6","MIT"),
 }

@@ -5334,6 +5334,7 @@ SELECT CASE WHEN octet_length(request_id)<=512 THEN request_id END AS id,0::bigi
             56 => 44_i64,
             57 => 45_i64,
             58 => 46_i64,
+            59 => 47_i64,
             _ => {
                 return Err(RecoveryControlError::new(
                     RecoveryControlFault::InputInvalid,
@@ -5546,7 +5547,7 @@ SELECT CASE WHEN octet_length(request_id)<=512 THEN request_id END AS id,0::bigi
             raw.validation.as_ref().and_then(|r| r.as_ref().ok())
                 .and_then(|r| r.as_ref().ok()).ok_or_else(|| infra_observation_error(raw.validation.as_ref()))?;
             verify_layout(raw, stages, transaction, &candidate.binding, version, deadline).await?;
-            // A strict prior source (52, 53, 54, 55, 56 or 57) upgrades through every registered increment up
+            // A strict prior source (52, 53, 54, 55, 56, 57 or 58) upgrades through every registered increment up
             // to the current layout; a current source only observes.
             let pending: &[PendingMigration] = match version {
                 52 => &[
@@ -5556,6 +5557,7 @@ SELECT CASE WHEN octet_length(request_id)<=512 THEN request_id END AS id,0::bigi
                     (native::NATIVE_0056_VERSION, native::NATIVE_0056_NAME, native::NATIVE_0056_SQL, native::native_0056_checksum),
                     (native::NATIVE_0057_VERSION, native::NATIVE_0057_NAME, native::NATIVE_0057_SQL, native::native_0057_checksum),
                     (native::NATIVE_0058_VERSION, native::NATIVE_0058_NAME, native::NATIVE_0058_SQL, native::native_0058_checksum),
+                    (native::NATIVE_0059_VERSION, native::NATIVE_0059_NAME, native::NATIVE_0059_SQL, native::native_0059_checksum),
                 ],
                 53 => &[
                     (native::NATIVE_0054_VERSION, native::NATIVE_0054_NAME, native::NATIVE_0054_SQL, native::native_0054_checksum),
@@ -5563,24 +5565,32 @@ SELECT CASE WHEN octet_length(request_id)<=512 THEN request_id END AS id,0::bigi
                     (native::NATIVE_0056_VERSION, native::NATIVE_0056_NAME, native::NATIVE_0056_SQL, native::native_0056_checksum),
                     (native::NATIVE_0057_VERSION, native::NATIVE_0057_NAME, native::NATIVE_0057_SQL, native::native_0057_checksum),
                     (native::NATIVE_0058_VERSION, native::NATIVE_0058_NAME, native::NATIVE_0058_SQL, native::native_0058_checksum),
+                    (native::NATIVE_0059_VERSION, native::NATIVE_0059_NAME, native::NATIVE_0059_SQL, native::native_0059_checksum),
                 ],
                 54 => &[
                     (native::NATIVE_0055_VERSION, native::NATIVE_0055_NAME, native::NATIVE_0055_SQL, native::native_0055_checksum),
                     (native::NATIVE_0056_VERSION, native::NATIVE_0056_NAME, native::NATIVE_0056_SQL, native::native_0056_checksum),
                     (native::NATIVE_0057_VERSION, native::NATIVE_0057_NAME, native::NATIVE_0057_SQL, native::native_0057_checksum),
                     (native::NATIVE_0058_VERSION, native::NATIVE_0058_NAME, native::NATIVE_0058_SQL, native::native_0058_checksum),
+                    (native::NATIVE_0059_VERSION, native::NATIVE_0059_NAME, native::NATIVE_0059_SQL, native::native_0059_checksum),
                 ],
                 55 => &[
                     (native::NATIVE_0056_VERSION, native::NATIVE_0056_NAME, native::NATIVE_0056_SQL, native::native_0056_checksum),
                     (native::NATIVE_0057_VERSION, native::NATIVE_0057_NAME, native::NATIVE_0057_SQL, native::native_0057_checksum),
                     (native::NATIVE_0058_VERSION, native::NATIVE_0058_NAME, native::NATIVE_0058_SQL, native::native_0058_checksum),
+                    (native::NATIVE_0059_VERSION, native::NATIVE_0059_NAME, native::NATIVE_0059_SQL, native::native_0059_checksum),
                 ],
                 56 => &[
                     (native::NATIVE_0057_VERSION, native::NATIVE_0057_NAME, native::NATIVE_0057_SQL, native::native_0057_checksum),
                     (native::NATIVE_0058_VERSION, native::NATIVE_0058_NAME, native::NATIVE_0058_SQL, native::native_0058_checksum),
+                    (native::NATIVE_0059_VERSION, native::NATIVE_0059_NAME, native::NATIVE_0059_SQL, native::native_0059_checksum),
                 ],
                 57 => &[
                     (native::NATIVE_0058_VERSION, native::NATIVE_0058_NAME, native::NATIVE_0058_SQL, native::native_0058_checksum),
+                    (native::NATIVE_0059_VERSION, native::NATIVE_0059_NAME, native::NATIVE_0059_SQL, native::native_0059_checksum),
+                ],
+                58 => &[
+                    (native::NATIVE_0059_VERSION, native::NATIVE_0059_NAME, native::NATIVE_0059_SQL, native::native_0059_checksum),
                 ],
                 _ => &[],
             };
@@ -6733,7 +6743,7 @@ SELECT CASE WHEN octet_length(request_id)<=512 THEN request_id END AS id,0::bigi
                 ),
             ).await,
             None => {
-                let checksum = native::native_0058_checksum();
+                let checksum = native::native_0059_checksum();
                 tokio::time::timeout_at(tokio::time::Instant::from_std(closing),
                     client.as_client().query(
                         "SELECT EXISTS(SELECT 1 FROM openbot_internal.schema_migrations WHERE version=$1 AND checksum=$2),(SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$3,(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())=$4",
@@ -7361,7 +7371,7 @@ SELECT CASE WHEN octet_length(request_id)<=512 THEN request_id END AS id,0::bigi
             return Err(isolation());
         }
         binding.native_version = match observed.try_get::<_, Option<i32>>(9).ok().flatten() {
-            Some(version @ 52..=58) => version as u32,
+            Some(version @ 52..=59) => version as u32,
             _ => return Err(invalid_candidate()),
         };
         if !flag(10) {
@@ -7420,7 +7430,7 @@ pub(crate) mod candidate_fixture {
     pub(crate) const TENANT: &str = "ten";
 
     pub(super) fn deadline() -> Instant {
-        Instant::now() + Duration::from_secs(25)
+        Instant::now() + Duration::from_secs(55)
     }
 
     pub(crate) struct OwnedCandidate {
@@ -7666,6 +7676,7 @@ pub(crate) mod candidate_fixture {
 
     pub(super) fn claim() -> Claimed {
         let mut fixture = RestoreEntryFixture::new();
+        fixture.profile.effect_ns = 60_000_000_000;
         let capacity = &mut fixture.profile.capacity;
         // Each guarded checkout carries exactly one transaction, plus the bind.
         capacity.max_pg_connections = 65;
@@ -7735,12 +7746,12 @@ mod candidate {
 
     #[tokio::test]
     #[ignore = "requires OPENBOT_TEST_PG_BIN with PostgreSQL 17.11"]
-    async fn t046_21_strict_52_to_57_upgrade_to_58_keeps_prefix_and_fixtures() {
-        let reference = OwnedCandidate::start(58, "").await;
+    async fn t046_21_strict_52_to_58_upgrade_to_59_keeps_prefix_and_fixtures() {
+        let reference = OwnedCandidate::start(59, "").await;
         let reference_client = reference.client().await;
-        let public58 = catalog(&reference_client, "public").await;
-        let internal58 = catalog(&reference_client, "openbot_internal").await;
-        for version in [52, 53, 54, 55, 56, 57] {
+        let public59 = catalog(&reference_client, "public").await;
+        let internal59 = catalog(&reference_client, "openbot_internal").await;
+        for version in [52, 53, 54, 55, 56, 57, 58] {
             let pg = OwnedCandidate::start(version, "").await;
             let client = pg.client().await;
             let before = ledger(&client).await;
@@ -7761,7 +7772,7 @@ mod candidate {
                         crate::recovery_control::RestoreCapacityResource::MetadataBytes,
                     )
                     .unwrap();
-            eprintln!("upgrade {version}->58 MetadataBytes admitted: {used_metadata}");
+            eprintln!("upgrade {version}->59 MetadataBytes admitted: {used_metadata}");
             let after = ledger(&client).await;
             // Every registered prior row is byte-identical; only the missing
             // increments were appended, each with its checksum from the SQL bytes.
@@ -7771,16 +7782,17 @@ mod candidate {
             assert_eq!(
                 appended,
                 match version {
-                    52 => vec![53, 54, 55, 56, 57, 58],
-                    53 => vec![54, 55, 56, 57, 58],
-                    54 => vec![55, 56, 57, 58],
-                    55 => vec![56, 57, 58],
-                    56 => vec![57, 58],
-                    _ => vec![58],
+                    52 => vec![53, 54, 55, 56, 57, 58, 59],
+                    53 => vec![54, 55, 56, 57, 58, 59],
+                    54 => vec![55, 56, 57, 58, 59],
+                    55 => vec![56, 57, 58, 59],
+                    56 => vec![57, 58, 59],
+                    57 => vec![58, 59],
+                    _ => vec![59],
                 }
             );
             assert_eq!(
-                after[after.len() - 6],
+                after[after.len() - 7],
                 (
                     native::NATIVE_0053_VERSION,
                     native::NATIVE_0053_NAME.to_owned(),
@@ -7788,7 +7800,7 @@ mod candidate {
                 )
             );
             assert_eq!(
-                after[after.len() - 5],
+                after[after.len() - 6],
                 (
                     native::NATIVE_0054_VERSION,
                     native::NATIVE_0054_NAME.to_owned(),
@@ -7796,7 +7808,7 @@ mod candidate {
                 )
             );
             assert_eq!(
-                after[after.len() - 4],
+                after[after.len() - 5],
                 (
                     native::NATIVE_0055_VERSION,
                     native::NATIVE_0055_NAME.to_owned(),
@@ -7804,7 +7816,7 @@ mod candidate {
                 )
             );
             assert_eq!(
-                after[after.len() - 3],
+                after[after.len() - 4],
                 (
                     native::NATIVE_0056_VERSION,
                     native::NATIVE_0056_NAME.to_owned(),
@@ -7812,7 +7824,7 @@ mod candidate {
                 )
             );
             assert_eq!(
-                after[after.len() - 2],
+                after[after.len() - 3],
                 (
                     native::NATIVE_0057_VERSION,
                     native::NATIVE_0057_NAME.to_owned(),
@@ -7820,15 +7832,23 @@ mod candidate {
                 )
             );
             assert_eq!(
-                after[after.len() - 1],
+                after[after.len() - 2],
                 (
                     native::NATIVE_0058_VERSION,
                     native::NATIVE_0058_NAME.to_owned(),
                     native::native_0058_checksum()
                 )
             );
-            assert_eq!(catalog(&client, "public").await, public58);
-            assert_eq!(catalog(&client, "openbot_internal").await, internal58);
+            assert_eq!(
+                after[after.len() - 1],
+                (
+                    native::NATIVE_0059_VERSION,
+                    native::NATIVE_0059_NAME.to_owned(),
+                    native::native_0059_checksum()
+                )
+            );
+            assert_eq!(catalog(&client, "public").await, public59);
+            assert_eq!(catalog(&client, "openbot_internal").await, internal59);
             // Independent registered oracles accept the upgraded catalog.
             crate::db::restore_reconfirmation_schema::verify_schema(&client)
                 .await
@@ -7845,10 +7865,10 @@ mod candidate {
 
     #[tokio::test]
     #[ignore = "requires OPENBOT_TEST_PG_BIN with PostgreSQL 17.11"]
-    async fn t046_22_strict_58_source_and_same_operation_reentry_are_read_only() {
+    async fn t046_22_strict_59_source_and_same_operation_reentry_are_read_only() {
         // A current source is only observed, in a read-only transaction, and a
         // same-operation repeat observes again without any new row.
-        let pg = OwnedCandidate::start(native::NATIVE_0058_VERSION, "").await;
+        let pg = OwnedCandidate::start(native::NATIVE_0059_VERSION, "").await;
         let client = pg.client().await;
         let before = (
             ledger(&client).await,

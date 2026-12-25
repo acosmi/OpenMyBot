@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "acosmi-sdk"
-version = "5.0.0"
+version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fbba2969b9ecf59906ae061e773ebe3d147d7a438b958693f5c76f29d708c50"
+checksum = "c54a3302a03563fdebd87bc0825b8ac71dd1238d34ca74ba13a21e03a7c9b389"
 dependencies = [
  "async-stream",
  "async-trait",

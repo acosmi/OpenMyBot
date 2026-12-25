@@ -52,6 +52,7 @@ impl fmt::Debug for GatewayOAuthEndpoints {
 pub struct VerifiedGatewayEndpoints {
     catalogue: Url,
     picker: Url,
+    quota_summary: Url,
     model: Option<Url>,
     discovery: Option<Url>,
     oauth: Option<GatewayOAuthEndpoints>,
@@ -78,6 +79,7 @@ impl VerifiedGatewayEndpoints {
         if picker.as_str().len() > 2048 {
             return Err(GatewayConfigError);
         }
+        let quota_summary = parse_url(&format!("{api}/entitlements/quota-summary"))?;
         let model = model
             .map(|(id, wire)| {
                 if id.is_empty() || matches!(id, "." | "..") || id.chars().any(char::is_control) {
@@ -123,7 +125,7 @@ impl VerifiedGatewayEndpoints {
         } else {
             None
         };
-        let urls = [&catalogue, &picker]
+        let urls = [&catalogue, &picker, &quota_summary]
             .into_iter()
             .chain(model.iter())
             .chain(discovery.iter())
@@ -141,6 +143,7 @@ impl VerifiedGatewayEndpoints {
         Ok(Self {
             catalogue,
             picker,
+            quota_summary,
             model,
             discovery,
             oauth,
@@ -173,6 +176,9 @@ impl VerifiedGatewayEndpoints {
         }
         if url == &self.catalogue || url == &self.picker {
             return Some(GatewayRequestKind::Catalogue);
+        }
+        if url == &self.quota_summary {
+            return Some(GatewayRequestKind::QuotaSummary);
         }
         if self.account_profile.as_ref() == Some(url) {
             return Some(GatewayRequestKind::AccountProfile);

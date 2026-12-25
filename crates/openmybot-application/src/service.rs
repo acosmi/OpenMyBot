@@ -268,6 +268,7 @@ pub const fn command_kind(command: &AppCommand) -> &'static str {
         AppCommand::ListCustomModelCatalog(_) => "list_custom_model_catalog",
         AppCommand::RefreshSdkGatewayModelCatalog(_) => "refresh_sdk_gateway_model_catalog",
         AppCommand::ListSdkGatewayModelCatalog(_) => "list_sdk_gateway_model_catalog",
+        AppCommand::GetSdkGatewayQuotaSummary(_) => "get_sdk_gateway_quota_summary",
         AppCommand::BeginSdkGatewayLogin(_) => "begin_sdk_gateway_login",
         AppCommand::GetSdkGatewayLogin { .. } => "get_sdk_gateway_login",
         AppCommand::CancelSdkGatewayLogin { .. } => "cancel_sdk_gateway_login",
@@ -702,6 +703,14 @@ mod tests {
                     },
                 ),
                 "list_sdk_gateway_model_catalog",
+            ),
+            (
+                AppCommand::GetSdkGatewayQuotaSummary(
+                    openmybot_contracts::sdk_gateway_model_catalog::GetSdkGatewayQuotaSummary {
+                        connection_id: "01234567-89ab-4def-8123-456789abcdef".to_owned(),
+                    },
+                ),
+                "get_sdk_gateway_quota_summary",
             ),
             (
                 AppCommand::BeginSdkGatewayLogin(

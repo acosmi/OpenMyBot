@@ -4,8 +4,9 @@ use async_trait::async_trait;
 use openmybot_contracts::auth::{AuthContext, Role};
 use openmybot_contracts::error::AppError;
 use openmybot_contracts::sdk_gateway_model_catalog::{
-    RefreshSdkGatewayModelCatalog, SdkGatewayModelCatalogPage, SdkGatewayModelCatalogPageRequest,
-    SdkGatewayModelCatalogRefresh,
+    GetSdkGatewayQuotaSummary, RefreshSdkGatewayModelCatalog, SdkGatewayModelCatalogPage,
+    SdkGatewayModelCatalogPageRequest, SdkGatewayModelCatalogRefresh,
+    SdkGatewayQuotaSummaryResponse,
 };
 
 /// Closed port errors for SDK gateway model catalog refresh and listing; never carry upstream bodies or SQL.
@@ -67,6 +68,13 @@ pub trait SdkGatewayModelCatalog: Send + Sync {
         auth: &AuthContext,
         request: &SdkGatewayModelCatalogPageRequest,
     ) -> Result<SdkGatewayModelCatalogPage, SdkGatewayModelCatalogError>;
+
+    /// Query one operable SDK gateway connection's read-only quota summary (`spec revision R492`).
+    async fn get_quota_summary(
+        &self,
+        auth: &AuthContext,
+        input: &GetSdkGatewayQuotaSummary,
+    ) -> Result<SdkGatewayQuotaSummaryResponse, SdkGatewayModelCatalogError>;
 }
 
 /// Fail-closed placeholder for hosts that do not assemble SDK gateway model catalog support.
@@ -87,6 +95,14 @@ impl SdkGatewayModelCatalog for NoSdkGatewayModelCatalog {
         _auth: &AuthContext,
         _request: &SdkGatewayModelCatalogPageRequest,
     ) -> Result<SdkGatewayModelCatalogPage, SdkGatewayModelCatalogError> {
+        Err(SdkGatewayModelCatalogError::Unavailable)
+    }
+
+    async fn get_quota_summary(
+        &self,
+        _auth: &AuthContext,
+        _input: &GetSdkGatewayQuotaSummary,
+    ) -> Result<SdkGatewayQuotaSummaryResponse, SdkGatewayModelCatalogError> {
         Err(SdkGatewayModelCatalogError::Unavailable)
     }
 }
@@ -147,6 +163,29 @@ pub async fn list_sdk_gateway_model_catalog(
     Ok(page)
 }
 
+/// Query one operable SDK gateway connection's read-only quota summary (`spec revision R492`).
+pub async fn get_sdk_gateway_quota_summary(
+    port: Option<&dyn SdkGatewayModelCatalog>,
+    auth: &AuthContext,
+    input: GetSdkGatewayQuotaSummary,
+) -> Result<SdkGatewayQuotaSummaryResponse, AppError> {
+    let port = port.ok_or_else(unavailable)?;
+    require_actor(auth)?;
+    if !input.is_valid() {
+        return Err(AppError::MalformedPayload {
+            field: "connection_id",
+        });
+    }
+    let summary = port
+        .get_quota_summary(auth, &input)
+        .await
+        .map_err(SdkGatewayModelCatalogError::into_app_error)?;
+    if !summary.is_valid() {
+        return Err(unavailable());
+    }
+    Ok(summary)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -188,6 +227,7 @@ mod tests {
     struct StubCatalog {
         refresh_result: Result<SdkGatewayModelCatalogRefresh, SdkGatewayModelCatalogError>,
         list_result: Result<SdkGatewayModelCatalogPage, SdkGatewayModelCatalogError>,
+        quota_summary_result: Result<SdkGatewayQuotaSummaryResponse, SdkGatewayModelCatalogError>,
         calls: Mutex<usize>,
     }
 
@@ -209,6 +249,15 @@ mod tests {
         ) -> Result<SdkGatewayModelCatalogPage, SdkGatewayModelCatalogError> {
             *self.calls.lock().unwrap() += 1;
             self.list_result.clone()
+        }
+
+        async fn get_quota_summary(
+            &self,
+            _auth: &AuthContext,
+            _input: &GetSdkGatewayQuotaSummary,
+        ) -> Result<SdkGatewayQuotaSummaryResponse, SdkGatewayModelCatalogError> {
+            *self.calls.lock().unwrap() += 1;
+            self.quota_summary_result.clone()
         }
     }
 
@@ -243,6 +292,19 @@ mod tests {
                 dependency: "sdk_gateway_model_catalog",
             })
         );
+        assert_eq!(
+            get_sdk_gateway_quota_summary(
+                None,
+                &auth,
+                GetSdkGatewayQuotaSummary {
+                    connection_id: "invalid".to_owned(),
+                },
+            )
+            .await,
+            Err(AppError::DependencyUnavailable {
+                dependency: "sdk_gateway_model_catalog",
+            })
+        );
 
         let stub = StubCatalog {
             refresh_result: Ok(SdkGatewayModelCatalogRefresh {
@@ -266,8 +328,19 @@ mod tests {
                     model: "claude-sonnet".to_owned(),
                     image_input: None,
                     enabled: true,
+                    free_pool_eligible: Some(true),
                 }],
                 next_cursor: None,
+            }),
+            quota_summary_result: Ok(SdkGatewayQuotaSummaryResponse {
+                schema_version: 1,
+                connection_id: CONN.to_owned(),
+                free_total_etu: 1200,
+                credit_unit: Some("OFFICIAL_CNY".to_owned()),
+                subscription_pool: None,
+                free_pool: None,
+                window_limits: None,
+                window_five_hour_continue_enabled: None,
             }),
             calls: Mutex::new(0),
         };
@@ -323,6 +396,30 @@ mod tests {
             .await,
             Err(AppError::MalformedPayload { field: "query" })
         );
+        assert_eq!(
+            get_sdk_gateway_quota_summary(
+                Some(&stub),
+                &roleless_auth(),
+                GetSdkGatewayQuotaSummary {
+                    connection_id: CONN.to_owned(),
+                },
+            )
+            .await,
+            Err(AppError::NotVisible)
+        );
+        assert_eq!(
+            get_sdk_gateway_quota_summary(
+                Some(&stub),
+                &auth,
+                GetSdkGatewayQuotaSummary {
+                    connection_id: "not-a-uuid".to_owned(),
+                },
+            )
+            .await,
+            Err(AppError::MalformedPayload {
+                field: "connection_id",
+            })
+        );
         assert_eq!(*stub.calls.lock().unwrap(), 0);
 
         let refreshed = refresh_sdk_gateway_model_catalog(
@@ -345,7 +442,19 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(listed.models.len(), 1);
-        assert_eq!(*stub.calls.lock().unwrap(), 2);
+        assert_eq!(listed.models[0].free_pool_eligible, Some(true));
+
+        let quota = get_sdk_gateway_quota_summary(
+            Some(&stub),
+            &auth,
+            GetSdkGatewayQuotaSummary {
+                connection_id: CONN.to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(quota.free_total_etu, 1200);
+        assert_eq!(*stub.calls.lock().unwrap(), 3);
     }
 
     #[test]

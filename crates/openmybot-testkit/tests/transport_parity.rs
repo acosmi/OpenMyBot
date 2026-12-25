@@ -497,6 +497,7 @@ fn http_route_of(command: &AppCommand) -> Option<String> {
         | AppCommand::ListCustomModelCatalog(_)
         | AppCommand::RefreshSdkGatewayModelCatalog(_)
         | AppCommand::ListSdkGatewayModelCatalog(_)
+        | AppCommand::GetSdkGatewayQuotaSummary(_)
         | AppCommand::BeginSdkGatewayLogin(_)
         | AppCommand::GetSdkGatewayLogin { .. }
         | AppCommand::CancelSdkGatewayLogin { .. }

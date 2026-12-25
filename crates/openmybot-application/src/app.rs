@@ -828,6 +828,14 @@ where
                 )
                 .await?,
             )),
+            AppCommand::GetSdkGatewayQuotaSummary(input) => Ok(AppReply::SdkGatewayQuotaSummary(
+                crate::sdk_gateway_model_catalog::get_sdk_gateway_quota_summary(
+                    self.sdk_gateway_model_catalog.as_deref(),
+                    auth,
+                    input,
+                )
+                .await?,
+            )),
             AppCommand::BeginSdkGatewayLogin(input) => Ok(AppReply::SdkGatewayLogin(
                 crate::sdk_gateway_login::begin_sdk_gateway_login(
                     self.sdk_gateway_login.as_deref(),
@@ -2674,6 +2682,25 @@ mod tests {
         assert_eq!(
             list_span.value_of("operation"),
             Some("list_sdk_gateway_model_catalog")
+        );
+
+        let (quota_reply, quota_span) = capture(service.execute(
+            auth_for("actor-1"),
+            AppCommand::GetSdkGatewayQuotaSummary(
+                openmybot_contracts::sdk_gateway_model_catalog::GetSdkGatewayQuotaSummary {
+                    connection_id: "01234567-89ab-4def-8123-456789abcdef".to_owned(),
+                },
+            ),
+        ));
+        assert_eq!(
+            quota_reply,
+            Err(AppError::DependencyUnavailable {
+                dependency: "sdk_gateway_model_catalog",
+            })
+        );
+        assert_eq!(
+            quota_span.value_of("operation"),
+            Some("get_sdk_gateway_quota_summary")
         );
     }
 

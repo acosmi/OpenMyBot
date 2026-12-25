@@ -29,6 +29,7 @@ pub(super) fn frame(
     let stream = request.context.response_mode == HttpResponseMode::Streaming;
     let expected_purpose = match kind {
         GatewayRequestKind::Catalogue => HttpPurpose::Api,
+        GatewayRequestKind::QuotaSummary => HttpPurpose::Api,
         GatewayRequestKind::AccountProfile => HttpPurpose::Api,
         GatewayRequestKind::Model => HttpPurpose::Model,
         GatewayRequestKind::OAuthDiscovery => HttpPurpose::OAuthDiscovery,
@@ -52,6 +53,7 @@ pub(super) fn frame(
     let bearer = matches!(
         kind,
         GatewayRequestKind::Catalogue
+            | GatewayRequestKind::QuotaSummary
             | GatewayRequestKind::AccountProfile
             | GatewayRequestKind::Model
     );
@@ -84,6 +86,7 @@ pub(super) fn frame(
     };
     let method = match kind {
         GatewayRequestKind::Catalogue
+        | GatewayRequestKind::QuotaSummary
         | GatewayRequestKind::AccountProfile
         | GatewayRequestKind::OAuthDiscovery => GatewayHttpMethod::GetJson,
         GatewayRequestKind::Model | GatewayRequestKind::OAuthRegistration => {
@@ -111,6 +114,7 @@ pub(super) fn frame(
     }
     let (body_limit, response_limit, timeout) = match kind {
         GatewayRequestKind::Catalogue => (0, 4 * 1024 * 1024, Duration::from_secs(30)),
+        GatewayRequestKind::QuotaSummary => (0, 64 * 1024, Duration::from_secs(10)),
         GatewayRequestKind::AccountProfile => (0, 64 * 1024, Duration::from_secs(10)),
         GatewayRequestKind::Model => (8 * 1024 * 1024, 64 * 1024 * 1024, Duration::from_secs(30)),
         _ => (64 * 1024, 64 * 1024, Duration::from_secs(10)),
