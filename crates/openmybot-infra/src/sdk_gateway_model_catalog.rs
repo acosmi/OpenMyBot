@@ -21,10 +21,12 @@ use openmybot_contracts::auth::{AuthContext, Role};
 use openmybot_contracts::ids::{DeploymentId, TenantId};
 use openmybot_contracts::model_connections::ModelConnectionSource;
 use openmybot_contracts::sdk_gateway_model_catalog::{
-    MAX_SDK_GATEWAY_MODEL_BYTES, MAX_SDK_GATEWAY_MODEL_NAME_BYTES, RefreshSdkGatewayModelCatalog,
-    SDK_GATEWAY_MODEL_CATALOG_PAGE_SIZE, SdkGatewayModelCatalogEntry, SdkGatewayModelCatalogPage,
-    SdkGatewayModelCatalogPageRequest, SdkGatewayModelCatalogRefresh, SdkGatewayModelProtocol,
-    decode_sdk_gateway_catalog_cursor, encode_sdk_gateway_catalog_cursor,
+    GetSdkGatewayQuotaSummary, MAX_SDK_GATEWAY_MODEL_BYTES, MAX_SDK_GATEWAY_MODEL_NAME_BYTES,
+    RefreshSdkGatewayModelCatalog, SDK_GATEWAY_MODEL_CATALOG_PAGE_SIZE,
+    SDK_GATEWAY_QUOTA_SUMMARY_SCHEMA_VERSION, SdkGatewayFreePool, SdkGatewayModelCatalogEntry,
+    SdkGatewayModelCatalogPage, SdkGatewayModelCatalogPageRequest, SdkGatewayModelCatalogRefresh,
+    SdkGatewayModelProtocol, SdkGatewayQuotaSummaryResponse, SdkGatewaySubscriptionPool,
+    SdkGatewayWindowLimit, decode_sdk_gateway_catalog_cursor, encode_sdk_gateway_catalog_cursor,
     valid_sdk_gateway_model_id_shape,
 };
 use time::OffsetDateTime;
@@ -88,6 +90,7 @@ struct NormalizedCatalogItem {
     name: String,
     image_input: Option<bool>,
     request_betas: String,
+    free_pool_eligible: Option<bool>,
 }
 
 struct ExistingCatalogRow {
@@ -95,6 +98,7 @@ struct ExistingCatalogRow {
     name: String,
     image_input: Option<bool>,
     request_betas: String,
+    free_pool_eligible: Option<bool>,
     catalog_revision: i64,
     retired: bool,
 }
@@ -320,6 +324,137 @@ impl PostgresSdkGatewayModelCatalog {
         Ok(check)
     }
 
+    async fn observe_operable_connection_revision(
+        &self,
+        auth: &AuthContext,
+        expected_actor_gen: i64,
+        connection_id: Uuid,
+        deadline: Instant,
+    ) -> Result<Option<i64>, Error> {
+        let admission = self
+            .recovery_gate
+            .borrow_worker_before(deadline)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        let mut client = bounded_pool(&self.pool, deadline).await?;
+        let tx = bounded(deadline, client.build_transaction().read_only(true).start()).await?;
+        set_local_timeouts(&tx, deadline).await?;
+        let outcome = async {
+            let Some(current_actor_gen) = self
+                .verify_current_actor(&tx, auth, expected_actor_gen, false, deadline)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let Some(row) = bounded(
+                deadline,
+                tx.query_opt(
+                    "SELECT owner_user_id, deleted_at, enabled, state, auth_generation, issuer, revision
+                     FROM public.sdk_gateway_connections
+                     WHERE id = $1 AND deployment_id = $2 AND tenant_id = $3",
+                    &[
+                        &connection_id,
+                        &self.deployment.as_str(),
+                        &self.tenant.as_str(),
+                    ],
+                ),
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            let owner_user_id: String = row
+                .try_get("owner_user_id")
+                .map_err(|_| Error::Unavailable)?;
+            let deleted_at: Option<OffsetDateTime> =
+                row.try_get("deleted_at").map_err(|_| Error::Unavailable)?;
+            let enabled: bool = row.try_get("enabled").map_err(|_| Error::Unavailable)?;
+            let state: String = row.try_get("state").map_err(|_| Error::Unavailable)?;
+            let conn_auth_generation: i64 = row
+                .try_get("auth_generation")
+                .map_err(|_| Error::Unavailable)?;
+            let issuer: String = row.try_get("issuer").map_err(|_| Error::Unavailable)?;
+            let revision: i64 = row.try_get("revision").map_err(|_| Error::Unavailable)?;
+
+            if owner_user_id != auth.actor().as_str()
+                || deleted_at.is_some()
+                || !enabled
+                || state != "ready"
+                || conn_auth_generation != current_actor_gen
+                || issuer != self.origin
+            {
+                return Ok(None);
+            }
+            let conn_ref = connection_id.to_string();
+            match require_confirmed_before(
+                &*tx,
+                RequirementSource {
+                    cohort: admission.restore_cohort(),
+                    kind: RequirementKind::SdkSecret,
+                    source_ref: &conn_ref,
+                },
+                deadline.min(admission.deadline()),
+            )
+            .await
+            {
+                Ok(()) => Ok(Some(revision)),
+                Err(RestoreReconfirmationError::NotConfirmed) => Ok(None),
+                Err(_) => Err(Error::Unavailable),
+            }
+        }
+        .await;
+        let current = admission
+            .verify_current_before(deadline)
+            .map_err(|_| Error::Unavailable);
+        let rollback = bounded(deadline, tx.rollback()).await;
+        drop(client);
+        drop(admission);
+        let revision = outcome?;
+        current?;
+        rollback?;
+        Ok(revision)
+    }
+
+    async fn fetch_gateway_quota_summary(
+        &self,
+        auth: &AuthContext,
+        connection_id: Uuid,
+        observed_revision: i64,
+        deadline: Instant,
+    ) -> Result<acosmi::QuotaSummary, (FetchFailure, Arc<RefreshOutcomes>)> {
+        let outcomes = Arc::new(RefreshOutcomes::default());
+        let cancel = CancellationToken::new();
+        let tokio_deadline = tokio::time::Instant::from_std(deadline);
+        let operation = self
+            .accounts
+            .operation(
+                auth.clone(),
+                connection_id,
+                observed_revision,
+                cancel.clone(),
+                tokio_deadline,
+                outcomes.clone(),
+            )
+            .await
+            .map_err(|_| (FetchFailure::AuthoritySetup, outcomes.clone()))?;
+        let client = acosmi::Client::create_with_authority(
+            acosmi::Config {
+                server_url: Some(self.origin.clone()),
+                retry_policy: None,
+                ..Default::default()
+            },
+            operation.transport(),
+            operation.authority(),
+            Some(cancel.clone()),
+        )
+        .await
+        .map_err(|_| (FetchFailure::AuthoritySetup, outcomes.clone()))?;
+        client
+            .get_quota_summary(Some(cancel))
+            .await
+            .map_err(|_| (FetchFailure::SdkCall, outcomes))
+    }
+
     async fn fetch_gateway_models(
         &self,
         auth: &AuthContext,
@@ -390,9 +525,12 @@ fn classify_post_recheck_failure(failure: FetchFailure, outcomes: &RefreshOutcom
                 return Error::Unavailable;
             }
             if snapshots.len() == 1
-                && snapshots[0]
-                    .0
-                    .is_some_and(|desc| desc.kind() == GatewayRequestKind::Catalogue)
+                && snapshots[0].0.is_some_and(|desc| {
+                    matches!(
+                        desc.kind(),
+                        GatewayRequestKind::Catalogue | GatewayRequestKind::QuotaSummary
+                    )
+                })
                 && snapshots[0].1.response_status() == Some(401)
             {
                 return Error::Unavailable;
@@ -463,6 +601,7 @@ fn normalize_gateway_items(
             name: trimmed_name.to_owned(),
             image_input,
             request_betas,
+            free_pool_eligible: item.free_pool_eligible,
         });
     }
     Ok((selected, rejected))
@@ -593,7 +732,7 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
         let existing_rows = match bounded(
             write_deadline,
             tx.query(
-                "SELECT model_id, protocol, name, image_input, request_betas, catalog_revision, retired
+                "SELECT model_id, protocol, name, image_input, request_betas, free_pool_eligible, catalog_revision, retired
                  FROM public.sdk_gateway_model_catalogs
                  WHERE connection_id = $1
                    AND deployment_id = $2
@@ -627,6 +766,9 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                 request_betas: row
                     .try_get("request_betas")
                     .map_err(|_| Error::Unavailable)?,
+                free_pool_eligible: row
+                    .try_get("free_pool_eligible")
+                    .map_err(|_| Error::Unavailable)?,
                 catalog_revision: row
                     .try_get("catalog_revision")
                     .map_err(|_| Error::Unavailable)?,
@@ -649,9 +791,9 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                         tx.execute(
                             "INSERT INTO public.sdk_gateway_model_catalogs (
                                 model_id, connection_id, deployment_id, tenant_id, owner_user_id,
-                                model, protocol, name, image_input, request_betas,
+                                model, protocol, name, image_input, request_betas, free_pool_eligible,
                                 catalog_revision, retired, refreshed_at, created_at, updated_at
-                             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,1,false,$11,$11,$11)",
+                             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,1,false,$12,$12,$12)",
                             &[
                                 &item.model_id,
                                 &connection_id,
@@ -663,6 +805,7 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                                 &item.name,
                                 &item.image_input,
                                 &item.request_betas,
+                                &item.free_pool_eligible,
                                 &tx_now,
                             ],
                         ),
@@ -676,6 +819,7 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                 }
                 Some(old) => {
                     let protocol_str = item.protocol.as_str();
+                    // Display-only `name` and `free_pool_eligible` transitions MUST NOT advance `catalog_revision` (R489/R492).
                     let semantic_change = old.retired
                         || old.protocol != protocol_str
                         || old.image_input != item.image_input
@@ -693,10 +837,11 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                                      name = $3,
                                      image_input = $4,
                                      request_betas = $5,
-                                     catalog_revision = $6,
+                                     free_pool_eligible = $6,
+                                     catalog_revision = $7,
                                      retired = false,
-                                     refreshed_at = $7,
-                                     updated_at = $7
+                                     refreshed_at = $8,
+                                     updated_at = $8
                                  WHERE model_id = $1",
                                 &[
                                     &item.model_id,
@@ -704,6 +849,7 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                                     &item.name,
                                     &item.image_input,
                                     &item.request_betas,
+                                    &item.free_pool_eligible,
                                     &next_rev,
                                     &tx_now,
                                 ],
@@ -716,7 +862,9 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                         }
                         changed = changed.checked_add(1).ok_or(Error::Unavailable)?;
                     } else {
-                        let next_updated = if old.name != item.name {
+                        let next_updated = if old.name != item.name
+                            || old.free_pool_eligible != item.free_pool_eligible
+                        {
                             Some(tx_now)
                         } else {
                             None
@@ -726,10 +874,17 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                             tx.execute(
                                 "UPDATE public.sdk_gateway_model_catalogs
                                  SET name = $2,
-                                     refreshed_at = $3,
-                                     updated_at = COALESCE($4, updated_at)
+                                     free_pool_eligible = $3,
+                                     refreshed_at = $4,
+                                     updated_at = COALESCE($5, updated_at)
                                  WHERE model_id = $1",
-                                &[&item.model_id, &item.name, &tx_now, &next_updated],
+                                &[
+                                    &item.model_id,
+                                    &item.name,
+                                    &item.free_pool_eligible,
+                                    &tx_now,
+                                    &next_updated,
+                                ],
                             ),
                         )
                         .await
@@ -836,6 +991,7 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                             cat.protocol,
                             cat.name,
                             cat.image_input,
+                            cat.free_pool_eligible,
                             cat.catalog_revision,
                             cat.retired,
                             c.revision AS connection_revision,
@@ -883,6 +1039,9 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                 let name: String = row.try_get("name").map_err(|_| Error::Unavailable)?;
                 let image_input: Option<bool> =
                     row.try_get("image_input").map_err(|_| Error::Unavailable)?;
+                let free_pool_eligible: Option<bool> = row
+                    .try_get("free_pool_eligible")
+                    .map_err(|_| Error::Unavailable)?;
                 let catalog_revision: i64 = row
                     .try_get("catalog_revision")
                     .map_err(|_| Error::Unavailable)?;
@@ -941,6 +1100,7 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                     model,
                     image_input,
                     enabled: conn_operable && !retired,
+                    free_pool_eligible,
                 };
                 if !entry.is_valid() {
                     return Err(Error::Unavailable);
@@ -975,6 +1135,120 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
         current?;
         rollback?;
         Ok(page)
+    }
+
+    async fn get_quota_summary(
+        &self,
+        auth: &AuthContext,
+        input: &GetSdkGatewayQuotaSummary,
+    ) -> Result<SdkGatewayQuotaSummaryResponse, Error> {
+        let expected_actor_gen = self.check_auth_scope(auth)?;
+        if !input.is_valid() {
+            return Err(Error::InvalidInput {
+                field: "connection_id",
+            });
+        }
+        let connection_id =
+            Uuid::parse_str(&input.connection_id).map_err(|_| Error::InvalidInput {
+                field: "connection_id",
+            })?;
+
+        let started = Instant::now();
+        let preflight_deadline = started + DB_PHASE_BUDGET;
+        let Some(observed_revision) = self
+            .observe_operable_connection_revision(
+                auth,
+                expected_actor_gen,
+                connection_id,
+                preflight_deadline,
+            )
+            .await?
+        else {
+            return Err(Error::NotVisible);
+        };
+
+        let op_deadline = started + REFRESH_OPERATION_BUDGET;
+        let summary = match self
+            .fetch_gateway_quota_summary(auth, connection_id, observed_revision, op_deadline)
+            .await
+        {
+            Ok(summary) => summary,
+            Err((failure, outcomes)) => {
+                let recheck_deadline = Instant::now() + DB_PHASE_BUDGET;
+                let target = RefreshTarget {
+                    auth,
+                    expected_actor_gen,
+                    connection_id,
+                    expected_revision: observed_revision,
+                };
+                return match self
+                    .observe_connection_read_only(target, recheck_deadline)
+                    .await?
+                {
+                    ConnectionCheck::OperableAtExpectedRevision => {
+                        Err(classify_post_recheck_failure(failure, &outcomes))
+                    }
+                    ConnectionCheck::Inoperable | ConnectionCheck::RevisionMismatch => {
+                        Err(Error::Conflict)
+                    }
+                };
+            }
+        };
+
+        let response = project_quota_summary(connection_id, summary);
+        if !response.is_valid() {
+            return Err(Error::Unavailable);
+        }
+        Ok(response)
+    }
+}
+
+fn project_quota_summary(
+    connection_id: Uuid,
+    summary: acosmi::QuotaSummary,
+) -> SdkGatewayQuotaSummaryResponse {
+    // Strictly project only the closed R492 display DTO fields; never expose paidTotalEtu,
+    // freeBuckets, paidBuckets, nextFreeExpiresAt, or nextPaidExpiresAt.
+    SdkGatewayQuotaSummaryResponse {
+        schema_version: SDK_GATEWAY_QUOTA_SUMMARY_SCHEMA_VERSION,
+        connection_id: connection_id.to_string(),
+        free_total_etu: summary.free_total_etu,
+        credit_unit: summary.credit_unit,
+        subscription_pool: summary
+            .subscription_pool
+            .map(|pool| SdkGatewaySubscriptionPool {
+                quota: pool.quota,
+                used: pool.used,
+                remaining: pool.remaining,
+                expires_at: pool.expires_at,
+                unit: pool.unit,
+                booster_remaining: pool.booster_remaining,
+                booster_count: pool.booster_count,
+                booster_next_expires_at: pool.booster_next_expires_at,
+            }),
+        free_pool: summary.free_pool.map(|pool| SdkGatewayFreePool {
+            quota: pool.quota,
+            used: pool.used,
+            remaining: pool.remaining,
+            expires_at: pool.expires_at,
+            unit: pool.unit,
+            eligible_models: pool.eligible_models,
+        }),
+        window_limits: summary.window_limits.map(|limits| {
+            limits
+                .into_iter()
+                .map(|limit| SdkGatewayWindowLimit {
+                    kind: limit.kind,
+                    limit_credits: limit.limit_credits,
+                    used_credits: limit.used_credits,
+                    reset_at: limit.reset_at,
+                    overridable: limit.overridable,
+                    five_hour_soft_continuing: limit.five_hour_soft_continuing,
+                    inflight_held_credits: limit.inflight_held_credits,
+                })
+                .collect()
+        }),
+        window_five_hour_continue_enabled: summary.window_five_hour_continue_enabled,
     }
 }
 
@@ -1177,7 +1451,7 @@ mod tests {
         )
         .await;
 
-        // Refresh refuses with 404 NotVisible (even when expected_connection_revision mismatches) and zero outbound DNS!
+        // Refresh and quota-summary both refuse with 404 NotVisible and zero outbound DNS!
         assert_eq!(
             catalog
                 .refresh(
@@ -1185,6 +1459,17 @@ mod tests {
                     &RefreshSdkGatewayModelCatalog {
                         connection_id: conn_id.to_string(),
                         expected_connection_revision: 99,
+                    },
+                )
+                .await,
+            Err(Error::NotVisible)
+        );
+        assert_eq!(
+            catalog
+                .get_quota_summary(
+                    &auth,
+                    &GetSdkGatewayQuotaSummary {
+                        connection_id: conn_id.to_string(),
                     },
                 )
                 .await,

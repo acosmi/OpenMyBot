@@ -1,4 +1,4 @@
-//! SDK Gateway model catalog inventory (native 0056, spec revision R489).
+//! SDK Gateway model catalog inventory (native 0056, spec revision R489; native 0059, spec revision R492).
 
 crate::db::tables::define_table! {
     table = "sdk_gateway_model_catalogs";
@@ -17,4 +17,5 @@ crate::db::tables::define_table! {
     refreshed_at: time::OffsetDateTime = ("refreshed_at", "timestamp with time zone", true),
     created_at: time::OffsetDateTime = ("created_at", "timestamp with time zone", true),
     updated_at: time::OffsetDateTime = ("updated_at", "timestamp with time zone", true),
+    free_pool_eligible: Option<bool> = ("free_pool_eligible", "boolean", false),
 }

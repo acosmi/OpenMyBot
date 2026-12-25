@@ -1147,32 +1147,32 @@
       "primaryPackagePurpose": "SOURCE"
     },
     {
-      "SPDXID": "SPDXRef-Package-acosmi-sdk-5-0-0",
+      "SPDXID": "SPDXRef-Package-acosmi-sdk-6-0-0",
       "name": "acosmi-sdk",
-      "versionInfo": "5.0.0",
-      "downloadLocation": "https://crates.io/api/v1/crates/acosmi-sdk/5.0.0/download",
+      "versionInfo": "6.0.0",
+      "downloadLocation": "https://crates.io/api/v1/crates/acosmi-sdk/6.0.0/download",
       "filesAnalyzed": false,
       "checksums": [
         {
           "algorithm": "SHA256",
-          "checksumValue": "4fbba2969b9ecf59906ae061e773ebe3d147d7a438b958693f5c76f29d708c50"
+          "checksumValue": "c54a3302a03563fdebd87bc0825b8ac71dd1238d34ca74ba13a21e03a7c9b389"
         }
       ],
       "licenseConcluded": "MIT",
       "licenseDeclared": "MIT",
       "copyrightText": "Copyright (c) 2026 Acosmi",
       "homepage": "https://github.com/acosmi/sdk-rust",
-      "sourceInfo": "crates.io archive is 360505 bytes; LICENSE SHA-256 is 16e94051dea41052858aa87cb815bb98d9a153d23eb869b2d01de54274c63c7f; .cargo_vcs_info.json binds commit 0a2152f69019c92fae47d0bb905e3f83893574bc.",
+      "sourceInfo": "crates.io archive is 369796 bytes; LICENSE SHA-256 is 16e94051dea41052858aa87cb815bb98d9a153d23eb869b2d01de54274c63c7f; .cargo_vcs_info.json binds commit d0c771db2bf23a2e70fcedc8744be662f1baf412.",
       "externalRefs": [
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:cargo/acosmi-sdk@5.0.0"
+          "referenceLocator": "pkg:cargo/acosmi-sdk@6.0.0"
         },
         {
           "referenceCategory": "PACKAGE-MANAGER",
           "referenceType": "purl",
-          "referenceLocator": "pkg:github/acosmi/sdk-rust@0a2152f69019c92fae47d0bb905e3f83893574bc"
+          "referenceLocator": "pkg:github/acosmi/sdk-rust@d0c771db2bf23a2e70fcedc8744be662f1baf412"
         }
       ],
       "primaryPackagePurpose": "LIBRARY"
@@ -1985,10 +1985,10 @@
     {
       "spdxElementId": "SPDXRef-Package-openmybot",
       "relationshipType": "DEPENDS_ON",
-      "relatedSpdxElement": "SPDXRef-Package-acosmi-sdk-5-0-0"
+      "relatedSpdxElement": "SPDXRef-Package-acosmi-sdk-6-0-0"
     },
     {
-      "spdxElementId": "SPDXRef-Package-acosmi-sdk-5-0-0",
+      "spdxElementId": "SPDXRef-Package-acosmi-sdk-6-0-0",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-async-stream-0-3-6"
     },

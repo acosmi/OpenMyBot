@@ -84,8 +84,9 @@ use crate::sdk_gateway_login::{
     SdkGatewayDisconnected, SdkGatewayLogin,
 };
 use crate::sdk_gateway_model_catalog::{
-    RefreshSdkGatewayModelCatalog, SdkGatewayModelCatalogPage, SdkGatewayModelCatalogPageRequest,
-    SdkGatewayModelCatalogRefresh,
+    GetSdkGatewayQuotaSummary, RefreshSdkGatewayModelCatalog, SdkGatewayModelCatalogPage,
+    SdkGatewayModelCatalogPageRequest, SdkGatewayModelCatalogRefresh,
+    SdkGatewayQuotaSummaryResponse,
 };
 use crate::tool::{
     PendingToolApprovals, ToolApprovalActivityEvent, ToolApprovalDecision, ToolApprovalResolved,
@@ -257,6 +258,8 @@ pub enum AppCommand {
     RefreshSdkGatewayModelCatalog(RefreshSdkGatewayModelCatalog),
     /// List the current actor's persisted SDK gateway model catalog page.
     ListSdkGatewayModelCatalog(SdkGatewayModelCatalogPageRequest),
+    /// Fetch live read-only quota summary for one operable SDK gateway connection (`spec revision R492`).
+    GetSdkGatewayQuotaSummary(GetSdkGatewayQuotaSummary),
     /// Begin a host-memory Desktop Local SDK gateway login task (`spec revision R490`).
     BeginSdkGatewayLogin(BeginSdkGatewayLogin),
     /// Poll one host-memory Desktop Local SDK gateway login task (`spec revision R490`).
@@ -1098,6 +1101,8 @@ pub enum AppReply {
     SdkGatewayModelCatalogRefresh(SdkGatewayModelCatalogRefresh),
     /// [`AppCommand::ListSdkGatewayModelCatalog`] response.
     SdkGatewayModelCatalog(SdkGatewayModelCatalogPage),
+    /// [`AppCommand::GetSdkGatewayQuotaSummary`] response (`spec revision R492`).
+    SdkGatewayQuotaSummary(SdkGatewayQuotaSummaryResponse),
     /// [`AppCommand::BeginSdkGatewayLogin`], [`AppCommand::GetSdkGatewayLogin`], or [`AppCommand::CancelSdkGatewayLogin`] response.
     SdkGatewayLogin(SdkGatewayLogin),
     /// [`AppCommand::ListSdkGatewayConnections`] response.

@@ -185,7 +185,9 @@ impl GatewayHttpAuthority for AuthorityInner {
             }
             None if matches!(
                 request.kind(),
-                GatewayRequestKind::Catalogue | GatewayRequestKind::Model
+                GatewayRequestKind::Catalogue
+                    | GatewayRequestKind::QuotaSummary
+                    | GatewayRequestKind::Model
             ) =>
             {
                 (
@@ -214,12 +216,16 @@ impl GatewayHttpAuthority for AuthorityInner {
             .await
             .map_err(map)?;
         match request.kind() {
-            GatewayRequestKind::Catalogue | GatewayRequestKind::Model
+            GatewayRequestKind::Catalogue
+            | GatewayRequestKind::QuotaSummary
+            | GatewayRequestKind::Model
                 if connection.state != "ready" =>
             {
                 return Err(GatewayFenceError::Refused);
             }
-            GatewayRequestKind::Catalogue | GatewayRequestKind::Model => {
+            GatewayRequestKind::Catalogue
+            | GatewayRequestKind::QuotaSummary
+            | GatewayRequestKind::Model => {
                 if connection.pending_operation_id.is_some() {
                     return Err(GatewayFenceError::CleanupUnknown);
                 }

@@ -237,11 +237,13 @@ async fn native_0056_upgrades_from_0055_preserves_custom_row_and_matches_frozen_
         let catalog_table = actual_public
             .table(catalog_spec.name)
             .expect("sdk_gateway_model_catalogs present in public schema");
-        assert_eq!(catalog_table.columns.len(), catalog_spec.columns.len());
+        // At version 0056, `sdk_gateway_model_catalogs` has its initial 15 columns
+        // (`native_0059` appends column 16 `free_pool_eligible`).
+        assert_eq!(catalog_table.columns.len(), 15);
         for (actual_col, expected_col) in catalog_table
             .columns
             .iter()
-            .zip(catalog_spec.column_specs.iter())
+            .zip(catalog_spec.column_specs[..15].iter())
         {
             assert_eq!(actual_col.name, expected_col.name);
             assert_eq!(actual_col.sql_type, expected_col.sql_type);
@@ -546,6 +548,7 @@ async fn native_0056_enforces_snapshot_pairing_and_catalog_constraints_on_pg17()
                 refreshed_at: now,
                 created_at: now,
                 updated_at: now,
+                free_pool_eligible: None,
             }
         };
 

@@ -5,9 +5,10 @@ use std::io::{self, Write};
 
 use openmybot_contracts::auth::Role;
 use openmybot_contracts::sdk_gateway_model_catalog::{
-    MAX_SDK_GATEWAY_MODEL_CATALOG_RESPONSE_BYTES, RefreshSdkGatewayModelCatalog,
+    GetSdkGatewayQuotaSummary, MAX_SDK_GATEWAY_MODEL_CATALOG_RESPONSE_BYTES,
+    MAX_SDK_GATEWAY_QUOTA_SUMMARY_RESPONSE_BYTES, RefreshSdkGatewayModelCatalog,
     RefreshSdkGatewayModelCatalogBody, SdkGatewayModelCatalogPageRequest,
-    valid_sdk_gateway_catalog_cursor,
+    valid_sdk_gateway_catalog_cursor, valid_sdk_gateway_uuid,
 };
 
 use super::{
@@ -25,6 +26,12 @@ pub(super) fn owns_list_path(path: &str) -> bool {
 pub(super) fn extract_refresh_connection_id(path: &str) -> Option<&str> {
     path.strip_prefix("/api/me/sdk-gateway-connections/")
         .and_then(|rest| rest.strip_suffix("/model-catalog/refresh"))
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+}
+
+pub(super) fn extract_quota_summary_connection_id(path: &str) -> Option<&str> {
+    path.strip_prefix("/api/me/sdk-gateway-connections/")
+        .and_then(|rest| rest.strip_suffix("/quota-summary"))
         .filter(|id| !id.is_empty() && !id.contains('/'))
 }
 
@@ -78,7 +85,12 @@ impl DesktopTauriProtocol {
         match result {
             Ok(AppReply::SdkGatewayModelCatalog(page)) => {
                 let mut encoded = Vec::new();
-                if serde_json::to_writer(BoundedWriter(&mut encoded), &page).is_err() {
+                if serde_json::to_writer(
+                    BoundedWriter::new(&mut encoded, MAX_SDK_GATEWAY_MODEL_CATALOG_RESPONSE_BYTES),
+                    &page,
+                )
+                .is_err()
+                {
                     return error_response(unavailable());
                 }
                 response(StatusCode::OK, "application/json", encoded, true)
@@ -155,6 +167,72 @@ impl DesktopTauriProtocol {
         }
     }
 
+    pub(super) async fn sdk_gateway_quota_summary(
+        &self,
+        label: &str,
+        mut request: Request<Vec<u8>>,
+        authority: WindowAuthority,
+        raw_connection_id: &str,
+    ) -> Response<Vec<u8>> {
+        if let Err(error) = self.sdk_catalog_binding_current(label, &authority) {
+            request.body_mut().fill(0);
+            return error_response(error);
+        }
+        if !(authority.auth.has_role(Role::User) || authority.auth.has_role(Role::Admin)) {
+            request.body_mut().fill(0);
+            return error_response(AppError::NotVisible);
+        }
+        if request.method() != Method::GET {
+            request.body_mut().fill(0);
+            return empty_response(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        if request.uri().query().is_some() {
+            request.body_mut().fill(0);
+            return error_response(AppError::MalformedPayload { field: "query" });
+        }
+        if !request.body().is_empty() {
+            request.body_mut().fill(0);
+            return error_response(AppError::MalformedPayload { field: "body" });
+        }
+        let Some(connection_id) = percent_decode_segment(raw_connection_id)
+            .filter(|decoded| valid_sdk_gateway_uuid(decoded))
+        else {
+            request.body_mut().fill(0);
+            return error_response(AppError::MalformedPayload {
+                field: "connection_id",
+            });
+        };
+        if let Err(error) = self.sdk_catalog_binding_current(label, &authority) {
+            return error_response(error);
+        }
+        let result = self
+            .transport
+            .execute(
+                authority.auth.clone(),
+                AppCommand::GetSdkGatewayQuotaSummary(GetSdkGatewayQuotaSummary { connection_id }),
+            )
+            .await;
+        if let Err(error) = self.sdk_catalog_binding_current(label, &authority) {
+            return error_response(error);
+        }
+        match result {
+            Ok(AppReply::SdkGatewayQuotaSummary(summary)) => {
+                let mut encoded = Vec::new();
+                if serde_json::to_writer(
+                    BoundedWriter::new(&mut encoded, MAX_SDK_GATEWAY_QUOTA_SUMMARY_RESPONSE_BYTES),
+                    &summary,
+                )
+                .is_err()
+                {
+                    return error_response(unavailable());
+                }
+                response(StatusCode::OK, "application/json", encoded, true)
+            }
+            Err(error) => error_response(error),
+            Ok(_) => error_response(unavailable()),
+        }
+    }
+
     fn sdk_catalog_binding_current(
         &self,
         label: &str,
@@ -190,16 +268,25 @@ fn parse_raw_query(query: Option<&str>) -> Result<SdkGatewayModelCatalogPageRequ
     Ok(SdkGatewayModelCatalogPageRequest { cursor })
 }
 
-struct BoundedWriter<'a>(&'a mut Vec<u8>);
+struct BoundedWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    limit: usize,
+}
+
+impl<'a> BoundedWriter<'a> {
+    fn new(buf: &'a mut Vec<u8>, limit: usize) -> Self {
+        Self { buf, limit }
+    }
+}
 
 impl Write for BoundedWriter<'_> {
     fn write(&mut self, input: &[u8]) -> io::Result<usize> {
-        if input.len() > MAX_SDK_GATEWAY_MODEL_CATALOG_RESPONSE_BYTES.saturating_sub(self.0.len()) {
+        if input.len() > self.limit.saturating_sub(self.buf.len()) {
             return Err(io::Error::other(
                 "sdk_gateway_model_catalog_response_too_large",
             ));
         }
-        self.0.extend_from_slice(input);
+        self.buf.extend_from_slice(input);
         Ok(input.len())
     }
 
@@ -234,8 +321,10 @@ mod tests {
     use openmybot_contracts::ids::{ActorId, DeploymentId, TenantId};
     use openmybot_contracts::model_connections::ModelConnectionSource;
     use openmybot_contracts::sdk_gateway_model_catalog::{
-        SDK_GATEWAY_MODEL_CATALOG_PAGE_SIZE, SdkGatewayModelCatalogEntry,
+        GetSdkGatewayQuotaSummary, MAX_SDK_GATEWAY_QUOTA_SUMMARY_RESPONSE_BYTES,
+        SDK_GATEWAY_MODEL_CATALOG_PAGE_SIZE, SdkGatewayFreePool, SdkGatewayModelCatalogEntry,
         SdkGatewayModelCatalogPage, SdkGatewayModelCatalogRefresh, SdkGatewayModelProtocol,
+        SdkGatewayQuotaSummaryResponse, SdkGatewaySubscriptionPool, SdkGatewayWindowLimit,
         encode_sdk_gateway_catalog_cursor,
     };
     use serde_json::{Value, json};
@@ -268,6 +357,10 @@ mod tests {
             actor: String,
             request: SdkGatewayModelCatalogPageRequest,
         },
+        QuotaSummary {
+            actor: String,
+            input: GetSdkGatewayQuotaSummary,
+        },
     }
 
     #[derive(Default)]
@@ -276,6 +369,8 @@ mod tests {
         refresh_reply:
             Mutex<Option<Result<SdkGatewayModelCatalogRefresh, SdkGatewayModelCatalogError>>>,
         list_reply: Mutex<Option<Result<SdkGatewayModelCatalogPage, SdkGatewayModelCatalogError>>>,
+        quota_reply:
+            Mutex<Option<Result<SdkGatewayQuotaSummaryResponse, SdkGatewayModelCatalogError>>>,
     }
 
     #[derive(Clone, Default)]
@@ -337,8 +432,65 @@ mod tests {
                             model: "claude-sonnet-4".to_owned(),
                             image_input: None,
                             enabled: true,
+                            free_pool_eligible: Some(true),
                         }],
                         next_cursor: None,
+                    })
+                })
+        }
+
+        async fn get_quota_summary(
+            &self,
+            auth: &AuthContext,
+            input: &GetSdkGatewayQuotaSummary,
+        ) -> Result<SdkGatewayQuotaSummaryResponse, SdkGatewayModelCatalogError> {
+            self.0
+                .calls
+                .lock()
+                .unwrap()
+                .push(RecordedCall::QuotaSummary {
+                    actor: auth.actor().as_str().to_owned(),
+                    input: input.clone(),
+                });
+            self.0
+                .quota_reply
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| {
+                    Ok(SdkGatewayQuotaSummaryResponse {
+                        schema_version: 1,
+                        connection_id: CONN.to_owned(),
+                        free_total_etu: 500,
+                        credit_unit: Some("OFFICIAL_CNY".to_owned()),
+                        subscription_pool: Some(SdkGatewaySubscriptionPool {
+                            quota: 100_000,
+                            used: 25_000,
+                            remaining: 75_000,
+                            expires_at: None,
+                            unit: "MICRO_CREDIT".to_owned(),
+                            booster_remaining: None,
+                            booster_count: None,
+                            booster_next_expires_at: None,
+                        }),
+                        free_pool: Some(SdkGatewayFreePool {
+                            quota: 50_000,
+                            used: 10_000,
+                            remaining: 40_000,
+                            expires_at: None,
+                            unit: "MICRO_CREDIT".to_owned(),
+                            eligible_models: vec!["claude-sonnet-4".to_owned()],
+                        }),
+                        window_limits: Some(vec![SdkGatewayWindowLimit {
+                            kind: "FIVE_HOUR".to_owned(),
+                            limit_credits: 20_000,
+                            used_credits: 5_000,
+                            reset_at: None,
+                            overridable: Some(true),
+                            five_hour_soft_continuing: Some(false),
+                            inflight_held_credits: Some(0),
+                        }]),
+                        window_five_hour_continue_enabled: Some(true),
                     })
                 })
         }
@@ -428,6 +580,21 @@ mod tests {
                 .status(),
             StatusCode::UNAUTHORIZED
         );
+        let unauth_quota_req = Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "/api/me/sdk-gateway-connections/{CONN}/quota-summary"
+            ))
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            fixture
+                .protocol
+                .handle("unbound", unauth_quota_req)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
 
         // Refresh POST succeeds with 200 + Cache-Control: no-store
         let refresh_uri = format!("/api/me/sdk-gateway-connections/{CONN}/model-catalog/refresh");
@@ -510,7 +677,7 @@ mod tests {
                 .status(),
             StatusCode::PAYLOAD_TOO_LARGE
         );
-        // Unregistered sibling `/api/me/sdk-gateway-connections/{id}/...` subpaths stay 404.
+        // Unknown sibling `/api/me/sdk-gateway-connections/{id}/unknown` path stays 404.
         assert_eq!(
             fixture
                 .send(
@@ -521,6 +688,64 @@ mod tests {
                 .await
                 .status(),
             StatusCode::NOT_FOUND
+        );
+
+        // Quota summary GET succeeds with 200 + Cache-Control: no-store and enforces closed framing.
+        let quota_uri = format!("/api/me/sdk-gateway-connections/{CONN}/quota-summary");
+        let quota_res = fixture.send(Method::GET, &quota_uri, Vec::new()).await;
+        assert_eq!(quota_res.status(), StatusCode::OK);
+        assert_eq!(
+            quota_res
+                .headers()
+                .get(CACHE_CONTROL)
+                .and_then(|h| h.to_str().ok()),
+            Some("no-store")
+        );
+        let quota_json: Value = serde_json::from_slice(quota_res.body()).unwrap();
+        assert_eq!(quota_json["schemaVersion"], 1);
+        assert_eq!(quota_json["connectionId"], CONN);
+        assert_eq!(quota_json["freeTotalEtu"], 500);
+        assert_eq!(quota_json["creditUnit"], "OFFICIAL_CNY");
+        assert!(quota_json.get("paidTotalEtu").is_none());
+        assert!(quota_json.get("freeBuckets").is_none());
+        assert_eq!(
+            fixture
+                .send(Method::HEAD, &quota_uri, Vec::new())
+                .await
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            fixture
+                .send(Method::POST, &quota_uri, Vec::new())
+                .await
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            fixture
+                .send(Method::GET, &format!("{quota_uri}?extra=1"), Vec::new())
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            fixture
+                .send(Method::GET, &quota_uri, b"{}".to_vec())
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            fixture
+                .send(
+                    Method::GET,
+                    "/api/me/sdk-gateway-connections/not-a-uuid/quota-summary",
+                    Vec::new(),
+                )
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
         );
 
         // List GET: HEAD -> 405, non-empty body -> 400, subpath -> 404
@@ -619,6 +844,7 @@ mod tests {
                     model,
                     image_input: Some(true),
                     enabled: true,
+                    free_pool_eligible: Some(false),
                 }
             })
             .collect();
@@ -636,12 +862,42 @@ mod tests {
         assert!(max_res.body().len() <= MAX_SDK_GATEWAY_MODEL_CATALOG_RESPONSE_BYTES);
 
         let mut capped = vec![0; MAX_SDK_GATEWAY_MODEL_CATALOG_RESPONSE_BYTES - 1];
-        assert!(BoundedWriter(&mut capped).write_all(b"xy").is_err());
+        assert!(
+            BoundedWriter::new(&mut capped, MAX_SDK_GATEWAY_MODEL_CATALOG_RESPONSE_BYTES)
+                .write_all(b"xy")
+                .is_err()
+        );
         assert_eq!(
             capped.len(),
             MAX_SDK_GATEWAY_MODEL_CATALOG_RESPONSE_BYTES - 1
         );
-        assert!(BoundedWriter(&mut capped).write_all(b"x").is_ok());
+        assert!(
+            BoundedWriter::new(&mut capped, MAX_SDK_GATEWAY_MODEL_CATALOG_RESPONSE_BYTES)
+                .write_all(b"x")
+                .is_ok()
+        );
         assert_eq!(capped.len(), MAX_SDK_GATEWAY_MODEL_CATALOG_RESPONSE_BYTES);
+
+        let mut quota_capped = vec![0; MAX_SDK_GATEWAY_QUOTA_SUMMARY_RESPONSE_BYTES - 1];
+        assert!(
+            BoundedWriter::new(
+                &mut quota_capped,
+                MAX_SDK_GATEWAY_QUOTA_SUMMARY_RESPONSE_BYTES
+            )
+            .write_all(b"xy")
+            .is_err()
+        );
+        assert!(
+            BoundedWriter::new(
+                &mut quota_capped,
+                MAX_SDK_GATEWAY_QUOTA_SUMMARY_RESPONSE_BYTES
+            )
+            .write_all(b"x")
+            .is_ok()
+        );
+        assert_eq!(
+            quota_capped.len(),
+            MAX_SDK_GATEWAY_QUOTA_SUMMARY_RESPONSE_BYTES
+        );
     }
 }

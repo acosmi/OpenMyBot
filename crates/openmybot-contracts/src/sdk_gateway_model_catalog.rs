@@ -8,6 +8,10 @@ use crate::model_connections::ModelConnectionSource;
 pub const SDK_GATEWAY_MODEL_CATALOG_PAGE_SIZE: usize = 100;
 /// Hard serialized response byte ceiling for a catalog page.
 pub const MAX_SDK_GATEWAY_MODEL_CATALOG_RESPONSE_BYTES: usize = 256 * 1024;
+/// Hard serialized response byte ceiling for a connection quota summary (`spec revision R492`).
+pub const MAX_SDK_GATEWAY_QUOTA_SUMMARY_RESPONSE_BYTES: usize = 64 * 1024;
+/// Fixed schema version for [`SdkGatewayQuotaSummaryResponse`] (`spec revision R492`).
+pub const SDK_GATEWAY_QUOTA_SUMMARY_SCHEMA_VERSION: u32 = 1;
 /// Maximum UTF-8 bytes in a persisted `model_id` (`sdk_gateway:<uuid>:<model>`).
 pub const MAX_SDK_GATEWAY_MODEL_ID_BYTES: usize = 512;
 /// Maximum UTF-8 bytes in a gateway model identifier.
@@ -253,6 +257,8 @@ pub struct SdkGatewayModelCatalogEntry {
     pub image_input: Option<bool>,
     /// True iff the owning connection is currently operable and the catalog row is not `retired`.
     pub enabled: bool,
+    /// Tri-state read-only free-pool eligibility metadata (`Some(true)`, `Some(false)`, or `None` when unknown; serialized as `null`, `spec revision R492`).
+    pub free_pool_eligible: Option<bool>,
 }
 
 impl SdkGatewayModelCatalogEntry {
@@ -291,6 +297,8 @@ impl<'de> Deserialize<'de> for SdkGatewayModelCatalogEntry {
             #[serde(deserialize_with = "deserialize_required_option")]
             image_input: Option<bool>,
             enabled: bool,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            free_pool_eligible: Option<bool>,
         }
         let wire = Wire::deserialize(deserializer)?;
         let value = Self {
@@ -304,6 +312,7 @@ impl<'de> Deserialize<'de> for SdkGatewayModelCatalogEntry {
             model: wire.model,
             image_input: wire.image_input,
             enabled: wire.enabled,
+            free_pool_eligible: wire.free_pool_eligible,
         };
         if !value.is_valid() {
             return Err(serde::de::Error::custom(
@@ -439,6 +448,268 @@ fn decode_lower_hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
+/// Application command input for querying one SDK gateway connection's read-only quota summary (`spec revision R492`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetSdkGatewayQuotaSummary {
+    /// Target actor-owned SDK gateway connection UUID (validated by [`valid_sdk_gateway_uuid`]).
+    pub connection_id: String,
+}
+
+impl GetSdkGatewayQuotaSummary {
+    /// Validate canonical 36-byte UUID syntax on `connection_id`.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        valid_sdk_gateway_uuid(&self.connection_id)
+    }
+}
+
+impl<'de> Deserialize<'de> for GetSdkGatewayQuotaSummary {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Wire {
+            connection_id: String,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let value = Self {
+            connection_id: wire.connection_id,
+        };
+        if !value.is_valid() {
+            return Err(serde::de::Error::custom(
+                "invalid_sdk_gateway_quota_summary_request",
+            ));
+        }
+        Ok(value)
+    }
+}
+
+/// Read-only subscription primary pool projection from `/entitlements/quota-summary` (`spec revision R492`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SdkGatewaySubscriptionPool {
+    /// Pool total quota in `unit`.
+    pub quota: i64,
+    /// Pool used amount in `unit`.
+    pub used: i64,
+    /// Pool remaining amount in `unit`.
+    pub remaining: i64,
+    /// Optional ISO-8601 expiry timestamp (`None` serialized as `null`).
+    pub expires_at: Option<String>,
+    /// Upstream unit string (never guessed or converted unless recognized by display rules).
+    pub unit: String,
+    /// Optional booster pack remaining amount (`None` serialized as `null`).
+    pub booster_remaining: Option<i64>,
+    /// Optional booster pack count (`None` serialized as `null`).
+    pub booster_count: Option<i64>,
+    /// Optional next booster pack expiry timestamp (`None` serialized as `null`).
+    pub booster_next_expires_at: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for SdkGatewaySubscriptionPool {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Wire {
+            quota: i64,
+            used: i64,
+            remaining: i64,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            expires_at: Option<String>,
+            unit: String,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            booster_remaining: Option<i64>,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            booster_count: Option<i64>,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            booster_next_expires_at: Option<String>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Ok(Self {
+            quota: wire.quota,
+            used: wire.used,
+            remaining: wire.remaining,
+            expires_at: wire.expires_at,
+            unit: wire.unit,
+            booster_remaining: wire.booster_remaining,
+            booster_count: wire.booster_count,
+            booster_next_expires_at: wire.booster_next_expires_at,
+        })
+    }
+}
+
+/// Read-only subscription free-pool projection from `/entitlements/quota-summary` (`spec revision R492`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SdkGatewayFreePool {
+    /// Free pool total quota in `unit`.
+    pub quota: i64,
+    /// Free pool used amount in `unit`.
+    pub used: i64,
+    /// Free pool remaining amount in `unit`.
+    pub remaining: i64,
+    /// Optional ISO-8601 expiry timestamp (`None` serialized as `null`).
+    pub expires_at: Option<String>,
+    /// Upstream unit string.
+    pub unit: String,
+    /// Gateway-reported eligible model identifiers (`[]` when present and empty).
+    pub eligible_models: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for SdkGatewayFreePool {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Wire {
+            quota: i64,
+            used: i64,
+            remaining: i64,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            expires_at: Option<String>,
+            unit: String,
+            eligible_models: Vec<String>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Ok(Self {
+            quota: wire.quota,
+            used: wire.used,
+            remaining: wire.remaining,
+            expires_at: wire.expires_at,
+            unit: wire.unit,
+            eligible_models: wire.eligible_models,
+        })
+    }
+}
+
+/// Read-only rolling window limit status from `/entitlements/quota-summary` (`spec revision R492`).
+///
+/// `limit_credits`, `used_credits`, and `inflight_held_credits` are fixed micro-credit integers
+/// (`÷ 1000` for Credits), matching upstream `acosmi-sdk` 6.0.0.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SdkGatewayWindowLimit {
+    /// Window kind identifier (e.g. `FIVE_HOUR`, `WEEKLY`).
+    pub kind: String,
+    /// Window credit limit in fixed micro-credits (`÷ 1000` for Credits).
+    pub limit_credits: i64,
+    /// Window used credits in fixed micro-credits (`÷ 1000` for Credits).
+    pub used_credits: i64,
+    /// Optional ISO-8601 window reset timestamp (`None` serialized as `null`).
+    pub reset_at: Option<String>,
+    /// Optional overridable flag (`None` serialized as `null`).
+    pub overridable: Option<bool>,
+    /// Optional 5-hour soft-continuing status (`None` ≠ `Some(false)`, serialized as `null`).
+    pub five_hour_soft_continuing: Option<bool>,
+    /// Optional in-flight held micro-credits (`None` = unknown; only `Some(0)` is factual zero).
+    pub inflight_held_credits: Option<i64>,
+}
+
+impl<'de> Deserialize<'de> for SdkGatewayWindowLimit {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Wire {
+            kind: String,
+            limit_credits: i64,
+            used_credits: i64,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            reset_at: Option<String>,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            overridable: Option<bool>,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            five_hour_soft_continuing: Option<bool>,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            inflight_held_credits: Option<i64>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Ok(Self {
+            kind: wire.kind,
+            limit_credits: wire.limit_credits,
+            used_credits: wire.used_credits,
+            reset_at: wire.reset_at,
+            overridable: wire.overridable,
+            five_hour_soft_continuing: wire.five_hour_soft_continuing,
+            inflight_held_credits: wire.inflight_held_credits,
+        })
+    }
+}
+
+/// Closed read-only connection quota summary DTO returned by `GET /api/me/sdk-gateway-connections/{connection_id}/quota-summary` (`spec revision R492`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SdkGatewayQuotaSummaryResponse {
+    /// Fixed schema version (`1`).
+    pub schema_version: u32,
+    /// Canonical lowercase connection UUID.
+    pub connection_id: String,
+    /// Free ETU balance (always ETU; never merged with `free_pool` or divided by 1000).
+    pub free_total_etu: i64,
+    /// Optional gateway-declared credit unit (`None` serialized as `null`).
+    pub credit_unit: Option<String>,
+    /// Optional subscription primary pool (`None` serialized as `null`).
+    pub subscription_pool: Option<SdkGatewaySubscriptionPool>,
+    /// Optional subscription free pool (`None` serialized as `null`).
+    pub free_pool: Option<SdkGatewayFreePool>,
+    /// Optional rolling window limits (`None` preserved distinctly from `Some([])`).
+    pub window_limits: Option<Vec<SdkGatewayWindowLimit>>,
+    /// Optional 5-hour soft-continue toggle state (`None` serialized as `null`).
+    pub window_five_hour_continue_enabled: Option<bool>,
+}
+
+impl SdkGatewayQuotaSummaryResponse {
+    /// Validate closed schema version and canonical connection UUID.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.schema_version == SDK_GATEWAY_QUOTA_SUMMARY_SCHEMA_VERSION
+            && canonical_uuid(&self.connection_id)
+    }
+}
+
+impl<'de> Deserialize<'de> for SdkGatewayQuotaSummaryResponse {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Wire {
+            schema_version: u32,
+            connection_id: String,
+            free_total_etu: i64,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            credit_unit: Option<String>,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            subscription_pool: Option<SdkGatewaySubscriptionPool>,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            free_pool: Option<SdkGatewayFreePool>,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            window_limits: Option<Vec<SdkGatewayWindowLimit>>,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            window_five_hour_continue_enabled: Option<bool>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let value = Self {
+            schema_version: wire.schema_version,
+            connection_id: wire.connection_id,
+            free_total_etu: wire.free_total_etu,
+            credit_unit: wire.credit_unit,
+            subscription_pool: wire.subscription_pool,
+            free_pool: wire.free_pool,
+            window_limits: wire.window_limits,
+            window_five_hour_continue_enabled: wire.window_five_hour_continue_enabled,
+        };
+        if !value.is_valid() {
+            return Err(serde::de::Error::custom(
+                "invalid_sdk_gateway_quota_summary_response",
+            ));
+        }
+        Ok(value)
+    }
+}
+
+/// Validate 36-byte ASCII hexadecimal UUID syntax without case normalization (`spec revision R492`).
+#[must_use]
+pub fn valid_sdk_gateway_uuid(value: &str) -> bool {
+    valid_uuid(value)
+}
+
 fn valid_uuid(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(index, byte)| {
@@ -485,7 +756,11 @@ mod tests {
 
     const CONN: &str = "01234567-89ab-4def-8123-456789abcdef";
 
-    fn sample_entry(index: usize, image_input: Option<bool>) -> SdkGatewayModelCatalogEntry {
+    fn sample_entry(
+        index: usize,
+        image_input: Option<bool>,
+        free_pool_eligible: Option<bool>,
+    ) -> SdkGatewayModelCatalogEntry {
         let model = format!("model-{index:03}");
         SdkGatewayModelCatalogEntry {
             source: ModelConnectionSource::SdkGateway,
@@ -498,6 +773,7 @@ mod tests {
             model,
             image_input,
             enabled: true,
+            free_pool_eligible,
         }
     }
 
@@ -580,32 +856,47 @@ mod tests {
     #[test]
     fn entry_and_page_preserve_explicit_nulls_enforce_source_and_cursor_hex_shape() {
         for tri in [Some(true), Some(false), None] {
-            let entry = sample_entry(1, tri);
+            let entry = sample_entry(1, tri, tri);
             let wire = serde_json::to_value(&entry).unwrap();
             assert!(
                 wire.get("imageInput").is_some(),
                 "imageInput key must exist even when null"
             );
+            assert!(
+                wire.get("freePoolEligible").is_some(),
+                "freePoolEligible key must exist even when null"
+            );
             let round_trip: SdkGatewayModelCatalogEntry = serde_json::from_value(wire).unwrap();
             assert_eq!(round_trip, entry);
         }
 
-        // Missing imageInput or wrong source or extra field must fail deserialization.
-        let mut wire = serde_json::to_value(sample_entry(1, None)).unwrap();
+        // Missing imageInput/freePoolEligible or wrong source or extra field must fail deserialization.
+        let mut wire = serde_json::to_value(sample_entry(1, None, None)).unwrap();
         wire["source"] = json!("custom");
         assert!(serde_json::from_value::<SdkGatewayModelCatalogEntry>(wire).is_err());
 
-        let mut missing_image = serde_json::to_value(sample_entry(1, None)).unwrap();
+        let mut missing_image = serde_json::to_value(sample_entry(1, None, None)).unwrap();
         missing_image.as_object_mut().unwrap().remove("imageInput");
         assert!(serde_json::from_value::<SdkGatewayModelCatalogEntry>(missing_image).is_err());
 
-        let mut extra_field = serde_json::to_value(sample_entry(1, Some(true))).unwrap();
+        let mut missing_free = serde_json::to_value(sample_entry(1, None, None)).unwrap();
+        missing_free
+            .as_object_mut()
+            .unwrap()
+            .remove("freePoolEligible");
+        assert!(serde_json::from_value::<SdkGatewayModelCatalogEntry>(missing_free).is_err());
+
+        let mut extra_field =
+            serde_json::to_value(sample_entry(1, Some(true), Some(true))).unwrap();
         extra_field["requestBetas"] = json!("beta");
         assert!(serde_json::from_value::<SdkGatewayModelCatalogEntry>(extra_field).is_err());
 
         // Single-page serialization keeps explicit nextCursor: null.
         let page = SdkGatewayModelCatalogPage {
-            models: vec![sample_entry(1, None), sample_entry(2, Some(true))],
+            models: vec![
+                sample_entry(1, None, Some(true)),
+                sample_entry(2, Some(true), None),
+            ],
             next_cursor: None,
         };
         let page_wire = serde_json::to_value(&page).unwrap();
@@ -620,7 +911,7 @@ mod tests {
 
         // Full 100-item page with matching hex cursor passes; non-100 page with cursor fails.
         let models: Vec<_> = (0..SDK_GATEWAY_MODEL_CATALOG_PAGE_SIZE)
-            .map(|i| sample_entry(i, None))
+            .map(|i| sample_entry(i, None, None))
             .collect();
         let cursor = encode_sdk_gateway_catalog_cursor(&models.last().unwrap().model_id);
         let full_page = SdkGatewayModelCatalogPage {
@@ -660,5 +951,133 @@ mod tests {
             serde_json::from_value::<SdkGatewayModelCatalogPageRequest>(json!({"cursor": cursor}))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn quota_summary_dtos_are_closed_and_require_explicit_null_keys() {
+        let req = GetSdkGatewayQuotaSummary {
+            connection_id: CONN.to_owned(),
+        };
+        assert!(req.is_valid());
+        let req_wire = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            serde_json::from_value::<GetSdkGatewayQuotaSummary>(req_wire).unwrap(),
+            req
+        );
+        assert!(
+            serde_json::from_value::<GetSdkGatewayQuotaSummary>(json!({"connectionId": "bad"}))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<GetSdkGatewayQuotaSummary>(
+                json!({"connectionId": CONN, "extra": 1})
+            )
+            .is_err()
+        );
+
+        let full = SdkGatewayQuotaSummaryResponse {
+            schema_version: SDK_GATEWAY_QUOTA_SUMMARY_SCHEMA_VERSION,
+            connection_id: CONN.to_owned(),
+            free_total_etu: 120_000,
+            credit_unit: Some("credits".to_owned()),
+            subscription_pool: Some(SdkGatewaySubscriptionPool {
+                quota: 10_000,
+                used: 2_500,
+                remaining: 7_500,
+                expires_at: Some("2026-12-31T23:59:59Z".to_owned()),
+                unit: "credits".to_owned(),
+                booster_remaining: Some(500),
+                booster_count: Some(1),
+                booster_next_expires_at: Some("2027-01-15T00:00:00Z".to_owned()),
+            }),
+            free_pool: Some(SdkGatewayFreePool {
+                quota: 5_000,
+                used: 0,
+                remaining: 5_000,
+                expires_at: None,
+                unit: "credits".to_owned(),
+                eligible_models: vec![],
+            }),
+            window_limits: Some(vec![SdkGatewayWindowLimit {
+                kind: "5h".to_owned(),
+                limit_credits: 500_000,
+                used_credits: 120_000,
+                reset_at: Some("2026-12-25T10:00:00Z".to_owned()),
+                overridable: Some(true),
+                five_hour_soft_continuing: None,
+                inflight_held_credits: None,
+            }]),
+            window_five_hour_continue_enabled: Some(true),
+        };
+        let wire = serde_json::to_value(&full).unwrap();
+        assert_eq!(wire["freePool"]["expiresAt"], serde_json::Value::Null);
+        assert_eq!(wire["freePool"]["eligibleModels"], json!([]));
+        assert_eq!(
+            wire["windowLimits"][0]["fiveHourSoftContinuing"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            wire["windowLimits"][0]["inflightHeldCredits"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            serde_json::from_value::<SdkGatewayQuotaSummaryResponse>(wire.clone()).unwrap(),
+            full
+        );
+
+        // Missing optional key must fail closed (`deserialize_required_option`).
+        for key in [
+            "creditUnit",
+            "subscriptionPool",
+            "freePool",
+            "windowLimits",
+            "windowFiveHourContinueEnabled",
+        ] {
+            let mut missing = wire.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(
+                serde_json::from_value::<SdkGatewayQuotaSummaryResponse>(missing).is_err(),
+                "missing top-level optional key {key} must fail"
+            );
+        }
+        let mut missing_nested = wire.clone();
+        missing_nested["subscriptionPool"]
+            .as_object_mut()
+            .unwrap()
+            .remove("boosterRemaining");
+        assert!(serde_json::from_value::<SdkGatewayQuotaSummaryResponse>(missing_nested).is_err());
+
+        let mut missing_win = wire.clone();
+        missing_win["windowLimits"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("inflightHeldCredits");
+        assert!(serde_json::from_value::<SdkGatewayQuotaSummaryResponse>(missing_win).is_err());
+
+        // Legacy gateway with all optional fields explicitly null round-trips cleanly.
+        let legacy = SdkGatewayQuotaSummaryResponse {
+            schema_version: 1,
+            connection_id: CONN.to_owned(),
+            free_total_etu: 500,
+            credit_unit: None,
+            subscription_pool: None,
+            free_pool: None,
+            window_limits: None,
+            window_five_hour_continue_enabled: None,
+        };
+        let legacy_wire = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(
+            serde_json::from_value::<SdkGatewayQuotaSummaryResponse>(legacy_wire).unwrap(),
+            legacy
+        );
+
+        // Unknown field (e.g. unprojected paidTotalEtu) and wrong schemaVersion fail closed.
+        let mut extra = wire.clone();
+        extra["paidTotalEtu"] = json!(999);
+        assert!(serde_json::from_value::<SdkGatewayQuotaSummaryResponse>(extra).is_err());
+
+        let mut bad_ver = wire;
+        bad_ver["schemaVersion"] = json!(2);
+        assert!(serde_json::from_value::<SdkGatewayQuotaSummaryResponse>(bad_ver).is_err());
     }
 }

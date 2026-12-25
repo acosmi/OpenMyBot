@@ -450,6 +450,11 @@ async fn server_exposes_no_sdk_gateway_login_http_routes_and_returns_503_for_all
             &format!("/api/me/sdk-gateway-connections/{id}/disconnect"),
             json!({"expectedRevision": 1}).to_string(),
         ),
+        (
+            "GET",
+            &format!("/api/me/sdk-gateway-connections/{id}/quota-summary"),
+            String::new(),
+        ),
     ] {
         let resp = app_router
             .clone()
@@ -503,4 +508,19 @@ async fn server_exposes_no_sdk_gateway_login_http_routes_and_returns_503_for_all
             })
         );
     }
+    assert_eq!(
+        service
+            .execute(
+                auth,
+                AppCommand::GetSdkGatewayQuotaSummary(
+                    openmybot_contracts::sdk_gateway_model_catalog::GetSdkGatewayQuotaSummary {
+                        connection_id: id.to_owned(),
+                    },
+                ),
+            )
+            .await,
+        Err(AppError::DependencyUnavailable {
+            dependency: "sdk_gateway_model_catalog"
+        })
+    );
 }

@@ -1015,3 +1015,112 @@ async fn actual_sdk_absolute_operation_deadline_bounds_buffered_body() {
     assert_eq!(f.count(), 1);
     f.stop().await;
 }
+
+#[tokio::test]
+async fn actual_sdk_quota_summary_enforces_exact_endpoint_framing_and_64k_cap() {
+    let summary_body = json!({
+        "code": 0,
+        "data": {
+            "freeTotalEtu": 4200,
+            "paidTotalEtu": 99999,
+            "creditUnit": "OFFICIAL_CNY",
+            "subscriptionPool": {
+                "quota": 500000,
+                "used": 100000,
+                "remaining": 400000,
+                "expiresAt": "2027-01-01T00:00:00Z",
+                "unit": "MICRO_CREDIT"
+            },
+            "freePool": {
+                "quota": 100000,
+                "used": 0,
+                "remaining": 100000,
+                "unit": "MICRO_CREDIT",
+                "eligibleModels": ["qa-model"]
+            },
+            "windowLimits": [],
+            "windowFiveHourContinueEnabled": true
+        }
+    })
+    .to_string();
+    let oversized_body = format!(
+        "{{\"code\":0,\"data\":{{\"freeTotalEtu\":1,\"paidTotalEtu\":0,\"creditUnit\":\"{}\"}}}}",
+        "x".repeat(65 * 1024)
+    );
+    let redirect_target = TlsFixture::new(vec![]).await;
+    let mut redirect_response = ResponsePlan::ok("{}".into());
+    redirect_response.status = 307;
+    redirect_response.location = Some(format!("{}/redirected", redirect_target.endpoint()));
+    let f = TlsFixture::new(vec![
+        ResponsePlan::ok(summary_body),
+        ResponsePlan::ok(oversized_body),
+        redirect_response,
+    ])
+    .await;
+    let fence = Arc::new(Fence::default());
+    let out = Arc::new(Outcomes::default());
+    let t = transport(
+        &f,
+        GatewayModelWire::OpenAi,
+        fence.clone(),
+        out.clone(),
+        4 * 1024 * 1024,
+        Duration::from_secs(10),
+        true,
+    );
+    let c = client(&f, t.clone()).await;
+
+    // 1) Positive SDK call hits exact `/api/v4/entitlements/quota-summary` as GatewayRequestKind::QuotaSummary.
+    let summary = c.get_quota_summary(None).await.unwrap();
+    assert_eq!(summary.free_total_etu, 4200);
+    assert_eq!(summary.credit_unit.as_deref(), Some("OFFICIAL_CNY"));
+    assert_eq!(f.count(), 1);
+    assert_eq!(
+        f.captures.lock().unwrap()[0].path,
+        "/api/v4/entitlements/quota-summary"
+    );
+    assert_eq!(
+        out.0.lock().unwrap()[0].request().unwrap().kind(),
+        GatewayRequestKind::QuotaSummary
+    );
+
+    // 2) Negative direct frames on quota-summary fail closed before fence/socket.
+    let calls_before = fence.calls.load(Ordering::SeqCst);
+    for mode in 0..6 {
+        let mut r = raw_catalogue(&f.endpoint());
+        r.url = format!("{}/api/v4/entitlements/quota-summary", f.endpoint())
+            .parse()
+            .unwrap();
+        match mode {
+            0 => r.url.set_query(Some("a=1")),
+            1 => r.method = http::Method::POST,
+            2 => r.body.push(b'x'),
+            3 => r.context.response_mode = acosmi::HttpResponseMode::Streaming,
+            4 => {
+                r.headers.remove(http::header::AUTHORIZATION);
+            }
+            _ => {
+                r.headers.insert(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/json"),
+                );
+            }
+        }
+        assert!(t.execute(r, CancellationToken::new()).await.is_err());
+    }
+    assert_eq!(fence.calls.load(Ordering::SeqCst), calls_before);
+    assert_eq!(f.count(), 1);
+
+    // 3) Response exceeding 64 KiB fixed QuotaSummary cap is rejected even when transport ceiling is 4 MiB.
+    assert!(c.get_quota_summary(None).await.is_err());
+    assert_eq!(f.count(), 2);
+    assert_eq!(fence.permits.load(Ordering::SeqCst), 0);
+
+    // 4) 307 redirect on QuotaSummary is never followed and fails closed.
+    assert!(c.get_quota_summary(None).await.is_err());
+    assert_eq!(f.count(), 3);
+    assert_eq!(redirect_target.count(), 0);
+    assert_eq!(fence.permits.load(Ordering::SeqCst), 0);
+    redirect_target.stop().await;
+    f.stop().await;
+}

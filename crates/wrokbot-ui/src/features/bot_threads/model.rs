@@ -846,6 +846,7 @@ mod tests {
             model: model.to_owned(),
             image_input,
             enabled,
+            free_pool_eligible: None,
         }
     }
 

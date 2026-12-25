@@ -417,6 +417,7 @@ impl AgentToolGateway {
                 | AppReply::CustomModelCatalog(_)
                 | AppReply::SdkGatewayModelCatalogRefresh(_)
                 | AppReply::SdkGatewayModelCatalog(_)
+                | AppReply::SdkGatewayQuotaSummary(_)
                 | AppReply::SdkGatewayLogin(_)
                 | AppReply::SdkGatewayConnections(_)
                 | AppReply::SdkGatewayDisconnected(_)
