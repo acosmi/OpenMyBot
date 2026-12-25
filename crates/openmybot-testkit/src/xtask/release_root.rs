@@ -555,7 +555,7 @@ fn load_tree(source: &Path, limit: Option<fn(&str) -> u64>) -> Result<Tree> {
             total += metadata.len();
         }
         if metadata.is_file() {
-            files.push((relative, metadata.mode() & 0o111 != 0));
+            files.push(relative);
         }
     }
     if limit.is_some() && (files.is_empty() || entries > TREE_MAX_ENTRIES || total > TREE_MAX_BYTES)
@@ -564,33 +564,56 @@ fn load_tree(source: &Path, limit: Option<fn(&str) -> u64>) -> Result<Tree> {
     }
     files
         .into_iter()
-        .map(|(relative, executable)| {
-            use rustix::fs::{Mode, OFlags};
-            use std::io::Read as _;
-            let path = source.join(&relative);
-            let fd = rustix::fs::open(
-                &path,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-                Mode::empty(),
-            )
-            .with_context(|| format!("open account-bridge file {relative}"))?;
-            let file = fs::File::from(fd);
-            let meta = file.metadata()?;
-            if !meta.is_file() || meta.nlink() != 1 {
-                bail!("release_root_input_not_regular: {relative}");
-            }
-            if meta.len() > ACCOUNT_BRIDGE_MAX_TOTAL_BYTES {
-                bail!("release_root_account_bridge_bytes_exceeded");
-            }
-            let mut bytes = Vec::with_capacity(meta.len() as usize);
-            file.take(meta.len().saturating_add(1))
-                .read_to_end(&mut bytes)?;
-            if bytes.len() as u64 != meta.len() {
-                bail!("release_root_account_bridge_file_changed: {relative}");
-            }
-            Ok((relative, (bytes, executable)))
+        .map(|relative| {
+            let max_bytes = limit.map_or(2 * 1024 * 1024 * 1024, |f| f(&relative));
+            let file_data = read_regular_file(
+                &source.join(&relative),
+                &relative,
+                max_bytes,
+                "release root",
+                "release_root_inventory_limit",
+                "release_root_input_file_changed",
+            )?;
+            Ok((relative, file_data))
         })
         .collect()
+}
+
+fn read_regular_file(
+    path: &Path,
+    relative: &str,
+    max_bytes: u64,
+    open_label: &str,
+    bytes_err: &str,
+    changed_err: &str,
+) -> Result<(Vec<u8>, bool)> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read as _;
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("open {open_label} file {relative}"))?;
+    let file = fs::File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        bail!("release_root_input_not_regular: {relative}");
+    }
+    if meta.mode() & 0o7000 != 0 {
+        bail!("release_root_input_mode_invalid: {relative}");
+    }
+    if meta.len() > max_bytes {
+        bail!("{bytes_err}");
+    }
+    let executable = meta.mode() & 0o111 != 0;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(meta.len().saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != meta.len() {
+        bail!("{changed_err}: {relative}");
+    }
+    Ok((bytes, executable))
 }
 
 /// The launcher's relative path rule for the UI and tenant inventories.
@@ -781,36 +804,21 @@ fn load_account_bridge_tree(source: &Path, declared_paths: &BTreeSet<&str>) -> R
             if total_bytes > ACCOUNT_BRIDGE_MAX_TOTAL_BYTES {
                 bail!("release_root_account_bridge_bytes_exceeded");
             }
-            files.push((relative, metadata.mode() & 0o111 != 0));
+            files.push(relative);
         }
     }
     files
         .into_iter()
-        .map(|(relative, executable)| {
-            use rustix::fs::{Mode, OFlags};
-            use std::io::Read as _;
-            let path = source.join(&relative);
-            let fd = rustix::fs::open(
-                &path,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-                Mode::empty(),
-            )
-            .with_context(|| format!("open account-bridge file {relative}"))?;
-            let file = fs::File::from(fd);
-            let meta = file.metadata()?;
-            if !meta.is_file() || meta.nlink() != 1 {
-                bail!("release_root_input_not_regular: {relative}");
-            }
-            if meta.len() > ACCOUNT_BRIDGE_MAX_TOTAL_BYTES {
-                bail!("release_root_account_bridge_bytes_exceeded");
-            }
-            let mut bytes = Vec::with_capacity(meta.len() as usize);
-            file.take(meta.len().saturating_add(1))
-                .read_to_end(&mut bytes)?;
-            if bytes.len() as u64 != meta.len() {
-                bail!("release_root_account_bridge_file_changed: {relative}");
-            }
-            Ok((relative, (bytes, executable)))
+        .map(|relative| {
+            let file_data = read_regular_file(
+                &source.join(&relative),
+                &relative,
+                ACCOUNT_BRIDGE_MAX_TOTAL_BYTES,
+                "account-bridge",
+                "release_root_account_bridge_bytes_exceeded",
+                "release_root_account_bridge_file_changed",
+            )?;
+            Ok((relative, file_data))
         })
         .collect()
 }
@@ -1372,7 +1380,7 @@ mod tests {
         assert_eq!(fs::read(&copied).unwrap(), bin_bytes);
         assert_eq!(fs::metadata(&copied).unwrap().mode() & 0o777, 0o755);
 
-        // P0 #1: Duplicate path smuggling attempt must fail closed.
+        // Duplicate path smuggling attempt must fail closed.
         let dup_dir = temp.0.join("in/account-bridge-dup");
         fs::create_dir_all(dup_dir.join("bin")).unwrap();
         fs::write(dup_dir.join("bin/wrokbot-account-bridge"), bin_bytes).unwrap();
@@ -1395,7 +1403,7 @@ mod tests {
         assert!(format!("{:#}", res.unwrap_err()).contains("inventory_invalid"));
         assert!(!out.exists());
 
-        // P0 #2: Executable missing from files must fail closed.
+        // Executable missing from files must fail closed.
         let missing_exec = make_record(&|v| {
             v["executable"] = serde_json::json!("bin/not-in-files");
             v["manifest_segment"]["executable"] = serde_json::json!("bin/not-in-files");
@@ -1404,7 +1412,7 @@ mod tests {
         assert!(format!("{:#}", res.unwrap_err()).contains("executable_missing"));
         assert!(!out.exists());
 
-        // P1 #4: Invalid vendor_hosts (non-443 port, wildcard, IP, duplicate) must fail closed.
+        // Invalid vendor_hosts (non-443 port, wildcard, IP, duplicate) must fail closed.
         for (label, hosts) in [
             (
                 "out-port",
@@ -1438,7 +1446,7 @@ mod tests {
             assert!(!out.exists());
         }
 
-        // P1 #5: Invalid plugin_version must fail closed.
+        // Invalid plugin_version must fail closed.
         for (label, bad_ver) in [
             ("out-ver-empty", ""),
             ("out-ver-no-wrok", "7.2.71"),
@@ -1456,7 +1464,7 @@ mod tests {
             assert!(!out.exists());
         }
 
-        // P1 #6: Wrong arch, top-level vs manifest_segment mismatch, or unknown field must fail closed.
+        // Wrong arch, top-level vs manifest_segment mismatch, or unknown field must fail closed.
         let wrong_arch = make_record(&|v| {
             v["arch"] = serde_json::json!(if std::env::consts::ARCH == "aarch64" {
                 "x86_64"
@@ -1482,7 +1490,7 @@ mod tests {
         assert!(res.is_err());
         assert!(!out.exists());
 
-        // P2 #9: Undeclared empty subdirectory must fail closed.
+        // Undeclared empty subdirectory must fail closed.
         let subdir_dir = temp.0.join("in/account-bridge-empty-subdir");
         fs::create_dir_all(subdir_dir.join("bin")).unwrap();
         fs::create_dir_all(subdir_dir.join("empty")).unwrap();
