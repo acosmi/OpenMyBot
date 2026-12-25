@@ -1,6 +1,12 @@
 
 # cargo-vet audits file
 
+[[audits.acosmi-sdk]]
+who = "acosmi-fushihua <260217010+acosmi-fushihua@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+version = "6.0.0"
+notes = "First-party acosmi crate: AI-assisted multi-model blind full .crate source audit + independent arbiter and reviewer cross-verification, recorded under explicit repository-admin execution delegation for pre-pinned 6.0.0 archive (crate-sha256:c54a3302a03563fd; 369796 bytes; VCS d0c771db clean; 131 files; unsafe=0 forbid(unsafe_code); extern=0; build=false; proc-macro=false; MIT LICENSE unchanged). OpenMyBot locks default-features=false with custom-transport and sanitize only (sole openmybot-infra boundary; zero SDK HTTP/TLS/WS/loopback dependencies). Post-merge interactive admin dossier ratification and G2/G8 external security audit remain required."
+
 [[audits.chacha20]]
 who = "acosmi-fushihua <260217010+acosmi-fushihua@users.noreply.github.com>"
 criteria = "safe-to-deploy"
