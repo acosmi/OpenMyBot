@@ -1,4 +1,21 @@
 
 # cargo-vet audits file
 
-[audits]
+[[audits.rustls]]
+who = "acosmi-fushihua <260217010+acosmi-fushihua@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+delta = "0.23.43 -> 0.23.46"
+notes = "AI-assisted multi-model blind .crate diff audit + human admin review and sign-off (crate-sha256:48e13bd8c0e9365c; VCS f04804fa clean; 41 files +1732/-303; unsafe-delta=0; build.rs unchanged and inert without read_buf). Verified RUSTSEC-2026-0285/0346/0347/0348/0349 fixes; OpenMyBot locks ring 0.17.14 only (no aws_lc_rs/brotli/zlib/read_buf). Delta over W-7 R29 exact-version base exemption only, not a full source audit of 0.23.43; G2/G8 external security audit remains required."
+
+[[audits.rustls-webpki]]
+who = "acosmi-fushihua <260217010+acosmi-fushihua@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+delta = "0.103.15 -> 0.103.16"
+notes = "AI-assisted multi-model blind .crate diff audit + human admin review and sign-off (crate-sha256:4443b1b6d39d7c66; VCS 8ecdcc76 clean; 7 text files +163/-6 and 8 new 118-byte P-384 .spki.der distrust files; unsafe-delta=0; build=false). Verified RUSTSEC-2026-0382 (Error::CertDistrusted on leaf/intermediate/anchor SPKIs); OpenMyBot locks alloc/ring/std with ring 0.17.14 only. Delta over W-7 R29 exact-version base exemption only, not a full source audit of 0.103.15; G2/G8 external security audit remains required."
+
+[[audits.webpki-roots]]
+who = "acosmi-fushihua <260217010+acosmi-fushihua@users.noreply.github.com>"
+criteria = "safe-to-deploy"
+delta = "1.0.9 -> 1.0.10"
+notes = "AI-assisted multi-model blind .crate diff audit + human admin review and sign-off (crate-sha256:1c1c8e20c8a38fc7; VCS 70760478 clean; 5 text files +81/-107; unsafe-delta=0; forbid(unsafe_code); build=false; CDLA-Permissive-2.0 LICENSE unchanged). Verified RUSTSEC-2026-0381 (removes only emSign ECC Root CA - G3; 0 roots added, 0 modified; 120 anchors retained). Delta over W-7 R29 exact-version base exemption only, not a full source audit of 1.0.9; G2/G8 external security audit remains required."
+
