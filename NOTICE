@@ -6,7 +6,7 @@ NOTICE —— 第三方组件声明
 本项目的第一方作品适用仓库根目录的 LICENSE。个人使用、教学、科研和商业使用的
 许可条件，以及商业登记方式和再分发要求，均见该文件。第三方组件适用各自的许可。
 
-组件来源与版本记录见 `provenance/sources.spdx.json`（SPDX 2.3，共 62 个包）。
+组件来源与版本记录见 `provenance/sources.spdx.json`（SPDX 2.3，共 101 个包）。
 该文件记录了固定版本或提交、校验值、包标识符和来源核验结果。如与本声明有出入，
 请以 SPDX 记录和经核实的原始材料为准，并在同一项变更中更新两份文件。
 
@@ -879,6 +879,311 @@ async-stream 0.3.6 与 async-stream-impl 0.3.6 共用的 LICENSE 全文：
     OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
     IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
     DEALINGS IN THE SOFTWARE.
+
+================================================================================
+6D. 账户桥内置插件闭包 —— wrokbot-account-bridge（spec revision R486）
+================================================================================
+
+内置账户桥子进程插件（协议 `wrokbot-account-bridge/1`）基于开源 MIT 项目
+router-for-me/CLIProxyAPI 构建，并与以下 37 个 Go 第三方模块静态链接。
+所有 39 个 SPDX 包（插件本身、CLIProxyAPI 上游源码与 37 个静态链接 Go 模块）
+均已与插件构建 SBOM 逐项对齐并登记至 `provenance/sources.spdx.json`。
+
+  插件包       : wrokbot-account-bridge 7.2.71-crabcode.41-wrok.1 (macos/aarch64)
+  协议夹具摘要 : SHA-256 0928d15b8f790c178ddcac6261936efd27623be5908089252fd669c9b2a1e65f
+  签名前二进制 : 15,440,690 B，SHA-256
+                 ccf7b8253066a622a08798d4b5ff029d0301ac00fdda1306d8d5f70e038ba0f5
+  构建 SBOM    : 40,752 B，SHA-256
+                 d39b54d6b836b224911591a180069b520d8dde7634e2053fb6af18b961dc6b32
+  不透明源码钉 : commit 5dead859f630498bd439cbe55684836f5b2076e6
+                 tree   a47676cf01d2e3c81a203de14ae36b039d060452
+  构建配方引用 : scripts/build-macos-wrok.sh --commit 5dead859f630498bd439cbe55684836f5b2076e6
+  复现校验     : 两次独立干净 GOCACHE 构建签名前 SHA-256 逐字节一致。
+  上游开源基线 : router-for-me/CLIProxyAPI v7.2.71
+                 https://github.com/router-for-me/CLIProxyAPI
+                 commit 5b7f2361ee27d195f6514dde08656f6e4773a9a4
+                 LICENSE（MIT）SHA-256 879792e89cf1bdd6a8d446033ec87e30496f97dcafc4656dc53f641509b346a6
+
+router-for-me/CLIProxyAPI LICENSE 全文：
+
+    MIT License
+
+    Copyright (c) 2025-2005.9 Luis Pater
+    Copyright (c) 2025.9-present Router-For.ME
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+静态链接的 37 个 Go 第三方模块清单（与插件 SBOM 逐项一致；Apache-2.0 全文见 §4.5）：
+
+  - cloud.google.com/go/compute/metadata v0.3.0
+      许可     : Apache-2.0
+      版权     : Copyright 2018 Google LLC; Copyright 2014 Google LLC; Copyright 2016 Google LLC; Copyright 2021 Google LLC
+      go.sum   : h1:Tz+eQXMEqDIKRsmY3cHTL6FVaynIjX2QxYC4trgAKZc=
+      LICENSE  : SHA-256 cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
+  - github.com/andybalholm/brotli v1.2.7
+      许可     : MIT
+      版权     : Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.
+      go.sum   : h1:UgafRPGMam5ySHfRkhthMqOFA6IFoeF3D7mWIDLjG5A=
+      LICENSE  : SHA-256 3d180008e36922a4e8daec11c34c7af264fed5962d07924aea928c38e8663c94
+  - github.com/cespare/xxhash/v2 v2.3.0
+      许可     : MIT
+      版权     : Copyright (c) 2016 Caleb Spare
+      go.sum   : h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
+      LICENSE  : SHA-256 f566a9f97bacdaf00d9f21dd991e81dc11201c4e016c86b470799429a1c9a79c
+  - github.com/dlclark/regexp2 v1.11.5
+      许可     : MIT
+      版权     : Copyright (c) Doug Clark
+      go.sum   : h1:Q/sSnsKerHeCkc/jSTNq1oCm7KiVgUMZRDUoRu0JQZQ=
+      LICENSE  : SHA-256 9be5d04bb4d706914d5bf943710da4afeb42048f7c529902fb57c82762a991a9
+  - github.com/gabriel-vasile/mimetype v1.4.3
+      许可     : MIT
+      版权     : Copyright (c) 2018-2020 Gabriel Vasile
+      go.sum   : h1:in2uUcidCuFcDKtdcBxlR0rJ1+fsokWf+uqxgUFjbI0=
+      LICENSE  : SHA-256 4335e2ceb33d8d7e75125192466ae8604617b0a67492b919604fe52dc56018d9
+  - github.com/gin-contrib/sse v0.1.0
+      许可     : MIT
+      版权     : Copyright (c) 2014 Manuel Martínez-Almeida
+      go.sum   : h1:Y/yl/+YNO8GZSjAhjMsSuLt29uWRFHdHYUb5lYOV9qE=
+      LICENSE  : SHA-256 03458b6d5828e1be1127ca2adf122572eb574fc47b56190c3b38203b8b2a98d0
+  - github.com/gin-gonic/gin v1.10.1
+      许可     : MIT
+      版权     : Copyright (c) 2014 Manuel Martínez-Almeida
+      go.sum   : h1:T0ujvqyCSqRopADpgPgiTT63DUQVSfojyME59Ei63pQ=
+      LICENSE  : SHA-256 03458b6d5828e1be1127ca2adf122572eb574fc47b56190c3b38203b8b2a98d0
+  - github.com/go-playground/locales v0.14.1
+      许可     : MIT
+      版权     : Copyright (c) 2016 Go Playground
+      go.sum   : h1:EWaQ/wswjilfKLTECiXz7Rh+3BjFhfDFKv/oXslEjJA=
+      LICENSE  : SHA-256 a1a5ca382f9e8c646fa05240a74a6554bbc3084b5675f84c9eaafd3d95686612
+  - github.com/go-playground/universal-translator v0.18.1
+      许可     : MIT
+      版权     : Copyright (c) 2016 Go Playground
+      go.sum   : h1:Bcnm0ZwsGyWbCzImXv+pAJnYK9S473LQFuzCbDbfSFY=
+      LICENSE  : SHA-256 a55d0c6e1a35ee6cf13afb4bbc3c8801cc570d7ac8edcd5e4503892f1c7ff4f7
+  - github.com/go-playground/validator/v10 v10.20.0
+      许可     : MIT
+      版权     : Copyright (c) 2015 Dean Karn
+      go.sum   : h1:K9ISHbSaI0lyB2eWMPJo+kOS/FBExVwjEviJTixqxL8=
+      LICENSE  : SHA-256 9e321f6a1db81616a6c344d3aefddf9834fef23bdd913eae0db283dfa6753dff
+  - github.com/google/uuid v1.6.0
+      许可     : BSD-3-Clause
+      版权     : Copyright (c) 2009,2014 Google Inc. All rights reserved.
+      go.sum   : h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
+      LICENSE  : SHA-256 0a8d61ed3cbfd5312326e8126c31ce9c627a283adc99131b56896d29ada04b2d
+  - github.com/gorilla/websocket v1.5.3
+      许可     : BSD-2-Clause
+      版权     : Copyright (c) 2013 The Gorilla WebSocket Authors. All rights reserved.
+      go.sum   : h1:saDtZ6Pbx/0u+bgYQ3q96pZgCzfhKXGPqt7kZ72aNNg=
+      LICENSE  : SHA-256 2be1b548b0387ca8948e1bb9434e709126904d15f622cc2d0d8e7f186e4d122d
+  - github.com/klauspost/compress v1.20.2
+      许可     : BSD-3-Clause AND Apache-2.0 AND MIT
+      版权     : Copyright (c) 2012 The Go Authors. All rights reserved.; Copyright (c) 2019 Klaus Post. All rights reserved.; Copyright 2016-2017 The New York Times Company; Copyright (c) 2015 Klaus Post; Copyright (c) 2011 The Snappy-Go Authors. All rights reserved.; Copyright 2016 The filepathx Authors
+      go.sum   : h1:v5tiZvm1KGLyg5d5oXdXe3lsSPrbEUiKoXGia//I7Qo=
+      LICENSE  : SHA-256 0d9e582ee4bff57bf1189c9e514e6da7ce277f9cd3bc2d488b22fbb39a6d87cf
+  - github.com/leodido/go-urn v1.4.0
+      许可     : MIT
+      版权     : Copyright (c) 2018 Leonardo Di Donato
+      go.sum   : h1:WT9HwE9SGECu3lg4d/dIA+jxlljEa1/ffXKmRjqdmIQ=
+      LICENSE  : SHA-256 fe81a9072afbfe0fe32b0bc99a852d697d14fbbca99b0b1878ac8f5dcbdd6ee6
+  - github.com/mattn/go-isatty v0.0.20
+      许可     : MIT
+      版权     : Copyright (c) Yasuhiro MATSUMOTO <mattn.jp@gmail.com>
+      go.sum   : h1:xfD0iDuEKnDkl03q4limB+vH+GxLEtL/jb4xVJSWWEY=
+      LICENSE  : SHA-256 08eab1118c80885fa1fa6a6dd7303f65a379fcb3733e063d20d1bbc2c76e6fa1
+  - github.com/pelletier/go-toml/v2 v2.2.2
+      许可     : MIT
+      版权     : Copyright (c) 2021 - 2023 Thomas Pelletier
+      go.sum   : h1:aYUidT7k73Pcl9nb2gScu7NSrKCSHIDE89b3+6Wq+LM=
+      LICENSE  : SHA-256 26844e4b53c5adec04e557fd7dfef281cc0205a7d355626b1c68b778b99e9e7b
+  - github.com/pierrec/xxHash v0.1.5
+      许可     : BSD-3-Clause
+      版权     : Copyright (c) 2014, Pierre Curto
+      go.sum   : h1:n/jBpwTHiER4xYvK3/CdPVnLDPchj8eTJFFLUb4QHBo=
+      LICENSE  : SHA-256 2adb93d27b6b0c2e0e458c1fb8d0a8543e7c8f959749bdef04ec14c7bec6c094
+  - github.com/redis/go-redis/v9 v9.19.0
+      许可     : BSD-2-Clause
+      版权     : Copyright (c) 2013 The github.com/redis/go-redis Authors.
+      go.sum   : h1:XPVaaPSnG6RhYf7p+rmSa9zZfeVAnWsH5h3lxthOm/k=
+      LICENSE  : SHA-256 a3a7dff87da3927db65cb4c87b1cfbc96ca2755704461a485d457be7ae300a86
+  - github.com/refraction-networking/utls v1.8.2
+      许可     : BSD-3-Clause
+      版权     : Copyright (c) 2009 The Go Authors. All rights reserved.
+      go.sum   : h1:j4Q1gJj0xngdeH+Ox/qND11aEfhpgoEvV+S9iJ2IdQo=
+      LICENSE  : SHA-256 2d36597f7117c38b006835ae7f537487207d8ec407aa9d9980794b2030cbc067
+  - github.com/sirupsen/logrus v1.9.3
+      许可     : MIT
+      版权     : Copyright (c) 2014 Simon Eskildsen
+      go.sum   : h1:dueUQJ1C2q9oE3F7wvmSGAaVtTmUizReu6fjN8uqzbQ=
+      LICENSE  : SHA-256 51a0c9ec7f8b7634181b8d4c03e5b5d204ac21d6e72f46c313973424664b2e6b
+  - github.com/skratchdot/open-golang v0.0.0-20200116055534-eef842397966
+      许可     : MIT
+      版权     : Copyright (c) 2013 skratchdot
+      go.sum   : h1:JIAuq3EEf9cgbU6AtGPK4CTG3Zf6CKMNqf0MHTggAUA=
+      LICENSE  : SHA-256 04b3a5b262b48be9feddc28611dd9c28f05d6b23df569ed5b8fb1f33ef6c8102
+  - github.com/tidwall/gjson v1.18.0
+      许可     : MIT
+      版权     : Copyright (c) 2016 Josh Baker
+      go.sum   : h1:FIDeeyB800efLX89e5a8Y0BNH+LOngJyGrIWxG2FKQY=
+      LICENSE  : SHA-256 be83ad53208d03a9fe08c7fac231cabf79422989ef5706bff217bd35104ebf07
+  - github.com/tidwall/match v1.1.1
+      许可     : MIT
+      版权     : Copyright (c) 2016 Josh Baker
+      go.sum   : h1:+Ho715JplO36QYgwN9PGYNhgZvoUSc9X2c80KVTi+GA=
+      LICENSE  : SHA-256 be83ad53208d03a9fe08c7fac231cabf79422989ef5706bff217bd35104ebf07
+  - github.com/tidwall/pretty v1.2.0
+      许可     : MIT
+      版权     : Copyright (c) 2017 Josh Baker
+      go.sum   : h1:RWIZEg2iJ8/g6fDDYzMpobmaoGh5OLl4AXtGUGPcqCs=
+      LICENSE  : SHA-256 0ca70311227fe097c662dece3f359e3317fa7f9d41f8d29eb45fc5135e216139
+  - github.com/tidwall/sjson v1.2.5
+      许可     : MIT
+      版权     : Copyright (c) 2016 Josh Baker
+      go.sum   : h1:kLy8mja+1c9jlljvWTlSazM7cKDRfJuR/bOJhcY5NcY=
+      LICENSE  : SHA-256 dbf5e2aa91aee5f19a1ce2cc7891e2ac37204b6461c0adc539426636e27b208e
+  - github.com/tiktoken-go/tokenizer v0.7.0
+      许可     : MIT
+      版权     : Copyright (c) 2023 tiktoken-go
+      go.sum   : h1:VMu6MPT0bXFDHr7UPh9uii7CNItVt3X9K90omxL54vw=
+      LICENSE  : SHA-256 84b1679fd28b98c8e02f2f1a1cab41ac230b0e9841695462ad6369663d32473a
+  - github.com/ugorji/go/codec v1.2.12
+      许可     : MIT
+      版权     : Copyright (c) 2012-2020 Ugorji Nwoke.
+      go.sum   : h1:9LC83zGrHhuUA9l16C9AHXAqEV/2wBQ4nkvumAE65EE=
+      LICENSE  : SHA-256 c8a84b926246b4ac76e3810722858b0f83bdea8378de49911dccbefd70b0692e
+  - go.uber.org/atomic v1.11.0
+      许可     : MIT
+      版权     : Copyright (c) 2016 Uber Technologies, Inc.
+      go.sum   : h1:ZvwS0R+56ePWxUNi+Atn9dWONBPp/AUETXlHW0DxSjE=
+      LICENSE  : SHA-256 edbb5a4d165ac69376c765b551c0662ff42bea87e1f1eda85f42ac90c34b09d0
+  - golang.org/x/crypto v0.57.0
+      许可     : BSD-3-Clause
+      版权     : Copyright 2009 The Go Authors.
+      go.sum   : h1:3ZVCjf8Ggz7zneR/EHRVx68Ctf+2pmIMP2UFhh9cC6M=
+      LICENSE  : SHA-256 911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+  - golang.org/x/net v0.60.0
+      许可     : BSD-3-Clause
+      版权     : Copyright 2009 The Go Authors.
+      go.sum   : h1:79p50tfZlm0J9YfoDsSi639qSXNGVwEzOPLCxM2FsYU=
+      LICENSE  : SHA-256 911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+  - golang.org/x/oauth2 v0.30.0
+      许可     : BSD-3-Clause
+      版权     : Copyright 2009 The Go Authors.
+      go.sum   : h1:dnDm7JmhM45NNpd8FDDeLhK6FwqbOf4MLCM9zb1BOHI=
+      LICENSE  : SHA-256 911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+  - golang.org/x/sync v0.23.0
+      许可     : BSD-3-Clause
+      版权     : Copyright 2009 The Go Authors.
+      go.sum   : h1:KameEIfc1IkluZyXWLn39Wd4tURc6GbCiISGiZm2bQk=
+      LICENSE  : SHA-256 911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+  - golang.org/x/sys v0.48.0
+      许可     : BSD-3-Clause
+      版权     : Copyright 2009 The Go Authors.
+      go.sum   : h1:bbX/i/6MgT9BVLM9RT1thmxL04yeTAhbEz4SyadbXoo=
+      LICENSE  : SHA-256 911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+  - golang.org/x/text v0.42.0
+      许可     : BSD-3-Clause
+      版权     : Copyright 2009 The Go Authors.
+      go.sum   : h1:JbOZXgfeCPU9gacVtYliJqOhD+zhrEqK4LfdpmlUZqI=
+      LICENSE  : SHA-256 911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad
+  - google.golang.org/protobuf v1.34.1
+      许可     : BSD-3-Clause
+      版权     : Copyright (c) 2018 The Go Authors. All rights reserved.
+      go.sum   : h1:9ddQBjfCyZPOHPUiPxpYESBLc+T8P3E+Vo4IbKZgFWg=
+      LICENSE  : SHA-256 4835612df0098ca95f8e7d9e3bffcb02358d435dbb38057c844c99d7f725eb20
+  - gopkg.in/natefinch/lumberjack.v2 v2.2.1
+      许可     : MIT
+      版权     : Copyright (c) 2014 Nate Finch
+      go.sum   : h1:bBRl1b0OH9s/DuPhuXpNl+VtCaJXFZ5/uEFST95x9zc=
+      LICENSE  : SHA-256 9622cbfd055d92991dcf523a256840424cc6356eab93beb4a93a973dec046492
+  - gopkg.in/yaml.v3 v3.0.1
+      许可     : Apache-2.0 AND MIT
+      版权     : Copyright (c) 2006-2010 Kirill Simonov; Copyright (c) 2006-2011 Kirill Simonov; Copyright (c) 2011-2019 Canonical Ltd; Copyright 2011-2016 Canonical Ltd.
+      go.sum   : h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
+      LICENSE  : SHA-256 d18f6323b71b0b768bb5e9616e36da390fbd39369a81807cca352de4e4e6aa0b；NOTICE SHA-256 f6c2dd3a67b576eafb89b80200b8b1627230bf3821a0c14cb99a22ac19107d00
+
+gopkg.in/yaml.v3 v3.0.1 随附的 Apache-2.0 NOTICE 原文（Apache-2.0 §4(d)，
+SHA-256 f6c2dd3a67b576eafb89b80200b8b1627230bf3821a0c14cb99a22ac19107d00）：
+
+    Copyright 2011-2016 Canonical Ltd.
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+
+上述 Go 第三方模块适用的 BSD-3-Clause 与 BSD-2-Clause 标准许可条款原文：
+
+  BSD-3-Clause：
+    Redistribution and use in source and binary forms, with or without
+    modification, are permitted provided that the following conditions are
+    met:
+
+       * Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+       * Redistributions in binary form must reproduce the above
+    copyright notice, this list of conditions and the following disclaimer
+    in the documentation and/or other materials provided with the
+    distribution.
+       * Neither the name of the copyright holder nor the names of its
+    contributors may be used to endorse or promote products derived from
+    this software without specific prior written permission.
+
+    THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+    "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+    LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+    A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+    OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+    SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+    LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+    DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+    THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+    (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+    OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+  BSD-2-Clause：
+    Redistribution and use in source and binary forms, with or without
+    modification, are permitted provided that the following conditions are met:
+
+      * Redistributions of source code must retain the above copyright notice,
+        this list of conditions and the following disclaimer.
+      * Redistributions in binary form must reproduce the above copyright
+        notice, this list of conditions and the following disclaimer in the
+        documentation and/or other materials provided with the distribution.
+
+    THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+    AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+    IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+    ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+    LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+    CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+    SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+    INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+    CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+    ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+    POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
 7. 发布前检查清单
