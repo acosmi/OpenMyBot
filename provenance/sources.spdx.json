@@ -1232,6 +1232,747 @@
         }
       ],
       "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-wrokbot-account-bridge",
+      "name": "wrokbot-account-bridge",
+      "versionInfo": "7.2.71-crabcode.41-wrok.1",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "checksums": [
+        {
+          "algorithm": "SHA256",
+          "checksumValue": "ccf7b8253066a622a08798d4b5ff029d0301ac00fdda1306d8d5f70e038ba0f5"
+        }
+      ],
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2025-2005.9 Luis Pater; Copyright (c) 2025.9-present Router-For.ME; Copyright (c) 2026 acosmi",
+      "sourceInfo": "spec revision R486 built-in account bridge subprocess plugin (macos/aarch64); protocol=wrokbot-account-bridge/1; protocol_fixture_sha256=0928d15b8f790c178ddcac6261936efd27623be5908089252fd669c9b2a1e65f; binary_bytes=15440690; binary_sha256=ccf7b8253066a622a08798d4b5ff029d0301ac00fdda1306d8d5f70e038ba0f5; sbom_bytes=40752; sbom_sha256=d39b54d6b836b224911591a180069b520d8dde7634e2053fb6af18b961dc6b32; source_commit=5dead859f630498bd439cbe55684836f5b2076e6; source_tree=a47676cf01d2e3c81a203de14ae36b039d060452; build_recipe=scripts/build-macos-wrok.sh --commit 5dead859f630498bd439cbe55684836f5b2076e6; toolchain=go version go1.26.10 darwin/arm64; reproducible_2x_verified=true; base_license_sha256=879792e89cf1bdd6a8d446033ec87e30496f97dcafc4656dc53f641509b346a6.",
+      "primaryPackagePurpose": "APPLICATION"
+    },
+    {
+      "SPDXID": "SPDXRef-Package-cliproxyapi-upstream",
+      "name": "router-for-me/CLIProxyAPI",
+      "versionInfo": "7.2.71",
+      "downloadLocation": "git+https://github.com/router-for-me/CLIProxyAPI.git@5b7f2361ee27d195f6514dde08656f6e4773a9a4",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2025-2005.9 Luis Pater; Copyright (c) 2025.9-present Router-For.ME",
+      "homepage": "https://github.com/router-for-me/CLIProxyAPI",
+      "sourceInfo": "Upstream MIT base of built-in account bridge plugin; commit=5b7f2361ee27d195f6514dde08656f6e4773a9a4; LICENSE SHA-256=879792e89cf1bdd6a8d446033ec87e30496f97dcafc4656dc53f641509b346a6.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:github/router-for-me/CLIProxyAPI@5b7f2361ee27d195f6514dde08656f6e4773a9a4",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "SOURCE"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-cloud.google.com-go-compute-metadata-v0.3.0",
+      "name": "cloud.google.com/go/compute/metadata",
+      "versionInfo": "v0.3.0",
+      "downloadLocation": "https://proxy.golang.org/cloud.google.com/go/compute/metadata/@v/v0.3.0.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0",
+      "licenseDeclared": "Apache-2.0",
+      "copyrightText": "Copyright 2018 Google LLC; Copyright 2014 Google LLC; Copyright 2016 Google LLC; Copyright 2021 Google LLC",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:Tz+eQXMEqDIKRsmY3cHTL6FVaynIjX2QxYC4trgAKZc=; license_file=LICENSE; license_sha256=cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/cloud.google.com/go/compute/metadata@v0.3.0",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-andybalholm-brotli-v1.2.7",
+      "name": "github.com/andybalholm/brotli",
+      "versionInfo": "v1.2.7",
+      "downloadLocation": "https://proxy.golang.org/github.com/andybalholm/brotli/@v/v1.2.7.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:UgafRPGMam5ySHfRkhthMqOFA6IFoeF3D7mWIDLjG5A=; license_file=LICENSE; license_sha256=3d180008e36922a4e8daec11c34c7af264fed5962d07924aea928c38e8663c94.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/andybalholm/brotli@v1.2.7",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-cespare-xxhash-v2-v2.3.0",
+      "name": "github.com/cespare/xxhash/v2",
+      "versionInfo": "v2.3.0",
+      "downloadLocation": "https://proxy.golang.org/github.com/cespare/xxhash/v2/@v/v2.3.0.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2016 Caleb Spare",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=; license_file=LICENSE.txt; license_sha256=f566a9f97bacdaf00d9f21dd991e81dc11201c4e016c86b470799429a1c9a79c.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/cespare/xxhash/v2@v2.3.0",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-dlclark-regexp2-v1.11.5",
+      "name": "github.com/dlclark/regexp2",
+      "versionInfo": "v1.11.5",
+      "downloadLocation": "https://proxy.golang.org/github.com/dlclark/regexp2/@v/v1.11.5.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) Doug Clark",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:Q/sSnsKerHeCkc/jSTNq1oCm7KiVgUMZRDUoRu0JQZQ=; license_file=LICENSE; license_sha256=9be5d04bb4d706914d5bf943710da4afeb42048f7c529902fb57c82762a991a9.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/dlclark/regexp2@v1.11.5",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-gabriel-vasile-mimetype-v1.4.3",
+      "name": "github.com/gabriel-vasile/mimetype",
+      "versionInfo": "v1.4.3",
+      "downloadLocation": "https://proxy.golang.org/github.com/gabriel-vasile/mimetype/@v/v1.4.3.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2018-2020 Gabriel Vasile",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:in2uUcidCuFcDKtdcBxlR0rJ1+fsokWf+uqxgUFjbI0=; license_file=LICENSE; license_sha256=4335e2ceb33d8d7e75125192466ae8604617b0a67492b919604fe52dc56018d9.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/gabriel-vasile/mimetype@v1.4.3",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-gin-contrib-sse-v0.1.0",
+      "name": "github.com/gin-contrib/sse",
+      "versionInfo": "v0.1.0",
+      "downloadLocation": "https://proxy.golang.org/github.com/gin-contrib/sse/@v/v0.1.0.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2014 Manuel Martínez-Almeida",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:Y/yl/+YNO8GZSjAhjMsSuLt29uWRFHdHYUb5lYOV9qE=; license_file=LICENSE; license_sha256=03458b6d5828e1be1127ca2adf122572eb574fc47b56190c3b38203b8b2a98d0.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/gin-contrib/sse@v0.1.0",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-gin-gonic-gin-v1.10.1",
+      "name": "github.com/gin-gonic/gin",
+      "versionInfo": "v1.10.1",
+      "downloadLocation": "https://proxy.golang.org/github.com/gin-gonic/gin/@v/v1.10.1.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2014 Manuel Martínez-Almeida",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:T0ujvqyCSqRopADpgPgiTT63DUQVSfojyME59Ei63pQ=; license_file=LICENSE; license_sha256=03458b6d5828e1be1127ca2adf122572eb574fc47b56190c3b38203b8b2a98d0.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/gin-gonic/gin@v1.10.1",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-go-playground-locales-v0.14.1",
+      "name": "github.com/go-playground/locales",
+      "versionInfo": "v0.14.1",
+      "downloadLocation": "https://proxy.golang.org/github.com/go-playground/locales/@v/v0.14.1.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2016 Go Playground",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:EWaQ/wswjilfKLTECiXz7Rh+3BjFhfDFKv/oXslEjJA=; license_file=LICENSE; license_sha256=a1a5ca382f9e8c646fa05240a74a6554bbc3084b5675f84c9eaafd3d95686612.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/go-playground/locales@v0.14.1",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-go-playground-universal-translator-v0.18.1",
+      "name": "github.com/go-playground/universal-translator",
+      "versionInfo": "v0.18.1",
+      "downloadLocation": "https://proxy.golang.org/github.com/go-playground/universal-translator/@v/v0.18.1.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2016 Go Playground",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:Bcnm0ZwsGyWbCzImXv+pAJnYK9S473LQFuzCbDbfSFY=; license_file=LICENSE; license_sha256=a55d0c6e1a35ee6cf13afb4bbc3c8801cc570d7ac8edcd5e4503892f1c7ff4f7.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/go-playground/universal-translator@v0.18.1",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-go-playground-validator-v10-v10.20.0",
+      "name": "github.com/go-playground/validator/v10",
+      "versionInfo": "v10.20.0",
+      "downloadLocation": "https://proxy.golang.org/github.com/go-playground/validator/v10/@v/v10.20.0.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2015 Dean Karn",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:K9ISHbSaI0lyB2eWMPJo+kOS/FBExVwjEviJTixqxL8=; license_file=LICENSE; license_sha256=9e321f6a1db81616a6c344d3aefddf9834fef23bdd913eae0db283dfa6753dff.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/go-playground/validator/v10@v10.20.0",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-google-uuid-v1.6.0",
+      "name": "github.com/google/uuid",
+      "versionInfo": "v1.6.0",
+      "downloadLocation": "https://proxy.golang.org/github.com/google/uuid/@v/v1.6.0.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "BSD-3-Clause",
+      "licenseDeclared": "BSD-3-Clause",
+      "copyrightText": "Copyright (c) 2009,2014 Google Inc. All rights reserved.",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=; license_file=LICENSE; license_sha256=0a8d61ed3cbfd5312326e8126c31ce9c627a283adc99131b56896d29ada04b2d.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/google/uuid@v1.6.0",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-gorilla-websocket-v1.5.3",
+      "name": "github.com/gorilla/websocket",
+      "versionInfo": "v1.5.3",
+      "downloadLocation": "https://proxy.golang.org/github.com/gorilla/websocket/@v/v1.5.3.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "BSD-2-Clause",
+      "licenseDeclared": "BSD-2-Clause",
+      "copyrightText": "Copyright (c) 2013 The Gorilla WebSocket Authors. All rights reserved.",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:saDtZ6Pbx/0u+bgYQ3q96pZgCzfhKXGPqt7kZ72aNNg=; license_file=LICENSE; license_sha256=2be1b548b0387ca8948e1bb9434e709126904d15f622cc2d0d8e7f186e4d122d.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/gorilla/websocket@v1.5.3",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-klauspost-compress-v1.20.2",
+      "name": "github.com/klauspost/compress",
+      "versionInfo": "v1.20.2",
+      "downloadLocation": "https://proxy.golang.org/github.com/klauspost/compress/@v/v1.20.2.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "BSD-3-Clause AND Apache-2.0 AND MIT",
+      "licenseDeclared": "BSD-3-Clause AND Apache-2.0 AND MIT",
+      "copyrightText": "Copyright (c) 2012 The Go Authors. All rights reserved.; Copyright (c) 2019 Klaus Post. All rights reserved.; Copyright 2016-2017 The New York Times Company; Copyright (c) 2015 Klaus Post; Copyright (c) 2011 The Snappy-Go Authors. All rights reserved.; Copyright 2016 The filepathx Authors",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:v5tiZvm1KGLyg5d5oXdXe3lsSPrbEUiKoXGia//I7Qo=; license_file=LICENSE; license_sha256=0d9e582ee4bff57bf1189c9e514e6da7ce277f9cd3bc2d488b22fbb39a6d87cf.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/klauspost/compress@v1.20.2",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-leodido-go-urn-v1.4.0",
+      "name": "github.com/leodido/go-urn",
+      "versionInfo": "v1.4.0",
+      "downloadLocation": "https://proxy.golang.org/github.com/leodido/go-urn/@v/v1.4.0.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2018 Leonardo Di Donato",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:WT9HwE9SGECu3lg4d/dIA+jxlljEa1/ffXKmRjqdmIQ=; license_file=LICENSE; license_sha256=fe81a9072afbfe0fe32b0bc99a852d697d14fbbca99b0b1878ac8f5dcbdd6ee6.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/leodido/go-urn@v1.4.0",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-mattn-go-isatty-v0.0.20",
+      "name": "github.com/mattn/go-isatty",
+      "versionInfo": "v0.0.20",
+      "downloadLocation": "https://proxy.golang.org/github.com/mattn/go-isatty/@v/v0.0.20.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) Yasuhiro MATSUMOTO <mattn.jp@gmail.com>",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:xfD0iDuEKnDkl03q4limB+vH+GxLEtL/jb4xVJSWWEY=; license_file=LICENSE; license_sha256=08eab1118c80885fa1fa6a6dd7303f65a379fcb3733e063d20d1bbc2c76e6fa1.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/mattn/go-isatty@v0.0.20",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-pelletier-go-toml-v2-v2.2.2",
+      "name": "github.com/pelletier/go-toml/v2",
+      "versionInfo": "v2.2.2",
+      "downloadLocation": "https://proxy.golang.org/github.com/pelletier/go-toml/v2/@v/v2.2.2.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2021 - 2023 Thomas Pelletier",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:aYUidT7k73Pcl9nb2gScu7NSrKCSHIDE89b3+6Wq+LM=; license_file=LICENSE; license_sha256=26844e4b53c5adec04e557fd7dfef281cc0205a7d355626b1c68b778b99e9e7b.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/pelletier/go-toml/v2@v2.2.2",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-pierrec-xxHash-v0.1.5",
+      "name": "github.com/pierrec/xxHash",
+      "versionInfo": "v0.1.5",
+      "downloadLocation": "https://proxy.golang.org/github.com/pierrec/xx!hash/@v/v0.1.5.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "BSD-3-Clause",
+      "licenseDeclared": "BSD-3-Clause",
+      "copyrightText": "Copyright (c) 2014, Pierre Curto",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:n/jBpwTHiER4xYvK3/CdPVnLDPchj8eTJFFLUb4QHBo=; license_file=LICENSE; license_sha256=2adb93d27b6b0c2e0e458c1fb8d0a8543e7c8f959749bdef04ec14c7bec6c094.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/pierrec/xxHash@v0.1.5",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-redis-go-redis-v9-v9.19.0",
+      "name": "github.com/redis/go-redis/v9",
+      "versionInfo": "v9.19.0",
+      "downloadLocation": "https://proxy.golang.org/github.com/redis/go-redis/v9/@v/v9.19.0.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "BSD-2-Clause",
+      "licenseDeclared": "BSD-2-Clause",
+      "copyrightText": "Copyright (c) 2013 The github.com/redis/go-redis Authors.",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:XPVaaPSnG6RhYf7p+rmSa9zZfeVAnWsH5h3lxthOm/k=; license_file=LICENSE; license_sha256=a3a7dff87da3927db65cb4c87b1cfbc96ca2755704461a485d457be7ae300a86.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/redis/go-redis/v9@v9.19.0",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-refraction-networking-utls-v1.8.2",
+      "name": "github.com/refraction-networking/utls",
+      "versionInfo": "v1.8.2",
+      "downloadLocation": "https://proxy.golang.org/github.com/refraction-networking/utls/@v/v1.8.2.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "BSD-3-Clause",
+      "licenseDeclared": "BSD-3-Clause",
+      "copyrightText": "Copyright (c) 2009 The Go Authors. All rights reserved.",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:j4Q1gJj0xngdeH+Ox/qND11aEfhpgoEvV+S9iJ2IdQo=; license_file=LICENSE; license_sha256=2d36597f7117c38b006835ae7f537487207d8ec407aa9d9980794b2030cbc067.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/refraction-networking/utls@v1.8.2",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-sirupsen-logrus-v1.9.3",
+      "name": "github.com/sirupsen/logrus",
+      "versionInfo": "v1.9.3",
+      "downloadLocation": "https://proxy.golang.org/github.com/sirupsen/logrus/@v/v1.9.3.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2014 Simon Eskildsen",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:dueUQJ1C2q9oE3F7wvmSGAaVtTmUizReu6fjN8uqzbQ=; license_file=LICENSE; license_sha256=51a0c9ec7f8b7634181b8d4c03e5b5d204ac21d6e72f46c313973424664b2e6b.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/sirupsen/logrus@v1.9.3",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-skratchdot-open-golang-v0.0.0-20200116055534-eef842397966",
+      "name": "github.com/skratchdot/open-golang",
+      "versionInfo": "v0.0.0-20200116055534-eef842397966",
+      "downloadLocation": "https://proxy.golang.org/github.com/skratchdot/open-golang/@v/v0.0.0-20200116055534-eef842397966.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2013 skratchdot",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:JIAuq3EEf9cgbU6AtGPK4CTG3Zf6CKMNqf0MHTggAUA=; license_file=LICENSE; license_sha256=04b3a5b262b48be9feddc28611dd9c28f05d6b23df569ed5b8fb1f33ef6c8102.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/skratchdot/open-golang@v0.0.0-20200116055534-eef842397966",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-tidwall-gjson-v1.18.0",
+      "name": "github.com/tidwall/gjson",
+      "versionInfo": "v1.18.0",
+      "downloadLocation": "https://proxy.golang.org/github.com/tidwall/gjson/@v/v1.18.0.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2016 Josh Baker",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:FIDeeyB800efLX89e5a8Y0BNH+LOngJyGrIWxG2FKQY=; license_file=LICENSE; license_sha256=be83ad53208d03a9fe08c7fac231cabf79422989ef5706bff217bd35104ebf07.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/tidwall/gjson@v1.18.0",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-tidwall-match-v1.1.1",
+      "name": "github.com/tidwall/match",
+      "versionInfo": "v1.1.1",
+      "downloadLocation": "https://proxy.golang.org/github.com/tidwall/match/@v/v1.1.1.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2016 Josh Baker",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:+Ho715JplO36QYgwN9PGYNhgZvoUSc9X2c80KVTi+GA=; license_file=LICENSE; license_sha256=be83ad53208d03a9fe08c7fac231cabf79422989ef5706bff217bd35104ebf07.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/tidwall/match@v1.1.1",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-tidwall-pretty-v1.2.0",
+      "name": "github.com/tidwall/pretty",
+      "versionInfo": "v1.2.0",
+      "downloadLocation": "https://proxy.golang.org/github.com/tidwall/pretty/@v/v1.2.0.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2017 Josh Baker",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:RWIZEg2iJ8/g6fDDYzMpobmaoGh5OLl4AXtGUGPcqCs=; license_file=LICENSE; license_sha256=0ca70311227fe097c662dece3f359e3317fa7f9d41f8d29eb45fc5135e216139.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/tidwall/pretty@v1.2.0",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-tidwall-sjson-v1.2.5",
+      "name": "github.com/tidwall/sjson",
+      "versionInfo": "v1.2.5",
+      "downloadLocation": "https://proxy.golang.org/github.com/tidwall/sjson/@v/v1.2.5.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2016 Josh Baker",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:kLy8mja+1c9jlljvWTlSazM7cKDRfJuR/bOJhcY5NcY=; license_file=LICENSE; license_sha256=dbf5e2aa91aee5f19a1ce2cc7891e2ac37204b6461c0adc539426636e27b208e.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/tidwall/sjson@v1.2.5",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-tiktoken-go-tokenizer-v0.7.0",
+      "name": "github.com/tiktoken-go/tokenizer",
+      "versionInfo": "v0.7.0",
+      "downloadLocation": "https://proxy.golang.org/github.com/tiktoken-go/tokenizer/@v/v0.7.0.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2023 tiktoken-go",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:VMu6MPT0bXFDHr7UPh9uii7CNItVt3X9K90omxL54vw=; license_file=LICENSE; license_sha256=84b1679fd28b98c8e02f2f1a1cab41ac230b0e9841695462ad6369663d32473a.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/tiktoken-go/tokenizer@v0.7.0",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-github.com-ugorji-go-codec-v1.2.12",
+      "name": "github.com/ugorji/go/codec",
+      "versionInfo": "v1.2.12",
+      "downloadLocation": "https://proxy.golang.org/github.com/ugorji/go/codec/@v/v1.2.12.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2012-2020 Ugorji Nwoke.",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:9LC83zGrHhuUA9l16C9AHXAqEV/2wBQ4nkvumAE65EE=; license_file=LICENSE; license_sha256=c8a84b926246b4ac76e3810722858b0f83bdea8378de49911dccbefd70b0692e.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/github.com/ugorji/go/codec@v1.2.12",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-go.uber.org-atomic-v1.11.0",
+      "name": "go.uber.org/atomic",
+      "versionInfo": "v1.11.0",
+      "downloadLocation": "https://proxy.golang.org/go.uber.org/atomic/@v/v1.11.0.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2016 Uber Technologies, Inc.",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:ZvwS0R+56ePWxUNi+Atn9dWONBPp/AUETXlHW0DxSjE=; license_file=LICENSE.txt; license_sha256=edbb5a4d165ac69376c765b551c0662ff42bea87e1f1eda85f42ac90c34b09d0.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/go.uber.org/atomic@v1.11.0",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-golang.org-x-crypto-v0.57.0",
+      "name": "golang.org/x/crypto",
+      "versionInfo": "v0.57.0",
+      "downloadLocation": "https://proxy.golang.org/golang.org/x/crypto/@v/v0.57.0.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "BSD-3-Clause",
+      "licenseDeclared": "BSD-3-Clause",
+      "copyrightText": "Copyright 2009 The Go Authors.",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:3ZVCjf8Ggz7zneR/EHRVx68Ctf+2pmIMP2UFhh9cC6M=; license_file=LICENSE; license_sha256=911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/golang.org/x/crypto@v0.57.0",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-golang.org-x-net-v0.60.0",
+      "name": "golang.org/x/net",
+      "versionInfo": "v0.60.0",
+      "downloadLocation": "https://proxy.golang.org/golang.org/x/net/@v/v0.60.0.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "BSD-3-Clause",
+      "licenseDeclared": "BSD-3-Clause",
+      "copyrightText": "Copyright 2009 The Go Authors.",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:79p50tfZlm0J9YfoDsSi639qSXNGVwEzOPLCxM2FsYU=; license_file=LICENSE; license_sha256=911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/golang.org/x/net@v0.60.0",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-golang.org-x-oauth2-v0.30.0",
+      "name": "golang.org/x/oauth2",
+      "versionInfo": "v0.30.0",
+      "downloadLocation": "https://proxy.golang.org/golang.org/x/oauth2/@v/v0.30.0.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "BSD-3-Clause",
+      "licenseDeclared": "BSD-3-Clause",
+      "copyrightText": "Copyright 2009 The Go Authors.",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:dnDm7JmhM45NNpd8FDDeLhK6FwqbOf4MLCM9zb1BOHI=; license_file=LICENSE; license_sha256=911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/golang.org/x/oauth2@v0.30.0",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-golang.org-x-sync-v0.23.0",
+      "name": "golang.org/x/sync",
+      "versionInfo": "v0.23.0",
+      "downloadLocation": "https://proxy.golang.org/golang.org/x/sync/@v/v0.23.0.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "BSD-3-Clause",
+      "licenseDeclared": "BSD-3-Clause",
+      "copyrightText": "Copyright 2009 The Go Authors.",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:KameEIfc1IkluZyXWLn39Wd4tURc6GbCiISGiZm2bQk=; license_file=LICENSE; license_sha256=911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/golang.org/x/sync@v0.23.0",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-golang.org-x-sys-v0.48.0",
+      "name": "golang.org/x/sys",
+      "versionInfo": "v0.48.0",
+      "downloadLocation": "https://proxy.golang.org/golang.org/x/sys/@v/v0.48.0.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "BSD-3-Clause",
+      "licenseDeclared": "BSD-3-Clause",
+      "copyrightText": "Copyright 2009 The Go Authors.",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:bbX/i/6MgT9BVLM9RT1thmxL04yeTAhbEz4SyadbXoo=; license_file=LICENSE; license_sha256=911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/golang.org/x/sys@v0.48.0",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-golang.org-x-text-v0.42.0",
+      "name": "golang.org/x/text",
+      "versionInfo": "v0.42.0",
+      "downloadLocation": "https://proxy.golang.org/golang.org/x/text/@v/v0.42.0.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "BSD-3-Clause",
+      "licenseDeclared": "BSD-3-Clause",
+      "copyrightText": "Copyright 2009 The Go Authors.",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:JbOZXgfeCPU9gacVtYliJqOhD+zhrEqK4LfdpmlUZqI=; license_file=LICENSE; license_sha256=911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/golang.org/x/text@v0.42.0",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-google.golang.org-protobuf-v1.34.1",
+      "name": "google.golang.org/protobuf",
+      "versionInfo": "v1.34.1",
+      "downloadLocation": "https://proxy.golang.org/google.golang.org/protobuf/@v/v1.34.1.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "BSD-3-Clause",
+      "licenseDeclared": "BSD-3-Clause",
+      "copyrightText": "Copyright (c) 2018 The Go Authors. All rights reserved.",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:9ddQBjfCyZPOHPUiPxpYESBLc+T8P3E+Vo4IbKZgFWg=; license_file=LICENSE; license_sha256=4835612df0098ca95f8e7d9e3bffcb02358d435dbb38057c844c99d7f725eb20.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/google.golang.org/protobuf@v1.34.1",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-gopkg.in-natefinch-lumberjack.v2-v2.2.1",
+      "name": "gopkg.in/natefinch/lumberjack.v2",
+      "versionInfo": "v2.2.1",
+      "downloadLocation": "https://proxy.golang.org/gopkg.in/natefinch/lumberjack.v2/@v/v2.2.1.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "MIT",
+      "licenseDeclared": "MIT",
+      "copyrightText": "Copyright (c) 2014 Nate Finch",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:bBRl1b0OH9s/DuPhuXpNl+VtCaJXFZ5/uEFST95x9zc=; license_file=LICENSE; license_sha256=9622cbfd055d92991dcf523a256840424cc6356eab93beb4a93a973dec046492.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/gopkg.in/natefinch/lumberjack.v2@v2.2.1",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
+    },
+    {
+      "SPDXID": "SPDXRef-GoMod-gopkg.in-yaml.v3-v3.0.1",
+      "name": "gopkg.in/yaml.v3",
+      "versionInfo": "v3.0.1",
+      "downloadLocation": "https://proxy.golang.org/gopkg.in/yaml.v3/@v/v3.0.1.zip",
+      "filesAnalyzed": false,
+      "licenseConcluded": "Apache-2.0 AND MIT",
+      "licenseDeclared": "Apache-2.0 AND MIT",
+      "copyrightText": "Copyright (c) 2006-2010 Kirill Simonov; Copyright (c) 2006-2011 Kirill Simonov; Copyright (c) 2011-2019 Canonical Ltd; Copyright 2011-2016 Canonical Ltd.",
+      "sourceInfo": "Statically linked Go module in wrokbot-account-bridge (7.2.71-crabcode.41-wrok.1); go_sum=h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=; license_file=LICENSE; license_sha256=d18f6323b71b0b768bb5e9616e36da390fbd39369a81807cca352de4e4e6aa0b; notice_file=NOTICE; notice_sha256=f6c2dd3a67b576eafb89b80200b8b1627230bf3821a0c14cb99a22ac19107d00.",
+      "externalRefs": [
+        {
+          "referenceCategory": "PACKAGE-MANAGER",
+          "referenceLocator": "pkg:golang/gopkg.in/yaml.v3@v3.0.1",
+          "referenceType": "purl"
+        }
+      ],
+      "primaryPackagePurpose": "LIBRARY"
     }
   ],
   "relationships": [
@@ -1589,6 +2330,201 @@
       "spdxElementId": "SPDXRef-Package-openmybot",
       "relationshipType": "GENERATED_FROM",
       "relatedSpdxElement": "SPDXRef-Package-anthropic-php-recorded-trace"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-openmybot",
+      "relationshipType": "CONTAINS",
+      "relatedSpdxElement": "SPDXRef-Package-wrokbot-account-bridge"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "GENERATED_FROM",
+      "relatedSpdxElement": "SPDXRef-Package-cliproxyapi-upstream"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-cloud.google.com-go-compute-metadata-v0.3.0"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-andybalholm-brotli-v1.2.7"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-cespare-xxhash-v2-v2.3.0"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-dlclark-regexp2-v1.11.5"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-gabriel-vasile-mimetype-v1.4.3"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-gin-contrib-sse-v0.1.0"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-gin-gonic-gin-v1.10.1"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-go-playground-locales-v0.14.1"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-go-playground-universal-translator-v0.18.1"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-go-playground-validator-v10-v10.20.0"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-google-uuid-v1.6.0"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-gorilla-websocket-v1.5.3"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-klauspost-compress-v1.20.2"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-leodido-go-urn-v1.4.0"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-mattn-go-isatty-v0.0.20"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-pelletier-go-toml-v2-v2.2.2"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-pierrec-xxHash-v0.1.5"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-redis-go-redis-v9-v9.19.0"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-refraction-networking-utls-v1.8.2"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-sirupsen-logrus-v1.9.3"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-skratchdot-open-golang-v0.0.0-20200116055534-eef842397966"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-tidwall-gjson-v1.18.0"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-tidwall-match-v1.1.1"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-tidwall-pretty-v1.2.0"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-tidwall-sjson-v1.2.5"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-tiktoken-go-tokenizer-v0.7.0"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-github.com-ugorji-go-codec-v1.2.12"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-go.uber.org-atomic-v1.11.0"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-golang.org-x-crypto-v0.57.0"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-golang.org-x-net-v0.60.0"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-golang.org-x-oauth2-v0.30.0"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-golang.org-x-sync-v0.23.0"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-golang.org-x-sys-v0.48.0"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-golang.org-x-text-v0.42.0"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-google.golang.org-protobuf-v1.34.1"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-gopkg.in-natefinch-lumberjack.v2-v2.2.1"
+    },
+    {
+      "spdxElementId": "SPDXRef-Package-wrokbot-account-bridge",
+      "relationshipType": "DEPENDS_ON",
+      "relatedSpdxElement": "SPDXRef-GoMod-gopkg.in-yaml.v3-v3.0.1"
     }
   ]
 }
