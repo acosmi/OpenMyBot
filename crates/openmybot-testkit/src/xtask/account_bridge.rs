@@ -953,7 +953,7 @@ executable = "wrok-account-bridge"
         }
 
         #[test]
-        fn committed_pins_verify_fixture_digest_first_then_fail_with_no_pinned_target() {
+        fn committed_pins_verify_fixture_digest_and_enforce_pinned_artifact() {
             let ws = workspace();
             let temp = TempDir::new();
             let input = temp.0.join("input");
@@ -961,6 +961,9 @@ executable = "wrok-account-bridge"
             let app = make_app(&temp.0);
             let record = temp.0.join("stage-record.json");
 
+            // Committed pins carry a populated macOS aarch64 target, so an empty input dir
+            // passes fixture verification and metadata/target validation, then fails closed
+            // on missing declared artifact on aarch64 (or no pinned target on other macOS arches).
             let err = run(
                 &ws,
                 &[
@@ -975,6 +978,38 @@ executable = "wrok-account-bridge"
             )
             .unwrap_err()
             .to_string();
+            let expected_err = if cfg!(target_arch = "aarch64") {
+                "account_bridge_pin_mismatch"
+            } else {
+                "account_bridge_no_pinned_target"
+            };
+            assert!(err.contains(expected_err), "{err}");
+            assert!(!app.join("Contents/Resources/account-bridge").exists());
+            assert!(!record.exists());
+
+            // Empty `targets` still verifies fixture digest first, then fails with no pinned target.
+            let empty_pins = temp.0.join("empty-pins.toml");
+            fs::write(
+                &empty_pins,
+                format!(
+                    r#"schema = "wrokbot-account-bridge-plugin-pins"
+schema_version = 1
+plugin_version = ""
+protocol = "wrokbot-account-bridge/1"
+protocol_fixture_sha256 = "{FIXTURE_DIGEST}"
+sbom_sha256 = ""
+source_commit = ""
+source_tree = ""
+build_recipe = ""
+vendor_hosts = []
+targets = []
+"#
+                ),
+            )
+            .unwrap();
+            let err = stage_with_pins(&ws, &empty_pins, &input, &app, &record)
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("account_bridge_no_pinned_target"), "{err}");
 
             // Even with empty `targets`, a drifted protocol fixture digest fails first.
