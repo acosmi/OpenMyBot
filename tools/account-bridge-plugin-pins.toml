@@ -23,14 +23,6 @@ host = "api.kimi.com"
 port = 443
 
 [[vendor_hosts]]
-host = "api.openai.com"
-port = 443
-
-[[vendor_hosts]]
-host = "api.x.ai"
-port = 443
-
-[[vendor_hosts]]
 host = "api.z.ai"
 port = 443
 

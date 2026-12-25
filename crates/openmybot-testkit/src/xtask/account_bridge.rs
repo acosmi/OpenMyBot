@@ -962,7 +962,8 @@ executable = "wrok-account-bridge"
             let record = temp.0.join("stage-record.json");
 
             // Committed pins carry a populated macOS aarch64 target, so an empty input dir
-            // passes fixture verification and fails closed on missing declared artifact.
+            // passes fixture verification and metadata/target validation, then fails closed
+            // on missing declared artifact on aarch64 (or no pinned target on other macOS arches).
             let err = run(
                 &ws,
                 &[
@@ -977,7 +978,14 @@ executable = "wrok-account-bridge"
             )
             .unwrap_err()
             .to_string();
-            assert!(err.contains("account_bridge_pin_mismatch"), "{err}");
+            let expected_err = if cfg!(target_arch = "aarch64") {
+                "account_bridge_pin_mismatch"
+            } else {
+                "account_bridge_no_pinned_target"
+            };
+            assert!(err.contains(expected_err), "{err}");
+            assert!(!app.join("Contents/Resources/account-bridge").exists());
+            assert!(!record.exists());
 
             // Empty `targets` still verifies fixture digest first, then fails with no pinned target.
             let empty_pins = temp.0.join("empty-pins.toml");
