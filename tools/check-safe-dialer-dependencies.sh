@@ -151,7 +151,6 @@ release_tree = subprocess.check_output(
         "-f",
         "{p} {f}",
         "--locked",
-        "--offline",
     ],
     text=True,
 )
