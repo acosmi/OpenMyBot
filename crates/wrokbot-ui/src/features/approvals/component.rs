@@ -5,15 +5,15 @@ use std::collections::BTreeMap;
 use crate::shell::layout::set_shell_title;
 use leptos::prelude::*;
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::command::{AppEvent, SubscriptionRequest};
+use openmybot_contracts::command::{AppEvent, SubscriptionRequest};
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::tool::MAX_PENDING_TOOL_APPROVALS;
-use openbot_contracts::tool::{
+use openmybot_contracts::tool::MAX_PENDING_TOOL_APPROVALS;
+use openmybot_contracts::tool::{
     ToolApprovalClass, ToolApprovalDecision, ToolApprovalEffect, ToolApprovalResolved,
 };
 use time::format_description::well_known::Rfc3339;
 
-use super::ApprovalCardView;
+use super::{ApprovalCardView, NativeApprovalActionKind};
 use crate::api::ApiError;
 #[cfg(target_arch = "wasm32")]
 use crate::api::decide_tool_approval;
@@ -102,10 +102,11 @@ pub(crate) struct ToolApprovalActions {
     now: RwSignal<i64>,
     decisions: RwSignal<BTreeMap<String, DecisionObservation>>,
     retained: RwSignal<BTreeMap<String, ApprovalCardView>>,
+    local_confirmation: Option<crate::local_confirmation::LocalConfirmationControl>,
 }
 
 impl ToolApprovalActions {
-    pub(crate) fn has_for_run(self, run: Option<openbot_contracts::ids::RunId>) -> bool {
+    pub(crate) fn has_for_run(self, run: Option<openmybot_contracts::ids::RunId>) -> bool {
         run.is_some_and(|run| self.cards().iter().any(|card| card.run_id == run))
     }
     pub(crate) fn new() -> Self {
@@ -122,6 +123,8 @@ impl ToolApprovalActions {
             now: RwSignal::new(now_epoch_seconds()),
             decisions: RwSignal::new(BTreeMap::new()),
             retained: RwSignal::new(BTreeMap::new()),
+            local_confirmation: use_context::<crate::local_confirmation::LocalConfirmationControl>(
+            ),
         };
         start_realtime(refresh, actions.now);
         actions
@@ -161,6 +164,7 @@ impl ToolApprovalActions {
         reference.target_kind.clear();
         reference.target_id.clear();
         reference.arguments.clear();
+        reference.native_window = None;
         reference.change = None;
         self.retained.update(|cards| {
             cards.insert(card.approval_id.clone(), reference);
@@ -191,6 +195,16 @@ impl ToolApprovalActions {
         if !entries.get(id).is_some_and(|entry| {
             entry.decision == decision && entry.phase == DecisionPhase::Submitting
         }) {
+            return;
+        }
+        if result == Err(ApiError::LocalConfirmationRequired) {
+            self.decisions.update(|entries| {
+                entries.remove(id);
+            });
+            crate::local_confirmation::prompt_if_required(
+                self.local_confirmation,
+                ApiError::LocalConfirmationRequired,
+            );
             return;
         }
         let confirmed = matches!(result, Ok(ref receipt) if receipt.approval_id == id && receipt.decision == decision);
@@ -292,7 +306,7 @@ pub fn ApprovalPage() -> impl IntoView {
             <PageActions>
                 <Button
                     variant=ButtonVariant::Chip
-                    size=ButtonSize::Medium
+                    size=ButtonSize::Small
                     disabled=loading
                     loading=loading
                     on_activate=refresh_page
@@ -331,6 +345,7 @@ pub fn ApprovalPage() -> impl IntoView {
                     view! {
                         <EmptyState
                             heading_id="approval-empty-title"
+                            icon=Icon::Inbox
                             title=move || t_string!(i18n, admin.approval_empty_title)
                             body=move || t_string!(i18n, admin.approval_empty_body)
                         />
@@ -363,7 +378,7 @@ pub fn ApprovalPage() -> impl IntoView {
 /// The conversation uses precisely the same objects and operation observations as the list page.
 #[component]
 pub(crate) fn InlineToolApprovals(
-    run: Signal<Option<openbot_contracts::ids::RunId>>,
+    run: Signal<Option<openmybot_contracts::ids::RunId>>,
 ) -> impl IntoView {
     let actions = expect_context::<ToolApprovalActions>();
     view! {
@@ -371,14 +386,18 @@ pub(crate) fn InlineToolApprovals(
             <For
                 each={move || actions.cards().into_iter().filter(|card| run.get().as_ref() == Some(&card.run_id)).collect::<Vec<_>>()}
                 key=|card| (card.approval_id.clone(), super::attention::binding(card))
-                children=move |card| view! { <ApprovalCard card actions /> }
+                children=move |card| view! { <ApprovalCard card actions inline=true /> }
             />
         </div>
     }
 }
 
 #[component]
-fn ApprovalCard(card: ApprovalCardView, actions: ToolApprovalActions) -> impl IntoView {
+fn ApprovalCard(
+    card: ApprovalCardView,
+    actions: ToolApprovalActions,
+    #[prop(optional)] inline: bool,
+) -> impl IntoView {
     let i18n = use_i18n();
     let current_binding = super::attention::binding(&card);
     let current_details = !card.arguments.is_empty();
@@ -436,14 +455,42 @@ fn ApprovalCard(card: ApprovalCardView, actions: ToolApprovalActions) -> impl In
     let approval_class = card.approval_class;
     let server = card.server.clone();
     let change = card.change.clone();
+    let is_native_window_action = card.is_native_window_action;
+    let tool_title = card.tool_title.clone();
+    let target_kind = card.target_kind.clone();
+    let target_id = card.target_id.clone();
+    let native_window = card.native_window.clone();
+    let arguments = card.arguments.clone();
     view! {
         <article class="ob-approval-card" aria-labelledby=article_heading_id data-approval-id=approval_id>
-            <header class="ob-approval-card-header">
-                <div class="ob-approval-title-group">
-                    <IconView icon=Icon::ShieldCheck size=IconSize::Navigation />
-                    <div>
-                        <h2 id=heading_id class="ob-approval-title">{card.tool_title}</h2>
-                        {server.map(|server| view! { <p class="ob-approval-server">{server}</p> })}
+            <header class="flex items-start justify-between gap-3 px-4 pt-3 pb-2">
+                <div class="flex items-start gap-2 min-w-0">
+                    <IconView icon=Icon::ShieldCheck size=IconSize::Inline />
+                    <div class="min-w-0">
+                        {if inline {
+                            view! {
+                                <h3 id=heading_id class="m-0 text-sm font-medium leading-snug text-fg">
+                                    {move || if is_native_window_action {
+                                        t_string!(i18n, admin.approval_native_perform_action).to_owned()
+                                    } else {
+                                        tool_title.clone()
+                                    }}
+                                </h3>
+                            }
+                            .into_any()
+                        } else {
+                            view! {
+                                <h2 id=heading_id class="m-0 text-base font-medium leading-snug text-fg">
+                                    {move || if is_native_window_action {
+                                        t_string!(i18n, admin.approval_native_perform_action).to_owned()
+                                    } else {
+                                        tool_title.clone()
+                                    }}
+                                </h2>
+                            }
+                            .into_any()
+                        }}
+                        {server.map(|server| view! { <p class="m-0 text-xs text-fg-muted">{server}</p> })}
                     </div>
                 </div>
                 <Badge tone=BadgeTone::Caution>
@@ -451,7 +498,7 @@ fn ApprovalCard(card: ApprovalCardView, actions: ToolApprovalActions) -> impl In
                 </Badge>
             </header>
 
-            <div class="ob-approval-source">
+            <div class="flex flex-wrap items-center gap-2 px-4 py-1 text-xs text-fg-muted">
                 <Timestamp at=card.requested_at />
                 <TechnicalDetails copy=format!("{}\n{}\n{}", card.bot_id.as_str(), card.run_id.as_str(), card.call_id.as_str())>
                     <code>{card.bot_id.as_str().to_owned()}</code>
@@ -482,7 +529,7 @@ fn ApprovalCard(card: ApprovalCardView, actions: ToolApprovalActions) -> impl In
             </Show>
 
             {current_details.then(|| view! {
-            <dl class="ob-approval-facts">
+            <dl class="grid grid-cols-2 gap-3 px-4 py-3 m-0">
                 <div class="ob-approval-fact">
                     <dt>{move || t!(i18n, admin.approval_effect)}</dt>
                     <dd>{move || effect_label(i18n, effect)}</dd>
@@ -490,8 +537,14 @@ fn ApprovalCard(card: ApprovalCardView, actions: ToolApprovalActions) -> impl In
                 <div class="ob-approval-fact">
                     <dt>{move || t!(i18n, admin.approval_target)}</dt>
                     <dd>
-                        <span class="ob-target-kind">{card.target_kind}</span>
-                        <code class="ob-target-id">{card.target_id}</code>
+                        <span class="ob-target-kind">
+                            {move || if target_kind == "native_window" {
+                                t_string!(i18n, admin.approval_target_native_window).to_owned()
+                            } else {
+                                target_kind.clone()
+                            }}
+                        </span>
+                        <code class="ob-target-id">{target_id}</code>
                     </dd>
                 </div>
                 <div class="ob-approval-fact">
@@ -516,14 +569,63 @@ fn ApprovalCard(card: ApprovalCardView, actions: ToolApprovalActions) -> impl In
                         </time>
                     </dd>
                 </div>
+                {native_window.as_ref().map(|native| {
+                    let app_name = native.app_name.clone();
+                    let window_title = native.window_title.clone();
+                    let action_kind = native.action;
+                    let element_ref = native.element_ref;
+                    let element_role = native.element_role.clone();
+                    let element_label = native.element_label.clone();
+                    view! {
+                        <div class="ob-approval-fact">
+                            <dt>{move || t!(i18n, admin.approval_native_window_label)}</dt>
+                            <dd>
+                                <span>{app_name}</span>
+                                <span>{window_title}</span>
+                                <span class="text-xs text-fg-muted">{move || t!(i18n, admin.approval_native_untrusted_display)}</span>
+                            </dd>
+                        </div>
+                        <div class="ob-approval-fact">
+                            <dt>{move || t!(i18n, admin.approval_native_action_label)}</dt>
+                            <dd>{move || match action_kind {
+                                NativeApprovalActionKind::AxPress => t_string!(i18n, admin.approval_native_action_ax_press).to_owned(),
+                                NativeApprovalActionKind::InsertText => t_string!(i18n, admin.approval_native_action_insert_text).to_owned(),
+                            }}</dd>
+                        </div>
+                        <div class="ob-approval-fact">
+                            <dt>{move || t!(i18n, admin.approval_native_element_label)}</dt>
+                            <dd>
+                                <code>{element_role}</code>
+                                <span>{move || if element_label.is_empty() {
+                                    t_string!(i18n, admin.approval_native_element_unlabeled).to_owned()
+                                } else {
+                                    element_label.clone()
+                                }}</span>
+                                <code>{format!("#{element_ref}")}</code>
+                            </dd>
+                        </div>
+                    }
+                })}
             </dl>
 
-            <section class="ob-approval-payload" aria-labelledby=payload_heading_id>
-                <h3 id=arguments_id>
-                    {move || t!(i18n, admin.approval_arguments)}
-                </h3>
-                <pre><code>{card.arguments}</code></pre>
-            </section>
+            {match native_window {
+                Some(native) => native.insert_text.map(|full_text| view! {
+                    <section class="ob-approval-payload" aria-labelledby=payload_heading_id>
+                        <h3 id=arguments_id>
+                            {move || t!(i18n, admin.approval_native_insert_text_label)}
+                        </h3>
+                        <pre><code>{full_text}</code></pre>
+                    </section>
+                }).into_any(),
+                None => view! {
+                    <section class="ob-approval-payload" aria-labelledby=payload_heading_id>
+                        <h3 id=arguments_id>
+                            {move || t!(i18n, admin.approval_arguments)}
+                        </h3>
+                        <pre><code>{arguments}</code></pre>
+                    </section>
+                }.into_any(),
+            }}
             {change.map(|change| view! {
                 <section class="ob-approval-payload">
                     <h3>{move || t!(i18n, admin.approval_change)}</h3>
@@ -535,7 +637,7 @@ fn ApprovalCard(card: ApprovalCardView, actions: ToolApprovalActions) -> impl In
             <footer class="ob-approval-actions">
                 <Button
                     variant=ButtonVariant::DangerText
-                    size=ButtonSize::Medium
+                    size=ButtonSize::Small
                     disabled=unavailable
                     loading=is_loading
                     on_activate=deny
@@ -545,7 +647,7 @@ fn ApprovalCard(card: ApprovalCardView, actions: ToolApprovalActions) -> impl In
                 </Button>
                 <Button
                     variant=ButtonVariant::Primary
-                    size=ButtonSize::Medium
+                    size=ButtonSize::Small
                     disabled=unavailable
                     loading=is_loading
                     on_activate=grant
@@ -637,7 +739,7 @@ fn install_approval_socket(refresh: ApprovalRefresh) {
     leptos::task::spawn_local_scoped_with_cancellation(async move {
         use futures_util::StreamExt as _;
         use gloo_net::websocket::{Message, futures::WebSocket};
-        use openbot_contracts::tool::ToolApprovalActivityEvent;
+        use openmybot_contracts::tool::ToolApprovalActivityEvent;
 
         let mut retry = FIRST_RETRY_MS;
         loop {
@@ -806,11 +908,11 @@ mod tests {
     use super::*;
 
     fn card() -> ApprovalCardView {
-        ApprovalCardView::from_pending(&openbot_contracts::tool::PendingToolApproval {
+        ApprovalCardView::from_pending(&openmybot_contracts::tool::PendingToolApproval {
             approval_id: "approval-1".into(),
-            call_id: openbot_contracts::ids::ToolCallId::new("call-1"),
-            run_id: openbot_contracts::ids::RunId::new("run-1"),
-            bot_id: openbot_contracts::ids::BotId::new("bot-1"),
+            call_id: openmybot_contracts::ids::ToolCallId::new("call-1"),
+            run_id: openmybot_contracts::ids::RunId::new("run-1"),
+            bot_id: openmybot_contracts::ids::BotId::new("bot-1"),
             tool_name: "mcp__files__write_file".into(),
             target_kind: "mcp_tool".into(),
             target_id: "files/write_file".into(),
@@ -1038,5 +1140,59 @@ mod tests {
         assert_eq!(next_retry(MAX_RETRY_MS), MAX_RETRY_MS);
         assert_eq!(next_refresh_epoch(0), Some(1));
         assert_eq!(next_refresh_epoch(u64::MAX), None);
+    }
+
+    #[test]
+    fn begin_clears_native_window_payload_immediately() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let actions = ToolApprovalActions::new();
+            let pending = openmybot_contracts::tool::PendingToolApproval {
+                approval_id: "approval-native-r77".to_owned(),
+                call_id: openmybot_contracts::ids::ToolCallId::new("call-native-r77"),
+                run_id: openmybot_contracts::ids::RunId::new("run-native-r77"),
+                bot_id: openmybot_contracts::ids::BotId::new("bot-1"),
+                tool_name: "native_perform_action".to_owned(),
+                target_kind: "native_window".to_owned(),
+                target_id: "nt-1".to_owned(),
+                effect: ToolApprovalEffect::Write,
+                approval_class: ToolApprovalClass::EveryCall,
+                arguments_summary: serde_json::json!({
+                    "target": "nt-1",
+                    "untrustedDisplay": {
+                        "notice": "Untrusted display text",
+                        "appName": "TextEdit",
+                        "windowTitle": "Draft.txt"
+                    },
+                    "action": "insert_text",
+                    "element": {
+                        "ref": 3,
+                        "role": "text_area",
+                        "label": "Body"
+                    },
+                    "text": "sensitive approved payload"
+                }),
+                change_summary: None,
+                requested_at: time::OffsetDateTime::UNIX_EPOCH,
+                expires_at: time::OffsetDateTime::now_utc() + time::Duration::minutes(5),
+            };
+            let native_card = ApprovalCardView::from_pending(&pending);
+            assert!(native_card.native_window.is_some());
+            actions.refresh.install(
+                actions.refresh.epoch.get_untracked(),
+                Ok(vec![native_card.clone()]),
+            );
+            assert!(actions.begin(&native_card, ToolApprovalDecision::Grant));
+            let retained = actions
+                .retained
+                .get_untracked()
+                .get(&native_card.approval_id)
+                .cloned()
+                .expect("retained source identity");
+            assert!(retained.arguments.is_empty());
+            assert!(retained.native_window.is_none());
+            assert!(retained.target_kind.is_empty());
+            assert!(retained.target_id.is_empty());
+        });
     }
 }

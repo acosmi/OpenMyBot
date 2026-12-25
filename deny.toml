@@ -103,7 +103,7 @@ multiple-versions = "warn"
 # 通配符依赖（`foo = "*"`）直接拒绝：它让 `Cargo.lock` 之外再无版本约束，
 # 与 repository contract §3"禁止静默升 lockfile"直接冲突。
 wildcards = "deny"
-# 但**工作区内部的 path 依赖除外**。`openbot-contracts = { path = "..." }` 没有版本号，
+# 但**工作区内部的 path 依赖除外**。`openmybot-contracts = { path = "..." }` 没有版本号，
 # cargo-deny 按 wildcard 处理；而 wildcards 这条判据要挡的是"从 registry 拉任意版本"，
 # 内部 crate 根本不经 registry、版本恒等于本仓当前源码，不存在那个风险。
 # 全仓 crate 都是 `publish = false`（见根 [workspace.package]），不会外发。
@@ -183,7 +183,7 @@ allow-build-scripts = [
     "thiserror",
     "wasm-bindgen",
     "wasm-bindgen-shared",
-    # 2026-08-22 第四批：随 openbot-server 的 axum/hyper 依赖面进入。逐字读过（133 行）：
+    # 2026-08-22 第四批：随 openmybot-server 的 axum/hyper 依赖面进入。逐字读过（133 行）：
     #   - httparse 1.10.1：`Command::new(RUSTC).arg("--version")` 取版本 + 读 `CARGO_CFG_TARGET_FEATURE`
     #     等环境变量，据此 emit `httparse_simd*` 系列 cfg 决定走编译期还是运行期 SIMD 检测。
     #     与 libc / thiserror 同族：无网络、无下载、不执行第三方二进制、不写源码树。
@@ -538,9 +538,9 @@ unmaintained = "all"
 # - 以下任一变化必须先重审并在同 PR 删除或修订豁免：`rsa`/`openidconnect`
 #   版本或 feature 变化；新增反向消费者；引入 private-key JWT/RSA 签名/解密；RustSec 出现
 #   patched 版本；OIDC token endpoint 或动态 provider 能力扩大。
-# - 2026-10-29 V7-COMP-031 重审：反向生产链为五节，新增消费者 `openbot-desktop`（发行入口
+# - 2026-10-29 V7-COMP-031 重审：反向生产链为五节，新增消费者 `openmybot-desktop`（发行入口
 #   `wrok-bot` 的 required-features `desktop-launcher` 经 `desktop-local-runtime` 启用
-#   `openbot-infra/server-runtime`，编入 openidconnect→rsa）；Desktop 源码无 openidconnect/rsa
+#   `openmybot-infra/server-runtime`，编入 openidconnect→rsa）；Desktop 源码无 openidconnect/rsa
 #   引用、全仓私钥符号零命中，rsa 仍只用于 RP 公钥验签，豁免维持。
 #
 # RUSTSEC-2024-0436 / RUSTSEC-2026-0173（owner: security，G6 Batch 15 窄裁决）：

@@ -24,7 +24,7 @@ impl BubbleKind {
 /// Stack multiple bubbles on one message side.
 #[component]
 pub fn BubbleGroup(children: Children) -> impl IntoView {
-    view! { <div class="ob-bubble-group">{children()}</div> }
+    view! { <div class="ob-bubble-group">{children()}</div> }.into_any()
 }
 
 /// Purely visual bubble with no independent accessibility role.
@@ -45,6 +45,7 @@ pub fn Bubble(
             {children()}
         </div>
     }
+    .into_any()
 }
 
 #[cfg(test)]

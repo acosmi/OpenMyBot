@@ -17,6 +17,42 @@ static NEXT_ATTEMPT_ID: AtomicU64 = AtomicU64::new(1);
 pub enum ConfirmationLocale {
     English,
     SimplifiedChinese,
+    Japanese,
+    Korean,
+}
+
+impl ConfirmationLocale {
+    /// Map an OS language tag (`ja-JP`, `ko_KR`, `zh-Hans`, …) to the closed confirmation locale.
+    #[must_use]
+    pub fn from_language_tag(tag: &str) -> Self {
+        let normalized = tag.trim().to_ascii_lowercase();
+        if normalized == "zh" || normalized.starts_with("zh-") || normalized.starts_with("zh_") {
+            Self::SimplifiedChinese
+        } else if normalized == "ja"
+            || normalized.starts_with("ja-")
+            || normalized.starts_with("ja_")
+        {
+            Self::Japanese
+        } else if normalized == "ko"
+            || normalized.starts_with("ko-")
+            || normalized.starts_with("ko_")
+        {
+            Self::Korean
+        } else {
+            Self::English
+        }
+    }
+
+    /// Fixed system confirmation reason shown by macOS LocalAuthentication.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::English => "confirm sensitive changes in Wrok Bot",
+            Self::SimplifiedChinese => "确认 Wrok Bot 中的敏感更改",
+            Self::Japanese => "Wrok Bot での重要な変更を確認",
+            Self::Korean => "Wrok Bot의 민감한 변경 사항 확인",
+        }
+    }
 }
 
 /// An opaque native attempt identity. This is not a product actor or bearer credential.

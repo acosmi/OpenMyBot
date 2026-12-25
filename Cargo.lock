@@ -4583,8 +4583,8 @@ dependencies = [
  "futures-util",
  "http",
  "omb-channel-sdk",
- "openbot-domain",
- "openbot-infra",
+ "openmybot-domain",
+ "openmybot-infra",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4615,13 +4615,13 @@ dependencies = [
  "omb-channel-sdk",
  "omb-hostdriver",
  "omb-store",
- "openbot-agent",
- "openbot-application",
- "openbot-computer",
- "openbot-contracts",
- "openbot-domain",
- "openbot-infra",
- "openbot-server",
+ "openmybot-agent",
+ "openmybot-application",
+ "openmybot-computer",
+ "openmybot-contracts",
+ "openmybot-domain",
+ "openmybot-infra",
+ "openmybot-server",
  "rustix",
  "semver",
  "serde",
@@ -4644,7 +4644,7 @@ dependencies = [
  "async-trait",
  "getrandom 0.4.3",
  "omb-store",
- "openbot-application",
+ "openmybot-application",
  "rustix",
  "ryu",
  "serde_json",
@@ -4698,328 +4698,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
-name = "openbot-account-bridge"
-version = "0.0.0"
-dependencies = [
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.20",
- "tokio",
-]
-
-[[package]]
-name = "openbot-agent"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "getrandom 0.4.3",
- "metrics",
- "openbot-application",
- "openbot-contracts",
- "openbot-domain",
- "serde_json",
- "thiserror 2.0.20",
- "time",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "openbot-application"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "futures-core",
- "openbot-contracts",
- "openbot-domain",
- "serde",
- "serde_json",
- "serde_yaml",
- "sha2 0.10.9",
- "thiserror 2.0.20",
- "time",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "openbot-computer"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "getrandom 0.4.3",
- "openbot-application",
- "openbot-contracts",
- "openbot-domain",
- "openbot-windows-sandbox",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.20",
- "time",
- "tokio",
-]
-
-[[package]]
-name = "openbot-contracts"
-version = "0.0.0"
-dependencies = [
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "thiserror 2.0.20",
- "time",
- "zeroize",
-]
-
-[[package]]
-name = "openbot-desktop"
-version = "0.0.0"
-dependencies = [
- "async-trait",
- "futures-core",
- "getrandom 0.4.3",
- "http",
- "openbot-agent",
- "openbot-application",
- "openbot-computer",
- "openbot-contracts",
- "openbot-domain",
- "openbot-infra",
- "openbot-windows-sandbox",
- "rustix",
- "security-framework",
- "security-framework-sys",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sys-locale",
- "tauri",
- "tauri-build",
- "thiserror 2.0.20",
- "time",
- "tokio",
- "tokio-postgres",
- "tracing",
- "url",
- "uuid",
- "wrok-bot-macos-local-auth",
- "wrok-bot-macos-process",
- "zeroize",
-]
-
-[[package]]
-name = "openbot-domain"
-version = "0.0.0"
-dependencies = [
- "aes-gcm",
- "base64 0.22.1",
- "cel",
- "hmac 0.12.1",
- "openbot-contracts",
- "regex",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "thiserror 2.0.20",
- "time",
- "zeroize",
-]
-
-[[package]]
-name = "openbot-infra"
-version = "0.0.0"
-dependencies = [
- "acosmi-sdk",
- "aes-gcm",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bytes",
- "chrono",
- "deadpool-postgres",
- "ed25519-dalek",
- "futures-core",
- "futures-util",
- "getrandom 0.4.3",
- "hkdf",
- "hmac 0.12.1",
- "http",
- "http-body-util",
- "httpdate",
- "hyper",
- "hyper-util",
- "ipnet",
- "jiff",
- "jiff-tzdb",
- "jsonschema",
- "openbot-agent",
- "openbot-application",
- "openbot-contracts",
- "openbot-domain",
- "openidconnect",
- "openssl",
- "postgres-types",
- "quick-xml",
- "ring",
- "rmcp",
- "rustix",
- "rustls",
- "samael",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sse-stream",
- "thiserror 2.0.20",
- "time",
- "tokio",
- "tokio-postgres",
- "tokio-rustls",
- "tokio-util",
- "tracing",
- "url",
- "uuid",
- "webpki-roots",
- "wrok-bot-macos-local-auth",
- "wrok-bot-macos-process",
- "zeroize",
-]
-
-[[package]]
-name = "openbot-server"
-version = "0.0.0"
-dependencies = [
- "aes-gcm",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "deadpool-postgres",
- "ed25519-dalek",
- "futures-core",
- "futures-util",
- "hkdf",
- "http",
- "metrics",
- "metrics-exporter-prometheus",
- "openbot-agent",
- "openbot-application",
- "openbot-computer",
- "openbot-contracts",
- "openbot-domain",
- "openbot-infra",
- "ring",
- "rmcp",
- "serde",
- "serde_json",
- "serde_json_canonicalizer",
- "sha2 0.10.9",
- "time",
- "tokio",
- "tokio-postgres",
- "tokio-tungstenite",
- "tokio-util",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "openbot-testkit"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "deadpool-postgres",
- "flate2",
- "futures-core",
- "image",
- "openbot-agent",
- "openbot-application",
- "openbot-contracts",
- "openbot-desktop",
- "openbot-domain",
- "openbot-infra",
- "openbot-server",
- "openbot-windows-sandbox",
- "oxc_allocator",
- "oxc_ast",
- "oxc_ast_visit",
- "oxc_parser",
- "oxc_span",
- "plist",
- "regex",
- "rustix",
- "rustls",
- "serde",
- "serde_json",
- "serde_yaml",
- "sha2 0.10.9",
- "tar",
- "time",
- "tokio",
- "tokio-rustls",
- "toml 0.9.8",
- "tower",
- "url",
- "uuid",
- "walkdir",
- "zip",
-]
-
-[[package]]
-name = "openbot-ui"
-version = "0.0.0"
-dependencies = [
- "base64 0.22.1",
- "futures-util",
- "gloo-net",
- "js-sys",
- "leptos",
- "leptos_i18n",
- "leptos_i18n_build",
- "leptos_meta",
- "leptos_router",
- "openbot-contracts",
- "pulldown-cmark",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "syntect",
- "time",
- "toml 0.9.8",
- "url",
- "uuid",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "zeroize",
-]
-
-[[package]]
-name = "openbot-windows-sandbox"
-version = "0.0.0"
-dependencies = [
- "thiserror 2.0.20",
- "tokio",
- "windows-sys 0.61.2",
- "zeroize",
-]
-
-[[package]]
 name = "openidconnect"
 version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5048,6 +4726,305 @@ dependencies = [
  "subtle",
  "thiserror 1.0.69",
  "url",
+]
+
+[[package]]
+name = "openmybot-account-bridge"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.20",
+ "tokio",
+]
+
+[[package]]
+name = "openmybot-agent"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "getrandom 0.4.3",
+ "metrics",
+ "openmybot-application",
+ "openmybot-contracts",
+ "openmybot-domain",
+ "serde_json",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "openmybot-application"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "futures-core",
+ "openmybot-contracts",
+ "openmybot-domain",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "openmybot-computer"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "getrandom 0.4.3",
+ "openmybot-application",
+ "openmybot-contracts",
+ "openmybot-domain",
+ "openmybot-windows-sandbox",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tracing",
+ "wrok-bot-macos-accessibility",
+ "wrok-bot-macos-process",
+]
+
+[[package]]
+name = "openmybot-contracts"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.20",
+ "time",
+ "zeroize",
+]
+
+[[package]]
+name = "openmybot-desktop"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "futures-core",
+ "futures-util",
+ "getrandom 0.4.3",
+ "http",
+ "openmybot-account-bridge",
+ "openmybot-agent",
+ "openmybot-application",
+ "openmybot-computer",
+ "openmybot-contracts",
+ "openmybot-domain",
+ "openmybot-infra",
+ "openmybot-windows-sandbox",
+ "rustix",
+ "security-framework",
+ "security-framework-sys",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sys-locale",
+ "tauri",
+ "tauri-build",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tokio-postgres",
+ "tokio-tungstenite",
+ "tracing",
+ "url",
+ "uuid",
+ "wrok-bot-macos-local-auth",
+ "wrok-bot-macos-process",
+ "zeroize",
+]
+
+[[package]]
+name = "openmybot-domain"
+version = "0.0.0"
+dependencies = [
+ "aes-gcm",
+ "base64 0.22.1",
+ "cel",
+ "hmac 0.12.1",
+ "openmybot-contracts",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror 2.0.20",
+ "time",
+ "zeroize",
+]
+
+[[package]]
+name = "openmybot-infra"
+version = "0.0.0"
+dependencies = [
+ "acosmi-sdk",
+ "aes-gcm",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "deadpool-postgres",
+ "ed25519-dalek",
+ "futures-core",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hkdf",
+ "hmac 0.12.1",
+ "http",
+ "http-body-util",
+ "httpdate",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "jiff",
+ "jiff-tzdb",
+ "jsonschema",
+ "openidconnect",
+ "openmybot-agent",
+ "openmybot-application",
+ "openmybot-contracts",
+ "openmybot-domain",
+ "openssl",
+ "postgres-types",
+ "quick-xml",
+ "ring",
+ "rmcp",
+ "rustix",
+ "rustls",
+ "samael",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sse-stream",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tokio-postgres",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+ "webpki-roots",
+ "wrok-bot-macos-local-auth",
+ "wrok-bot-macos-process",
+ "zeroize",
+]
+
+[[package]]
+name = "openmybot-server"
+version = "0.0.0"
+dependencies = [
+ "aes-gcm",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "deadpool-postgres",
+ "ed25519-dalek",
+ "futures-core",
+ "futures-util",
+ "hkdf",
+ "http",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "openmybot-agent",
+ "openmybot-application",
+ "openmybot-computer",
+ "openmybot-contracts",
+ "openmybot-domain",
+ "openmybot-infra",
+ "ring",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "sha2 0.10.9",
+ "time",
+ "tokio",
+ "tokio-postgres",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "openmybot-testkit"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "deadpool-postgres",
+ "flate2",
+ "futures-core",
+ "image",
+ "openmybot-agent",
+ "openmybot-application",
+ "openmybot-contracts",
+ "openmybot-desktop",
+ "openmybot-domain",
+ "openmybot-infra",
+ "openmybot-server",
+ "openmybot-windows-sandbox",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_span",
+ "plist",
+ "regex",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "tar",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "toml 0.9.8",
+ "tower",
+ "url",
+ "uuid",
+ "walkdir",
+ "zip",
+]
+
+[[package]]
+name = "openmybot-windows-sandbox"
+version = "0.0.0"
+dependencies = [
+ "thiserror 2.0.20",
+ "tokio",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -9281,6 +9258,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wrok-bot-macos-accessibility"
+version = "0.0.0"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
+]
+
+[[package]]
 name = "wrok-bot-macos-local-auth"
 version = "0.0.0"
 dependencies = [
@@ -9297,6 +9282,35 @@ version = "0.0.0"
 dependencies = [
  "core-foundation-sys",
  "libc",
+]
+
+[[package]]
+name = "wrokbot-ui"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "futures-util",
+ "gloo-net",
+ "js-sys",
+ "leptos",
+ "leptos_i18n",
+ "leptos_i18n_build",
+ "leptos_meta",
+ "leptos_router",
+ "openmybot-contracts",
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "syntect",
+ "time",
+ "toml 0.9.8",
+ "url",
+ "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "zeroize",
 ]
 
 [[package]]

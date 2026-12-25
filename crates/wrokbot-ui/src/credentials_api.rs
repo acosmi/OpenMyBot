@@ -4,12 +4,12 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 use super::ApiError;
-use openbot_contracts::credential_admin::{
+use openmybot_contracts::credential_admin::{
     CREDENTIAL_PAGE_SIZE, CredentialExternalRevocation, CredentialPage, CredentialStatus,
     CredentialWrite,
 };
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::credential_admin::{CredentialRevocationReceipt, CredentialWritten};
+use openmybot_contracts::credential_admin::{CredentialRevocationReceipt, CredentialWritten};
 
 pub(crate) async fn load(cursor: Option<&str>) -> Result<CredentialPage, ApiError> {
     let path = match cursor {
@@ -68,7 +68,7 @@ pub(crate) async fn save(
             .await
             .map_err(|_| ApiError::Network)?;
         if response.status() != if previous.is_some() { 200 } else { 201 } {
-            return Err(super::status_error(response.status()));
+            return Err(super::response_error(&response).await);
         }
         let result: CredentialWritten = bounded_response(response).await?;
         let row = result.credential;
@@ -100,7 +100,7 @@ pub(crate) async fn revoke(id: &str) -> Result<(), ApiError> {
             .await
             .map_err(|_| ApiError::Network)?;
         if response.status() != 200 {
-            return Err(super::status_error(response.status()));
+            return Err(super::response_error(&response).await);
         }
         let receipt: CredentialRevocationReceipt = bounded_response(response).await?;
         if receipt.credential.id != id

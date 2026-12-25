@@ -57,6 +57,7 @@ pub fn AgentPresence(
             ></span>
         </span>
     }
+    .into_any()
 }
 
 fn state_label(

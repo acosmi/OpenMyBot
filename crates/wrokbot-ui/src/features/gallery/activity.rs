@@ -4,12 +4,12 @@
 
 use leptos::prelude::*;
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::components::SHOW_ACTIVITY_REPORT_COMPONENT_NAME;
-use openbot_contracts::components::{
+use openmybot_contracts::components::SHOW_ACTIVITY_REPORT_COMPONENT_NAME;
+use openmybot_contracts::components::{
     BOT_ACTIVITY_FUNCTION_NAME, BotActivityReport, ComponentDecisionRefusal, ComponentFunctionCall,
     ComponentFunctionData, RECENT_REFUSALS_FUNCTION_NAME, RecentRefusalsReport,
 };
-use openbot_contracts::ids::BotId;
+use openmybot_contracts::ids::BotId;
 
 #[cfg(target_arch = "wasm32")]
 use crate::api::call_component_function;
@@ -160,62 +160,64 @@ fn BotActivityView(
 ) -> impl IntoView {
     let i18n = use_i18n();
     let most = data.rows.first().map_or(0, |row| row.actions);
-    let busiest = StoredValue::new(data.rows.first().map(|row| row.bot.clone()));
-    let action = view! {
-        <Show when=move || busiest.get_value().is_some()>
-            <Button
-                variant=ButtonVariant::Chip
-                size=ButtonSize::Small
-                disabled=ask_disabled
-                on_activate=move |_| {
-                    if let Some(bot) = busiest.get_value() {
-                        on_ask.run(t_string!(i18n, gallery.activity_busiest_follow_up, bot = bot).to_owned());
+    let action = data
+        .rows
+        .first()
+        .map(|row| {
+            let bot = StoredValue::new(row.bot.clone());
+            view! {
+                <Button
+                    variant=ButtonVariant::Chip
+                    size=ButtonSize::Small
+                    disabled=ask_disabled
+                    on_activate=move |_| {
+                        on_ask.run(t_string!(i18n, gallery.activity_busiest_follow_up, bot = bot.get_value()).to_owned());
                     }
-                }
-            >{t!(i18n, gallery.activity_ask_busiest)}</Button>
-        </Show>
-    }
-    .into_any();
+                >{t!(i18n, gallery.activity_ask_busiest)}</Button>
+            }
+        })
+        .into_any();
     let days = data.days;
-    let rows = RwSignal::new(data.rows);
+    let body = if data.rows.is_empty() {
+        view! {
+            <p class="ob-gallery-empty-copy">
+                {move || t_string!(i18n, gallery.activity_bot_empty, days = days).to_owned()}
+            </p>
+        }
+        .into_any()
+    } else {
+        let items = data
+            .rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let width = activity_width(row.actions, most);
+                view! {
+                    <li>
+                        <span>{row.bot}</span>
+                        <span class="ob-gallery-activity-track" aria-hidden="true">
+                            <span
+                                data-series=(index % 5).to_string()
+                                style:width=format!("{width}%")
+                            ></span>
+                        </span>
+                        <strong>{row.actions}</strong>
+                    </li>
+                }
+            })
+            .collect_view();
+        view! { <ul class="ob-gallery-activity-bars">{items}</ul> }.into_any()
+    };
     view! {
         <GalleryFrame
             title
             caption=move || t_string!(i18n, gallery.activity_bot_caption, days = days).to_owned()
-            action
+            action=action
         >
-            <Show
-                when=move || !rows.get().is_empty()
-                fallback=move || view! {
-                    <p class="ob-gallery-empty-copy">
-                        {move || t_string!(i18n, gallery.activity_bot_empty, days = days).to_owned()}
-                    </p>
-                }
-            >
-                <ul class="ob-gallery-activity-bars">
-                    <For
-                        each=move || rows.get().into_iter().enumerate()
-                        key=|(index, _)| *index
-                        children=move |(index, row)| {
-                            let width = activity_width(row.actions, most);
-                            view! {
-                                <li>
-                                    <span>{row.bot}</span>
-                                    <span class="ob-gallery-activity-track" aria-hidden="true">
-                                        <span
-                                            data-series=(index % 5).to_string()
-                                            style:width=format!("{width}%")
-                                        ></span>
-                                    </span>
-                                    <strong>{row.actions}</strong>
-                                </li>
-                            }
-                        }
-                    />
-                </ul>
-            </Show>
+            {body}
         </GalleryFrame>
     }
+    .into_any()
 }
 
 #[component]
@@ -226,61 +228,54 @@ fn RecentRefusalsView(
     ask_disabled: Signal<bool>,
 ) -> impl IntoView {
     let i18n = use_i18n();
-    let has_rows = !data.rows.is_empty();
-    let action = view! {
-        <Show when=move || has_rows>
-            <Button
-                variant=ButtonVariant::Chip
-                size=ButtonSize::Small
-                disabled=ask_disabled
-                on_activate=move |_| on_ask.run(t_string!(i18n, gallery.activity_refusal_follow_up).to_owned())
-            >{t!(i18n, gallery.activity_explain_latest)}</Button>
-        </Show>
-    }
-    .into_any();
-    let rows = RwSignal::new(data.rows);
+    let action = (!data.rows.is_empty())
+        .then(|| {
+            view! {
+                <Button
+                    variant=ButtonVariant::Chip
+                    size=ButtonSize::Small
+                    disabled=ask_disabled
+                    on_activate=move |_| on_ask.run(t_string!(i18n, gallery.activity_refusal_follow_up).to_owned())
+                >{t!(i18n, gallery.activity_explain_latest)}</Button>
+            }
+        })
+        .into_any();
+    let body = if data.rows.is_empty() {
+        view! {
+            <p class="ob-gallery-empty-copy">{t!(i18n, gallery.activity_refusals_empty)}</p>
+        }
+        .into_any()
+    } else {
+        let items = data
+            .rows
+            .into_iter()
+            .map(|row| {
+                let bot = row.bot.map(|name| view! { <span>{name}</span> });
+                let reason = row.reason.map(|text| view! { <p>{text}</p> });
+                view! {
+                    <li>
+                        <div>
+                            <code>{row.what}</code>
+                            {bot}
+                            <Timestamp at=row.at />
+                        </div>
+                        {reason}
+                    </li>
+                }
+            })
+            .collect_view();
+        view! { <ul class="ob-gallery-refusal-list">{items}</ul> }.into_any()
+    };
     view! {
         <GalleryFrame
             title
             caption=move || t_string!(i18n, gallery.activity_refusals_caption).to_owned()
-            action
+            action=action
         >
-            <Show
-                when=move || !rows.get().is_empty()
-                fallback=move || view! {
-                    <p class="ob-gallery-empty-copy">{t!(i18n, gallery.activity_refusals_empty)}</p>
-                }
-            >
-                <ul class="ob-gallery-refusal-list">
-                    <For
-                        each=move || rows.get().into_iter().enumerate()
-                        key=|(index, _)| *index
-                        children=move |(_, row)| {
-                            let when = row.at;
-                            let has_bot = row.bot.is_some();
-                            let bot = StoredValue::new(row.bot.unwrap_or_default());
-                            let has_reason = row.reason.is_some();
-                            let reason = StoredValue::new(row.reason.unwrap_or_default());
-                            view! {
-                                <li>
-                                    <div>
-                                        <code>{row.what}</code>
-                                        <Show when=move || has_bot>
-                                            <span>{move || bot.get_value()}</span>
-                                        </Show>
-                                        <Timestamp at=when />
-                                    </div>
-                                    <Show when=move || has_reason>
-                                        <p>{move || reason.get_value()}</p>
-                                    </Show>
-                                </li>
-                            }
-                        }
-                    />
-                </ul>
-            </Show>
+            {body}
         </GalleryFrame>
     }
+    .into_any()
 }
 
 fn runtime_title(
@@ -333,7 +328,7 @@ fn activity_width(actions: u64, most: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openbot_contracts::components::{ComponentFunctionError, RecentRefusalRow};
+    use openmybot_contracts::components::{ComponentFunctionError, RecentRefusalRow};
     use time::OffsetDateTime;
 
     #[test]

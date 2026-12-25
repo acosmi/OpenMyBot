@@ -1,22 +1,23 @@
-//! Pathless root and authenticated application layouts.
-//!
-//! The fixed upstream root providers are preserved by mechanism, not by React-shaped names:
-//! theme/locale first paint is host-authored on `<html>`, authenticated preference persistence is
-//! installed only inside [`AppLayout`], and each first-party Tooltip owns the same closed compound
-//! context. This layout therefore owns only their common full-height placement.
+//! Pathless root and four-zone flush authenticated application layouts.
 
 use leptos::prelude::*;
 use leptos_meta::Title;
+use leptos_router::hooks::use_location;
 
+use crate::features::bot_threads::{BotWork, use_bot_work};
+use crate::features::computer::workspace::{
+    WorkbenchPane, WorkspaceControls, install_workbench_geometry, install_workbench_route_policy,
+    is_workbench_route,
+};
+use crate::features::layout::tab_current;
 use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;
 use crate::preferences::provide_ui_preferences;
-use crate::primitives::{IconSize, IconView};
-use crate::primitives::{Sidebar, SidebarProvider, SidebarTrigger, use_sidebar};
+use crate::primitives::{IconSize, IconView, Sidebar, SidebarProvider, SidebarTrigger};
 use crate::shell::AppSidebar;
-
-#[derive(Clone, Copy)]
-pub(crate) struct WorkspaceToolbarMount(pub NodeRef<leptos::html::Div>);
+use crate::shell::app_sidebar::{
+    AccountMenu, ShellAccount, is_capabilities_route, use_shell_account,
+};
 
 /// The mounted page's title for the top bar, as segments read left to right
 /// (for example the assistant, then the conversation).
@@ -40,17 +41,34 @@ pub fn RootLayout(children: Children) -> impl IntoView {
     }
 }
 
-/// One-viewport authenticated application shell with independently scrolling panes.
+/// One-viewport four-zone authenticated application shell with independently scrolling panes.
 #[component]
 pub fn AppLayout(children: Children) -> impl IntoView {
     let i18n = use_i18n();
     provide_ui_preferences(i18n);
     crate::features::agents::AgentDirectory::provide();
-    crate::features::bot_threads::BotWork::provide();
+    crate::features::agents::NewBotModalControl::provide();
+    BotWork::provide();
+    crate::features::channels::thread_history_deletion::ThreadHistoryDeletionControl::provide();
+    ShellAccount::provide();
     provide_context(ShellTitle(RwSignal::new(Vec::new())));
+
+    let controls = WorkspaceControls::new();
+    provide_context(controls);
+    let workbench_body = NodeRef::<leptos::html::Div>::new();
+    install_workbench_geometry(workbench_body, controls);
+
+    let work = use_bot_work();
+    let has_existing_bot_thread = Signal::derive(move || {
+        work.thread
+            .with(|thread| thread.as_ref().is_some_and(|open| !open.fresh))
+    });
+    install_workbench_route_policy(controls, has_existing_bot_thread);
+
+    let location = use_location();
+    let workbench_route = Signal::derive(move || is_workbench_route(&location.pathname.get()));
     let collapsed = RwSignal::new(false);
-    let workspace_toolbar = NodeRef::<leptos::html::Div>::new();
-    provide_context(WorkspaceToolbarMount(workspace_toolbar));
+
     view! {
         <a class="ob-skip-link" href="#main-content">
             {move || t!(i18n, shell.skip_to_content)}
@@ -67,53 +85,133 @@ pub fn AppLayout(children: Children) -> impl IntoView {
                 <Sidebar>
                     <AppSidebar />
                 </Sidebar>
-                <div class="ob-app-stage">
-                    <header class="ob-shell-topbar" on:mousedown=crate::api::desktop_chrome::start_drag>
-                        <SidebarTrigger aria_label=move || t_string!(i18n, shell.sidebar_toggle).to_owned() />
-                        <ShellContext />
-                        <div id="workspace-toolbar-slot" class="ob-workspace-tools" node_ref=workspace_toolbar></div>
-                    </header>
-                    <main id="main-content" class="ob-main" tabindex="-1">
-                        {children()}
-                    </main>
+                <div class="ob-workbench-body" node_ref=workbench_body>
+                    <div class="ob-app-stage">
+                        <header
+                            class="ob-shell-topbar"
+                            on:mousedown=crate::api::desktop_chrome::start_drag
+                        >
+                            <SidebarTrigger
+                                aria_label=move || t_string!(i18n, shell.sidebar_toggle).to_owned()
+                            />
+                            <ShellContext />
+                            <Show when=move || {
+                                workbench_route.get() && !(controls.wide.get() && controls.open.get())
+                            }>
+                                <div class="ob-workspace-tools">
+                                    <button
+                                        id="workspace-open"
+                                        type="button"
+                                        class="ob-pane-icon-btn"
+                                        aria-label=move || t_string!(i18n, shell.toggle_third_pane).to_owned()
+                                        title=move || t_string!(i18n, shell.toggle_third_pane).to_owned()
+                                        aria-controls="run-workspace-panel"
+                                        aria-expanded=move || controls.open.get().to_string()
+                                        on:click=move |_| controls.toggle()
+                                    >
+                                        <IconView icon=Icon::PanelRight size=IconSize::Inline />
+                                    </button>
+                                </div>
+                            </Show>
+                        </header>
+                        <main id="main-content" class="ob-main" tabindex="-1">
+                            {children()}
+                        </main>
+                    </div>
+                    <WorkbenchPane is_workbench_route=workbench_route />
                 </div>
             </div>
+            <crate::features::agents::NewBotModal />
+            <crate::features::channels::thread_history_deletion::ThreadHistoryDeletionDialog />
+            <crate::local_confirmation::LocalConfirmationDialog />
         </SidebarProvider>
     }
 }
 
-/// Presentation-only navigation. No task counts, device identity or unopened result controls.
+/// Zone 1 primary function rail: fixed top-level Wrok Bot workspaces and account popover.
 #[component]
 fn IconRail() -> impl IntoView {
     let i18n = use_i18n();
-    let sidebar = use_sidebar();
-    let rail_trigger = sidebar.rail_trigger_ref();
-    let toggle = sidebar.clone();
-    let history = sidebar.clone();
+    let location = use_location();
+    let account = use_shell_account();
+    let loc_chat = location.clone();
+    let loc_approvals = location.clone();
+    let loc_agents = location.clone();
+    let loc_caps = location.clone();
+    let loc_settings = location.clone();
+    let loc_admin = location;
+
     view! {
-        <nav class="ob-icon-rail" aria-label=move || t_string!(i18n, shell.rail_label).to_owned()>
-            <a class="ob-rail-brand" href="/" aria-label=move || t_string!(i18n, common.app_name).to_owned()>
-                <crate::primitives::BrandMark />
+        <nav
+            class="ob-icon-rail"
+            aria-label=move || t_string!(i18n, shell.rail_label).to_owned()
+            on:mousedown=crate::api::desktop_chrome::start_drag
+        >
+            <a
+                class="ob-rail-control"
+                href="/"
+                aria-label=move || t_string!(i18n, shell.nav_workbench).to_owned()
+                title=move || t_string!(i18n, shell.nav_workbench).to_owned()
+                aria-current=move || is_workbench_route(&loc_chat.pathname.get()).then_some("page")
+            >
+                <IconView icon=Icon::MessageSquareText size=IconSize::Navigation />
             </a>
-            <button id="app-sidebar-rail-toggle" class="ob-rail-control" type="button" node_ref=rail_trigger
-                aria-label=move || t_string!(i18n, shell.sidebar_toggle).to_owned()
-                aria-controls="app-sidebar-panel"
-                aria-expanded=move || (sidebar.state() == "expanded").to_string()
-                on:click=move |_| toggle.toggle()>
-                <IconView icon=Icon::PanelLeft size=IconSize::Navigation />
-            </button>
-            <a class="ob-rail-control" href="/" aria-label=move || t_string!(i18n, shell.nav_chat).to_owned()>
-                <IconView icon=Icon::Pencil size=IconSize::Navigation />
+            <a
+                class="ob-rail-control"
+                href="/approvals"
+                aria-label=move || t_string!(i18n, admin.nav_approvals).to_owned()
+                title=move || t_string!(i18n, admin.nav_approvals).to_owned()
+                aria-current=move || tab_current(&loc_approvals.pathname.get(), "/approvals", true).then_some("page")
+            >
+                <IconView icon=Icon::Inbox size=IconSize::Navigation />
             </a>
-            <button class="ob-rail-control" type="button"
-                aria-label=move || t_string!(i18n, shell.chats).to_owned()
-                aria-controls="sidebar-history"
-                on:click=move |_| history.show_history()>
-                <IconView icon=Icon::Clock size=IconSize::Navigation />
-            </button>
-            <a class="ob-rail-control ob-rail-settings" href="/settings" aria-label=move || t_string!(i18n, shell.nav_settings).to_owned()>
-                <IconView icon=Icon::Settings size=IconSize::Navigation />
+            <a
+                class="ob-rail-control"
+                href="/agents"
+                aria-label=move || t_string!(i18n, shell.nav_agents).to_owned()
+                title=move || t_string!(i18n, shell.nav_agents).to_owned()
+                aria-current=move || tab_current(&loc_agents.pathname.get(), "/agents", true).then_some("page")
+            >
+                <IconView icon=Icon::Sparkles size=IconSize::Navigation />
             </a>
+            <a
+                class="ob-rail-control"
+                href="/skills"
+                aria-label=move || t_string!(i18n, shell.nav_capabilities).to_owned()
+                title=move || t_string!(i18n, shell.nav_capabilities).to_owned()
+                aria-current=move || {
+                    is_capabilities_route(&loc_caps.pathname.get()).then_some("page")
+                }
+            >
+                <IconView icon=Icon::Blocks size=IconSize::Navigation />
+            </a>
+            <div class="ob-rail-footer">
+                <a
+                    class="ob-rail-control"
+                    href="/settings"
+                    aria-label=move || t_string!(i18n, shell.nav_settings).to_owned()
+                    title=move || t_string!(i18n, shell.nav_settings).to_owned()
+                    aria-current=move || {
+                        let path = loc_settings.pathname.get();
+                        (tab_current(&path, "/settings", true) && !is_capabilities_route(&path))
+                            .then_some("page")
+                    }
+                >
+                    <IconView icon=Icon::Settings size=IconSize::Navigation />
+                </a>
+                <Show when=move || account.admin_visible.get()>
+                    <a
+                        class="ob-rail-control"
+                        href="/admin"
+                        aria-label=move || t_string!(i18n, shell.nav_admin).to_owned()
+                        title=move || t_string!(i18n, shell.nav_admin).to_owned()
+                        aria-current=move || tab_current(&loc_admin.pathname.get(), "/admin", true).then_some("page")
+                    >
+                        <IconView icon=Icon::ShieldCheck size=IconSize::Navigation />
+                    </a>
+                </Show>
+                <AccountMenu compact_rail=true />
+            </div>
         </nav>
     }
 }

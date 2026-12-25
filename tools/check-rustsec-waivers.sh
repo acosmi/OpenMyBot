@@ -19,9 +19,9 @@ actual="$(cargo tree --workspace --exclude 'omb-*' -i rsa -e normal --all-featur
   | awk '{name=$1; sub(/^[0-9]+/, "", name); print name " " $2}')"
 expected='rsa v0.9.10
 openidconnect v4.0.1
-openbot-infra v0.0.0
-openbot-desktop v0.0.0
-openbot-server v0.0.0'
+openmybot-infra v0.0.0
+openmybot-desktop v0.0.0
+openmybot-server v0.0.0'
 
 if [[ "$actual" != "$expected" ]]; then
   printf '%s\n' 'RUSTSEC-2023-0071 豁免失效：RSA 版本或反向生产依赖链已变，必须重新审查。' >&2

@@ -142,6 +142,7 @@ pub fn MessageScroller(
             <div class="ob-message-scroller">{children()}</div>
         </Provider>
     }
+    .into_any()
 }
 
 /// Focusable scrolling region. Native scrolling remains intact; handlers only observe intent.
@@ -173,6 +174,7 @@ pub fn MessageScrollerViewport(children: Children) -> impl IntoView {
             {children()}
         </div>
     }
+    .into_any()
 }
 
 /// Live transcript container. The spacer is layout-only and never enters the accessibility tree.
@@ -204,6 +206,7 @@ pub fn MessageScrollerContent(
             ></div>
         </div>
     }
+    .into_any()
 }
 
 /// One measurable transcript row. User turns set `scroll_anchor=true`.
@@ -224,6 +227,7 @@ pub fn MessageScrollerItem(
             {children()}
         </div>
     }
+    .into_any()
 }
 
 /// Self-managed jump-to-latest capsule. It is absent from focus/AX while already at the end.
@@ -251,6 +255,7 @@ pub fn MessageScrollerButton(#[prop(into)] aria_label: TextProp) -> impl IntoVie
             <span class="ob-visually-hidden">{move || aria_label.get()}</span>
         </button>
     }
+    .into_any()
 }
 
 fn message_scroller_context() -> MessageScrollerContext {

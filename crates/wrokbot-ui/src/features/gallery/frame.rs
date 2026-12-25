@@ -62,6 +62,7 @@ pub fn GalleryFrame(
             <div class="ob-gallery-frame-body">{children()}</div>
         </figure>
     }
+    .into_any()
 }
 
 /// Compact semantic text+dot mark; semantic color never becomes chrome/background.
@@ -73,6 +74,7 @@ pub fn GalleryBadge(#[prop(optional)] tone: GalleryTone, children: Children) -> 
             {children()}
         </span>
     }
+    .into_any()
 }
 
 #[cfg(test)]

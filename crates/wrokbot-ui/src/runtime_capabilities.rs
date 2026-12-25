@@ -1,0 +1,704 @@
+//! Session-scoped runtime-capability directory and shared source surface policy.
+//!
+//! Reads the authenticated actor's closed `GET /api/me/capabilities` projection once per
+//! authenticated workspace mount and refreshes it after model-source mutations.
+
+#[cfg(any(target_arch = "wasm32", test))]
+use std::collections::BTreeSet;
+
+use leptos::prelude::*;
+use openmybot_contracts::runtime_capabilities::{
+    RuntimeCapabilitiesResponse, RuntimeCapabilityEntry, RuntimeCapabilityId,
+    RuntimeCapabilityReasonCode, RuntimeCapabilityState,
+};
+#[cfg(any(target_arch = "wasm32", test))]
+use openmybot_contracts::sdk_gateway_login::{
+    SdkGatewayConnectionState, SdkGatewayConnectionSummary,
+};
+
+#[cfg(target_arch = "wasm32")]
+use crate::api::{
+    list_sdk_gateway_connections, load_runtime_capabilities, refresh_sdk_gateway_model_catalog,
+};
+use crate::features::settings::models::ModelActions;
+use crate::i18n::{Locale, td_string};
+
+/// Closed read status for the session-scoped runtime-capability projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RuntimeCapabilitiesStatus {
+    /// No read has started yet.
+    Idle,
+    /// A read is currently in flight.
+    Loading,
+    /// A validated `RuntimeCapabilitiesResponse` is installed.
+    Ready,
+    /// The last read failed.
+    Failed,
+}
+
+/// What a model-source section in `/settings/models` is permitted to render and invoke.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceSurfacePolicy {
+    /// Capability status is still loading; do not issue source requests yet.
+    Loading,
+    /// Capability read failed; show a single read-only bar with Retry and zero writes.
+    LoadFailed,
+    /// Host/build/permission/plugin-source gate blocked; collapse to one `.ob-readonly-capability-bar`
+    /// with zero write buttons, zero connection requests, and zero catalog requests.
+    ReadOnlyBlocked(RuntimeCapabilityReasonCode),
+    /// Source is supported on this host and requires or allows interactive management.
+    Interactive {
+        /// Ready connections may trigger catalog refresh.
+        can_refresh_catalog: bool,
+        /// No active connection exists yet (`ModelKeyMissing`); show onboarding login flow.
+        needs_onboarding: bool,
+        /// Ready connection exists without a fresh non-empty catalog (`ProviderUnproven`).
+        provider_unproven: bool,
+        /// Existing connection requires re-authentication (`ProviderExpired | ProviderDisconnected`).
+        provider_expired: bool,
+    },
+}
+
+/// Evaluate the exact Settings surface policy for one model source capability entry.
+#[must_use]
+pub(crate) const fn source_surface_policy(
+    status: RuntimeCapabilitiesStatus,
+    entry: Option<RuntimeCapabilityEntry>,
+) -> SourceSurfacePolicy {
+    let Some(entry) = entry else {
+        return match status {
+            RuntimeCapabilitiesStatus::Idle | RuntimeCapabilitiesStatus::Loading => {
+                SourceSurfacePolicy::Loading
+            }
+            RuntimeCapabilitiesStatus::Failed | RuntimeCapabilitiesStatus::Ready => {
+                SourceSurfacePolicy::LoadFailed
+            }
+        };
+    };
+    match (entry.state(), entry.reason_code()) {
+        (RuntimeCapabilityState::Ready, RuntimeCapabilityReasonCode::CurrentChecksAvailable) => {
+            SourceSurfacePolicy::Interactive {
+                can_refresh_catalog: true,
+                needs_onboarding: false,
+                provider_unproven: false,
+                provider_expired: false,
+            }
+        }
+        (RuntimeCapabilityState::Unconfigured, RuntimeCapabilityReasonCode::ModelKeyMissing) => {
+            SourceSurfacePolicy::Interactive {
+                can_refresh_catalog: false,
+                needs_onboarding: true,
+                provider_unproven: false,
+                provider_expired: false,
+            }
+        }
+        (RuntimeCapabilityState::Unavailable, RuntimeCapabilityReasonCode::ProviderUnproven) => {
+            SourceSurfacePolicy::Interactive {
+                can_refresh_catalog: true,
+                needs_onboarding: false,
+                provider_unproven: true,
+                provider_expired: false,
+            }
+        }
+        (
+            RuntimeCapabilityState::Unavailable,
+            RuntimeCapabilityReasonCode::ProviderExpired
+            | RuntimeCapabilityReasonCode::ProviderDisconnected,
+        ) => SourceSurfacePolicy::Interactive {
+            can_refresh_catalog: true,
+            needs_onboarding: false,
+            provider_unproven: false,
+            provider_expired: true,
+        },
+        _ => SourceSurfacePolicy::ReadOnlyBlocked(entry.reason_code()),
+    }
+}
+
+/// Whether the v2 model picker may load and display catalog entries for a non-custom source.
+///
+/// Enforces fail-closed gating: blocked, unproven, unsupported, or missing-key sources never
+/// trigger catalog fetches or surface entries in the composer.
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) const fn allow_catalog_in_picker(
+    entry: Option<RuntimeCapabilityEntry>,
+    model_selection_v2_ready: bool,
+) -> bool {
+    if !model_selection_v2_ready {
+        return false;
+    }
+    let Some(entry) = entry else {
+        return false;
+    };
+    matches!(
+        (entry.state(), entry.reason_code()),
+        (
+            RuntimeCapabilityState::Ready,
+            RuntimeCapabilityReasonCode::CurrentChecksAvailable
+        ) | (
+            RuntimeCapabilityState::Unavailable,
+            RuntimeCapabilityReasonCode::ProviderUnproven
+                | RuntimeCapabilityReasonCode::ProviderExpired
+                | RuntimeCapabilityReasonCode::ProviderDisconnected
+        )
+    )
+}
+
+/// Select ready, enabled SDK gateway connections that have not yet been auto-refreshed at their
+/// current `(connection_id, revision)` in this authenticated session.
+///
+/// Records every returned `(connection_id, revision)` in `attempted` BEFORE the caller issues any
+/// network write, guaranteeing at-most-once auto-refresh with zero failure retry loops.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn select_unproven_sdk_auto_refresh_targets(
+    connections: &[SdkGatewayConnectionSummary],
+    attempted: &mut BTreeSet<(String, i64)>,
+) -> Vec<(String, i64)> {
+    let mut targets = Vec::new();
+    for conn in connections {
+        if conn.state == SdkGatewayConnectionState::Ready && conn.enabled && !conn.needs_login {
+            let key = (conn.connection_id.clone(), conn.revision);
+            if attempted.insert(key.clone()) {
+                targets.push(key);
+            }
+        }
+    }
+    targets
+}
+
+/// Localized explanation for one closed capability reason code in read-only bars.
+#[must_use]
+pub(crate) fn capability_reason_text(
+    locale: Locale,
+    reason: RuntimeCapabilityReasonCode,
+) -> &'static str {
+    match reason {
+        RuntimeCapabilityReasonCode::PlatformUnimplemented
+        | RuntimeCapabilityReasonCode::IndependentApiMissing => {
+            td_string!(locale, models.capability_unsupported)
+        }
+        RuntimeCapabilityReasonCode::ReleaseDependencyMissing
+        | RuntimeCapabilityReasonCode::ReleaseDependencyUnproven => {
+            td_string!(locale, models.capability_release_missing)
+        }
+        RuntimeCapabilityReasonCode::ProductPermissionRequired
+        | RuntimeCapabilityReasonCode::ProductPermissionUnproven
+        | RuntimeCapabilityReasonCode::OsPermissionCaptureRequired
+        | RuntimeCapabilityReasonCode::OsPermissionAccessibilityRequired
+        | RuntimeCapabilityReasonCode::OsPermissionInputRequired
+        | RuntimeCapabilityReasonCode::OsPermissionUnproven
+        | RuntimeCapabilityReasonCode::OsPermissionExpired
+        | RuntimeCapabilityReasonCode::LocalConfirmationRequired
+        | RuntimeCapabilityReasonCode::LocalConfirmationPending
+        | RuntimeCapabilityReasonCode::LocalConfirmationUnavailable
+        | RuntimeCapabilityReasonCode::LocalConfirmationUnproven
+        | RuntimeCapabilityReasonCode::LocalConfirmationExpired
+        | RuntimeCapabilityReasonCode::PixelConsentRequired
+        | RuntimeCapabilityReasonCode::PixelConsentUnproven
+        | RuntimeCapabilityReasonCode::PixelConsentExpired => {
+            td_string!(locale, models.capability_permission_required)
+        }
+        RuntimeCapabilityReasonCode::AccountBridgeSourceBlocked => {
+            td_string!(locale, models.capability_bridge_blocked)
+        }
+        RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven => {
+            td_string!(locale, models.capability_bridge_unproven)
+        }
+        RuntimeCapabilityReasonCode::ConfigurationMissing
+        | RuntimeCapabilityReasonCode::ConfigurationInvalid
+        | RuntimeCapabilityReasonCode::PolicyUnconfigured
+        | RuntimeCapabilityReasonCode::PolicyEmpty
+        | RuntimeCapabilityReasonCode::PolicyInvalid
+        | RuntimeCapabilityReasonCode::ModelKeyMissing => {
+            td_string!(locale, models.capability_unconfigured)
+        }
+        RuntimeCapabilityReasonCode::CurrentChecksAvailable
+        | RuntimeCapabilityReasonCode::SupportUnproven
+        | RuntimeCapabilityReasonCode::PolicyUnproven
+        | RuntimeCapabilityReasonCode::ModelKeyUnproven
+        | RuntimeCapabilityReasonCode::ConfigurationUnproven
+        | RuntimeCapabilityReasonCode::ComputerSourceMissing
+        | RuntimeCapabilityReasonCode::NativeSourceMissing
+        | RuntimeCapabilityReasonCode::ScreenSourceMissing
+        | RuntimeCapabilityReasonCode::SourceUnproven
+        | RuntimeCapabilityReasonCode::SourceExpired
+        | RuntimeCapabilityReasonCode::ProviderDisconnected
+        | RuntimeCapabilityReasonCode::ProviderUnproven
+        | RuntimeCapabilityReasonCode::ProviderExpired => {
+            td_string!(locale, models.capability_unavailable)
+        }
+    }
+}
+
+/// Authenticated-session runtime-capability directory and shared v2 catalog invalidation epoch.
+#[derive(Clone, Copy)]
+pub(crate) struct RuntimeCapabilitiesDirectory {
+    /// Latest validated capability projection from `GET /api/me/capabilities`.
+    pub(crate) response: RwSignal<Option<RuntimeCapabilitiesResponse>>,
+    /// Current read status.
+    pub(crate) status: RwSignal<RuntimeCapabilitiesStatus>,
+    /// Monotonic epoch bumped whenever any v2 model catalog source changes.
+    pub(crate) v2_catalog_epoch: RwSignal<u64>,
+    request_epoch: RwSignal<u64>,
+    #[cfg(target_arch = "wasm32")]
+    sdk_auto_refreshed: RwSignal<BTreeSet<(String, i64)>>,
+    #[cfg(target_arch = "wasm32")]
+    sdk_auto_refresh_in_flight: RwSignal<bool>,
+}
+
+impl RuntimeCapabilitiesDirectory {
+    /// Create a session-scoped directory bound to the authenticated workspace mount.
+    pub(crate) fn new(model_actions: ModelActions) -> Self {
+        let directory = Self {
+            response: RwSignal::new(None),
+            status: RwSignal::new(RuntimeCapabilitiesStatus::Idle),
+            v2_catalog_epoch: RwSignal::new(0),
+            request_epoch: RwSignal::new(0),
+            #[cfg(target_arch = "wasm32")]
+            sdk_auto_refreshed: RwSignal::new(BTreeSet::new()),
+            #[cfg(target_arch = "wasm32")]
+            sdk_auto_refresh_in_flight: RwSignal::new(false),
+        };
+        #[cfg(target_arch = "wasm32")]
+        directory.reload();
+        Effect::new(move |_| {
+            if model_actions.revision.get() > 0 {
+                directory.bump_v2_catalog();
+                directory.reload();
+            }
+        });
+        directory
+    }
+
+    /// Re-read `GET /api/me/capabilities`, ignoring stale in-flight replies.
+    pub(crate) fn reload(self) {
+        let Some(epoch) = self.request_epoch.get_untracked().checked_add(1) else {
+            self.status.set(RuntimeCapabilitiesStatus::Failed);
+            return;
+        };
+        self.request_epoch.set(epoch);
+        self.status.set(RuntimeCapabilitiesStatus::Loading);
+        #[cfg(target_arch = "wasm32")]
+        leptos::task::spawn_local(async move {
+            let result = load_runtime_capabilities().await;
+            self.complete(epoch, result);
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        self.complete(epoch, Err(crate::api::ApiError::Unavailable));
+    }
+
+    fn complete(
+        self,
+        epoch: u64,
+        result: Result<RuntimeCapabilitiesResponse, crate::api::ApiError>,
+    ) -> bool {
+        if self.request_epoch.try_get_untracked() != Some(epoch) {
+            return false;
+        }
+        match result {
+            Ok(projection) => {
+                _ = self.response.try_set(Some(projection));
+                _ = self.status.try_set(RuntimeCapabilitiesStatus::Ready);
+            }
+            Err(_) => {
+                _ = self.status.try_set(RuntimeCapabilitiesStatus::Failed);
+            }
+        }
+        true
+    }
+
+    /// Notify mounted v2 model pickers and settings sections to re-read their catalogs.
+    pub(crate) fn bump_v2_catalog(self) {
+        self.v2_catalog_epoch
+            .try_update(|value| *value = value.saturating_add(1));
+    }
+
+    /// Look up one capability entry reactively.
+    pub(crate) fn entry(self, id: RuntimeCapabilityId) -> Option<RuntimeCapabilityEntry> {
+        self.response.with(|response| {
+            response
+                .as_ref()
+                .and_then(|res| res.capabilities().iter().find(|entry| entry.id() == id))
+                .copied()
+        })
+    }
+
+    /// Look up one capability entry without tracking reactive dependencies.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn entry_untracked(self, id: RuntimeCapabilityId) -> Option<RuntimeCapabilityEntry> {
+        self.response.with_untracked(|response| {
+            response
+                .as_ref()
+                .and_then(|res| res.capabilities().iter().find(|entry| entry.id() == id))
+                .copied()
+        })
+    }
+
+    /// True iff `model_selection_v2` is projected as `Ready` on the current host.
+    pub(crate) fn model_selection_v2_ready(self) -> bool {
+        self.entry(RuntimeCapabilityId::ModelSelectionV2)
+            .is_some_and(|entry| entry.state() == RuntimeCapabilityState::Ready)
+    }
+
+    /// Non-reactive variant of `model_selection_v2_ready`.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn model_selection_v2_ready_untracked(self) -> bool {
+        self.entry_untracked(RuntimeCapabilityId::ModelSelectionV2)
+            .is_some_and(|entry| entry.state() == RuntimeCapabilityState::Ready)
+    }
+
+    /// Guarded one-shot SDK gateway catalog auto-refresh for known connections when the
+    /// `model_sdk_gateway` capability is `ProviderUnproven` (or when an active connection has no
+    /// cached models yet). Never retries on error.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn maybe_auto_refresh_sdk_gateway_connections(
+        self,
+        connections: &[SdkGatewayConnectionSummary],
+    ) {
+        let targets = self
+            .sdk_auto_refreshed
+            .try_update(|attempted| {
+                select_unproven_sdk_auto_refresh_targets(connections, attempted)
+            })
+            .unwrap_or_default();
+        if targets.is_empty() {
+            return;
+        }
+        leptos::task::spawn_local(async move {
+            let mut any_ok = false;
+            for (connection_id, revision) in targets {
+                if refresh_sdk_gateway_model_catalog(&connection_id, revision)
+                    .await
+                    .is_ok()
+                {
+                    any_ok = true;
+                }
+            }
+            if any_ok {
+                self.bump_v2_catalog();
+                self.reload();
+            }
+        });
+    }
+
+    /// Guarded one-shot SDK gateway auto-refresh triggered when opening a v2 model picker while
+    /// `model_sdk_gateway == (Unavailable, ProviderUnproven)`.
+    pub(crate) fn maybe_auto_refresh_sdk_gateway_from_picker(self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let unproven = self
+                .entry_untracked(RuntimeCapabilityId::ModelSdkGateway)
+                .is_some_and(|entry| {
+                    entry.state() == RuntimeCapabilityState::Unavailable
+                        && entry.reason_code() == RuntimeCapabilityReasonCode::ProviderUnproven
+                });
+            if !unproven || self.sdk_auto_refresh_in_flight.get_untracked() {
+                return;
+            }
+            self.sdk_auto_refresh_in_flight.set(true);
+            leptos::task::spawn_local(async move {
+                let list = list_sdk_gateway_connections().await;
+                _ = self.sdk_auto_refresh_in_flight.try_set(false);
+                if let Ok(list) = list {
+                    self.maybe_auto_refresh_sdk_gateway_connections(&list.connections);
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use openmybot_contracts::runtime_capabilities::{
+        ORDERED_RUNTIME_CAPABILITY_IDS, RuntimeCapabilityHostMode,
+    };
+
+    use super::*;
+
+    fn entry(
+        id: RuntimeCapabilityId,
+        reason: RuntimeCapabilityReasonCode,
+    ) -> RuntimeCapabilityEntry {
+        RuntimeCapabilityEntry::try_new(id, reason.state(), reason).expect("closed state/reason")
+    }
+
+    #[test]
+    fn source_surface_policy_matches_truth_table_for_every_blocker_and_interactive_state() {
+        assert_eq!(
+            source_surface_policy(RuntimeCapabilitiesStatus::Idle, None),
+            SourceSurfacePolicy::Loading
+        );
+        assert_eq!(
+            source_surface_policy(RuntimeCapabilitiesStatus::Loading, None),
+            SourceSurfacePolicy::Loading
+        );
+        assert_eq!(
+            source_surface_policy(RuntimeCapabilitiesStatus::Failed, None),
+            SourceSurfacePolicy::LoadFailed
+        );
+
+        // Ready -> full interactive
+        assert_eq!(
+            source_surface_policy(
+                RuntimeCapabilitiesStatus::Ready,
+                Some(entry(
+                    RuntimeCapabilityId::ModelSdkGateway,
+                    RuntimeCapabilityReasonCode::CurrentChecksAvailable,
+                )),
+            ),
+            SourceSurfacePolicy::Interactive {
+                can_refresh_catalog: true,
+                needs_onboarding: false,
+                provider_unproven: false,
+                provider_expired: false,
+            }
+        );
+
+        // ModelKeyMissing -> onboarding interactive (no catalog refresh yet)
+        assert_eq!(
+            source_surface_policy(
+                RuntimeCapabilitiesStatus::Ready,
+                Some(entry(
+                    RuntimeCapabilityId::ModelSdkGateway,
+                    RuntimeCapabilityReasonCode::ModelKeyMissing,
+                )),
+            ),
+            SourceSurfacePolicy::Interactive {
+                can_refresh_catalog: false,
+                needs_onboarding: true,
+                provider_unproven: false,
+                provider_expired: false,
+            }
+        );
+
+        // ProviderUnproven -> interactive with catalog refresh enabled
+        assert_eq!(
+            source_surface_policy(
+                RuntimeCapabilitiesStatus::Ready,
+                Some(entry(
+                    RuntimeCapabilityId::ModelSdkGateway,
+                    RuntimeCapabilityReasonCode::ProviderUnproven,
+                )),
+            ),
+            SourceSurfacePolicy::Interactive {
+                can_refresh_catalog: true,
+                needs_onboarding: false,
+                provider_unproven: true,
+                provider_expired: false,
+            }
+        );
+
+        // ProviderExpired / ProviderDisconnected -> interactive re-login/disconnect
+        for reason in [
+            RuntimeCapabilityReasonCode::ProviderExpired,
+            RuntimeCapabilityReasonCode::ProviderDisconnected,
+        ] {
+            assert_eq!(
+                source_surface_policy(
+                    RuntimeCapabilitiesStatus::Ready,
+                    Some(entry(RuntimeCapabilityId::ModelSdkGateway, reason)),
+                ),
+                SourceSurfacePolicy::Interactive {
+                    can_refresh_catalog: true,
+                    needs_onboarding: false,
+                    provider_unproven: false,
+                    provider_expired: true,
+                }
+            );
+        }
+
+        // All hard-blocked reasons collapse to ReadOnlyBlocked (zero writes, zero reads)
+        for (id, reason) in [
+            (
+                RuntimeCapabilityId::ModelSdkGateway,
+                RuntimeCapabilityReasonCode::PlatformUnimplemented,
+            ),
+            (
+                RuntimeCapabilityId::ModelSdkGateway,
+                RuntimeCapabilityReasonCode::IndependentApiMissing,
+            ),
+            (
+                RuntimeCapabilityId::ModelSdkGateway,
+                RuntimeCapabilityReasonCode::SupportUnproven,
+            ),
+            (
+                RuntimeCapabilityId::ModelSdkGateway,
+                RuntimeCapabilityReasonCode::ReleaseDependencyMissing,
+            ),
+            (
+                RuntimeCapabilityId::ModelSdkGateway,
+                RuntimeCapabilityReasonCode::ReleaseDependencyUnproven,
+            ),
+            (
+                RuntimeCapabilityId::ModelSdkGateway,
+                RuntimeCapabilityReasonCode::ProductPermissionRequired,
+            ),
+            (
+                RuntimeCapabilityId::ModelSdkGateway,
+                RuntimeCapabilityReasonCode::ProductPermissionUnproven,
+            ),
+            (
+                RuntimeCapabilityId::ModelSdkGateway,
+                RuntimeCapabilityReasonCode::ModelKeyUnproven,
+            ),
+            (
+                RuntimeCapabilityId::ModelSdkGateway,
+                RuntimeCapabilityReasonCode::ConfigurationMissing,
+            ),
+            (
+                RuntimeCapabilityId::ModelSdkGateway,
+                RuntimeCapabilityReasonCode::ConfigurationInvalid,
+            ),
+            (
+                RuntimeCapabilityId::ModelSdkGateway,
+                RuntimeCapabilityReasonCode::ConfigurationUnproven,
+            ),
+            (
+                RuntimeCapabilityId::ModelAccountBridge,
+                RuntimeCapabilityReasonCode::AccountBridgeSourceBlocked,
+            ),
+            (
+                RuntimeCapabilityId::ModelAccountBridge,
+                RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven,
+            ),
+        ] {
+            assert_eq!(
+                source_surface_policy(RuntimeCapabilitiesStatus::Ready, Some(entry(id, reason))),
+                SourceSurfacePolicy::ReadOnlyBlocked(reason),
+                "{id:?} / {reason:?}"
+            );
+            for locale in [Locale::en, Locale::zh_CN, Locale::ja, Locale::ko] {
+                assert!(!capability_reason_text(locale, reason).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn allow_catalog_in_picker_enforces_v2_ready_and_source_preconditions() {
+        let ready_sdk = entry(
+            RuntimeCapabilityId::ModelSdkGateway,
+            RuntimeCapabilityReasonCode::CurrentChecksAvailable,
+        );
+        let unproven_sdk = entry(
+            RuntimeCapabilityId::ModelSdkGateway,
+            RuntimeCapabilityReasonCode::ProviderUnproven,
+        );
+        let expired_sdk = entry(
+            RuntimeCapabilityId::ModelSdkGateway,
+            RuntimeCapabilityReasonCode::ProviderExpired,
+        );
+        assert!(allow_catalog_in_picker(Some(ready_sdk), true));
+        assert!(allow_catalog_in_picker(Some(unproven_sdk), true));
+        assert!(allow_catalog_in_picker(Some(expired_sdk), true));
+        assert!(!allow_catalog_in_picker(Some(ready_sdk), false));
+        assert!(!allow_catalog_in_picker(None, true));
+
+        for blocked in [
+            entry(
+                RuntimeCapabilityId::ModelSdkGateway,
+                RuntimeCapabilityReasonCode::ModelKeyMissing,
+            ),
+            entry(
+                RuntimeCapabilityId::ModelSdkGateway,
+                RuntimeCapabilityReasonCode::IndependentApiMissing,
+            ),
+            entry(
+                RuntimeCapabilityId::ModelAccountBridge,
+                RuntimeCapabilityReasonCode::AccountBridgeSourceBlocked,
+            ),
+            entry(
+                RuntimeCapabilityId::ModelAccountBridge,
+                RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven,
+            ),
+            entry(
+                RuntimeCapabilityId::ModelAccountBridge,
+                RuntimeCapabilityReasonCode::ReleaseDependencyMissing,
+            ),
+        ] {
+            assert!(!allow_catalog_in_picker(Some(blocked), true), "{blocked:?}");
+        }
+    }
+
+    #[test]
+    fn unproven_auto_refresh_selects_only_ready_enabled_connections_once_per_revision() {
+        let ready = SdkGatewayConnectionSummary {
+            connection_id: "01234567-89ab-4def-8123-456789abcdef".to_owned(),
+            revision: 1,
+            name: "Work".to_owned(),
+            state: SdkGatewayConnectionState::Ready,
+            enabled: true,
+            needs_login: false,
+        };
+        let needs_login = SdkGatewayConnectionSummary {
+            connection_id: "11234567-89ab-4def-8123-456789abcdef".to_owned(),
+            revision: 1,
+            name: "Expired".to_owned(),
+            state: SdkGatewayConnectionState::AuthRequired,
+            enabled: true,
+            needs_login: true,
+        };
+        let disabled = SdkGatewayConnectionSummary {
+            connection_id: "21234567-89ab-4def-8123-456789abcdef".to_owned(),
+            revision: 1,
+            name: "Off".to_owned(),
+            state: SdkGatewayConnectionState::Ready,
+            enabled: false,
+            needs_login: false,
+        };
+        let mut attempted = BTreeSet::new();
+        let list = [ready.clone(), needs_login, disabled];
+        let first = select_unproven_sdk_auto_refresh_targets(&list, &mut attempted);
+        assert_eq!(first, vec![(ready.connection_id.clone(), 1)]);
+        // Repeating on the same (id, revision) never retries.
+        let second = select_unproven_sdk_auto_refresh_targets(&list, &mut attempted);
+        assert!(second.is_empty());
+        // Advancing the connection revision permits one fresh auto-refresh.
+        let mut revised = ready;
+        revised.revision = 2;
+        let third = select_unproven_sdk_auto_refresh_targets(&[revised], &mut attempted);
+        assert_eq!(
+            third,
+            vec![("01234567-89ab-4def-8123-456789abcdef".to_owned(), 2)]
+        );
+    }
+
+    #[test]
+    fn directory_complete_ignores_stale_epochs_and_projects_v2_readiness() {
+        Owner::new().with(|| {
+            let dir = RuntimeCapabilitiesDirectory {
+                response: RwSignal::new(None),
+                status: RwSignal::new(RuntimeCapabilitiesStatus::Idle),
+                v2_catalog_epoch: RwSignal::new(0),
+                request_epoch: RwSignal::new(2),
+            };
+            let entries = ORDERED_RUNTIME_CAPABILITY_IDS.map(|id| {
+                let reason = match id {
+                    RuntimeCapabilityId::ModelSelectionV2
+                    | RuntimeCapabilityId::ModelSdkGateway => {
+                        RuntimeCapabilityReasonCode::CurrentChecksAvailable
+                    }
+                    _ => RuntimeCapabilityReasonCode::IndependentApiMissing,
+                };
+                entry(id, reason)
+            });
+            let response = RuntimeCapabilitiesResponse::try_new(
+                RuntimeCapabilityHostMode::DesktopLocal,
+                "rev-1".to_owned(),
+                entries,
+            )
+            .expect("valid capabilities response");
+
+            assert!(!dir.complete(1, Ok(response.clone())));
+            assert!(!dir.model_selection_v2_ready_untracked());
+
+            assert!(dir.complete(2, Ok(response)));
+            assert_eq!(dir.status.get_untracked(), RuntimeCapabilitiesStatus::Ready);
+            assert!(dir.model_selection_v2_ready_untracked());
+            assert_eq!(
+                dir.entry_untracked(RuntimeCapabilityId::ModelSdkGateway)
+                    .map(RuntimeCapabilityEntry::state),
+                Some(RuntimeCapabilityState::Ready)
+            );
+        });
+    }
+}

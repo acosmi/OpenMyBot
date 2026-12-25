@@ -127,6 +127,7 @@ pub fn Textarea(
             }
         ></textarea>
     }
+    .into_any()
 }
 
 fn assert_combobox_controls(id: &str) {

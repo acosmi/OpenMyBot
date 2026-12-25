@@ -1,11 +1,11 @@
 //! Shared conversation presentation; intent freezing and requests stay with their existing owners.
 use leptos::prelude::*;
-use openbot_contracts::agent::AgentProfile;
+use openmybot_contracts::agent::AgentProfile;
 
 use crate::{
     i18n::{t, t_string, use_i18n},
     icons::Icon,
-    primitives::{Avatar, AvatarSize, IconSize, IconView},
+    primitives::{Avatar, AvatarSize, BrandMark, IconSize, IconView, bot_mascot_src},
 };
 
 /// Only an authorized, actually selected assistant receives an identity avatar.
@@ -21,8 +21,19 @@ pub(crate) fn AssistantIdentity(
         <header class="ob-assistant-identity" data-size=move || if compact.get().unwrap_or(false) { "active" } else { "empty" }>
             <div class="ob-assistant-identity-avatar" aria-hidden="true">
                 {move || profile.get().map_or_else(
-                    || view! { <IconView icon=Icon::Brain size=IconSize::Navigation /> }.into_any(),
-                    |agent| view! { <Avatar principal_id=agent.avatar_seed name=agent.name size=AvatarSize::Large /> }.into_any(),
+                    || view! { <BrandMark /> }.into_any(),
+                    |agent| {
+                        let mascot = bot_mascot_src(&agent.avatar_seed, Some(&agent.name));
+                        view! {
+                            <Avatar
+                                principal_id=agent.avatar_seed
+                                name=agent.name
+                                image_src=mascot
+                                size=AvatarSize::Large
+                            />
+                        }
+                        .into_any()
+                    },
                 )}
             </div>
             <div class="ob-assistant-identity-copy">
@@ -55,10 +66,37 @@ pub(crate) fn DraftSuggestions(
 ) -> impl IntoView {
     let i18n = use_i18n();
     view! {
-        <div class="ob-draft-suggestions" aria-label=move || t_string!(i18n, home.suggestions_label).to_owned()>
-            <button type="button" disabled=move || disabled.get() on:click=move |_| on_choose.run(t_string!(i18n, home.suggestion_examine).to_owned())>{move || t!(i18n, home.suggestion_examine)}</button>
-            <button type="button" disabled=move || disabled.get() on:click=move |_| on_choose.run(t_string!(i18n, home.suggestion_plan).to_owned())>{move || t!(i18n, home.suggestion_plan)}</button>
-            <button type="button" disabled=move || disabled.get() on:click=move |_| on_choose.run(t_string!(i18n, home.suggestion_review).to_owned())>{move || t!(i18n, home.suggestion_review)}</button>
+        <div
+            class="ob-suggestion-list"
+            aria-label=move || t_string!(i18n, home.suggestions_label).to_owned()
+        >
+            <button
+                type="button"
+                class="ob-suggestion-item"
+                disabled=move || disabled.get()
+                on:click=move |_| on_choose.run(t_string!(i18n, home.suggestion_examine).to_owned())
+            >
+                <span>{move || t!(i18n, home.suggestion_examine)}</span>
+                <IconView icon=Icon::ArrowUpRight size=IconSize::Inline />
+            </button>
+            <button
+                type="button"
+                class="ob-suggestion-item"
+                disabled=move || disabled.get()
+                on:click=move |_| on_choose.run(t_string!(i18n, home.suggestion_plan).to_owned())
+            >
+                <span>{move || t!(i18n, home.suggestion_plan)}</span>
+                <IconView icon=Icon::ArrowUpRight size=IconSize::Inline />
+            </button>
+            <button
+                type="button"
+                class="ob-suggestion-item"
+                disabled=move || disabled.get()
+                on:click=move |_| on_choose.run(t_string!(i18n, home.suggestion_review).to_owned())
+            >
+                <span>{move || t!(i18n, home.suggestion_review)}</span>
+                <IconView icon=Icon::ArrowUpRight size=IconSize::Inline />
+            </button>
         </div>
     }
 }

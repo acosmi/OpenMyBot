@@ -1,20 +1,20 @@
 use crate::{DaemonError, config, delegation::OmbDelegationAuthority, pg::Postgres, tenant};
 use omb_hostdriver::HostDriver;
-use openbot_application::{
+use openmybot_application::{
     ProviderAdapter, ProviderExtensionKey, RunTerminalSubscriber,
     tenant::package::{
         LoadedTenantPackage, TenantPackageAudienceContext, synchronize_tenant_package,
     },
 };
-use openbot_computer::screen::{
+use openmybot_computer::screen::{
     DEFAULT_SCREEN_VIEWERS_PER_STREAM, ScreenHub, ScreenSessionService,
 };
-use openbot_contracts::ids::{ActorId, DeploymentId, TenantId};
-use openbot_domain::{
+use openmybot_contracts::ids::{ActorId, DeploymentId, TenantId};
+use openmybot_domain::{
     remote_callback::RemoteRunAssertionSigner,
     vault::{ApplicationKeyPurpose, KeyVersion, SecretBytes, WrappingKey, derive_application_key},
 };
-use openbot_infra::{
+use openmybot_infra::{
     application_assembly::{
         ChannelRoutingProviderInput, PostgresApplicationAssembly, PostgresApplicationAssemblyInput,
         assemble_postgres_application,
@@ -34,7 +34,7 @@ use openbot_infra::{
     ui_preferences::PostgresUiPreferenceAdministration,
     vault::CredentialRecordVault,
 };
-use openbot_server::SingleUserAuthResolver;
+use openmybot_server::SingleUserAuthResolver;
 use std::{path::Path, sync::Arc, time::Duration};
 
 pub(crate) struct Prepared {
@@ -55,7 +55,7 @@ pub(crate) async fn prepare(
     let pool = pool::connect(&database)
         .await
         .map_err(|_| DaemonError::EngineInitializationFailed)?;
-    openbot_server::database::initialize(&pool)
+    openmybot_server::database::initialize(&pool)
         .await
         .map_err(|_| DaemonError::EngineInitializationFailed)?;
     if !initialize_single_user(&pool, true)
@@ -201,11 +201,12 @@ pub(crate) async fn assemble(
         )
         .map_err(|_| DaemonError::EngineAssemblyFailed)?,
     );
-    let recovery_gate = openbot_infra::recovery_control::RecoveryReadGate::outside_recovery_domain(
-        &pool,
-        &deployment,
-        &tenant,
-    );
+    let recovery_gate =
+        openmybot_infra::recovery_control::RecoveryReadGate::outside_recovery_domain(
+            &pool,
+            &deployment,
+            &tenant,
+        );
     let assembly = assemble_postgres_application(PostgresApplicationAssemblyInput {
         recovery_gate: recovery_gate.clone(),
         pool: pool.clone(),

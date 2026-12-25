@@ -19,12 +19,12 @@ use crate::{
 };
 use omb_hostdriver::{HostDriverConfig, Limits, WorkspaceRoots};
 use omb_store::{ChannelKind, testkit};
-use openbot_application::RunTerminalNotice;
-use openbot_contracts::{
+use openmybot_application::RunTerminalNotice;
+use openmybot_contracts::{
     command::ThreadHistoryRole,
     ids::{ActorId, RunId, ThreadId, thread::ThreadIdentity},
 };
-use openbot_infra::auth::single_user::SINGLE_USER_ACTOR_ID;
+use openmybot_infra::auth::single_user::SINGLE_USER_ACTOR_ID;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{

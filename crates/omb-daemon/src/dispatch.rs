@@ -4,8 +4,10 @@ use omb_store::{
     Claim, DispatchCoalescing, DispatchItem, DispatchOutcome, claim_dispatch, expire_pending,
     lock_dispatch, record_dispatch,
 };
-use openbot_application::{BeginDelegatedThreadRun, DelegatedRunEntry, DelegatedUntrustedMaterial};
-use openbot_contracts::{
+use openmybot_application::{
+    BeginDelegatedThreadRun, DelegatedRunEntry, DelegatedUntrustedMaterial,
+};
+use openmybot_contracts::{
     auth::DelegationSource,
     command::ThreadRunStarted,
     error::AppError,

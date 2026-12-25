@@ -2,7 +2,7 @@
 
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
-use openbot_contracts::mcp::{
+use openmybot_contracts::mcp::{
     McpAdminPage, McpCustomServerRegistration, McpOAuthClientRegistration, McpServerMutation,
     PluginGrantKind, PluginGrantMutation,
 };
@@ -176,7 +176,7 @@ pub(crate) async fn register_client(
             .await
             .map_err(|_| ApiError::Network)?;
         if response.status() != 200 {
-            return Err(super::status_error(response.status()));
+            return Err(super::response_error(&response).await);
         }
         let body = response
             .text()
@@ -201,7 +201,7 @@ pub(crate) async fn begin_connection(id: &str) -> Result<String, ApiError> {
         None,
     )
     .await?;
-    let authorization: openbot_contracts::mcp::McpOAuthAuthorization =
+    let authorization: openmybot_contracts::mcp::McpOAuthAuthorization =
         serde_json::from_value(value).map_err(|_| ApiError::InvalidResponse)?;
     #[cfg(any(target_arch = "wasm32", test))]
     super::validate_authorization_target(&authorization.authorization_url)?;
@@ -287,7 +287,7 @@ pub(crate) async fn request(
         // 202 is an unknown commit, never a success receipt. Only an acknowledged write refreshes;
         // an ordinary list read cannot release the authenticated owner's unknown-effect latch.
         if response.status() != 200 {
-            return Err(super::status_error(response.status()));
+            return Err(super::response_error(&response).await);
         }
         let text = response
             .text()

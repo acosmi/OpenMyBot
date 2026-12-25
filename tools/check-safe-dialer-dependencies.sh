@@ -11,7 +11,7 @@ if [[ ${RING_PREGENERATE_ASM+x} ]]; then
   fail 'RING_PREGENERATE_ASM 不得由构建环境注入；正常 crates.io build 必须消费锁定 pregenerated 产物'
 fi
 
-normal_tree=$(cargo tree -p openbot-infra -e normal --prefix none --locked)
+normal_tree=$(cargo tree -p openmybot-infra -e normal --prefix none --locked)
 for exact in \
   'ipnet v2.12.1' \
   'ring v0.17.14' \
@@ -24,16 +24,16 @@ for exact in \
 done
 
 if grep -Eq '^(reqwest|native-tls|aws-lc-rs|aws-lc-sys) v' <<< "$normal_tree"; then
-  fail 'openbot-infra 图出现第二 HTTP/TLS 路径（reqwest/native-tls/aws-lc）'
+  fail 'openmybot-infra 图出现第二 HTTP/TLS 路径（reqwest/native-tls/aws-lc）'
 fi
 
 # W-7b 按 R29 另立审计后为 SAML XMLDSig 引入 OpenSSL；它不是 safe dialer TLS 后端。
 # 源码调用面必须仍然只在 saml.rs，若扩到 HTTP/client 代码则本 guard 先红。
 openssl_callers=$(rg -l 'openssl::' crates/*/src --glob '*.rs' | sort)
-[[ "$openssl_callers" == 'crates/openbot-infra/src/auth/sso/saml.rs' ]] \
+[[ "$openssl_callers" == 'crates/openmybot-infra/src/auth/sso/saml.rs' ]] \
   || fail "OpenSSL 调用面越出 SAML XML/cert 校验：[$openssl_callers]"
 
-feature_tree=$(cargo tree -p openbot-infra -e features --prefix none --locked)
+feature_tree=$(cargo tree -p openmybot-infra -e features --prefix none --locked)
 grep -qxF 'rustls feature "ring"' <<< "$feature_tree" || fail 'rustls ring feature 未启用'
 for forbidden in \
   'rustls feature "aws_lc_rs"' \
@@ -66,8 +66,8 @@ def require(ok, detail):
 
 hits = [line.rstrip("\n").split(":", 2) for line in os.fdopen(3)]
 require(len({row[0] for row in hits}) == 25, "expected 23 audited paths plus two fixture sites")
-desktop = Path("crates/openbot-desktop/src")
-bridge = Path("crates/openbot-account-bridge/src")
+desktop = Path("crates/openmybot-desktop/src")
+bridge = Path("crates/openmybot-account-bridge/src")
 pg = desktop / "recovery/tests.rs"
 fake = bridge / "fake_plugin.rs"
 
@@ -105,12 +105,57 @@ charge(pg, mac + "#[test]\nfn t046_65_child_registers_and_waits() {",
 edge(bridge / "lib.rs", "fake_plugin", '#[cfg(feature = "fake-plugin")]\npub mod fake_plugin;')
 packages = json.loads(subprocess.check_output(
     ["cargo", "metadata", "--format-version", "1", "--locked", "--no-deps"]))["packages"]
-name = "openbot-account-bridge"
+name = "openmybot-account-bridge"
 plugin, = [p for p in packages if p["name"] == name]
 require(plugin["features"] == {"default": [], "fake-plugin": ["tokio/io-std"]},
         "fake plugin feature graph changed")
-require(not any(d["name"] == name and d["kind"] != "dev" for p in packages for d in p["dependencies"]),
-        "account bridge acquired a normal/build consumer; review its release graph")
+non_dev = [
+    (
+        p["name"],
+        d.get("kind"),
+        d["optional"],
+        d.get("target"),
+        d["uses_default_features"],
+        d["features"],
+    )
+    for p in packages
+    for d in p["dependencies"]
+    if d["name"] == name and d.get("kind") != "dev"
+]
+require(
+    non_dev == [("openmybot-desktop", None, True, 'cfg(target_os = "macos")', True, [])],
+    f"account bridge normal/build consumer set drifted: {non_dev}",
+)
+require(
+    not any(
+        "fake-plugin" in item
+        for p in packages
+        if p["name"] != name
+        for feat_name, vals in p["features"].items()
+        for item in [feat_name, *vals]
+    ),
+    "workspace feature activated fake-plugin",
+)
+release_tree = subprocess.check_output(
+    [
+        "cargo",
+        "tree",
+        "-p",
+        "openmybot-desktop",
+        "--features",
+        "desktop-launcher",
+        "--target",
+        "aarch64-apple-darwin",
+        "-e",
+        "normal,build",
+        "-f",
+        "{p} {f}",
+        "--locked",
+        "--offline",
+    ],
+    text=True,
+)
+require("fake-plugin" not in release_tree, "release graph enabled fake-plugin")
 require([(t["name"], t.get("required-features")) for t in plugin["targets"] if "bin" in t["kind"]]
         == [("fake-account-bridge-plugin", ["fake-plugin"])], "fake plugin executable gate drift")
 # Match incoming module edges, not just filenames. No other target, path attribute
@@ -155,27 +200,27 @@ PY
 expected_callers_list=(
   crates/omb-channels/src/testkit.rs # 测试夹具 PR #243（testkit feature 模块，命中在其 #[cfg(test)] mod tests 内）
   crates/omb-daemon/src/delegation.rs # 测试夹具 FIX-OMB-009-2（命中在其 #[cfg(test)] mod fixture 的回环 PG 代理内）
-  crates/openbot-computer/src/engine/process.rs
-  crates/openbot-desktop/src/postgres_sidecar.rs
-  crates/openbot-desktop/src/tauri_host/approval_preference_local_tests.rs # 测试夹具 PR #147
-  crates/openbot-infra/src/artifact_read_authority/save_receipt_tests.rs # 测试夹具 PR #141
-  crates/openbot-infra/src/artifact_read_authority/tests.rs # 测试夹具 PR #131
-  crates/openbot-infra/src/db/pool/owner.rs # V7-IMPL-045 R475-B：mod capture_io 只惰性连接原 127.0.0.1:port 本机 socket
-  crates/openbot-infra/src/mcp/selected_target_tests.rs # 测试夹具 PR #118
-  crates/openbot-infra/src/net/safe_http.rs
-  crates/openbot-infra/src/provider/custom.rs # 测试夹具 mod v2_vault_tests，PR #171
-  crates/openbot-server/src/auth/gateway_authorization_journal_tests/support.rs # 测试夹具 PR #174
-  crates/openbot-server/src/auth/gateway_callback_rendezvous_tests.rs # 测试夹具 PR #178
-  crates/openbot-server/src/auth/gateway_registration_dispatch_tests.rs # 测试夹具 PR #175
-  crates/openbot-server/src/auth/gateway_token_dispatch_tests.rs # 测试夹具 PR #179
-  crates/openbot-server/src/auth/thread_history_management_tests.rs # 测试夹具 PR #181
-  crates/openbot-server/src/config/single_user_transport_tests.rs # 测试夹具 PR #232
-  crates/openbot-server/src/http/approvals.rs
-  crates/openbot-server/src/http/artifact_save_receipt_tests.rs # 测试夹具 PR #141
-  crates/openbot-server/src/http/channels.rs
-  crates/openbot-server/src/http/screen.rs
-  crates/openbot-server/src/http/threads.rs
-  crates/openbot-server/src/http/transport_gate.rs
+  crates/openmybot-computer/src/engine/process.rs
+  crates/openmybot-desktop/src/postgres_sidecar.rs
+  crates/openmybot-desktop/src/tauri_host/approval_preference_local_tests.rs # 测试夹具 PR #147
+  crates/openmybot-infra/src/artifact_read_authority/save_receipt_tests.rs # 测试夹具 PR #141
+  crates/openmybot-infra/src/artifact_read_authority/tests.rs # 测试夹具 PR #131
+  crates/openmybot-infra/src/db/pool/owner.rs # V7-IMPL-045 R475-B：mod capture_io 只惰性连接原 127.0.0.1:port 本机 socket
+  crates/openmybot-infra/src/mcp/selected_target_tests.rs # 测试夹具 PR #118
+  crates/openmybot-infra/src/net/safe_http.rs
+  crates/openmybot-infra/src/provider/custom.rs # 测试夹具 mod v2_vault_tests，PR #171
+  crates/openmybot-server/src/auth/gateway_authorization_journal_tests/support.rs # 测试夹具 PR #174
+  crates/openmybot-server/src/auth/gateway_callback_rendezvous_tests.rs # 测试夹具 PR #178
+  crates/openmybot-server/src/auth/gateway_registration_dispatch_tests.rs # 测试夹具 PR #175
+  crates/openmybot-server/src/auth/gateway_token_dispatch_tests.rs # 测试夹具 PR #179
+  crates/openmybot-server/src/auth/thread_history_management_tests.rs # 测试夹具 PR #181
+  crates/openmybot-server/src/config/single_user_transport_tests.rs # 测试夹具 PR #232
+  crates/openmybot-server/src/http/approvals.rs
+  crates/openmybot-server/src/http/artifact_save_receipt_tests.rs # 测试夹具 PR #141
+  crates/openmybot-server/src/http/channels.rs
+  crates/openmybot-server/src/http/screen.rs
+  crates/openmybot-server/src/http/threads.rs
+  crates/openmybot-server/src/http/transport_gate.rs
 )
 expected_callers=$(printf '%s\n' "${expected_callers_list[@]}")
 [[ "$network_callers" == "$expected_callers" ]] \
@@ -184,7 +229,7 @@ expected_callers=$(printf '%s\n' "${expected_callers_list[@]}")
 # The per-scope proxy owns only its loopback listener and authenticated framing. Its sole outgoing
 # capability is the private ProxyHop returned by SafeDialer; DNS/connect/HTTP handshakes stay above.
 proxy_hop_callers=$(rg -l 'connect_proxy_hop\(|\.into_tunnel\(' crates/*/src --glob '*.rs' | sort)
-expected_proxy_hop_callers=$'crates/openbot-infra/src/net/safe_http.rs\ncrates/openbot-infra/src/net/scope_gateway.rs'
+expected_proxy_hop_callers=$'crates/openmybot-infra/src/net/safe_http.rs\ncrates/openmybot-infra/src/net/scope_gateway.rs'
 [[ "$proxy_hop_callers" == "$expected_proxy_hop_callers" ]] \
   || fail "scope proxy hop escaped its two owning modules: [$proxy_hop_callers]"
 
@@ -199,19 +244,19 @@ fi
 # Pin each count and require every caller to remain after the unique cfg(test) module marker.
 # Screen另有test-only fixture常量，不能把它的cfg误当作测试模块起点。实际七个tests模块均在文件末尾。
 test_only_network_files=(
-  crates/openbot-computer/src/engine/process.rs
-  crates/openbot-desktop/src/postgres_sidecar.rs
-  crates/openbot-server/src/http/approvals.rs
-  crates/openbot-server/src/http/channels.rs
-  crates/openbot-server/src/http/screen.rs
-  crates/openbot-server/src/http/threads.rs
-  crates/openbot-server/src/http/transport_gate.rs
+  crates/openmybot-computer/src/engine/process.rs
+  crates/openmybot-desktop/src/postgres_sidecar.rs
+  crates/openmybot-server/src/http/approvals.rs
+  crates/openmybot-server/src/http/channels.rs
+  crates/openmybot-server/src/http/screen.rs
+  crates/openmybot-server/src/http/threads.rs
+  crates/openmybot-server/src/http/transport_gate.rs
 )
 for file in "${test_only_network_files[@]}"; do
   test_module_line=$(awk 'previous == "#[cfg(test)]" && $0 == "mod tests {" { print NR - 1 } { previous = $0 }' "$file")
   client_lines=$(rg -n 'TcpStream::connect|lookup_host\(|TlsConnector|http1::handshake|reqwest::|hyper::client|tokio_rustls' "$file" | cut -d: -f1)
   expected_count=1
-  if [[ "$file" == crates/openbot-desktop/src/postgres_sidecar.rs ]]; then expected_count=2; fi
+  if [[ "$file" == crates/openmybot-desktop/src/postgres_sidecar.rs ]]; then expected_count=2; fi
   actual_count=$(wc -l <<< "$client_lines" | tr -d ' ')
   [[ "$test_module_line" =~ ^[0-9]+$ && "$actual_count" -eq "$expected_count" ]] \
     || fail "test-only loopback client 数量漂移：file=$file cfg=[$test_module_line] callers=[$client_lines]"
@@ -222,7 +267,7 @@ for file in "${test_only_network_files[@]}"; do
 done
 
 # provider/custom.rs 的唯一回环探针在其 #[cfg(test)] mod v2_vault_tests 内；生产段再出现出网调用即红。
-custom_file=crates/openbot-infra/src/provider/custom.rs
+custom_file=crates/openmybot-infra/src/provider/custom.rs
 custom_test_module_line=$(awk 'previous == "#[cfg(test)]" && $0 == "mod v2_vault_tests {" { print NR - 1 } { previous = $0 }' "$custom_file")
 custom_client_lines=$(rg -n 'TcpStream::connect|lookup_host\(|TlsConnector|http1::handshake|reqwest::|hyper::client|tokio_rustls' "$custom_file" | cut -d: -f1)
 [[ "$custom_test_module_line" =~ ^[0-9]+$ && "$custom_client_lines" =~ ^[0-9]+$ ]] \

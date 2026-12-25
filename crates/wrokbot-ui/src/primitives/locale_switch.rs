@@ -1,8 +1,8 @@
-//! Two-locale APG menu-button switch synchronized through `leptos_i18n`.
+//! Four-locale APG menu-button switch synchronized through `leptos_i18n`.
 
 use leptos::prelude::*;
 use leptos::{ev::KeyboardEvent, html};
-use openbot_contracts::ui::UiLocale;
+use openmybot_contracts::ui::UiLocale;
 
 use crate::i18n::{Locale, t, use_i18n};
 use crate::icons::Icon;
@@ -10,15 +10,21 @@ use crate::preferences::use_ui_preferences;
 
 use super::{IconSize, IconView};
 
-/// Switch between the two first-release locales without reloading the bundle.
+const ORDERED_LOCALES: [Locale; 4] = [Locale::en, Locale::zh_CN, Locale::ja, Locale::ko];
+
+/// Switch between the four supported locales without reloading the bundle.
 #[component]
 pub fn LocaleSwitch(#[prop(into)] id: String) -> impl IntoView {
     assert_dom_id(&id);
     let i18n = use_i18n();
     let open = RwSignal::new(false);
     let trigger_ref = NodeRef::<html::Button>::new();
-    let en_ref = NodeRef::<html::Button>::new();
-    let zh_ref = NodeRef::<html::Button>::new();
+    let option_refs = [
+        NodeRef::<html::Button>::new(),
+        NodeRef::<html::Button>::new(),
+        NodeRef::<html::Button>::new(),
+        NodeRef::<html::Button>::new(),
+    ];
     let label_id = format!("{id}-label");
     let current_id = format!("{id}-current");
     let labelled_by = format!("{label_id} {current_id}");
@@ -28,7 +34,7 @@ pub fn LocaleSwitch(#[prop(into)] id: String) -> impl IntoView {
         if open.get_untracked() {
             open.set(false);
         } else {
-            open_locale_menu(open, i18n.get_locale_untracked(), en_ref, zh_ref);
+            open_locale_menu(open, i18n.get_locale_untracked(), option_refs);
         }
     };
     view! {
@@ -48,7 +54,7 @@ pub fn LocaleSwitch(#[prop(into)] id: String) -> impl IntoView {
                     match event.key().as_str() {
                         "ArrowDown" | "ArrowUp" | "Enter" | " " => {
                             event.prevent_default();
-                            open_locale_menu(open, i18n.get_locale_untracked(), en_ref, zh_ref);
+                            open_locale_menu(open, i18n.get_locale_untracked(), option_refs);
                         }
                         "Escape" => open.set(false),
                         _ => {}
@@ -63,85 +69,95 @@ pub fn LocaleSwitch(#[prop(into)] id: String) -> impl IntoView {
             </button>
             <Show when=move || open.get()>
                 <div class="ob-locale-menu" role="menu" aria-labelledby=menu_label_id.clone()>
-                    <button
-                        type="button"
-                        class="ob-locale-option"
-                        node_ref=en_ref
-                        role="menuitemradio"
-                        aria-checked=move || if i18n.get_locale() == Locale::en { "true" } else { "false" }
-                        aria-current=move || (i18n.get_locale() == Locale::en).then_some("true")
-                        tabindex="-1"
-                        on:click=move |_| choose_locale(i18n, Locale::en, open, trigger_ref)
-                        on:keydown=move |event| {
-                            handle_menu_key(
-                                event,
-                                Locale::en,
-                                i18n,
-                                open,
-                                trigger_ref,
-                                en_ref,
-                                zh_ref,
-                            );
-                        }
-                    >
-                        <span>{move || t!(i18n, shell.language_english)}</span>
-                        <Show when=move || i18n.get_locale() == Locale::en>
-                            <IconView icon=Icon::Check size=IconSize::Inline />
-                        </Show>
-                    </button>
-                    <button
-                        type="button"
-                        class="ob-locale-option"
-                        node_ref=zh_ref
-                        role="menuitemradio"
-                        aria-checked=move || if i18n.get_locale() == Locale::zh_CN { "true" } else { "false" }
-                        aria-current=move || (i18n.get_locale() == Locale::zh_CN).then_some("true")
-                        tabindex="-1"
-                        on:click=move |_| choose_locale(i18n, Locale::zh_CN, open, trigger_ref)
-                        on:keydown=move |event| {
-                            handle_menu_key(
-                                event,
-                                Locale::zh_CN,
-                                i18n,
-                                open,
-                                trigger_ref,
-                                en_ref,
-                                zh_ref,
-                            );
-                        }
-                    >
-                        <span>{move || t!(i18n, shell.language_simplified_chinese)}</span>
-                        <Show when=move || i18n.get_locale() == Locale::zh_CN>
-                            <IconView icon=Icon::Check size=IconSize::Inline />
-                        </Show>
-                    </button>
+                    {ORDERED_LOCALES
+                        .into_iter()
+                        .zip(option_refs)
+                        .map(|(locale, option_ref)| {
+                            view! {
+                                <button
+                                    type="button"
+                                    class="ob-locale-option"
+                                    node_ref=option_ref
+                                    role="menuitemradio"
+                                    aria-checked=move || if i18n.get_locale() == locale { "true" } else { "false" }
+                                    aria-current=move || (i18n.get_locale() == locale).then_some("true")
+                                    tabindex="-1"
+                                    on:click=move |_| choose_locale(i18n, locale, open, trigger_ref)
+                                    on:keydown=move |event| {
+                                        handle_menu_key(
+                                            event,
+                                            locale,
+                                            i18n,
+                                            open,
+                                            trigger_ref,
+                                            option_refs,
+                                        );
+                                    }
+                                >
+                                    <span>{move || locale_label(i18n, locale)}</span>
+                                    <Show when=move || i18n.get_locale() == locale>
+                                        <IconView icon=Icon::Check size=IconSize::Inline />
+                                    </Show>
+                                </button>
+                            }
+                        })
+                        .collect_view()}
                 </div>
             </Show>
         </div>
     }
+    .into_any()
 }
 
 fn locale_label(i18n: leptos_i18n::I18nContext<Locale>, locale: Locale) -> impl IntoView {
     match locale {
         Locale::en => t!(i18n, shell.language_english).into_any(),
         Locale::zh_CN => t!(i18n, shell.language_simplified_chinese).into_any(),
+        Locale::ja => t!(i18n, shell.language_japanese).into_any(),
+        Locale::ko => t!(i18n, shell.language_korean).into_any(),
     }
 }
 
-fn open_locale_menu(
-    open: RwSignal<bool>,
-    locale: Locale,
-    en_ref: NodeRef<html::Button>,
-    zh_ref: NodeRef<html::Button>,
-) {
+fn locale_index(locale: Locale) -> usize {
+    match locale {
+        Locale::en => 0,
+        Locale::zh_CN => 1,
+        Locale::ja => 2,
+        Locale::ko => 3,
+    }
+}
+
+fn next_menu_locale(current: Locale, key: &str) -> Option<Locale> {
+    let index = locale_index(current);
+    match key {
+        "Home" => Some(ORDERED_LOCALES[0]),
+        "End" => Some(ORDERED_LOCALES[ORDERED_LOCALES.len() - 1]),
+        "ArrowDown" => Some(ORDERED_LOCALES[(index + 1) % ORDERED_LOCALES.len()]),
+        "ArrowUp" => {
+            Some(ORDERED_LOCALES[(index + ORDERED_LOCALES.len() - 1) % ORDERED_LOCALES.len()])
+        }
+        _ => None,
+    }
+}
+
+const fn stored_locale(locale: Locale) -> UiLocale {
+    match locale {
+        Locale::en => UiLocale::En,
+        Locale::zh_CN => UiLocale::ZhCn,
+        Locale::ja => UiLocale::Ja,
+        Locale::ko => UiLocale::Ko,
+    }
+}
+
+fn open_locale_menu(open: RwSignal<bool>, locale: Locale, option_refs: [NodeRef<html::Button>; 4]) {
     open.set(true);
     #[cfg(target_arch = "wasm32")]
     leptos::task::spawn_local_scoped_with_cancellation(async move {
         leptos::task::tick().await;
-        focus_locale(locale, en_ref, zh_ref);
+        focus_locale(locale, option_refs);
     });
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = (locale, en_ref, zh_ref);
+    let _ = (locale, option_refs);
 }
 
 fn choose_locale(
@@ -150,11 +166,7 @@ fn choose_locale(
     open: RwSignal<bool>,
     trigger_ref: NodeRef<html::Button>,
 ) {
-    let stored = match locale {
-        Locale::en => UiLocale::En,
-        Locale::zh_CN => UiLocale::ZhCn,
-    };
-    use_ui_preferences().select_locale(i18n, stored);
+    use_ui_preferences().select_locale(i18n, stored_locale(locale));
     open.set(false);
     focus_button(trigger_ref);
 }
@@ -165,20 +177,15 @@ fn handle_menu_key(
     i18n: leptos_i18n::I18nContext<Locale>,
     open: RwSignal<bool>,
     trigger_ref: NodeRef<html::Button>,
-    en_ref: NodeRef<html::Button>,
-    zh_ref: NodeRef<html::Button>,
+    option_refs: [NodeRef<html::Button>; 4],
 ) {
-    match event.key().as_str() {
-        "ArrowDown" | "ArrowUp" | "Home" | "End" => {
-            event.prevent_default();
-            let next = match event.key().as_str() {
-                "Home" => Locale::en,
-                "End" => Locale::zh_CN,
-                _ if current == Locale::en => Locale::zh_CN,
-                _ => Locale::en,
-            };
-            focus_locale(next, en_ref, zh_ref);
-        }
+    let key = event.key();
+    if let Some(next) = next_menu_locale(current, key.as_str()) {
+        event.prevent_default();
+        focus_locale(next, option_refs);
+        return;
+    }
+    match key.as_str() {
         "Enter" | " " => {
             event.prevent_default();
             choose_locale(i18n, current, open, trigger_ref);
@@ -193,11 +200,8 @@ fn handle_menu_key(
     }
 }
 
-fn focus_locale(locale: Locale, en_ref: NodeRef<html::Button>, zh_ref: NodeRef<html::Button>) {
-    match locale {
-        Locale::en => focus_button(en_ref),
-        Locale::zh_CN => focus_button(zh_ref),
-    }
+fn focus_locale(locale: Locale, option_refs: [NodeRef<html::Button>; 4]) {
+    focus_button(option_refs[locale_index(locale)]);
 }
 
 fn focus_button(reference: NodeRef<html::Button>) {
@@ -237,6 +241,35 @@ mod tests {
             "sidebar-locale-switch-current",
             "settings-locale-switch-current"
         );
+    }
+
+    #[test]
+    fn menu_keyboard_navigation_wraps_all_four_locales_and_maps_wire_values() {
+        assert_eq!(
+            next_menu_locale(Locale::en, "ArrowDown"),
+            Some(Locale::zh_CN)
+        );
+        assert_eq!(
+            next_menu_locale(Locale::zh_CN, "ArrowDown"),
+            Some(Locale::ja)
+        );
+        assert_eq!(next_menu_locale(Locale::ja, "ArrowDown"), Some(Locale::ko));
+        assert_eq!(next_menu_locale(Locale::ko, "ArrowDown"), Some(Locale::en));
+
+        assert_eq!(next_menu_locale(Locale::en, "ArrowUp"), Some(Locale::ko));
+        assert_eq!(next_menu_locale(Locale::ko, "ArrowUp"), Some(Locale::ja));
+        assert_eq!(next_menu_locale(Locale::ja, "ArrowUp"), Some(Locale::zh_CN));
+        assert_eq!(next_menu_locale(Locale::zh_CN, "ArrowUp"), Some(Locale::en));
+
+        for locale in ORDERED_LOCALES {
+            assert_eq!(next_menu_locale(locale, "Home"), Some(Locale::en));
+            assert_eq!(next_menu_locale(locale, "End"), Some(Locale::ko));
+            assert_eq!(next_menu_locale(locale, "Escape"), None);
+        }
+        assert_eq!(stored_locale(Locale::en), UiLocale::En);
+        assert_eq!(stored_locale(Locale::zh_CN), UiLocale::ZhCn);
+        assert_eq!(stored_locale(Locale::ja), UiLocale::Ja);
+        assert_eq!(stored_locale(Locale::ko), UiLocale::Ko);
     }
 
     #[test]

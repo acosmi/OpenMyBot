@@ -69,7 +69,6 @@ struct SidebarContext {
     mobile_description: TextProp,
     on_collapsed_change: Option<UnsyncCallback<bool>>,
     trigger_ref: NodeRef<html::Button>,
-    rail_trigger_ref: NodeRef<html::Button>,
 }
 
 /// Read-only/control handle for shell composition below [`SidebarProvider`].
@@ -79,10 +78,6 @@ pub struct SidebarController {
 }
 
 impl SidebarController {
-    /// The separately mounted desktop rail toggle is a visible return-focus target.
-    pub fn rail_trigger_ref(&self) -> NodeRef<html::Button> {
-        self.context.rail_trigger_ref
-    }
     /// Current responsive presentation.
     pub fn viewport(&self) -> SidebarViewport {
         self.context.viewport.get()
@@ -160,7 +155,6 @@ pub fn SidebarProvider(
         mobile_description,
         on_collapsed_change,
         trigger_ref: NodeRef::new(),
-        rail_trigger_ref: NodeRef::new(),
     };
     install_viewport_observer(context.clone());
     install_shortcut(context.clone());
@@ -226,6 +220,7 @@ pub fn Sidebar(children: Children) -> impl IntoView {
             {modal}
         </aside>
     }
+    .into_any()
 }
 
 // Handle every real link in the mobile nav, including custom account and history links.
@@ -259,6 +254,10 @@ fn close_mobile_on_navigation(event: leptos::ev::MouseEvent, open: RwSignal<bool
 pub fn SidebarTrigger(
     #[prop(optional, into)] id: Option<String>,
     #[prop(into)] aria_label: TextProp,
+    /// When true, this trigger collapses from inside the expanded sidebar and does not claim
+    /// the top-bar return-focus ref.
+    #[prop(optional)]
+    secondary: bool,
 ) -> impl IntoView {
     if let Some(id) = &id {
         assert_dom_id(id);
@@ -271,7 +270,11 @@ pub fn SidebarTrigger(
     let controls_context = context.clone();
     let expanded_context = context.clone();
     let click_context = context.clone();
-    let trigger_node = context.trigger_ref;
+    let trigger_node = if secondary {
+        NodeRef::new()
+    } else {
+        context.trigger_ref
+    };
     view! {
         <button
             id=id
@@ -287,42 +290,43 @@ pub fn SidebarTrigger(
             <IconView icon=Icon::PanelLeft size=IconSize::Navigation />
         </button>
     }
+    .into_any()
 }
 
 /// Brand/top controls slot.
 #[component]
 pub fn SidebarHeader(children: Children) -> impl IntoView {
-    view! { <header class="ob-sidebar-header" on:mousedown=crate::api::desktop_chrome::start_drag>{children()}</header> }
+    view! { <header class="ob-sidebar-header" on:mousedown=crate::api::desktop_chrome::start_drag>{children()}</header> }.into_any()
 }
 
 /// Scrollable primary groups slot.
 #[component]
 pub fn SidebarContent(children: Children) -> impl IntoView {
-    view! { <div class="ob-sidebar-content">{children()}</div> }
+    view! { <div class="ob-sidebar-content">{children()}</div> }.into_any()
 }
 
 /// Bottom-pinned user/settings slot.
 #[component]
 pub fn SidebarFooter(children: Children) -> impl IntoView {
-    view! { <footer class="ob-sidebar-footer">{children()}</footer> }
+    view! { <footer class="ob-sidebar-footer">{children()}</footer> }.into_any()
 }
 
 /// Navigation group.
 #[component]
 pub fn SidebarGroup(children: Children) -> impl IntoView {
-    view! { <div class="ob-sidebar-group">{children()}</div> }
+    view! { <div class="ob-sidebar-group">{children()}</div> }.into_any()
 }
 
 /// Group heading hidden visually in rail state.
 #[component]
 pub fn SidebarGroupLabel(children: Children) -> impl IntoView {
-    view! { <div class="ob-sidebar-group-label">{children()}</div> }
+    view! { <div class="ob-sidebar-group-label">{children()}</div> }.into_any()
 }
 
 /// Semantic navigation list.
 #[component]
 pub fn SidebarNavList(children: Children) -> impl IntoView {
-    view! { <ul class="ob-sidebar-list">{children()}</ul> }
+    view! { <ul class="ob-sidebar-list">{children()}</ul> }.into_any()
 }
 
 /// The one sidebar navigation row: a same-origin link, or a button when the destination is not a
@@ -344,6 +348,9 @@ pub fn SidebarRow(
     /// Leading avatar seed; the avatar is named after the label.
     #[prop(optional, into)]
     avatar: Option<String>,
+    /// Optional same-origin avatar image URL paired with `avatar`.
+    #[prop(optional, into)]
+    avatar_src: Option<String>,
     /// Visible label.
     #[prop(into)]
     label: TextProp,
@@ -362,6 +369,9 @@ pub fn SidebarRow(
     /// Row-end controls.
     #[prop(optional, into)]
     actions: Option<ViewFn>,
+    /// Reveal `actions` on row hover or focus while keeping `<Menu>` a direct child.
+    #[prop(optional)]
+    hover_actions: bool,
     /// Content shown beneath the row.
     #[prop(optional, into)]
     below: Option<ViewFn>,
@@ -373,14 +383,24 @@ pub fn SidebarRow(
     if let Some(href) = &href {
         assert_same_origin_href(href);
     }
-    let lead = (icon, avatar.map(|seed| (seed, label.get().to_string())));
+    let lead = (
+        icon,
+        avatar.map(|seed| (seed, label.get().to_string(), avatar_src)),
+    );
     let title = label.clone();
     let content = move || {
         view! {
             {lead.0.map(|icon| view! { <IconView icon size=IconSize::Navigation /> })}
-            {lead.1.clone().map(|(seed, name)| view! {
+            {lead.1.clone().map(|(seed, name, image_src)| view! {
                 <span class="ob-sidebar-row-avatar" aria-hidden="true">
-                    <Avatar principal_id=seed name size=AvatarSize::Medium />
+                    {match image_src {
+                        Some(image_src) => view! {
+                            <Avatar principal_id=seed name image_src size=AvatarSize::Medium />
+                        }.into_any(),
+                        None => view! {
+                            <Avatar principal_id=seed name size=AvatarSize::Medium />
+                        }.into_any(),
+                    }}
                 </span>
             })}
             <span class="ob-sidebar-row-text">
@@ -425,13 +445,23 @@ pub fn SidebarRow(
     };
     view! {
         <li class="ob-sidebar-row">
-            <div class="ob-sidebar-row-line">
+            <div class="ob-sidebar-row-line group">
                 {main}
-                {actions.map(|actions| view! { <span class="ob-sidebar-row-actions">{actions.run()}</span> })}
+                {actions.map(|actions| if hover_actions {
+                    view! {
+                        <span class="ob-sidebar-row-actions opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-within:opacity-100">
+                            {actions.run()}
+                        </span>
+                    }
+                    .into_any()
+                } else {
+                    view! { <span class="ob-sidebar-row-actions">{actions.run()}</span> }.into_any()
+                })}
             </div>
             {below.map(|below| below.run())}
         </li>
     }
+    .into_any()
 }
 
 fn sidebar_context() -> SidebarContext {
@@ -468,6 +498,9 @@ fn toggle_sidebar(context: SidebarContext) {
             context.collapsed.set(collapsed);
             if let Some(callback) = context.on_collapsed_change {
                 callback.run(collapsed);
+            }
+            if collapsed {
+                focus_sidebar_trigger_later(context);
             }
         }
         SidebarViewport::Compact => {
@@ -552,12 +585,7 @@ fn focus_sidebar_trigger_later(context: SidebarContext) {
     #[cfg(target_arch = "wasm32")]
     leptos::task::spawn_local_scoped_with_cancellation(async move {
         leptos::task::tick().await;
-        let target = if context.viewport.get_untracked() == SidebarViewport::Compact {
-            context.trigger_ref
-        } else {
-            context.rail_trigger_ref
-        };
-        if let Some(trigger) = target.get() {
+        if let Some(trigger) = context.trigger_ref.get() {
             _ = web_sys::HtmlElement::focus(&trigger);
         }
     });

@@ -21,7 +21,7 @@ MODULE = re.compile(
 CFG = re.compile(r"#\s*\[\s*cfg\s*\((?P<predicate>[^\]]*)\)\s*\]")
 ALL = re.compile(r"all\s*\((?P<members>.*)\)", re.DOTALL)
 PATH_ATTRIBUTE = re.compile(r'#\s*\[\s*path\s*=\s*"([^"\\]+)"\s*\]')
-CONSTRUCTOR = re.compile(r"\bOpenBotApplication\s*::\s*new\b")
+CONSTRUCTOR = re.compile(r"\bOpenMyBotApplication\s*::\s*new\b")
 
 
 def _test_only(attrs: str) -> bool:
@@ -140,8 +140,8 @@ def production_owners(sources: dict[str, str]) -> set[str]:
     }
 
 
-SERVER = "crates/openbot-server/src/main.rs"
-ASSEMBLY = "crates/openbot-infra/src/application_assembly.rs"
+SERVER = "crates/openmybot-server/src/main.rs"
+ASSEMBLY = "crates/openmybot-infra/src/application_assembly.rs"
 
 
 def _direct(tokens: list[str], shape: str) -> int:
@@ -172,9 +172,13 @@ def _body(tokens: list[str], signature: str, *params: str) -> list[str]:
 
 def _server_input(server: list[str]) -> None:
     entry = "assemble_postgres_server_application"
-    if "assemble_postgres_application" in server or "assemble_with_automation" in server:
+    if (
+        "assemble_postgres_application" in server
+        or "assemble_postgres_desktop_application" in server
+        or "assemble_with_automation" in server
+    ):
         raise GuardError("Server may only consume the scoped assembly entry")
-    imports = _direct(server, "use openbot_infra::application_assembly::{")
+    imports = _direct(server, "use openmybot_infra::application_assembly::{")
     names = _split_arguments(server[imports:_paired(server, imports - 1, "{", "}")])
     if [entry] not in names or server.count(entry) != 2:
         raise GuardError("expected the Infra Server import and one direct use")
@@ -200,14 +204,26 @@ def check_assembly(server_source: str, assembly_source: str) -> None:
     infra = TOKEN.findall(_module_facts(PurePosixPath(ASSEMBLY), assembly_source)[0])
     _server_input(server)
     input_param = "input: PostgresApplicationAssemblyInput"
+    sdk_param = "sdk_gateway: Option<DesktopSdkGatewayAssemblyInput>"
     generic = _body(infra, "pub async fn assemble_postgres_application", input_param)
+    desktop = _body(
+        infra,
+        "pub async fn assemble_postgres_desktop_application",
+        input_param,
+        sdk_param,
+    )
     scoped = _body(infra, "pub async fn assemble_postgres_server_application", input_param)
     shared = _body(
-        infra, "async fn assemble_with_automation", input_param,
+        infra,
+        "async fn assemble_with_automation",
+        input_param,
         "automation_authority: Option<crate::automation::PostgresAutomationAuthority>",
+        sdk_param,
     )
-    if generic != _tokens("assemble_with_automation(input, None).await"):
+    if generic != _tokens("assemble_with_automation(input, None, None).await"):
         raise GuardError("generic assembly must delegate without Server automation")
+    if desktop != _tokens("assemble_with_automation(input, None, sdk_gateway).await"):
+        raise GuardError("Desktop assembly must delegate without Server automation")
     if scoped != _tokens("""
         if input.delegation_authority.is_some() {
             return Err(fail("server_automation_authority"));
@@ -215,23 +231,23 @@ def check_assembly(server_source: str, assembly_source: str) -> None:
         let authority = crate::automation::PostgresAutomationAuthority::new(
             input.pool.clone(), input.deployment.clone(), input.tenant.clone(),
         );
-        assemble_with_automation(input, Some(authority)).await
+        assemble_with_automation(input, Some(authority), None).await
     """):
         raise GuardError("Server wrapper must reject outside delegation and forward its own authority")
-    # One private definition and the two explicit tail calls above; no third caller.
-    if infra.count("assemble_with_automation") != 3:
+    # One private definition and the three explicit tail calls above; no fourth caller.
+    if infra.count("assemble_with_automation") != 4:
         raise GuardError("unexpected shared assembly reference")
     _unique(infra, ("PostgresAutomationAuthority", "::", "new"), "scoped authority constructor")
-    _unique(infra, ("OpenBotApplication", "::", "new"), "shared application constructor")
+    _unique(infra, ("OpenMyBotApplication", "::", "new"), "shared application constructor")
     _unique(infra, tuple(_tokens("Arc<dyn ApplicationService> =")), "typed application boundary")
     _unique(infra, tuple(_tokens("Arc::new(application)")), "application erasure")
     scoped_authority = _direct(shared, """
         let automation_enabled = automation_authority.is_some();
         let delegation_authority = automation_authority
-            .map(|authority| Arc::new(authority) as Arc<dyn openbot_application::DelegationAuthority>)
+            .map(|authority| Arc::new(authority) as Arc<dyn openmybot_application::DelegationAuthority>)
             .or(delegation_authority);
     """)
-    created = _direct(shared, "let application = OpenBotApplication::new(")
+    created = _direct(shared, "let application = OpenMyBotApplication::new(")
     erased = _direct(shared, "let application: Arc<dyn ApplicationService> = Arc::new(application);")
     if not scoped_authority < created < erased:
         raise GuardError("expected shared authority, constructor, then typed erasure")
@@ -242,7 +258,7 @@ def repository_sources(root: Path) -> dict[str, str]:
     paths = [
         root / ASSEMBLY,
         root / SERVER,
-        *sorted((root / "crates/openbot-desktop/src").rglob("*.rs")),
+        *sorted((root / "crates/openmybot-desktop/src").rglob("*.rs")),
     ]
     return {path.relative_to(root).as_posix(): path.read_text(encoding="utf-8") for path in paths}
 

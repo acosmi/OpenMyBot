@@ -1,14 +1,14 @@
 {
   "brand": "Wrok Bot",
-  "source": "Original geometric path lettering authored for this repository, 2026-09-05",
+  "source": "Original geometric path lettering authored for this repository, 2026-12-18",
   "file": "wrok-bot-wordmark.svg",
-  "sha256": "f4c791bf42b6323863665167d5970916463331941fc8cc7dd409fb5c868ea0e1",
-  "bytes": 644,
+  "sha256": "2f29a40f8639521633406f16732ceb2f4a0e1de8575daa56c745dfcaa9b5c6ad",
+  "bytes": 754,
   "viewBox": [
     0,
     0,
-    116,
-    24
+    168,
+    38
   ],
-  "display": "CSS mask inherits currentColor; decorative; link retains Wrok Bot accessible name"
+  "display": "Inline SVG BrandWordmark inherits currentColor with #E59A1A accent dot; decorative; link or heading retains Wrok Bot accessible name"
 }

@@ -1,9 +1,9 @@
 //! Owner-initiated pairing: verified workspace, minted thread and a pending sender binding.
 use crate::{DaemonError, ops};
 use omb_hostdriver::WorkspaceRoots;
-use openbot_application::ApplicationService;
-use openbot_contracts::command::{AppCommand, AppReply};
-use openbot_server::SingleUserAuthResolver;
+use openmybot_application::ApplicationService;
+use openmybot_contracts::command::{AppCommand, AppReply};
+use openmybot_server::SingleUserAuthResolver;
 use std::path::PathBuf;
 use tokio::time::Instant;
 
@@ -60,7 +60,7 @@ pub async fn pair(
 mod tests {
     use super::*;
     use crate::{config, delegation::fixture};
-    use openbot_contracts::ids::{ThreadId, thread::ThreadIdentity};
+    use openmybot_contracts::ids::{ThreadId, thread::ThreadIdentity};
     use sha2::{Digest, Sha256};
     use std::{path::Path, time::Duration};
 

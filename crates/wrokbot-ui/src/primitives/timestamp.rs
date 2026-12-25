@@ -23,6 +23,7 @@ pub fn Timestamp(
             {move || localized_relative_time(i18n, current_time(), at)}
         </time>
     }
+    .into_any()
 }
 
 /// Full date and time in the interface language, including the time zone.
@@ -49,6 +50,8 @@ pub(crate) fn localized_date_time(at: OffsetDateTime, locale: Locale) -> String 
         let locale = match locale {
             Locale::en => "en",
             Locale::zh_CN => "zh-CN",
+            Locale::ja => "ja",
+            Locale::ko => "ko",
         };
         date.to_locale_string(locale, options.as_ref()).into()
     }
@@ -61,8 +64,11 @@ pub(crate) fn localized_date_time(at: OffsetDateTime, locale: Locale) -> String 
             Locale::en => {
                 format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
             }
-            Locale::zh_CN => {
+            Locale::zh_CN | Locale::ja => {
                 format!("{year:04}年{month:02}月{day:02}日 {hour:02}:{minute:02}:{second:02} UTC")
+            }
+            Locale::ko => {
+                format!("{year:04}년 {month:02}월 {day:02}일 {hour:02}:{minute:02}:{second:02} UTC")
             }
         }
     }
@@ -161,6 +167,14 @@ mod tests {
         assert_eq!(
             localized_date_time(at, Locale::zh_CN),
             "2026年11月12日 01:41:05 UTC"
+        );
+        assert_eq!(
+            localized_date_time(at, Locale::ja),
+            "2026年11月12日 01:41:05 UTC"
+        );
+        assert_eq!(
+            localized_date_time(at, Locale::ko),
+            "2026년 11월 12일 01:41:05 UTC"
         );
     }
 }

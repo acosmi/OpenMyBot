@@ -5,9 +5,9 @@
 //! the two the user sees. Nothing here guesses the outcome: a `queued` receipt is shown as
 //! "accepted, waiting to be handled", and the retained row is read back from the Server.
 
-use openbot_contracts::command::{BeginThreadRunV2Body, ThreadInputOutcome, ThreadRunAnchor};
-use openbot_contracts::ids::{BotId, RunId};
-use openbot_contracts::versioned_model_selection::RunModelSelectionV2;
+use openmybot_contracts::command::{BeginThreadRunV2Body, ThreadInputOutcome, ThreadRunAnchor};
+use openmybot_contracts::ids::{BotId, RunId};
+use openmybot_contracts::versioned_model_selection::RunModelSelectionV2;
 
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::{
@@ -124,8 +124,8 @@ mod tests {
     use super::*;
     use crate::features::channels::composer::model_intents::{RunIntent, SubmissionSource};
     use leptos::prelude::*;
-    use openbot_contracts::ids::ThreadId;
-    use openbot_contracts::versioned_model_selection::ModelSelectionIntentSource;
+    use openmybot_contracts::ids::ThreadId;
+    use openmybot_contracts::versioned_model_selection::ModelSelectionIntentSource;
     use std::{
         future::{Future, pending, ready},
         pin::Pin,
@@ -333,7 +333,7 @@ mod tests {
 
     #[test]
     fn a_started_receipt_keeps_the_runs_own_identity() {
-        let outcome = ThreadInputOutcome::Started(openbot_contracts::command::ThreadRunStarted {
+        let outcome = ThreadInputOutcome::Started(openmybot_contracts::command::ThreadRunStarted {
             thread_id: ThreadId::new("01991389-7380-7000-8000-000000000001"),
             run_id: RunId::new("run-2"),
             message_sequence: 1,

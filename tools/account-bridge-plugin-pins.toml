@@ -1,0 +1,73 @@
+# Account bridge subprocess plugin input pins (spec revision R486).
+#
+# `protocol` and `protocol_fixture_sha256` are paired with `crates/openmybot-account-bridge` and
+# `fixtures/account-bridge/protocol-1/`. All artifact digests and metadata correspond to the
+# 2x clean-GOCACHE reproducible macOS arm64 build (`7.2.71-crabcode.41-wrok.1`).
+
+schema = "wrokbot-account-bridge-plugin-pins"
+schema_version = 1
+plugin_version = "7.2.71-crabcode.41-wrok.1"
+protocol = "wrokbot-account-bridge/1"
+protocol_fixture_sha256 = "0928d15b8f790c178ddcac6261936efd27623be5908089252fd669c9b2a1e65f"
+sbom_sha256 = "d39b54d6b836b224911591a180069b520d8dde7634e2053fb6af18b961dc6b32"
+source_commit = "5dead859f630498bd439cbe55684836f5b2076e6"
+source_tree = "a47676cf01d2e3c81a203de14ae36b039d060452"
+build_recipe = "scripts/build-macos-wrok.sh --commit 5dead859f630498bd439cbe55684836f5b2076e6"
+
+[[vendor_hosts]]
+host = "api.anthropic.com"
+port = 443
+
+[[vendor_hosts]]
+host = "api.kimi.com"
+port = 443
+
+[[vendor_hosts]]
+host = "api.z.ai"
+port = 443
+
+[[vendor_hosts]]
+host = "auth.kimi.com"
+port = 443
+
+[[vendor_hosts]]
+host = "auth.openai.com"
+port = 443
+
+[[vendor_hosts]]
+host = "auth.x.ai"
+port = 443
+
+[[vendor_hosts]]
+host = "chat.qwen.ai"
+port = 443
+
+[[vendor_hosts]]
+host = "chatgpt.com"
+port = 443
+
+[[vendor_hosts]]
+host = "cli-chat-proxy.grok.com"
+port = 443
+
+[[vendor_hosts]]
+host = "dashscope.aliyuncs.com"
+port = 443
+
+[[vendor_hosts]]
+host = "portal.qwen.ai"
+port = 443
+
+[[vendor_hosts]]
+host = "zcode.z.ai"
+port = 443
+
+[[targets]]
+platform = "macos"
+arch = "aarch64"
+executable = "bin/wrokbot-account-bridge"
+
+[[targets.files]]
+path = "bin/wrokbot-account-bridge"
+bytes = 15440690
+sha256 = "ccf7b8253066a622a08798d4b5ff029d0301ac00fdda1306d8d5f70e038ba0f5"

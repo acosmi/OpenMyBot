@@ -1,10 +1,10 @@
 //! Frozen per-run intent and an app-owned unknown-write barrier.
 
 use leptos::prelude::*;
-use openbot_contracts::command::{ChannelDetail, ThreadRunAnchor};
-use openbot_contracts::ids::{BotId, RunId, ThreadId};
-use openbot_contracts::model_connections::RunModelSelection;
-use openbot_contracts::versioned_model_selection::RunModelSelectionV2;
+use openmybot_contracts::command::{ChannelDetail, ThreadRunAnchor};
+use openmybot_contracts::ids::{BotId, RunId, ThreadId};
+use openmybot_contracts::model_connections::RunModelSelection;
+use openmybot_contracts::versioned_model_selection::RunModelSelectionV2;
 
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::api::ApiError;
@@ -15,12 +15,15 @@ pub(crate) fn is_definite_rejection(error: ApiError) -> bool {
     matches!(
         error,
         ApiError::Unauthorized
+            | ApiError::LocalConfirmationRequired
             | ApiError::Forbidden
             | ApiError::NotFound
             | ApiError::Conflict
             | ApiError::PendingInputLimit
             | ApiError::PendingInputState
             | ApiError::AnchorUnsupported
+            | ApiError::RunCostBudgetUnpriced
+            | ApiError::BadRequest
     )
 }
 
@@ -40,6 +43,7 @@ pub(crate) struct CreateIntent {
     pub(crate) message: String,
     pub(crate) selected_skill_slugs: Vec<String>,
     pub(crate) model_selection: Option<RunModelSelection>,
+    pub(crate) model_selection_v2: Option<RunModelSelectionV2>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -437,6 +441,7 @@ mod tests {
             message: "hello".into(),
             selected_skill_slugs: vec!["review".into()],
             model_selection: None,
+            model_selection_v2: None,
         }
     }
 
@@ -558,6 +563,36 @@ mod tests {
                 &RunId::new("run"),
             ));
             assert!(!actions.has_barrier());
+        });
+    }
+
+    #[test]
+    fn unpriced_budget_and_bad_request_400_are_definite_rejections_that_never_lock_unknown() {
+        Owner::new().with(|| {
+            for error in [
+                ApiError::RunCostBudgetUnpriced,
+                ApiError::BadRequest,
+                ApiError::LocalConfirmationRequired,
+            ] {
+                assert!(is_definite_rejection(error));
+                let actions = RunSubmissionActions::new();
+                actions
+                    .start_run(&recovery_with_run("v2-run"), false)
+                    .unwrap()
+                    .failed(error);
+                assert!(
+                    !actions.has_barrier(),
+                    "{error:?} must release barrier immediately"
+                );
+                actions
+                    .start_create(&create_with_run("v2-create"))
+                    .unwrap()
+                    .failed(error);
+                assert!(
+                    !actions.has_barrier(),
+                    "{error:?} must release create barrier immediately"
+                );
+            }
         });
     }
 }

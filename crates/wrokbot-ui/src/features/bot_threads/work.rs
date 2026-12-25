@@ -5,8 +5,8 @@
 //! that makes the list read its first page again after the open conversation changed its work.
 
 use leptos::prelude::*;
-use openbot_contracts::agent::AgentProfile;
-use openbot_contracts::ids::{BotId, ThreadId};
+use openmybot_contracts::agent::AgentProfile;
+use openmybot_contracts::ids::{BotId, ThreadId};
 
 #[cfg(target_arch = "wasm32")]
 use super::remembered::{
@@ -142,6 +142,14 @@ impl BotWork {
         self.thread_error.set(false);
     }
 
+    /// Remember a conversation for an assistant before navigating to its `/bot` route.
+    pub(crate) fn remember_for(self, agent_id: &BotId, thread_id: &ThreadId) {
+        #[cfg(target_arch = "wasm32")]
+        remember_thread(agent_id, thread_id);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = (agent_id, thread_id);
+    }
+
     /// Mint and open a new conversation with the shown assistant.
     pub(crate) fn start_new(self) {
         let Some(agent_id) = self.agent_id.get_untracked() else {
@@ -177,6 +185,32 @@ impl BotWork {
     pub(crate) fn work_changed(self) {
         self.changes
             .update(|changes| *changes = changes.wrapping_add(1));
+    }
+
+    /// Converge direct-assistant local state after `200 Cleared` history deletion.
+    ///
+    /// Clears `localStorage` strictly for `row_agent_id`, synchronously unmounts an active
+    /// conversation targeting `deleted_thread` before minting a fresh replacement, and refreshes
+    /// the sidebar work list.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn clear_after_history_deletion(
+        self,
+        row_agent_id: &BotId,
+        deleted_thread: &ThreadId,
+    ) {
+        #[cfg(target_arch = "wasm32")]
+        clear_remembered_if_matches(row_agent_id, deleted_thread);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = row_agent_id;
+        let is_open = self
+            .thread
+            .with_untracked(|open| open.as_ref().is_some_and(|open| open.id == *deleted_thread));
+        if is_open {
+            self.thread.set(None);
+            self.thread_title.set(None);
+            self.start_new();
+        }
+        self.work_changed();
     }
 }
 
@@ -214,4 +248,16 @@ fn remember_thread(agent_id: &BotId, thread: &ThreadId) {
     };
     let (key, value) = remembered_entry(agent_id.as_str(), thread);
     _ = storage.set_item(&key, &value);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn clear_remembered_if_matches(agent_id: &BotId, deleted_thread: &ThreadId) {
+    let Some(storage) = web_sys::window().and_then(|window| window.local_storage().ok().flatten())
+    else {
+        return;
+    };
+    let key = bot_thread_key(agent_id.as_str());
+    if storage.get_item(&key).ok().flatten().as_deref() == Some(deleted_thread.as_str()) {
+        _ = storage.remove_item(&key);
+    }
 }

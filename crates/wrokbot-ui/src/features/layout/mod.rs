@@ -13,6 +13,8 @@ pub use page_shell::{
     PageActions, PageEmpty, PageHeader, PageRows, PageSection, PageShell, PageWidth,
 };
 pub use row_mark::RowMark;
+#[cfg_attr(not(feature = "design-gallery"), allow(unused_imports))]
 pub(crate) use section_tabs::SectionTab;
 pub use section_tabs::SectionTabs;
+pub(crate) use section_tabs::tab_current;
 pub use stagger::StaggerItem;

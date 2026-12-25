@@ -13,7 +13,7 @@ use crate::{
     },
 };
 use leptos::prelude::*;
-use openbot_contracts::model_connections::*;
+use openmybot_contracts::model_connections::*;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum EditTarget {
@@ -55,7 +55,15 @@ pub(super) fn ModelEditor(target: EditTarget, close: UnsyncCallback<()>) -> impl
                     {move || current.get().map(|result| match result {
                         Ok(Some(base)) if !deleting && base.has_credential => view! { <super::revision::ModelRevisionEditor base close/> }.into_any(),
                         Ok(base) => view! { <ModelForm base deleting close/> }.into_any(),
-                        Err(_) => view! { <div class="ob-library-form"><Notice tone=NoticeTone::Error>{move ||t!(i18n, models.load_failed)}</Notice><Button on_activate=move |_| current.refetch()>{move ||t!(i18n, models.refresh)}</Button><Button on_activate=move |_|close.run(())>{move ||t!(i18n, common.close)}</Button></div> }.into_any()
+                        Err(_) => view! {
+                            <div class="ob-library-form">
+                                <Notice tone=NoticeTone::Error>{move || t!(i18n, models.load_failed)}</Notice>
+                                <div class="ob-library-form-actions">
+                                    <Button on_activate=move |_| current.refetch()>{move || t!(i18n, models.refresh)}</Button>
+                                    <Button on_activate=move |_| close.run(())>{move || t!(i18n, common.close)}</Button>
+                                </div>
+                            </div>
+                        }.into_any()
                     })}
                 </Suspense>
     }
@@ -87,6 +95,7 @@ pub(super) fn ModelForm(
     let enabled = RwSignal::new(base.as_ref().is_none_or(|v| v.enabled));
     let select_open = RwSignal::new(false);
     let key = SecretInputController::new(16 * 1024, SecretInputPolicy::Authorization);
+    crate::local_confirmation::clear_secret_on_local_confirmation(key);
     let invalid = RwSignal::new(false);
     let blocked = Signal::derive(move || {
         actions.status.get().locked()
@@ -96,7 +105,8 @@ pub(super) fn ModelForm(
             })
             || matches!(
                 actions.status.get(),
-                Status::Failed(WriteError::Rejected(_))
+                Status::Failed(WriteError::Rejected(error))
+                    if error != ApiError::LocalConfirmationRequired
             )
     });
     let key_required = Signal::derive(move || {
@@ -192,6 +202,7 @@ pub(super) fn ModelForm(
             <Show when=move || invalid.get() || matches!(actions.status.get(), Status::Failed(WriteError::InvalidInput))><Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>{move ||t!(i18n, models.invalid)}</Notice></Show>
             <Show when=move || matches!(actions.status.get(), Status::Failed(WriteError::Rejected(ApiError::Conflict|ApiError::NotFound)))><Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>{move ||t!(i18n, models.conflict)}</Notice></Show>
             <Show when=move || matches!(actions.status.get(), Status::Failed(WriteError::Rejected(ApiError::Unauthorized|ApiError::Forbidden)))><Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>{move ||t!(i18n, models.authentication)}</Notice></Show>
+            <Show when=move || matches!(actions.status.get(), Status::Failed(WriteError::Rejected(ApiError::LocalConfirmationRequired)))><Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>{move ||t!(i18n, local_confirmation.required_retry_hint)}</Notice></Show>
             <Show when=move || matches!(actions.status.get(), Status::Failed(WriteError::Unknown))><Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>{move ||t!(i18n, models.unknown)}</Notice></Show>
             <Show when=move || deleting fallback=move || view! {
                 <Field control_id="model-name" label=move ||t_string!(i18n, models.name).to_owned() disabled=blocked><Input value=name/></Field>
@@ -218,4 +229,5 @@ pub(super) fn ModelForm(
             <Button id="model-confirm" variant=if deleting {ButtonVariant::DangerText} else {ButtonVariant::Primary} disabled=blocked loading=Signal::derive(move ||actions.status.get()==Status::Pending) on_activate=save>{move ||if deleting {t_string!(i18n, models.remove).to_owned()} else {t_string!(i18n, common.save).to_owned()}}</Button>
         </div>
     }
+    .into_any()
 }

@@ -7,8 +7,8 @@ use crate::primitives::{
     Button, ButtonSize, ButtonVariant, Notice, NoticePresentation, NoticeTone,
 };
 use leptos::{ev::KeyboardEvent, prelude::*};
-use openbot_contracts::command::{MAX_SELECTED_SKILLS, valid_selected_skill_slugs};
-use openbot_contracts::ids::BotId;
+use openmybot_contracts::command::{MAX_SELECTED_SKILLS, valid_selected_skill_slugs};
+use openmybot_contracts::ids::BotId;
 
 /// A trailing slash token must start at a word boundary; URLs and paths remain ordinary text.
 fn slash_query(text: &str) -> Option<(usize, &str)> {
@@ -24,7 +24,7 @@ fn slash_query(text: &str) -> Option<(usize, &str)> {
 }
 
 pub(crate) fn selected_draft(text: String, slugs: Vec<String>) -> ComposerDraft {
-    let is_empty = openbot_contracts::text::trim_ecmascript(&text).is_empty() && slugs.is_empty();
+    let is_empty = openmybot_contracts::text::trim_ecmascript(&text).is_empty() && slugs.is_empty();
     ComposerDraft {
         text,
         agent_id: None,

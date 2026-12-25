@@ -25,4 +25,5 @@ pub fn TechnicalDetails(
             </div>
         </details>
     }
+    .into_any()
 }

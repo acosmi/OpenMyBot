@@ -2,7 +2,7 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 use leptos::prelude::*;
-use openbot_contracts::{
+use openmybot_contracts::{
     artifacts::{
         ArtifactGoneStatus, ArtifactMetadata, ArtifactRegistrationReceipt,
         SaveRunMessageTextArtifact,
@@ -125,9 +125,9 @@ impl SourceJoin {
             || !ThreadIdentity::is_plausible(&thread)
             || intent.message.is_empty()
             || intent.message.len() > MAX_THREAD_MESSAGE_BYTES
-            || !openbot_contracts::artifacts::is_valid_artifact_identity(intent.run_id.as_str())
-            || !openbot_contracts::artifacts::is_valid_artifact_identity(intent.agent_id.as_str())
-            || !openbot_contracts::artifacts::is_valid_artifact_identity(actor.actor.as_str())
+            || !openmybot_contracts::artifacts::is_valid_artifact_identity(intent.run_id.as_str())
+            || !openmybot_contracts::artifacts::is_valid_artifact_identity(intent.agent_id.as_str())
+            || !openmybot_contracts::artifacts::is_valid_artifact_identity(actor.actor.as_str())
         {
             return None;
         }
@@ -186,7 +186,7 @@ impl SourceJoin {
         if event.terminal
             || payload.run_id != self.run
             || payload.bot_id != self.bot
-            || !openbot_contracts::artifacts::is_valid_artifact_identity(&payload.message_id)
+            || !openmybot_contracts::artifacts::is_valid_artifact_identity(&payload.message_id)
             || self
                 .started
                 .as_ref()
@@ -289,7 +289,8 @@ struct OriginIntent {
     bot: BotId,
     text_sha256: String,
     skills: Vec<String>,
-    model: Option<openbot_contracts::model_connections::RunModelSelection>,
+    model: Option<openmybot_contracts::model_connections::RunModelSelection>,
+    model_v2: Option<openmybot_contracts::versioned_model_selection::RunModelSelectionV2>,
 }
 
 impl OriginIntent {
@@ -298,14 +299,22 @@ impl OriginIntent {
         bot: &BotId,
         text: &str,
         skills: &[String],
-        model: &Option<openbot_contracts::model_connections::RunModelSelection>,
+        model: &Option<openmybot_contracts::model_connections::RunModelSelection>,
+        model_v2: &Option<openmybot_contracts::versioned_model_selection::RunModelSelectionV2>,
     ) -> Option<Self> {
         if text.is_empty()
             || text.len() > MAX_THREAD_MESSAGE_BYTES
-            || !openbot_contracts::artifacts::is_valid_artifact_identity(run.as_str())
-            || !openbot_contracts::artifacts::is_valid_artifact_identity(bot.as_str())
-            || !openbot_contracts::command::valid_selected_skill_slugs(skills)
+            || !openmybot_contracts::artifacts::is_valid_artifact_identity(run.as_str())
+            || !openmybot_contracts::artifacts::is_valid_artifact_identity(bot.as_str())
+            || !openmybot_contracts::command::valid_selected_skill_slugs(skills)
+            || (model.is_some() && model_v2.is_some())
             || model.as_ref().is_some_and(|model| !model.is_valid())
+            || model_v2.as_ref().is_some_and(|model| {
+                !openmybot_contracts::versioned_model_selection::VersionedRunModelSelection::V2(
+                    model.clone(),
+                )
+                .is_valid()
+            })
         {
             return None;
         }
@@ -315,6 +324,7 @@ impl OriginIntent {
             text_sha256: text_digest(text),
             skills: skills.to_vec(),
             model: model.clone(),
+            model_v2: model_v2.clone(),
         })
     }
 
@@ -324,6 +334,7 @@ impl OriginIntent {
             && self.text_sha256 == text_digest(&intent.message)
             && self.skills == intent.selected_skill_slugs
             && self.model == intent.model_selection
+            && self.model_v2 == intent.model_selection_v2
     }
 }
 
@@ -373,11 +384,18 @@ fn handoff_budget(
 ) -> Option<usize> {
     if intent.message.is_empty()
         || intent.message.len() > MAX_THREAD_MESSAGE_BYTES
-        || !openbot_contracts::command::valid_selected_skill_slugs(&intent.selected_skill_slugs)
+        || !openmybot_contracts::command::valid_selected_skill_slugs(&intent.selected_skill_slugs)
+        || (intent.model_selection.is_some() && intent.model_selection_v2.is_some())
         || intent
             .model_selection
             .as_ref()
             .is_some_and(|model| !model.is_valid())
+        || intent.model_selection_v2.as_ref().is_some_and(|model| {
+            !openmybot_contracts::versioned_model_selection::VersionedRunModelSelection::V2(
+                model.clone(),
+            )
+            .is_valid()
+        })
     {
         return None;
     }
@@ -410,6 +428,10 @@ fn handoff_budget(
     }
     if let Some(model) = &intent.model_selection {
         bytes = bytes.checked_add(model.connection_id.as_str().len())?;
+    }
+    if let Some(model_v2) = &intent.model_selection_v2 {
+        bytes = bytes.checked_add(model_v2.connection_id().len())?;
+        bytes = bytes.checked_add(model_v2.model_id().len())?;
     }
     (bytes <= MAX_THREAD_MESSAGE_BYTES).then_some(bytes)
 }
@@ -1650,12 +1672,21 @@ impl Drop for ChannelOriginLease {
 #[derive(Clone, Copy)]
 pub(crate) struct ArtifactActions {
     state: RwSignal<ActionState>,
+    /// Bumped whenever an explicit save transitions into `SavePhase::Registered`, so Zone 4
+    /// run artifacts refresh immediately without polling.
+    pub(crate) catalog_revision: RwSignal<u64>,
+    #[cfg(target_arch = "wasm32")]
+    local_confirmation: Option<crate::local_confirmation::LocalConfirmationControl>,
 }
 
 impl ArtifactActions {
     pub(crate) fn new() -> Self {
         let actions = Self {
             state: RwSignal::new(ActionState::default()),
+            catalog_revision: RwSignal::new(0),
+            #[cfg(target_arch = "wasm32")]
+            local_confirmation: use_context::<crate::local_confirmation::LocalConfirmationControl>(
+            ),
         };
         #[cfg(target_arch = "wasm32")]
         {
@@ -1677,10 +1708,11 @@ impl ArtifactActions {
         bot: &BotId,
         text: &str,
         skills: &[String],
-        model: &Option<openbot_contracts::model_connections::RunModelSelection>,
+        model: &Option<openmybot_contracts::model_connections::RunModelSelection>,
+        model_v2: &Option<openmybot_contracts::versioned_model_selection::RunModelSelectionV2>,
     ) -> Option<ChannelOriginLease> {
         let owner = Owner::current()?.downgrade();
-        let intent = OriginIntent::new(run, bot, text, skills, model)?;
+        let intent = OriginIntent::new(run, bot, text, skills, model, model_v2)?;
         let id = self
             .state
             .try_update(|state| state.start_origin(intent.clone()))
@@ -1858,6 +1890,12 @@ impl ArtifactActions {
                         // Otherwise Drop retains Unknown; the old ACK cannot populate another view.
                     }
                     Err(SaveError::NotSubmitted) => ticket.settle(SavePhase::NotSubmitted),
+                    Err(SaveError::LocalConfirmationRequired) => {
+                        ticket.settle(SavePhase::NotSubmitted);
+                        if let Some(control) = self.local_confirmation {
+                            control.prompt();
+                        }
+                    }
                     Err(SaveError::Unknown(_)) => ticket.settle(SavePhase::Unknown),
                 }
             });
@@ -2029,9 +2067,24 @@ struct SaveTicket {
 
 impl SaveTicket {
     fn settle(&self, phase: SavePhase) {
-        self.actions
+        let registered = matches!(phase, SavePhase::Registered(_));
+        let transitioned = self
+            .actions
             .state
-            .try_update(|state| state.settle(&self.operation, phase));
+            .try_update(|state| {
+                state.settle(&self.operation, phase);
+                registered
+                    && state
+                        .operation
+                        .as_ref()
+                        .is_some_and(|op| matches!(op.phase, SavePhase::Registered(_)))
+            })
+            .unwrap_or(false);
+        if transitioned {
+            self.actions
+                .catalog_revision
+                .try_update(|rev| *rev = rev.wrapping_add(1));
+        }
     }
 }
 
@@ -2049,9 +2102,24 @@ struct ReceiptReadTicket {
 
 impl ReceiptReadTicket {
     fn finish(&self, receipt: Option<ArtifactRegistrationReceipt>) {
-        self.actions.state.try_update(|state| {
-            state.finish_receipt_read(&self.operation, self.generation, receipt);
-        });
+        let has_receipt = receipt.is_some();
+        let transitioned = self
+            .actions
+            .state
+            .try_update(|state| {
+                state.finish_receipt_read(&self.operation, self.generation, receipt);
+                has_receipt
+                    && state
+                        .operation
+                        .as_ref()
+                        .is_some_and(|op| matches!(op.phase, SavePhase::Registered(_)))
+            })
+            .unwrap_or(false);
+        if transitioned {
+            self.actions
+                .catalog_revision
+                .try_update(|rev| *rev = rev.wrapping_add(1));
+        }
     }
 }
 
@@ -2143,9 +2211,11 @@ pub(crate) fn ArtifactMessageActions(
     let phase = Memo::new(move |_| operation.get().map(|op| op.phase));
     view! {
         <div data-artifact-message-actions="">
-            <Button variant=ButtonVariant::Ghost size=ButtonSize::Small disabled=disabled on_activate=save>
-                {move || t!(i18n, artifacts.save)}
-            </Button>
+            <span class="opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 hover:opacity-100 focus-within:opacity-100">
+                <Button variant=ButtonVariant::Ghost size=ButtonSize::Small disabled=disabled on_activate=save>
+                    {move || t!(i18n, artifacts.save)}
+                </Button>
+            </span>
             <Show when=move || phase.get() == Some(SavePhase::Saving)>
                 <span role="status">{move || t!(i18n, artifacts.saving)}</span>
             </Show>
@@ -2305,7 +2375,7 @@ mod tests {
 
     fn snapshot() -> ThreadConversationSnapshot {
         ThreadConversationSnapshot {
-            messages: vec![openbot_contracts::command::ThreadHistoryMessage {
+            messages: vec![openmybot_contracts::command::ThreadHistoryMessage {
                 id: "exact-message".into(),
                 role: ThreadHistoryRole::User,
                 content: intent().message,
@@ -2918,7 +2988,7 @@ mod tests {
                 "thread" => observer.thread.set(Some(ThreadId::new("other-thread"))),
                 "bot" => observer.bot.set_value(Some(BotId::new("other-bot"))),
                 "anchor" => observer.anchor.set_value(ThreadRunAnchor::Channel {
-                    channel_id: openbot_contracts::ids::ChannelId::new("other-channel"),
+                    channel_id: openmybot_contracts::ids::ChannelId::new("other-channel"),
                 }),
                 "mount" => observer.state.update(|state| {
                     let join = state.join.as_mut().unwrap();
@@ -3038,10 +3108,10 @@ mod tests {
     fn channel_intent() -> RunIntent {
         let mut intent = intent();
         intent.anchor = ThreadRunAnchor::Channel {
-            channel_id: openbot_contracts::ids::ChannelId::new("channel-1"),
+            channel_id: openmybot_contracts::ids::ChannelId::new("channel-1"),
         };
         intent.selected_skill_slugs = vec!["review".into(), "summarize".into()];
-        intent.model_selection = Some(openbot_contracts::model_connections::RunModelSelection {
+        intent.model_selection = Some(openmybot_contracts::model_connections::RunModelSelection {
             connection_id: "01991389-7380-7000-8000-000000000001".into(),
             expected_revision: 1,
         });
@@ -3055,6 +3125,7 @@ mod tests {
             &intent.message,
             &intent.selected_skill_slugs,
             &intent.model_selection,
+            &intent.model_selection_v2,
         )
         .unwrap()
     }
@@ -3184,7 +3255,7 @@ mod tests {
                 1 => bot = BotId::new("other-bot"),
                 _ => {
                     anchor = ThreadRunAnchor::Channel {
-                        channel_id: openbot_contracts::ids::ChannelId::new("other-channel"),
+                        channel_id: openmybot_contracts::ids::ChannelId::new("other-channel"),
                     }
                 }
             }
@@ -3502,7 +3573,8 @@ mod tests {
                 &intent.agent_id,
                 &intent.message,
                 &intent.selected_skill_slugs,
-                &intent.model_selection
+                &intent.model_selection,
+                &intent.model_selection_v2,
             )
             .is_none()
         );
@@ -3689,5 +3761,68 @@ mod tests {
                 .state
                 .with_untracked(|state| state.operation.is_none())
         );
+    }
+
+    #[test]
+    fn channel_handoff_tracks_model_selection_v2_and_enforces_mutual_exclusion_and_budget() {
+        let conn = "01991389-7380-7000-8000-000000000099";
+        let v2 = openmybot_contracts::versioned_model_selection::RunModelSelectionV2::new(
+            openmybot_contracts::versioned_model_selection::ModelSelectionIntentSource::SdkGateway,
+            conn.to_owned(),
+            2,
+            format!("sdk_gateway:{conn}:openai:gpt-5"),
+            4,
+        )
+        .expect("valid v2 selection");
+
+        let mut intent = channel_intent();
+        intent.model_selection = None;
+        intent.model_selection_v2 = Some(v2.clone());
+        let origin = origin_intent(&intent);
+        assert!(origin.matches(&intent));
+
+        // Changing v2 revision or model breaks match.
+        let mut drifted = intent.clone();
+        drifted.model_selection_v2 = Some(
+            openmybot_contracts::versioned_model_selection::RunModelSelectionV2::new(
+                openmybot_contracts::versioned_model_selection::ModelSelectionIntentSource::SdkGateway,
+                conn.to_owned(),
+                2,
+                format!("sdk_gateway:{conn}:openai:gpt-5"),
+                5,
+            )
+            .expect("revised v2 selection"),
+        );
+        assert!(!origin.matches(&drifted));
+
+        // Handoff budget charges v2 connection_id + model_id bytes.
+        let actor = read().source.actor;
+        let target = "/channel/channel-1";
+        let base_budget = {
+            let mut none_intent = intent.clone();
+            none_intent.model_selection_v2 = None;
+            handoff_budget(&none_intent, &actor, target).expect("base budget")
+        };
+        let v2_budget = handoff_budget(&intent, &actor, target).expect("v2 budget");
+        assert_eq!(
+            v2_budget - base_budget,
+            v2.connection_id().len() + v2.model_id().len()
+        );
+
+        // Mutual exclusion: both v1 and v2 present is rejected in OriginIntent and handoff_budget.
+        let mut both = channel_intent();
+        both.model_selection_v2 = Some(v2);
+        assert!(
+            OriginIntent::new(
+                &both.run_id,
+                &both.agent_id,
+                &both.message,
+                &both.selected_skill_slugs,
+                &both.model_selection,
+                &both.model_selection_v2,
+            )
+            .is_none()
+        );
+        assert!(handoff_budget(&both, &actor, target).is_none());
     }
 }

@@ -15,8 +15,8 @@ use std::collections::BTreeSet;
 
 use leptos::prelude::*;
 #[cfg(target_arch = "wasm32")]
-use openbot_contracts::memory::CorrectMemory;
-use openbot_contracts::memory::{
+use openmybot_contracts::memory::CorrectMemory;
+use openmybot_contracts::memory::{
     MemoryKind, MemoryMutation, MemoryOrigin, MemoryPage, MemoryRecord, MemoryScope,
     MemorySensitivity, MemoryStatus,
 };
@@ -29,10 +29,11 @@ use crate::api::{
 };
 use crate::features::layout::{PageEmpty, PageHeader, PageRows, PageSection, PageShell, PageWidth};
 use crate::i18n::{t, t_string, use_i18n};
+use crate::icons::Icon;
 use crate::primitives::{
     Badge, BadgeTone, Button, ButtonSize, ButtonVariant, Dialog, DialogBody, DialogClose,
-    DialogContent, DialogFooter, Field, Input, InputType, Notice, NoticeTone, Switch, Textarea,
-    Timestamp,
+    DialogContent, DialogFooter, Field, Input, InputType, Label, Notice, NoticeTone, Switch,
+    Textarea, Timestamp,
 };
 
 /// Native memory list and control destination required by v3 §3.1 item 7.
@@ -351,18 +352,25 @@ pub fn MemoryPage() -> impl IntoView {
                         heading_id="memory-control-title"
                         title=move || t_string!(i18n, memory.control_title).to_owned()
                     >
-                        <div class="ob-memory-control">
-                            <Field
-                                control_id="memory-writes-enabled"
-                                label=move || t_string!(i18n, memory.control_label).to_owned()
-                                description=move || t_string!(i18n, memory.control_description).to_owned()
-                                disabled=Signal::derive(move || control_pending.get() || control_lock.get())
-                            >
-                                <Switch
-                                    checked=writes_enabled
-                                    on_change=save_control
-                                />
-                            </Field>
+                        <div class="ob-settings-preference-list">
+                            <div class="ob-settings-preference-row">
+                                <div class="ob-compact-row-main">
+                                    <Label for_id="memory-writes-enabled">
+                                        {move || t!(i18n, memory.control_label)}
+                                    </Label>
+                                    <span class="ob-compact-row-meta">
+                                        {move || t!(i18n, memory.control_description)}
+                                    </span>
+                                </div>
+                                <div class="ob-compact-row-actions">
+                                    <Switch
+                                        id="memory-writes-enabled"
+                                        checked=writes_enabled
+                                        disabled=Signal::derive(move || control_pending.get() || control_lock.get())
+                                        on_change=save_control
+                                    />
+                                </div>
+                            </div>
                         </div>
                         <Show when=move || control_error.get()>
                             <Notice tone=NoticeTone::Error>{move || t!(i18n, memory.control_error)}</Notice>
@@ -375,7 +383,7 @@ pub fn MemoryPage() -> impl IntoView {
                         <Show
                             when=move || !memories.get().is_empty()
                             fallback=move || view! {
-                                <PageEmpty>{move || t!(i18n, memory.empty_body)}</PageEmpty>
+                                <PageEmpty icon=Icon::Brain>{move || t!(i18n, memory.empty_body)}</PageEmpty>
                             }
                         >
                             <PageRows>
@@ -473,6 +481,7 @@ pub fn MemoryPage() -> impl IntoView {
             </DialogContent>
         </Dialog>
     }
+    .into_any()
 }
 
 /// This destination has no authoritative Bot/Thread context. Recall uses only the current
@@ -547,26 +556,50 @@ fn MemorySearch(
         <PageSection
             heading_id="memory-search-title"
             title=move || t_string!(i18n, memory.search_placeholder).to_owned()
+            description=move || t_string!(i18n, memory.search_scope_help).to_owned()
         >
-            <Field
-                control_id="memory-search-query"
-                label=move || t_string!(i18n, memory.search_placeholder).to_owned()
-                description=move || t_string!(i18n, memory.search_scope_help).to_owned()
-                invalid=Signal::derive(move || invalid.get())
-                error=move || t_string!(i18n, memory.search_invalid).to_owned()
-            >
-                <Input value=query input_type=InputType::Search on_submit=search />
-            </Field>
-            <div class="ob-memory-actions">
-                <Button id="memory-search-submit" size=ButtonSize::Small loading=pending
-                    on_activate=move |_| search.run(())>
-                    {move || if failed.get() { t_string!(i18n, common.retry).to_owned() } else { t_string!(i18n, memory.search_placeholder).to_owned() }}
-                </Button>
-                <Button id="memory-search-clear" size=ButtonSize::Small variant=ButtonVariant::Ghost
-                    on_activate=move |_| query.set(String::new())>
-                    {move || t!(i18n, common.clear)}
-                </Button>
+            <div class="flex flex-wrap items-center gap-2 mt-3">
+                <div class="flex-1 min-w-0">
+                    <Input
+                        id="memory-search-query"
+                        value=query
+                        input_type=InputType::Search
+                        aria_label=move || t_string!(i18n, memory.search_placeholder).to_owned()
+                        placeholder=move || t_string!(i18n, memory.search_placeholder).to_owned()
+                        invalid=Signal::derive(move || invalid.get())
+                        on_submit=search
+                    />
+                </div>
+                <div class="ob-compact-row-actions">
+                    <Button
+                        id="memory-search-submit"
+                        variant=ButtonVariant::Chip
+                        size=ButtonSize::Small
+                        loading=pending
+                        on_activate=move |_| search.run(())
+                    >
+                        {move || if failed.get() {
+                            t_string!(i18n, common.retry).to_owned()
+                        } else {
+                            t_string!(i18n, memory.search_placeholder).to_owned()
+                        }}
+                    </Button>
+                    <Button
+                        id="memory-search-clear"
+                        size=ButtonSize::Small
+                        variant=ButtonVariant::Ghost
+                        disabled=Signal::derive(move || query.get().is_empty())
+                        on_activate=move |_| query.set(String::new())
+                    >
+                        {move || t!(i18n, common.clear)}
+                    </Button>
+                </div>
             </div>
+            <Show when=move || invalid.get()>
+                <p id="memory-search-query-error" class="ob-field-error mt-2" role="alert">
+                    {move || t!(i18n, memory.search_invalid)}
+                </p>
+            </Show>
             <Show when=move || failed.get()>
                 <Notice tone=NoticeTone::Error>{move || t!(i18n, memory.load_error)}</Notice>
             </Show>
@@ -587,6 +620,7 @@ fn MemorySearch(
             </div>
         </PageSection>
     }
+    .into_any()
 }
 
 #[component]
@@ -630,8 +664,8 @@ fn MemoryRow(
     let show_delete = record.status != MemoryStatus::Deleted;
     let content = record.content.clone();
     let scope = record.scope.clone();
-    let tags = StoredValue::new(record.tags.clone());
-    let source = StoredValue::new(record.source.clone());
+    let tags = record.tags.clone();
+    let source = record.source.clone();
     let created_at = record.created_at;
     let status = record.status;
     let kind = record.memory_kind;
@@ -643,71 +677,86 @@ fn MemoryRow(
         memory_dom_id(&memory_id)
     };
     let correct_id = correct_trigger_id(&memory_id);
+    let has_actions = !read_only && (show_correct || show_forbid || show_delete);
+    let tag_list = (!tags.is_empty()).then(|| {
+        let items = tags
+            .into_iter()
+            .map(|tag| view! { <li>{tag}</li> })
+            .collect_view();
+        view! {
+            <ul class="ob-memory-tags" aria-label=move || t_string!(i18n, common.optional).to_owned()>
+                {items}
+            </ul>
+        }
+    });
+    let source_detail = source.map(|source| {
+        move || {
+            t_string!(
+                i18n,
+                memory.source_detail,
+                thread = source.thread_id.as_str(),
+                message = source.message_id.as_str(),
+            )
+            .to_owned()
+        }
+    });
     view! {
         <article id=dom_id class="ob-memory-row" data-memory-status=status_name(status)
             data-memory-readonly=read_only.then_some("true") tabindex="-1">
-            <div class="ob-memory-row-header">
-                <Badge tone=status_tone(status)>{move || status_label(i18n, status)}</Badge>
-                <span>{move || kind_label(i18n, kind)}</span>
-                <span>{move || sensitivity_label(i18n, sensitivity)}</span>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="ob-memory-row-header">
+                    <Badge tone=status_tone(status)>{move || status_label(i18n, status)}</Badge>
+                    <span>{move || kind_label(i18n, kind)}</span>
+                    <span>"·"</span>
+                    <span>{move || sensitivity_label(i18n, sensitivity)}</span>
+                    <span>"·"</span>
+                    <span class="ob-memory-scope">{move || scope_label(i18n, &scope)}</span>
+                </div>
+                {has_actions.then(|| view! {
+                    <div class="ob-compact-row-actions">
+                        {show_correct.then(|| view! {
+                            <Button
+                                id=correct_id.clone()
+                                variant=ButtonVariant::Ghost
+                                size=ButtonSize::Small
+                                aria_label=correct_label
+                                disabled=Signal::derive(move || busy.get() || !writes_enabled.get())
+                                on_activate=move |_| on_correct.run(correct_record.get_value())
+                            >{move || t!(i18n, memory.correct_entry)}</Button>
+                        })}
+                        {show_forbid.then(|| view! {
+                            <Button
+                                variant=ButtonVariant::Ghost
+                                size=ButtonSize::Small
+                                aria_label=forbid_label
+                                disabled=busy
+                                on_activate=move |_| on_mutate.run((forbid_id.get_value(), MemoryMutation::Forbid))
+                            >{move || t!(i18n, memory.forbid_entry)}</Button>
+                        })}
+                        {show_delete.then(|| view! {
+                            <Button
+                                variant=ButtonVariant::DangerText
+                                size=ButtonSize::Small
+                                aria_label=delete_label
+                                disabled=busy
+                                on_activate=move |_| on_mutate.run((delete_id.get_value(), MemoryMutation::Delete))
+                            >{move || t!(i18n, memory.delete_entry)}</Button>
+                        })}
+                    </div>
+                })}
             </div>
             <p class="ob-memory-content">
                 {move || content.clone().unwrap_or_else(|| t_string!(i18n, memory.content_erased).to_owned())}
             </p>
-            <p class="ob-memory-scope">{move || scope_label(i18n, &scope)}</p>
             <div class="ob-memory-provenance">
                 <span>{move || t!(i18n, memory.created)} " " <Timestamp at=created_at /></span>
                 <span>{move || t_string!(i18n, memory.origin, value = origin_label(i18n, origin)).to_owned()}</span>
-                <Show when=move || source.get_value().is_some()>
-                    {move || source.get_value().map(|source| t_string!(
-                        i18n,
-                        memory.source_detail,
-                        thread = source.thread_id.as_str(),
-                        message = source.message_id.as_str(),
-                    ).to_owned())}
-                </Show>
+                {source_detail}
             </div>
-            <Show when=move || !tags.get_value().is_empty()>
-                <ul class="ob-memory-tags" aria-label=move || t_string!(i18n, common.optional).to_owned()>
-                    <For
-                        each=move || tags.get_value()
-                        key=|tag| tag.clone()
-                        children=move |tag| view! { <li>{tag}</li> }
-                    />
-                </ul>
-            </Show>
-            <div class="ob-memory-actions">
-                <Show when=move || !read_only && show_correct>
-                    <Button
-                        id=correct_id.clone()
-                        variant=ButtonVariant::Ghost
-                        size=ButtonSize::Small
-                        aria_label=correct_label
-                        disabled=Signal::derive(move || busy.get() || !writes_enabled.get())
-                        on_activate=move |_| on_correct.run(correct_record.get_value())
-                    >{move || t!(i18n, memory.correct_entry)}</Button>
-                </Show>
-                <Show when=move || !read_only && show_forbid>
-                    <Button
-                        variant=ButtonVariant::Ghost
-                        size=ButtonSize::Small
-                        aria_label=forbid_label
-                        disabled=busy
-                        on_activate=move |_| on_mutate.run((forbid_id.get_value(), MemoryMutation::Forbid))
-                    >{move || t!(i18n, memory.forbid_entry)}</Button>
-                </Show>
-                <Show when=move || !read_only && show_delete>
-                    <Button
-                        variant=ButtonVariant::DangerText
-                        size=ButtonSize::Small
-                        aria_label=delete_label
-                        disabled=busy
-                        on_activate=move |_| on_mutate.run((delete_id.get_value(), MemoryMutation::Delete))
-                    >{move || t!(i18n, memory.delete_entry)}</Button>
-                </Show>
-            </div>
+            {tag_list}
         </article>
     }
+    .into_any()
 }
 
 fn install_memory_loader(
@@ -912,7 +961,7 @@ fn scope_label(i18n: leptos_i18n::I18nContext<crate::i18n::Locale>, scope: &Memo
 
 #[cfg(test)]
 mod tests {
-    use openbot_contracts::memory::MemorySensitivity;
+    use openmybot_contracts::memory::MemorySensitivity;
     use time::OffsetDateTime;
 
     use super::*;

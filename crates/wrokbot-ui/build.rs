@@ -17,13 +17,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         "assets/fonts/InterVariable-Italic.woff2",
         "locales/en.json",
         "locales/zh-CN.json",
+        "locales/ja.json",
+        "locales/ko.json",
     ] {
         println!("cargo:rerun-if-changed={tracked}");
     }
 
     assets::generate_build_assets(&manifest, &output)?;
 
-    let mut config = Config::new("en")?.add_locale("zh-CN")?;
+    let mut config = Config::new("en")?
+        .add_locale("zh-CN")?
+        .add_locale("ja")?
+        .add_locale("ko")?;
     config.options = ParseOptions::new().interpolate_display(true);
     let translations = TranslationsInfos::parse_at_dir(&manifest, config)?;
     translations.emit_diagnostics();

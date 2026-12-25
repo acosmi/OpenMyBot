@@ -2,11 +2,12 @@
 
 use leptos::prelude::*;
 use leptos_router::hooks::{use_navigate, use_query_map};
-use openbot_contracts::agent::AgentProfile;
-use openbot_contracts::command::ChannelDetail;
-use openbot_contracts::ids::{BotId, RunId};
-use openbot_contracts::model_connections::RunModelSelection;
-use openbot_contracts::text::trim_ecmascript;
+use openmybot_contracts::agent::AgentProfile;
+use openmybot_contracts::command::ChannelDetail;
+use openmybot_contracts::ids::{BotId, RunId};
+use openmybot_contracts::model_connections::RunModelSelection;
+use openmybot_contracts::text::trim_ecmascript;
+use openmybot_contracts::versioned_model_selection::RunModelSelectionV2;
 
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::api::ApiError;
@@ -15,13 +16,15 @@ use crate::api::channel_new_href;
 use crate::api::channel_route_href;
 #[cfg(target_arch = "wasm32")]
 use crate::api::{
-    begin_thread_run_with_skills_and_model, create_channel, load_agent, load_thread_conversation,
-    mint_run_id,
+    begin_thread_run_v2, begin_thread_run_with_skills_and_model, create_channel, load_agent,
+    load_thread_conversation, mint_run_id,
 };
 use crate::features::agents::{AgentDirectory, use_agent_directory};
+use crate::features::bot_threads::model::ModelComposerV2;
 use crate::features::layout::{PageShell, PageWidth};
 use crate::i18n::{t, t_string, use_i18n};
 use crate::primitives::{NoticeTone, Textarea, use_sidebar};
+use crate::runtime_capabilities::RuntimeCapabilitiesDirectory;
 
 use super::RecipientField;
 use super::composer::controls::{ComposerAction, ComposerControls, ComposerModel, choice_notices};
@@ -44,6 +47,7 @@ pub(crate) struct StartAttempt {
     pub(crate) channel: Option<ChannelDetail>,
     pub(crate) selected_skill_slugs: Vec<String>,
     pub(crate) model_selection: Option<RunModelSelection>,
+    pub(crate) model_selection_v2: Option<RunModelSelectionV2>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +56,8 @@ pub(crate) enum SubmissionNotice {
     ModelSelectionUnavailable,
     #[cfg(any(target_arch = "wasm32", test))]
     Conflict,
+    #[cfg(any(target_arch = "wasm32", test))]
+    UnpricedBudget,
     Rejected,
     #[cfg(target_arch = "wasm32")]
     NavigationFailed,
@@ -93,6 +99,8 @@ pub(crate) fn submission_slot_notice(
         }
         #[cfg(any(target_arch = "wasm32", test))]
         SubmissionNotice::Conflict => t_string!(i18n, channels.submit_conflict),
+        #[cfg(any(target_arch = "wasm32", test))]
+        SubmissionNotice::UnpricedBudget => t_string!(i18n, channels.submit_unpriced_budget),
         SubmissionNotice::Rejected => t_string!(i18n, channels.submit_rejected),
         #[cfg(target_arch = "wasm32")]
         SubmissionNotice::NavigationFailed => {
@@ -125,10 +133,10 @@ pub(crate) fn create_uncertain_notice(
 
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) fn definite_notice(error: Option<ApiError>) -> SubmissionNotice {
-    if error == Some(ApiError::Conflict) {
-        SubmissionNotice::Conflict
-    } else {
-        SubmissionNotice::Rejected
+    match error {
+        Some(ApiError::Conflict) => SubmissionNotice::Conflict,
+        Some(ApiError::RunCostBudgetUnpriced) => SubmissionNotice::UnpricedBudget,
+        _ => SubmissionNotice::Rejected,
     }
 }
 
@@ -155,7 +163,7 @@ pub(crate) struct StartFailure {
 pub(crate) struct StartedChannel {
     pub(crate) attempt: StartAttempt,
     pub(crate) channel: ChannelDetail,
-    pub(crate) ack: Option<openbot_contracts::command::ThreadRunStarted>,
+    pub(crate) ack: Option<openmybot_contracts::command::ThreadRunStarted>,
     pub(crate) handoff: Option<super::artifacts::ChannelHandoffToken>,
 }
 
@@ -173,7 +181,7 @@ impl StartedChannel {
     fn acknowledged(
         attempt: StartAttempt,
         channel: ChannelDetail,
-        ack: openbot_contracts::command::ThreadRunStarted,
+        ack: openmybot_contracts::command::ThreadRunStarted,
         handoff: Option<super::artifacts::ChannelHandoffToken>,
     ) -> Self {
         Self {
@@ -203,6 +211,7 @@ pub(crate) async fn execute_start_attempt(
                 message: attempt.message.clone(),
                 selected_skill_slugs: attempt.selected_skill_slugs.clone(),
                 model_selection: attempt.model_selection.clone(),
+                model_selection_v2: attempt.model_selection_v2.clone(),
             };
             let Some(ticket) = submissions.start_create(&create_intent) else {
                 return Err(Box::new(StartFailure {
@@ -219,6 +228,7 @@ pub(crate) async fn execute_start_attempt(
                         &attempt.message,
                         &attempt.selected_skill_slugs,
                         &attempt.model_selection,
+                        &attempt.model_selection_v2,
                     );
             }
             match create_channel(&attempt.agent_id).await {
@@ -249,7 +259,7 @@ pub(crate) async fn execute_start_attempt(
             error: None,
         }));
     };
-    let anchor = openbot_contracts::command::ThreadRunAnchor::Channel {
+    let anchor = openmybot_contracts::command::ThreadRunAnchor::Channel {
         channel_id: channel.id.clone(),
     };
     let intent = RunIntent {
@@ -260,7 +270,7 @@ pub(crate) async fn execute_start_attempt(
         message: attempt.message.clone(),
         selected_skill_slugs: attempt.selected_skill_slugs.clone(),
         model_selection: attempt.model_selection.clone(),
-        model_selection_v2: None,
+        model_selection_v2: attempt.model_selection_v2.clone(),
     };
     let recovery = RunRecovery {
         source: attempt.source,
@@ -323,16 +333,32 @@ pub(crate) async fn execute_start_attempt(
     if let Some(origin) = origin.as_mut() {
         origin.capture(&recovery.intent);
     }
-    let result = begin_thread_run_with_skills_and_model(
-        thread_id,
-        &attempt.agent_id,
-        &attempt.run_id,
-        anchor,
-        &attempt.message,
-        &attempt.selected_skill_slugs,
-        attempt.model_selection.as_ref(),
-    )
-    .await;
+    let result = match attempt.model_selection_v2.as_ref() {
+        Some(selection_v2) => {
+            begin_thread_run_v2(
+                thread_id,
+                &attempt.agent_id,
+                &attempt.run_id,
+                anchor,
+                &attempt.message,
+                &attempt.selected_skill_slugs,
+                selection_v2,
+            )
+            .await
+        }
+        None => {
+            begin_thread_run_with_skills_and_model(
+                thread_id,
+                &attempt.agent_id,
+                &attempt.run_id,
+                anchor,
+                &attempt.message,
+                &attempt.selected_skill_slugs,
+                attempt.model_selection.as_ref(),
+            )
+            .await
+        }
+    };
     let handoff = origin
         .as_mut()
         .and_then(|origin| origin.reply(&recovery.intent, result.as_ref().map_err(|_| ())));
@@ -389,31 +415,32 @@ pub fn ChannelNewPage() -> impl IntoView {
         Signal::derive(move || selected_profile.get().map(|p| p.id)),
         "channel-new-message",
     );
-    let model_composer = ModelComposer::new(
-        Signal::derive(move || {
-            let agent_id = frozen_model_agent
-                .get()
-                .or_else(|| selected_profile.get().map(|profile| profile.id));
-            let Some(agent_id) = agent_id else {
-                return false;
-            };
-            selected_profile
-                .get()
-                .filter(|profile| profile.id == agent_id)
-                .or_else(|| {
-                    agents
-                        .get()
-                        .into_iter()
-                        .find(|profile| profile.id == agent_id)
-                })
-                .is_some_and(|profile| profile.endpoint.is_none())
-        }),
-        Signal::derive(move || {
-            frozen_model_agent
-                .get()
-                .or_else(|| selected_profile.get().map(|profile| profile.id))
-        }),
-    );
+    let supports_explicit = Signal::derive(move || {
+        let agent_id = frozen_model_agent
+            .get()
+            .or_else(|| selected_profile.get().map(|profile| profile.id));
+        let Some(agent_id) = agent_id else {
+            return false;
+        };
+        selected_profile
+            .get()
+            .filter(|profile| profile.id == agent_id)
+            .or_else(|| {
+                agents
+                    .get()
+                    .into_iter()
+                    .find(|profile| profile.id == agent_id)
+            })
+            .is_some_and(|profile| profile.endpoint.is_none())
+    });
+    let model_agent = Signal::derive(move || {
+        frozen_model_agent
+            .get()
+            .or_else(|| selected_profile.get().map(|profile| profile.id))
+    });
+    let model_composer = ModelComposer::new(supports_explicit, model_agent);
+    let model_composer_v2 = ModelComposerV2::new_for_channel(supports_explicit, model_agent);
+    let caps = use_context::<RuntimeCapabilitiesDirectory>();
     let submitting = RwSignal::new(false);
     let notice = RwSignal::new(None::<SubmissionNotice>);
     let uncertain_create = RwSignal::new(false);
@@ -421,6 +448,15 @@ pub fn ChannelNewPage() -> impl IntoView {
     let submission_blocked = RwSignal::new(false);
     let resumable = RwSignal::new(None::<StartAttempt>);
     let submissions = expect_context::<RunSubmissionActions>();
+    let use_v2 = Signal::derive(move || {
+        if let Some(attempt) = resumable.get() {
+            return attempt.model_selection_v2.is_some();
+        }
+        if let Some(intent) = submissions.create_unknown(SubmissionSource::ChannelNew) {
+            return intent.model_selection_v2.is_some();
+        }
+        caps.is_some_and(RuntimeCapabilitiesDirectory::model_selection_v2_ready)
+    });
 
     Effect::new(move |_| {
         if let Some(intent) = submissions.create_unknown(SubmissionSource::ChannelNew) {
@@ -428,7 +464,14 @@ pub fn ChannelNewPage() -> impl IntoView {
             frozen_model_agent.set(Some(intent.agent_id.clone()));
             draft.set(intent.message);
             skill_composer.selected.set(intent.selected_skill_slugs);
-            model_composer.restore_selection(intent.model_selection, Some(intent.agent_id));
+            if intent.model_selection_v2.is_some() {
+                model_composer.clear();
+                model_composer_v2
+                    .restore_selection(intent.model_selection_v2, Some(intent.agent_id));
+            } else {
+                model_composer_v2.clear();
+                model_composer.restore_selection(intent.model_selection, Some(intent.agent_id));
+            }
         }
         if resumable.get_untracked().is_none()
             && let Some(recovery) = submissions.run_unknown_for_source(SubmissionSource::ChannelNew)
@@ -440,10 +483,19 @@ pub fn ChannelNewPage() -> impl IntoView {
             skill_composer
                 .selected
                 .set(intent.selected_skill_slugs.clone());
-            model_composer.restore_selection(
-                intent.model_selection.clone(),
-                Some(intent.agent_id.clone()),
-            );
+            if intent.model_selection_v2.is_some() {
+                model_composer.clear();
+                model_composer_v2.restore_selection(
+                    intent.model_selection_v2.clone(),
+                    Some(intent.agent_id.clone()),
+                );
+            } else {
+                model_composer_v2.clear();
+                model_composer.restore_selection(
+                    intent.model_selection.clone(),
+                    Some(intent.agent_id.clone()),
+                );
+            }
             resumable.set(Some(StartAttempt {
                 source: SubmissionSource::ChannelNew,
                 agent_id: intent.agent_id,
@@ -452,6 +504,7 @@ pub fn ChannelNewPage() -> impl IntoView {
                 channel: Some(channel),
                 selected_skill_slugs: intent.selected_skill_slugs,
                 model_selection: intent.model_selection,
+                model_selection_v2: intent.model_selection_v2,
             }));
             begin_unknown.set(true);
             notice.set(None);
@@ -548,15 +601,29 @@ pub fn ChannelNewPage() -> impl IntoView {
             if trim_ecmascript(&message).is_empty() {
                 return;
             }
-            if let Some(model_notice) = model_notice(model_composer.selection_status()) {
-                notice.set(Some(model_notice));
-                return;
-            }
-            let model_selection = match model_composer.freeze() {
-                Ok(selection) => selection,
-                Err(_) => {
-                    notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
+            let (model_selection, model_selection_v2) = if use_v2.get_untracked() {
+                if let Some(model_notice) = model_notice(model_composer_v2.selection_status()) {
+                    notice.set(Some(model_notice));
                     return;
+                }
+                match model_composer_v2.freeze_channel() {
+                    Ok(selection_v2) => (None, selection_v2),
+                    Err(_) => {
+                        notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
+                        return;
+                    }
+                }
+            } else {
+                if let Some(model_notice) = model_notice(model_composer.selection_status()) {
+                    notice.set(Some(model_notice));
+                    return;
+                }
+                match model_composer.freeze() {
+                    Ok(selection) => (selection, None),
+                    Err(_) => {
+                        notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
+                        return;
+                    }
                 }
             };
             Some((
@@ -564,6 +631,7 @@ pub fn ChannelNewPage() -> impl IntoView {
                 message,
                 skill_composer.selected.get_untracked(),
                 model_selection,
+                model_selection_v2,
             ))
         } else {
             None
@@ -578,7 +646,7 @@ pub fn ChannelNewPage() -> impl IntoView {
         leptos::task::spawn_local_scoped_with_cancellation(async move {
             let retry_unknown = prior_attempt.is_some();
             let attempt = prior_attempt.unwrap_or_else(|| {
-                let (profile, message, selected_skill_slugs, model_selection) =
+                let (profile, message, selected_skill_slugs, model_selection, model_selection_v2) =
                     fresh.expect("fresh attempt");
                 StartAttempt {
                     source: SubmissionSource::ChannelNew,
@@ -588,6 +656,7 @@ pub fn ChannelNewPage() -> impl IntoView {
                     channel: None,
                     selected_skill_slugs,
                     model_selection,
+                    model_selection_v2,
                 }
             });
             match execute_start_attempt(attempt, retry_unknown).await {
@@ -629,6 +698,7 @@ pub fn ChannelNewPage() -> impl IntoView {
                             let rejected = definite_notice(error);
                             if rejected == SubmissionNotice::Conflict {
                                 model_composer.directory_reload();
+                                model_composer_v2.reload();
                             }
                             notice.set(Some(rejected));
                         }
@@ -655,7 +725,18 @@ pub fn ChannelNewPage() -> impl IntoView {
         let sidebar = use_sidebar();
         UnsyncCallback::new(move |_| sidebar.show_history())
     };
-    let model = ComposerModel::Run(model_composer);
+    let model = ComposerModel::Channel {
+        v1: model_composer,
+        v2: model_composer_v2,
+        use_v2,
+    };
+    let active_model_status = Signal::derive(move || {
+        if use_v2.get() {
+            model_composer_v2.selection_status()
+        } else {
+            model_composer.selection_status()
+        }
+    });
     let notices = Signal::derive(move || {
         let mut notices = Vec::new();
         if uncertain_create.get() {
@@ -684,7 +765,7 @@ pub fn ChannelNewPage() -> impl IntoView {
         notices.extend(submission_slot_notice(
             i18n,
             notice.get(),
-            model_composer.selection_status(),
+            active_model_status.get(),
             show_channels,
         ));
         if load_error.get() || recipient_restore_missing.get() {
@@ -839,7 +920,7 @@ fn install_recipient_loader(
 
 #[cfg(test)]
 mod tests {
-    use openbot_contracts::ids::{ChannelId, ThreadId};
+    use openmybot_contracts::ids::{ChannelId, ThreadId};
 
     use super::*;
 
@@ -849,11 +930,16 @@ mod tests {
             definite_notice(Some(ApiError::Conflict)),
             SubmissionNotice::Conflict
         );
+        assert_eq!(
+            definite_notice(Some(ApiError::RunCostBudgetUnpriced)),
+            SubmissionNotice::UnpricedBudget
+        );
         for error in [
             None,
             Some(ApiError::Unauthorized),
             Some(ApiError::Forbidden),
             Some(ApiError::NotFound),
+            Some(ApiError::BadRequest),
         ] {
             assert_eq!(definite_notice(error), SubmissionNotice::Rejected);
         }
@@ -884,6 +970,7 @@ mod tests {
                 connection_id: "01991389-7380-7000-8000-000000000001".into(),
                 expected_revision: 1,
             }),
+            model_selection_v2: None,
             agent_id: BotId::new("agent-1"),
             message: "hello".to_owned(),
             run_id: RunId::new("run-1"),
@@ -920,6 +1007,7 @@ mod tests {
             channel: Some(channel.clone()),
             selected_skill_slugs: Vec::new(),
             model_selection: None,
+            model_selection_v2: None,
         };
         let observed = StartedChannel::observed(attempt.clone(), channel.clone());
         assert!(observed.ack.is_none());
@@ -929,7 +1017,7 @@ mod tests {
             "runId": "opaque run", "messageSequence": 0,
             "eventSequence": 0, "replayed": false
         });
-        let ack: openbot_contracts::command::ThreadRunStarted =
+        let ack: openmybot_contracts::command::ThreadRunStarted =
             serde_json::from_value(packet.clone()).unwrap();
         let started = StartedChannel::acknowledged(attempt.clone(), channel, ack, None);
         assert_eq!(started.ack.as_ref().unwrap().message_sequence, 0);
@@ -940,13 +1028,13 @@ mod tests {
             let mut missing = packet.clone();
             missing.as_object_mut().unwrap().remove(field);
             assert!(
-                serde_json::from_value::<openbot_contracts::command::ThreadRunStarted>(missing)
+                serde_json::from_value::<openmybot_contracts::command::ThreadRunStarted>(missing)
                     .is_err()
             );
             let mut null = packet.clone();
             null[field] = serde_json::Value::Null;
             assert!(
-                serde_json::from_value::<openbot_contracts::command::ThreadRunStarted>(null)
+                serde_json::from_value::<openmybot_contracts::command::ThreadRunStarted>(null)
                     .is_err()
             );
         }

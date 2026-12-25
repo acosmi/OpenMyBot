@@ -1,5 +1,7 @@
 //! Shared modal kernel for Dialog and Sheet.
 
+use std::cell::RefCell;
+
 use leptos::context::Provider;
 use leptos::ev::KeyboardEvent;
 use leptos::html;
@@ -105,7 +107,7 @@ pub(crate) fn modal_root_with_inline(
     };
     install_modal_lifecycle(context.clone());
     install_outside_focus_keys(context.clone());
-    view! { <Provider value=context>{children()}</Provider> }
+    view! { <Provider value=context>{children()}</Provider> }.into_any()
 }
 
 pub(crate) fn modal_trigger(
@@ -149,6 +151,7 @@ pub(crate) fn modal_trigger(
             {children()}
         </button>
     }
+    .into_any()
 }
 
 pub(crate) fn modal_content(
@@ -222,6 +225,7 @@ pub(crate) fn modal_content(
                 </div>
         </div>
     }
+    .into_any()
 }
 
 #[component]
@@ -241,6 +245,7 @@ fn ModalCloseButton(id: String) -> impl IntoView {
             "×"
         </button>
     }
+    .into_any()
 }
 
 pub(crate) fn modal_close(id: Option<String>, children: Children) -> impl IntoView {
@@ -266,14 +271,15 @@ pub(crate) fn modal_close(id: Option<String>, children: Children) -> impl IntoVi
             }
         >{children()}</button>
     }
+    .into_any()
 }
 
 pub(crate) fn modal_body(children: Children) -> impl IntoView {
-    view! { <div class="ob-modal-body">{children()}</div> }
+    view! { <div class="ob-modal-body">{children()}</div> }.into_any()
 }
 
 pub(crate) fn modal_footer(children: Children) -> impl IntoView {
-    view! { <footer class="ob-modal-footer">{children()}</footer> }
+    view! { <footer class="ob-modal-footer">{children()}</footer> }.into_any()
 }
 
 fn modal_context() -> ModalContext {
@@ -282,7 +288,6 @@ fn modal_context() -> ModalContext {
 
 fn install_modal_lifecycle(context: ModalContext) {
     let was_open = StoredValue::new(false);
-    let previous_overflow = StoredValue::new(None::<String>);
     #[cfg(target_arch = "wasm32")]
     let previous_focus = StoredValue::new_local(None::<web_sys::HtmlElement>);
     let effect_context = context.clone();
@@ -305,16 +310,16 @@ fn install_modal_lifecycle(context: ModalContext) {
                         .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok()),
                 );
             }
-            lock_body(previous_overflow);
-            set_background_inert(&effect_context.id, true);
+            push_open_modal(&effect_context.id);
             let focus_context = effect_context.clone();
             leptos::task::spawn_local_scoped_with_cancellation(async move {
                 leptos::task::tick().await;
-                focus_first_or_panel(focus_context.panel_ref);
+                if is_top_open_modal(&focus_context.id) {
+                    focus_first_or_panel(focus_context.panel_ref);
+                }
             });
         } else {
-            unlock_body(previous_overflow);
-            set_background_inert(&effect_context.id, false);
+            remove_open_modal(&effect_context.id);
             let trigger_ref = effect_context.trigger_ref;
             leptos::task::spawn_local_scoped_with_cancellation(async move {
                 leptos::task::tick().await;
@@ -332,8 +337,7 @@ fn install_modal_lifecycle(context: ModalContext) {
         }
     });
     on_cleanup(move || {
-        unlock_body(previous_overflow);
-        set_background_inert(&context.id, false);
+        remove_open_modal(&context.id);
         #[cfg(target_arch = "wasm32")]
         if was_open.get_value()
             && let Some(previous) = previous_focus.get_value()
@@ -550,83 +554,135 @@ fn trap_tab(event: KeyboardEvent, panel_ref: NodeRef<html::Div>) {
     let _ = (event, panel_ref);
 }
 
-fn lock_body(previous: StoredValue<Option<String>>) {
+#[derive(Default)]
+struct ModalStack {
+    open: Vec<String>,
+    #[cfg(target_arch = "wasm32")]
+    saved_body_overflow: Option<String>,
+}
+
+impl ModalStack {
+    fn open_modal(&mut self, modal_id: &str) {
+        self.open.retain(|id| id != modal_id);
+        self.open.push(modal_id.to_owned());
+    }
+
+    fn close_modal(&mut self, modal_id: &str) -> bool {
+        let before = self.open.len();
+        self.open.retain(|id| id != modal_id);
+        self.open.len() != before
+    }
+
+    fn top(&self) -> Option<&str> {
+        self.open.last().map(String::as_str)
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn is_empty(&self) -> bool {
+        self.open.is_empty()
+    }
+}
+
+thread_local! {
+    static OPEN_MODALS: RefCell<ModalStack> = RefCell::new(ModalStack::default());
+}
+
+fn push_open_modal(modal_id: &str) {
+    OPEN_MODALS.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        stack.open_modal(modal_id);
+        sync_modal_dom(&mut stack);
+    });
+}
+
+fn remove_open_modal(modal_id: &str) {
+    OPEN_MODALS.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        if stack.close_modal(modal_id) {
+            sync_modal_dom(&mut stack);
+        }
+    });
+}
+
+fn is_top_open_modal(modal_id: &str) -> bool {
+    OPEN_MODALS.with(|stack| stack.borrow().top() == Some(modal_id))
+}
+
+fn sync_modal_dom(stack: &mut ModalStack) {
+    sync_body_lock(stack);
+    sync_background_inert(stack);
+}
+
+fn sync_body_lock(stack: &mut ModalStack) {
     #[cfg(target_arch = "wasm32")]
     if let Some(body) = web_sys::window()
         .and_then(|window| window.document())
         .and_then(|document| document.body())
     {
         let style = web_sys::HtmlElement::style(&body);
-        previous.set_value(style.get_property_value("overflow").ok());
-        _ = style.set_property("overflow", "hidden");
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = previous;
-}
-
-fn unlock_body(previous: StoredValue<Option<String>>) {
-    #[cfg(target_arch = "wasm32")]
-    if let Some(value) = previous.get_value()
-        && let Some(body) = web_sys::window()
-            .and_then(|window| window.document())
-            .and_then(|document| document.body())
-    {
-        let style = web_sys::HtmlElement::style(&body);
-        if value.is_empty() {
-            _ = style.remove_property("overflow");
+        if stack.is_empty() {
+            if let Some(value) = stack.saved_body_overflow.take() {
+                if value.is_empty() {
+                    _ = style.remove_property("overflow");
+                } else {
+                    _ = style.set_property("overflow", &value);
+                }
+            }
         } else {
-            _ = style.set_property("overflow", &value);
+            if stack.saved_body_overflow.is_none() {
+                stack.saved_body_overflow =
+                    Some(style.get_property_value("overflow").unwrap_or_default());
+            }
+            _ = style.set_property("overflow", "hidden");
         }
-        previous.set_value(None);
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = previous;
+    let _ = stack;
 }
 
-fn set_background_inert(modal_id: &str, inert: bool) {
+fn sync_background_inert(stack: &ModalStack) {
     #[cfg(target_arch = "wasm32")]
     if let Some(document) = web_sys::window().and_then(|window| window.document()) {
-        if inert {
-            let Some(mut current) = document
-                .get_element_by_id(&format!("{modal_id}-panel"))
-                .and_then(|panel| panel.parent_element())
-            else {
-                return;
-            };
-            while let Some(parent) = current.parent_element() {
-                if current.tag_name() == "BODY" {
-                    break;
-                }
-                let children = parent.children();
-                for index in 0..children.length() {
-                    if let Some(child) = children.item(index)
-                        && !js_sys::Object::is(child.as_ref(), current.as_ref())
-                    {
-                        _ = child.set_attribute("inert", "");
-                        _ = child.set_attribute("aria-hidden", "true");
-                        _ = child.set_attribute("data-openbot-modal-inert", modal_id);
-                    }
-                }
-                current = parent;
-            }
-        } else {
-            let selector = format!("[data-openbot-modal-inert='{modal_id}']");
-            if let Ok(nodes) = document.query_selector_all(&selector) {
-                for index in 0..nodes.length() {
-                    if let Some(node) = nodes.item(index) {
-                        use wasm_bindgen::JsCast;
-                        if let Ok(element) = node.dyn_into::<web_sys::Element>() {
-                            _ = element.remove_attribute("inert");
-                            _ = element.remove_attribute("aria-hidden");
-                            _ = element.remove_attribute("data-openbot-modal-inert");
-                        }
+        if let Ok(nodes) = document.query_selector_all("[data-openmybot-modal-inert]") {
+            for index in 0..nodes.length() {
+                if let Some(node) = nodes.item(index) {
+                    use wasm_bindgen::JsCast;
+                    if let Ok(element) = node.dyn_into::<web_sys::Element>() {
+                        _ = element.remove_attribute("inert");
+                        _ = element.remove_attribute("aria-hidden");
+                        _ = element.remove_attribute("data-openmybot-modal-inert");
                     }
                 }
             }
         }
+        let Some(top_id) = stack.top() else {
+            return;
+        };
+        let Some(mut current) = document
+            .get_element_by_id(&format!("{top_id}-panel"))
+            .and_then(|panel| panel.parent_element())
+        else {
+            return;
+        };
+        while let Some(parent) = current.parent_element() {
+            if current.tag_name() == "BODY" {
+                break;
+            }
+            let children = parent.children();
+            for index in 0..children.length() {
+                if let Some(child) = children.item(index)
+                    && !js_sys::Object::is(child.as_ref(), current.as_ref())
+                {
+                    _ = child.set_attribute("inert", "");
+                    _ = child.set_attribute("aria-hidden", "true");
+                    _ = child.set_attribute("data-openmybot-modal-inert", "true");
+                }
+            }
+            current = parent;
+        }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = (modal_id, inert);
+    let _ = stack;
 }
 
 #[cfg(test)]
@@ -646,5 +702,59 @@ mod tests {
     #[should_panic(expected = "modal id")]
     fn modal_id_cannot_split_aria_tokens() {
         assert_dom_id("bad dialog");
+    }
+
+    #[test]
+    fn stacked_modals_track_top_and_restore_previous_modal() {
+        let mut stack = ModalStack::default();
+        assert!(stack.is_empty());
+        assert_eq!(stack.top(), None);
+
+        stack.open_modal("new-bot-dialog");
+        assert_eq!(stack.top(), Some("new-bot-dialog"));
+        assert!(!stack.is_empty());
+
+        stack.open_modal("local-confirmation-dialog");
+        assert_eq!(stack.top(), Some("local-confirmation-dialog"));
+        assert!(!stack.is_empty());
+
+        assert!(stack.close_modal("local-confirmation-dialog"));
+        assert_eq!(stack.top(), Some("new-bot-dialog"));
+        assert!(!stack.is_empty());
+
+        assert!(stack.close_modal("new-bot-dialog"));
+        assert_eq!(stack.top(), None);
+        assert!(stack.is_empty());
+
+        assert!(!stack.close_modal("new-bot-dialog"));
+    }
+
+    #[test]
+    fn reopening_modal_promotes_it_to_top_without_duplicates() {
+        let mut stack = ModalStack::default();
+        stack.open_modal("credential-dialog");
+        stack.open_modal("local-confirmation-dialog");
+        stack.open_modal("credential-dialog");
+        assert_eq!(stack.top(), Some("credential-dialog"));
+
+        assert!(stack.close_modal("credential-dialog"));
+        assert_eq!(stack.top(), Some("local-confirmation-dialog"));
+        assert!(stack.close_modal("local-confirmation-dialog"));
+        assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn closing_underlying_modal_keeps_top_modal_active() {
+        let mut stack = ModalStack::default();
+        stack.open_modal("credential-dialog");
+        stack.open_modal("local-confirmation-dialog");
+
+        assert!(stack.close_modal("credential-dialog"));
+        assert_eq!(stack.top(), Some("local-confirmation-dialog"));
+        assert!(!stack.is_empty());
+
+        assert!(stack.close_modal("local-confirmation-dialog"));
+        assert_eq!(stack.top(), None);
+        assert!(stack.is_empty());
     }
 }

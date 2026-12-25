@@ -7,12 +7,12 @@ use crate::primitives::{
     Textarea, Timestamp,
 };
 use leptos::prelude::*;
-use openbot_contracts::components::{
+use openmybot_contracts::components::{
     ComponentHumanDecisionAnswer, ComponentHumanDecisionResolved, PendingComponentHumanDecision,
     validate_component_human_decision_answer,
 };
-use openbot_contracts::ids::RunId;
-use openbot_contracts::remote_interrupt::{
+use openmybot_contracts::ids::RunId;
+use openmybot_contracts::remote_interrupt::{
     PendingRemoteInterrupt, RemoteInterruptAnswer, RemoteInterruptAnswerStatus,
     RemoteInterruptResolved,
 };
@@ -501,7 +501,7 @@ fn RemoteAttentionCard(
         <footer class="ob-approval-actions">
             <Button variant=ButtonVariant::Primary size=ButtonSize::Small disabled=blocked on_activate=move |_| {
                 if blocked.get_untracked() { return; }
-                let raw = payload.get_untracked(); let raw = openbot_contracts::text::trim_ecmascript(&raw);
+                let raw = payload.get_untracked(); let raw = openmybot_contracts::text::trim_ecmascript(&raw);
                 match if raw.is_empty() { Ok(None) } else { serde_json::from_str(raw).map(Some) } {
                     Ok(value) => { invalid.set(false); actions.answer(resolve_card.clone(), RemoteInterruptAnswer { status: RemoteInterruptAnswerStatus::Resolved, payload: value }); }
                     Err(_) => invalid.set(true),
@@ -580,8 +580,8 @@ pub(super) fn binding(value: &impl serde::Serialize) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openbot_contracts::components::{ComponentApprovalAnswer, ComponentApprovalDecision};
-    use openbot_contracts::ids::BotId;
+    use openmybot_contracts::components::{ComponentApprovalAnswer, ComponentApprovalDecision};
+    use openmybot_contracts::ids::BotId;
     fn component() -> PendingComponentHumanDecision {
         let now = time::OffsetDateTime::now_utc();
         PendingComponentHumanDecision {

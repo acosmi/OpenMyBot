@@ -15,7 +15,7 @@ use omb_store::{
     DecidedVia, Decision, EndReason, GrantKind, PermissionNew, RunTarget, SessionEnd, SessionStart,
     StopRecord, StoreError,
 };
-use openbot_application::{
+use openmybot_application::{
     ProviderAdapter, ProviderEvent, ProviderFailure, ProviderMessage, ProviderMessageRole,
     ProviderPortError, ProviderRequest, ProviderSession, StopOutcome,
 };

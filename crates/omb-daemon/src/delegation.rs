@@ -5,8 +5,8 @@ use crate::{
 };
 use async_trait::async_trait;
 use omb_store::{GrantKind, HostKind};
-use openbot_application::{DelegationAuthority, DelegationAuthorityError, DelegationGrant};
-use openbot_contracts::{
+use openmybot_application::{DelegationAuthority, DelegationAuthorityError, DelegationGrant};
+use openmybot_contracts::{
     auth::{AuthGeneration, DelegationSource},
     ids::{ActorId, BotId, DeploymentId, TenantId},
 };
@@ -140,12 +140,12 @@ pub(crate) mod fixture {
     use omb_hostdriver::{
         HostDriver, HostDriverConfig, HostKind, Limits, VersionWindow, WorkspaceRoots,
     };
-    use openbot_application::RunTerminalNotice;
-    use openbot_application::tenant::package::{
+    use openmybot_application::RunTerminalNotice;
+    use openmybot_application::tenant::package::{
         TenantPackageAudienceContext, TenantPackageEnvironment, synchronize_tenant_package,
     };
-    use openbot_contracts::ids::ActorId;
-    use openbot_infra::db::pool::DatabaseConfig;
+    use openmybot_contracts::ids::ActorId;
+    use openmybot_infra::db::pool::DatabaseConfig;
     use std::{
         path::{Path, PathBuf},
         sync::{
@@ -254,19 +254,19 @@ pub(crate) mod fixture {
                 .unwrap();
             if bot {
                 std::fs::write(root.join("tenant/agents.yaml"), TEST_BOT).unwrap();
-                let package = openbot_infra::tenant::load_tenant_package(
+                let package = openmybot_infra::tenant::load_tenant_package(
                     &root.join("tenant"),
                     &TenantPackageEnvironment::from_explicit([]),
                 )
                 .unwrap();
-                let pool = openbot_infra::db::pool::connect(&pg.database_config())
+                let pool = openmybot_infra::db::pool::connect(&pg.database_config())
                     .await
                     .unwrap();
                 synchronize_tenant_package(
-                    &openbot_infra::tenant::PostgresTenantPackageSynchronizer::new(pool),
+                    &openmybot_infra::tenant::PostgresTenantPackageSynchronizer::new(pool),
                     &package,
                     &TenantPackageAudienceContext::single_user(ActorId::new(
-                        openbot_infra::auth::single_user::SINGLE_USER_ACTOR_ID,
+                        openmybot_infra::auth::single_user::SINGLE_USER_ACTOR_ID,
                     ))
                     .unwrap(),
                 )
@@ -496,8 +496,10 @@ mod tests {
     use omb_store::{
         AcceptedEvent, HostBinding, IdentityKey, PairAttempt, PairOutcome, PairStart, RunDeadline,
     };
-    use openbot_application::{BeginDelegatedThreadRun, tenant::package::TenantPackageEnvironment};
-    use openbot_contracts::{
+    use openmybot_application::{
+        BeginDelegatedThreadRun, tenant::package::TenantPackageEnvironment,
+    };
+    use openmybot_contracts::{
         auth::{AuthContext, VerifiedDelegation},
         command::{AppCommand, AppReply, CancelThreadRun},
         components::{
@@ -955,7 +957,7 @@ mod tests {
         let extensions = &fixture.engine().assembly.provider_extensions;
         assert_eq!(extensions.len(), HostKind::ALL.len());
         for host in HostKind::ALL {
-            let key = openbot_application::ProviderExtensionKey::new(host.as_str()).unwrap();
+            let key = openmybot_application::ProviderExtensionKey::new(host.as_str()).unwrap();
             assert!(extensions.get(&key).is_some(), "{host:?}");
         }
         // Built-in Bots may route to an assembly-registered extension, so the package that
@@ -971,16 +973,16 @@ mod tests {
             std::fs::copy(fixture.root.join("tenant").join(name), copy.join(name)).unwrap();
         }
         let environment = TenantPackageEnvironment::from_explicit([]);
-        assert!(openbot_infra::tenant::load_tenant_package(&copy, &environment).is_ok());
+        assert!(openmybot_infra::tenant::load_tenant_package(&copy, &environment).is_ok());
         let bot = "agents:\n  - id: omb-crabcode\n    name: OpenMyBot\n    title: OpenMyBot\n    role_description: OpenMyBot host bot\n    type: built-in\n    system_prompt: OpenMyBot\n";
         std::fs::write(copy.join("agents.yaml"), bot).unwrap();
-        assert!(openbot_infra::tenant::load_tenant_package(&copy, &environment).is_ok());
+        assert!(openmybot_infra::tenant::load_tenant_package(&copy, &environment).is_ok());
         std::fs::write(
             copy.join("agents.yaml"),
             format!("{bot}    providerSource: extension:crabcode\n"),
         )
         .unwrap();
-        assert!(openbot_infra::tenant::load_tenant_package(&copy, &environment).is_ok());
+        assert!(openmybot_infra::tenant::load_tenant_package(&copy, &environment).is_ok());
         std::fs::remove_dir_all(copy).unwrap();
         let auth = fixture.engine().resolver.local_context().unwrap();
         let AppReply::Agents(roster) = fixture

@@ -4,7 +4,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use leptos::html;
 use leptos::prelude::*;
-use openbot_contracts::sandboxed::{
+use openmybot_contracts::sandboxed::{
     PublishedSandboxedComponent, SANDBOXED_COMPONENT_CONFIRMATION, is_sandboxed_component_name,
 };
 use serde_json::Value;
@@ -20,7 +20,7 @@ pub const SANDBOX_IFRAME_POLICY: &str = "allow-scripts";
 const SANDBOX_RUNNER_PATH: &str = "/sandbox/runner";
 const MAX_SANDBOX_FRAGMENT_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(target_arch = "wasm32")]
-const CHANNEL_INIT_KIND: &str = "openbot_sandbox_init";
+const CHANNEL_INIT_KIND: &str = "openmybot_sandbox_init";
 #[cfg(target_arch = "wasm32")]
 const CHANNEL_READY_KIND: &str = "ready";
 #[cfg(target_arch = "wasm32")]
@@ -447,7 +447,7 @@ mod tests {
         assert_ne!(first, second);
         assert!(host_protocol_allows_web_sandbox("http:"));
         assert!(host_protocol_allows_web_sandbox("https:"));
-        for protocol in ["openbot:", "tauri:", "file:", "data:", ""] {
+        for protocol in ["openmybot:", "tauri:", "file:", "data:", ""] {
             assert!(!host_protocol_allows_web_sandbox(protocol), "{protocol}");
         }
         assert_eq!(SANDBOX_IFRAME_POLICY.split_whitespace().count(), 1);

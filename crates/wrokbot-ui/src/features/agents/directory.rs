@@ -7,7 +7,7 @@
 //! keeps the shown rows and `loading` as they are until its reply lands.
 
 use leptos::prelude::*;
-use openbot_contracts::agent::AgentProfile;
+use openmybot_contracts::agent::AgentProfile;
 
 /// Visible assistants and their read state.
 #[derive(Clone, Copy)]

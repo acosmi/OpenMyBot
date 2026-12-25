@@ -104,6 +104,7 @@ pub fn SelectTrigger(
             </span>
         </button>
     }
+    .into_any()
 }
 
 /// Popup/listbox surface.
@@ -115,13 +116,13 @@ pub fn SelectContent(children: Children) -> impl IntoView {
 /// Semantic option group.
 #[component]
 pub fn SelectGroup(children: Children) -> impl IntoView {
-    view! { <div class="ob-select-group" role="group">{children()}</div> }
+    view! { <div class="ob-select-group" role="group">{children()}</div> }.into_any()
 }
 
 /// Optional visual group label.
 #[component]
 pub fn SelectLabel(children: Children) -> impl IntoView {
-    view! { <div class="ob-select-label">{children()}</div> }
+    view! { <div class="ob-select-label">{children()}</div> }.into_any()
 }
 
 /// One select option.
@@ -139,7 +140,7 @@ pub fn SelectItem(
 /// Decorative separator between groups.
 #[component]
 pub fn SelectSeparator() -> impl IntoView {
-    view! { <div class="ob-listbox-separator" role="separator"></div> }
+    view! { <div class="ob-listbox-separator" role="separator"></div> }.into_any()
 }
 
 const fn explicit_bool(value: bool) -> &'static str {

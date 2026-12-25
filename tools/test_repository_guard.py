@@ -63,6 +63,19 @@ class PublicationGuardTests(unittest.TestCase):
         self.assertNotIn('crates/openbot-ui/assets/brand/other.gif', limits)
         self.assertNotIn('crates/wrokbot-ui/assets/brand/other.gif', limits)
 
+        for path in [
+            'crates/openbot-windows-sandbox/SECURITY.md',
+            'crates/openmybot-windows-sandbox/SECURITY.md',
+        ]:
+            with self.subTest(path=path):
+                self.assertIsNone(guard.forbidden(path))
+        for path in [
+            'crates/openbot-testkit/src/xtask/grok_inventory.rs',
+            'crates/openmybot-testkit/src/xtask/grok_inventory.rs',
+        ]:
+            with self.subTest(path=path):
+                self.assertIsNotNone(guard.forbidden(path))
+
     def test_content_rules_preserve_public_status_but_block_internal_plans(self):
         self.assertIsNotNone(guard.content_reason('README.md', '实施方案：内部任务分配'.encode()))
         self.assertIsNone(guard.content_reason('README.md', '当前进度：macOS 首版开发中；预计完成日期待确认。'.encode()))
