@@ -214,7 +214,7 @@ mod tests {
         );
         assert_eq!(
             plan(&Identity::Sha1(
-                "8C76138C5D2EE582F908336BAC40C17C08A559E6".into()
+                "0123456789ABCDEF0123456789ABCDEF01234567".into()
             )),
             [
                 Step::VerifyComponents,

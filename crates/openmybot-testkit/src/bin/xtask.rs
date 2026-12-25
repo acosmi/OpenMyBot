@@ -375,18 +375,19 @@ xtask —— OpenMyBot 仓库闸门驱动器
                                       full_v5 及 full_v6 聚合关闭准入明确未支持
   cargo xtask release root --mode development|release --ui <dir> --tenant <dir> --postgres <dir>
                           [--maintenance <dir>]
+                          [--account-bridge-record <json> --account-bridge-dir <dir>]
                           --provider <json> --agent-budgets <json> --recovery-control <json>
                           [--normal-capture <json>] --out <new dir> [--check-with <wrok-bot>]
-                                      Assemble a Desktop release root and its outer manifest digest
-  cargo xtask release sign-components --root-inputs <dir> [--root-inputs <dir>...] [--identity <name|->] [--verify-only]
+                                      Assemble a Desktop release root (schema 3, or schema 4 with account bridge)
+  cargo xtask release sign-components --root-inputs <dir> [--root-inputs <dir>...] [--identity <name|sha1|->] [--verify-only]
   cargo xtask release app --root <dir> --launcher <wrok-bot> --out <dir>
-  cargo xtask release sign-app --app <Wrok Bot.app> [--identity <name|->] [--entitlements <plist>]
+  cargo xtask release sign-app --app <Wrok Bot.app> [--identity <name|sha1|->] [--entitlements <plist>]
   cargo xtask release notarize --app <Wrok Bot.app> --keychain-profile <name> --out <dir> [--dry-run]
   cargo xtask release check --app <Wrok Bot.app> --out <dir> [--expect-team <TEAMID>]
-  cargo xtask release all <app options> [--identity <name|->] [--entitlements <plist>]
+  cargo xtask release all <app options> [--identity <name|sha1|->] [--entitlements <plist>]
                           [--keychain-profile <name>] [--expect-team <TEAMID>] [--dry-run-notarize]
                                       macOS: sign components, assemble, sign the app last, notarize
-                                      (never for ad-hoc `-`), check; <name> is the certificate common name
+                                      (never for ad-hoc `-`), check; <name|sha1> is the certificate CN or 40-hex SHA-1
   cargo xtask account-bridge stage --input <dir> --app <Wrok Bot.app> --record <stage-record.json>
   cargo xtask account-bridge record-signed --app <Wrok Bot.app> --stage-record <stage-record.json> --out <paired-record.json>
                                       Stage pinned account-bridge plugin files and pair post-sign digests
