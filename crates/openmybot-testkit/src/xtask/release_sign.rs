@@ -23,6 +23,8 @@ pub(crate) enum Identity {
     AdHoc,
     /// The signing certificate's common name, as `codesign` reports it in its first `Authority=`.
     Named(String),
+    /// Exact 40-hex SHA-1 fingerprint of a Developer ID certificate (disambiguates identical CNs).
+    Sha1(String),
 }
 
 impl Identity {
@@ -33,13 +35,16 @@ impl Identity {
         if value.trim() != value || value.starts_with('-') || value.chars().any(char::is_control) {
             bail!("release_identity_invalid");
         }
+        if value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(Self::Sha1(value.to_ascii_uppercase()));
+        }
         Ok(Self::Named(value.to_owned()))
     }
 
     fn codesign_args(&self) -> [&str; 2] {
         match self {
             Self::AdHoc => ["-", "--timestamp=none"],
-            Self::Named(name) => [name.as_str(), "--timestamp"],
+            Self::Named(name) | Self::Sha1(name) => [name.as_str(), "--timestamp"],
         }
     }
 }
@@ -183,6 +188,7 @@ pub(crate) struct Signature {
     pub(crate) authority: Option<String>,
     pub(crate) team: Option<String>,
     pub(crate) requirement: Option<String>,
+    pub(crate) leaf_cert_sha1: Option<String>,
 }
 
 impl Signature {
@@ -223,8 +229,70 @@ impl Signature {
             && match identity {
                 Identity::AdHoc => self.ad_hoc() && self.flags & 0x2_0000 == 0,
                 Identity::Named(name) => !self.ad_hoc() && self.authority.as_deref() == Some(name),
+                Identity::Sha1(expected) => {
+                    !self.ad_hoc()
+                        && self
+                            .leaf_cert_sha1
+                            .as_deref()
+                            .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+                }
             }
     }
+}
+
+fn extract_leaf_cert_sha1(path: &Path) -> Result<Option<String>> {
+    use std::ffi::OsString;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    struct TempCleanup(PathBuf);
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "wrok-cert-sha1-{}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700).create(&dir)?;
+    let _cleanup = TempCleanup(dir.clone());
+    let mut extract_arg = OsString::from("--extract-certificates=");
+    extract_arg.push(dir.join("cert."));
+    let extracted = run_bounded(
+        Command::new("/usr/bin/codesign")
+            .arg("-d")
+            .arg(&extract_arg)
+            .arg("--")
+            .arg(path),
+        OUTPUT_LIMIT,
+    )?;
+    if !extracted.status.success() {
+        return Ok(None);
+    }
+    let leaf = dir.join("cert.0");
+    if !leaf.is_file() {
+        return Ok(None);
+    }
+    let hashed = run_bounded(
+        Command::new("/usr/bin/shasum")
+            .args(["-a", "1", "--"])
+            .arg(&leaf),
+        OUTPUT_LIMIT,
+    )?
+    .require_success("shasum -a 1 extracted leaf certificate")?;
+    let digest = String::from_utf8_lossy(&hashed.stdout)
+        .split_whitespace()
+        .next()
+        .map(str::to_ascii_uppercase)
+        .filter(|hex| hex.len() == 40 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    Ok(digest)
 }
 
 /// `None` when `codesign -d` reports the code as unsigned.
@@ -241,11 +309,14 @@ pub(crate) fn inspect(path: &Path) -> Result<Option<Signature>> {
     if output.truncated {
         bail!("codesign metadata of {} exceeded the bound", path.display());
     }
-    Signature::parse(
+    let mut signature = Signature::parse(
         &String::from_utf8_lossy(&output.stderr),
         &String::from_utf8_lossy(&output.stdout),
-    )
-    .map(Some)
+    )?;
+    if !signature.ad_hoc() {
+        signature.leaf_cert_sha1 = extract_leaf_cert_sha1(path)?;
+    }
+    Ok(Some(signature))
 }
 
 fn verify_strict(path: &Path) -> Result<()> {
@@ -543,7 +614,37 @@ pub(crate) mod tests {
         assert!(developer.matches(&Identity::Named(name.into())));
         assert!(!developer.matches(&Identity::AdHoc));
         assert!(!developer.matches(&Identity::Named("Other".into())));
+        let mut dev_with_sha = developer;
+        let fp = "0123456789abcdef0123456789abcdef01234567";
+        assert!(!dev_with_sha.matches(&Identity::parse(fp).unwrap()));
+        dev_with_sha.leaf_cert_sha1 = Some(fp.to_ascii_uppercase());
+        assert_eq!(
+            Identity::parse(fp).unwrap(),
+            Identity::Sha1(fp.to_ascii_uppercase())
+        );
+        assert!(matches!(
+            Identity::parse(&"a".repeat(39)).unwrap(),
+            Identity::Named(_)
+        ));
+        assert!(matches!(
+            Identity::parse(&"a".repeat(41)).unwrap(),
+            Identity::Named(_)
+        ));
+        assert!(matches!(
+            Identity::parse(&"g".repeat(40)).unwrap(),
+            Identity::Named(_)
+        ));
+        assert!(dev_with_sha.matches(&Identity::parse(fp).unwrap()));
+        assert!(!dev_with_sha.matches(&Identity::parse(&"0".repeat(40)).unwrap()));
+        assert!(!ad_hoc.matches(&Identity::parse(fp).unwrap()));
         assert!(Signature::parse("Executable=/x\n", "").is_err());
+        let sys_sha1 = extract_leaf_cert_sha1(Path::new("/usr/bin/true")).unwrap();
+        assert!(
+            sys_sha1
+                .as_deref()
+                .is_some_and(|hex| hex.len() == 40 && hex.bytes().all(|b| b.is_ascii_hexdigit())),
+            "expected 40-hex leaf cert SHA-1 for Apple-signed /usr/bin/true, got {sys_sha1:?}"
+        );
     }
 
     #[test]
