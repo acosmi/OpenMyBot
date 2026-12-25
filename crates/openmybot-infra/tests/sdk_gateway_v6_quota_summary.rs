@@ -478,12 +478,14 @@ async fn sdk_gateway_quota_summary_projects_closed_two_pool_handles_401_refresh_
         assert_eq!(auth_headers[3], "Bearer QA_SDK_ROTATED_ACCESS_QS2");
 
         // 3b) Cross-actor unauthorized access on ready connection -> 404 NotVisible with ZERO outbound TLS!
+        // `bob` is seeded with auth_generation = 3 in support.rs, so AuthGeneration::new(3) passes
+        // `verify_current_actor` and exercises the cross-actor `owner_user_id != actor` check.
         let other_actor = recovery_admission::outside_domain(
             AuthContextBuilder::from_verified_session(
                 DeploymentId::new(DEP),
                 TenantId::new(TENANT),
                 ActorId::new("bob"),
-                AuthGeneration::new(1),
+                AuthGeneration::new(3),
                 false,
             )
             .with_roles([Role::User])

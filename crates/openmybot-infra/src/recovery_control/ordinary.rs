@@ -2037,10 +2037,10 @@ impl Drop for OrdinaryInitializationSession {
     }
 }
 
-#[cfg(feature = "desktop-local")]
+#[cfg(all(feature = "desktop-local", any(feature = "server-runtime", test)))]
 type PendingLocalLegacyMigration = (i32, &'static str, &'static str, fn() -> String);
 
-#[cfg(feature = "desktop-local")]
+#[cfg(all(feature = "desktop-local", any(feature = "server-runtime", test)))]
 const fn is_admitted_local_legacy_version(version: i32) -> bool {
     matches!(
         version,
@@ -2055,7 +2055,7 @@ const fn is_admitted_local_legacy_version(version: i32) -> bool {
     )
 }
 
-#[cfg(feature = "desktop-local")]
+#[cfg(all(feature = "desktop-local", any(feature = "server-runtime", test)))]
 fn pending_local_legacy_upgrades(version: i32) -> &'static [PendingLocalLegacyMigration] {
     match version {
         native::NATIVE_0052_VERSION => &[
