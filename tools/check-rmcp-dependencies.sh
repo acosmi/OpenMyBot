@@ -113,7 +113,7 @@ expected={
 seen={p["SPDXID"]:(p.get("versionInfo"),p.get("licenseDeclared")) for p in d["packages"] if p["SPDXID"] in expected}
 assert seen==expected,(seen,expected)
 ids=[p["SPDXID"] for p in d["packages"]]
-assert len(d["packages"])==62 and len(ids)==len(set(ids)),(len(d["packages"]),len(set(ids)))
+assert len(d["packages"])==101 and len(ids)==len(set(ids)),(len(d["packages"]),len(set(ids)))
 ' || fail 'RMCP/schema SPDX identity, license declaration or package count drifted'
 
 printf 'RMCP dependency guard: ok (rmcp 3.1.4 commit 4a738b9d; protocol cancel/progress; no reqwest; 4 pinned build.rs; 32 explicit non-audit exemptions)\n'
