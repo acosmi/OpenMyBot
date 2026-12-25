@@ -40,12 +40,14 @@ const TREE_MAX_BYTES: u64 = 256 * 1024 * 1024;
 const TREE_MAX_ENTRIES: usize = 8192;
 const PATH_MAX_BYTES: usize = 512;
 
-const OPTIONS: [&str; 11] = [
+const OPTIONS: [&str; 13] = [
     "mode",
     "ui",
     "tenant",
     "postgres",
     "maintenance",
+    "account-bridge-record",
+    "account-bridge-dir",
     "provider",
     "agent-budgets",
     "recovery-control",
@@ -74,6 +76,33 @@ struct Manifest {
     agent_budgets: AgentBudgets,
     normal_capture: Option<CaptureRequest>,
     recovery_control: RecoveryControl,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_bridge: Option<AccountBridgeManifestSegment>,
+}
+
+#[derive(Deserialize)]
+struct AccountBridgeSignedRecordFile {
+    schema: String,
+    schema_version: u32,
+    manifest_segment: AccountBridgeManifestSegment,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AccountBridgeManifestSegment {
+    root: String,
+    plugin_version: String,
+    protocol: String,
+    executable: String,
+    vendor_hosts: Vec<AccountBridgeVendorHost>,
+    files: Vec<ResourceFile>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AccountBridgeVendorHost {
+    host: String,
+    port: u16,
 }
 
 #[derive(Serialize)]
@@ -82,7 +111,8 @@ struct ResourceTree {
     files: Vec<ResourceFile>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct ResourceFile {
     path: String,
     bytes: u64,
@@ -230,6 +260,59 @@ pub(super) fn run(workspace: &Path, args: &[String]) -> Result<()> {
     }
     let recovery_control: RecoveryControl =
         parse("recovery-control", &required("recovery-control")?)?;
+    let account_bridge = match (
+        options.get("account-bridge-record"),
+        options.get("account-bridge-dir"),
+    ) {
+        (None, None) => None,
+        (Some(_), None) | (None, Some(_)) => {
+            bail!(
+                "release_root_account_bridge_pair_required: --account-bridge-record and --account-bridge-dir must be supplied together"
+            );
+        }
+        (Some(record_path), Some(dir_path)) => {
+            let record_bytes = checked_input::read_argument(record_path, MANIFEST_MAX_BYTES)
+                .map_err(|error| {
+                    anyhow!("release_root_input_unreadable: --account-bridge-record: {error:?}")
+                })?;
+            let signed: AccountBridgeSignedRecordFile =
+                parse("account-bridge-record", &record_bytes)?;
+            if signed.schema != "wrokbot-account-bridge-signed-record"
+                || signed.schema_version != 1
+                || signed.manifest_segment.root != "account-bridge"
+                || signed.manifest_segment.protocol != "wrokbot-account-bridge/1"
+                || signed.manifest_segment.files.is_empty()
+                || signed.manifest_segment.vendor_hosts.is_empty()
+            {
+                bail!("release_root_account_bridge_record_invalid");
+            }
+            let tree = load_tree(dir_path, None)?;
+            if tree.len() != signed.manifest_segment.files.len() {
+                bail!("release_root_account_bridge_inventory_mismatch");
+            }
+            for declared in &signed.manifest_segment.files {
+                let Some((bytes, executable)) = tree.get(&declared.path) else {
+                    bail!(
+                        "release_root_account_bridge_file_missing: {}",
+                        declared.path
+                    );
+                };
+                if bytes.len() as u64 != declared.bytes || sha256(bytes) != declared.sha256 {
+                    bail!(
+                        "release_root_account_bridge_digest_mismatch: {}",
+                        declared.path
+                    );
+                }
+                if declared.path == signed.manifest_segment.executable && !*executable {
+                    bail!(
+                        "release_root_account_bridge_executable_mode_missing: {}",
+                        declared.path
+                    );
+                }
+            }
+            Some((signed.manifest_segment, tree))
+        }
+    };
     let normal_capture: Option<CaptureRequest> = json_input("normal-capture")?
         .map(|bytes| parse("normal-capture", &bytes))
         .transpose()?;
@@ -254,9 +337,10 @@ pub(super) fn run(workspace: &Path, args: &[String]) -> Result<()> {
             .context("release_root_epoch_missing")?[1]
             .parse()?;
     let host_bound = normal_capture.is_some();
+    let schema_version = if account_bridge.is_some() { 4 } else { 3 };
     let manifest = Manifest {
         schema: "wrok-bot-desktop-release",
-        schema_version: 3,
+        schema_version,
         product_name: PRODUCT_NAME,
         bundle_identifier: BUNDLE_IDENTIFIER,
         scheme: PROTOCOL_SCHEME,
@@ -285,6 +369,7 @@ pub(super) fn run(workspace: &Path, args: &[String]) -> Result<()> {
         agent_budgets,
         normal_capture,
         recovery_control,
+        account_bridge: account_bridge.as_ref().map(|(segment, _)| segment.clone()),
     };
     let mut manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
     manifest_bytes.push(b'\n');
@@ -302,6 +387,9 @@ pub(super) fn run(workspace: &Path, args: &[String]) -> Result<()> {
     let mut trees = vec![("ui", &ui), ("tenant", &tenant), ("postgres", &postgres)];
     if let Some(maintenance) = &maintenance {
         trees.push(("maintenance", maintenance));
+    }
+    if let Some((_, bridge_tree)) = &account_bridge {
+        trees.push(("account-bridge", bridge_tree));
     }
     for (name, tree) in trees {
         for (relative, (bytes, executable)) in tree {
@@ -902,6 +990,83 @@ mod tests {
         let error = format!("{:#}", build(&args, &existing).unwrap_err());
         assert!(error.contains("release_root_out_not_created"), "{error}");
         assert_eq!(fs::read_dir(&existing).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn account_bridge_inputs_produce_schema_4_and_reject_mismatches() {
+        let temp = Temp::new();
+        let base_args = inputs(&temp);
+        let bin_bytes = b"#!/bin/sh\necho bridge\n";
+        let bin_path = temp.write("in/account-bridge/bin/wrokbot-account-bridge", bin_bytes);
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let bridge_dir = temp.0.join("in/account-bridge");
+        let record_json = serde_json::json!({
+            "schema": "wrokbot-account-bridge-signed-record",
+            "schema_version": 1,
+            "manifest_segment": {
+                "root": "account-bridge",
+                "plugin_version": "7.2.71-crabcode.41-wrok.1",
+                "protocol": "wrokbot-account-bridge/1",
+                "executable": "bin/wrokbot-account-bridge",
+                "vendor_hosts": [{ "host": "api.anthropic.com", "port": 443 }],
+                "files": [{
+                    "path": "bin/wrokbot-account-bridge",
+                    "bytes": bin_bytes.len() as u64,
+                    "sha256": sha256(bin_bytes),
+                }]
+            }
+        });
+        let record_path = temp.write(
+            "in/account-bridge-signed.json",
+            &serde_json::to_vec_pretty(&record_json).unwrap(),
+        );
+
+        // Missing pair must fail closed.
+        let mut only_record = base_args.clone();
+        only_record.extend([
+            "--account-bridge-record".to_owned(),
+            record_path.display().to_string(),
+        ]);
+        let err = format!(
+            "{:#}",
+            build(&only_record, &temp.0.join("out-pair")).unwrap_err()
+        );
+        assert!(
+            err.contains("release_root_account_bridge_pair_required"),
+            "{err}"
+        );
+
+        // Valid pair emits schema_version 4 with copied executable and manifest segment.
+        let mut with_bridge = only_record.clone();
+        with_bridge.extend([
+            "--account-bridge-dir".to_owned(),
+            bridge_dir.display().to_string(),
+        ]);
+        let out_ok = temp.0.join("out-v4");
+        build(&with_bridge, &out_ok).unwrap();
+        let manifest: Value = serde_json::from_slice(
+            &fs::read(out_ok.join("resources").join(RELEASE_MANIFEST_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["schema_version"], 4);
+        assert_eq!(
+            manifest["account_bridge"]["plugin_version"],
+            "7.2.71-crabcode.41-wrok.1"
+        );
+        let copied = out_ok.join("resources/account-bridge/bin/wrokbot-account-bridge");
+        assert_eq!(fs::read(&copied).unwrap(), bin_bytes);
+        assert_eq!(fs::metadata(&copied).unwrap().mode() & 0o777, 0o755);
+
+        // Tampered file on disk must fail closed.
+        fs::write(&bin_path, b"#!/bin/sh\necho tampered\n").unwrap();
+        let err = format!(
+            "{:#}",
+            build(&with_bridge, &temp.0.join("out-tamper")).unwrap_err()
+        );
+        assert!(
+            err.contains("release_root_account_bridge_digest_mismatch"),
+            "{err}"
+        );
     }
 
     #[test]

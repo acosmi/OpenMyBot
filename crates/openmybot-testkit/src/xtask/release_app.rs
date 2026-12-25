@@ -170,8 +170,10 @@ pub(crate) fn run_all(workspace: &Path, args: &[String]) -> Result<()> {
     let profile = match (&identity, profile) {
         (Identity::AdHoc, None) => String::new(),
         (Identity::AdHoc, Some(_)) => bail!("ad-hoc identity `-` is never notarized"),
-        (Identity::Named(_), Some(profile)) => profile,
-        (Identity::Named(_), None) => bail!("release_option_missing: --keychain-profile"),
+        (Identity::Named(_) | Identity::Sha1(_), Some(profile)) => profile,
+        (Identity::Named(_) | Identity::Sha1(_), None) => {
+            bail!("release_option_missing: --keychain-profile")
+        }
     };
     fs::create_dir_all(&input.out)?;
     let app = input.out.join(APP_BUNDLE);
@@ -202,6 +204,18 @@ mod tests {
     fn components_precede_assembly_and_the_outer_app_is_signed_last() {
         assert_eq!(
             plan(&Identity::Named("Developer ID Application: X (T)".into())),
+            [
+                Step::VerifyComponents,
+                Step::App,
+                Step::SignApp,
+                Step::Notarize,
+                Step::Check
+            ]
+        );
+        assert_eq!(
+            plan(&Identity::Sha1(
+                "8C76138C5D2EE582F908336BAC40C17C08A559E6".into()
+            )),
             [
                 Step::VerifyComponents,
                 Step::App,
