@@ -1,10 +1,13 @@
-//! SDK gateway login, connection lifecycle, catalog refresh, and persisted model catalog display
-//! inside `/settings/models` (`spec revision R489`, `spec revision R490`).
+//! SDK gateway login, connection lifecycle, catalog refresh, persisted model catalog display,
+//! and read-only subscription two-pool quota summary inside `/settings/models`
+//! (`spec revision R489`, `spec revision R490`, `spec revision R492` / `V53-11`).
 
 #![cfg_attr(
     not(any(test, target_arch = "wasm32")),
     allow(dead_code, unused_variables)
 )]
+
+use std::collections::BTreeMap;
 
 use leptos::prelude::*;
 use openmybot_contracts::runtime_capabilities::RuntimeCapabilityId;
@@ -13,7 +16,9 @@ use openmybot_contracts::sdk_gateway_login::{
     SdkGatewayLoginState, SdkGatewayVendorRevocation,
 };
 use openmybot_contracts::sdk_gateway_model_catalog::{
-    SdkGatewayModelCatalogEntry, SdkGatewayModelCatalogRefresh, SdkGatewayModelProtocol,
+    SdkGatewayFreePool, SdkGatewayModelCatalogEntry, SdkGatewayModelCatalogRefresh,
+    SdkGatewayModelProtocol, SdkGatewayQuotaSummaryResponse, SdkGatewaySubscriptionPool,
+    SdkGatewayWindowLimit,
 };
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -21,10 +26,10 @@ use crate::api::ApiError;
 #[cfg(target_arch = "wasm32")]
 use crate::api::{
     begin_sdk_gateway_login, cancel_sdk_gateway_login, disconnect_sdk_gateway_connection,
-    get_sdk_gateway_login, list_all_sdk_gateway_model_catalog, list_sdk_gateway_connections,
-    refresh_sdk_gateway_model_catalog,
+    get_sdk_gateway_login, get_sdk_gateway_quota_summary, list_all_sdk_gateway_model_catalog,
+    list_sdk_gateway_connections, refresh_sdk_gateway_model_catalog,
 };
-use crate::features::bot_threads::model::image_input_label;
+use crate::features::bot_threads::model::{free_pool_eligible_label, image_input_label};
 use crate::features::layout::{PageActions, PageEmpty, PageRows};
 use crate::i18n::{Locale, t, t_string, td_string, use_i18n};
 use crate::icons::Icon;
@@ -282,6 +287,413 @@ fn protocol_label(locale: Locale, protocol: SdkGatewayModelProtocol) -> &'static
     }
 }
 
+/// Per-connection on-demand read state for `GET /api/me/sdk-gateway-connections/{id}/quota-summary`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+enum ConnectionQuotaState {
+    Loading,
+    Ready(Box<SdkGatewayQuotaSummaryResponse>),
+    Failed,
+}
+
+/// Select operable `ready` SDK gateway connections eligible for on-demand quota summary fetch
+/// (`V53-11` rule 7: zero requests when no operable ready connection exists).
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) fn select_quota_summary_targets(
+    connections: &[SdkGatewayConnectionSummary],
+) -> Vec<String> {
+    connections
+        .iter()
+        .filter(|row| {
+            row.state == SdkGatewayConnectionState::Ready && row.enabled && !row.needs_login
+        })
+        .map(|row| row.connection_id.clone())
+        .collect()
+}
+
+/// Exact integer conversion from micro-credits (`1/1000` Credit) to a canonical decimal string
+/// without floating-point rounding drift.
+#[must_use]
+pub(crate) fn format_micro_credits_as_credits(micro: i64) -> String {
+    let abs = i128::from(micro).unsigned_abs();
+    let whole = abs / 1000;
+    let frac = abs % 1000;
+    let sign = if micro < 0 { "-" } else { "" };
+    if frac == 0 {
+        format!("{sign}{whole}")
+    } else {
+        let frac_text = format!("{frac:03}");
+        let trimmed = frac_text.trim_end_matches('0');
+        format!("{sign}{whole}.{trimmed}")
+    }
+}
+
+/// Format one pool integer (`quota`/`used`/`remaining`/`boosterRemaining`) strictly honoring
+/// `V53-11` rule 3: divide by 1000 for Credits ONLY when `unit == "MICRO_CREDIT"`; otherwise
+/// display the raw integer alongside the raw unit without conversion.
+#[must_use]
+pub(crate) fn format_pool_amount(locale: Locale, amount: i64, unit: &str) -> String {
+    if unit == "MICRO_CREDIT" {
+        format!("{} Credits", format_micro_credits_as_credits(amount))
+    } else if unit.trim().is_empty() {
+        format!(
+            "{amount} ({})",
+            td_string!(locale, models.gateway_quota_unknown_unit)
+        )
+    } else {
+        format!("{amount} ({unit})")
+    }
+}
+
+/// Format `freeTotalEtu` strictly in ETU (`V53-11` rule 3: NEVER divide ETU by 1000).
+#[must_use]
+pub(crate) fn format_free_total_etu(_locale: Locale, etu: i64) -> String {
+    format!("{etu} ETU")
+}
+
+/// Format optional `creditUnit` strictly honoring `V53-11` rule 3: recognize only `"OFFICIAL_CNY"`
+/// and `"COST_CNY"`; `None` renders nothing and unknown strings never convert to CNY.
+#[must_use]
+pub(crate) fn format_credit_unit_label(
+    locale: Locale,
+    credit_unit: Option<&str>,
+) -> Option<String> {
+    match credit_unit {
+        Some("OFFICIAL_CNY") => {
+            Some(td_string!(locale, models.gateway_quota_credit_unit_official_cny).to_owned())
+        }
+        Some("COST_CNY") => {
+            Some(td_string!(locale, models.gateway_quota_credit_unit_cost_cny).to_owned())
+        }
+        Some(other) if !other.trim().is_empty() => Some(format!(
+            "{other} ({})",
+            td_string!(locale, models.gateway_quota_credit_unit_unrecognized)
+        )),
+        _ => None,
+    }
+}
+
+/// Format the subscription booster sub-row ONLY when all three booster fields are non-null
+/// (`V53-11` rule 4: any missing field omits the sub-row without synthesizing `0`).
+#[must_use]
+pub(crate) fn format_booster_line(
+    locale: Locale,
+    pool: &SdkGatewaySubscriptionPool,
+) -> Option<String> {
+    let remaining = pool.booster_remaining?;
+    let count = pool.booster_count?;
+    let expires = pool
+        .booster_next_expires_at
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())?;
+    let remaining_text = format_pool_amount(locale, remaining, &pool.unit);
+    Some(format!(
+        "{} ({count}): {remaining_text} {} · {} {expires}",
+        td_string!(locale, models.gateway_quota_booster_label),
+        td_string!(locale, models.gateway_quota_remaining_label),
+        td_string!(locale, models.gateway_quota_expires_label),
+    ))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SubscriptionPoolView {
+    pub(crate) usage_line: String,
+    pub(crate) expires_line: Option<String>,
+    pub(crate) booster_line: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FreePoolView {
+    pub(crate) usage_line: String,
+    pub(crate) expires_line: Option<String>,
+    pub(crate) eligible_models_line: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WindowLimitView {
+    pub(crate) kind_label: String,
+    pub(crate) usage_line: String,
+    pub(crate) reset_line: Option<String>,
+    pub(crate) inflight_line: String,
+    pub(crate) soft_continuing_line: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WindowSectionView {
+    pub(crate) continue_enabled_line: Option<String>,
+    pub(crate) items: Vec<WindowLimitView>,
+}
+
+/// Pure, strictly separated display model for one `SdkGatewayQuotaSummaryResponse` (`V53-11`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QuotaSummaryView {
+    pub(crate) free_etu_value: String,
+    pub(crate) credit_unit_line: Option<String>,
+    pub(crate) subscription_pool: Option<SubscriptionPoolView>,
+    pub(crate) free_pool: Option<FreePoolView>,
+    pub(crate) window_section: Option<WindowSectionView>,
+}
+
+/// One flat display row rendered by the lean non-generic quota card renderer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QuotaDisplayRow {
+    label: Option<&'static str>,
+    text: String,
+}
+
+fn format_window_kind(locale: Locale, kind: &str) -> String {
+    match kind {
+        "FIVE_HOUR" => td_string!(locale, models.gateway_quota_window_five_hour).to_owned(),
+        "WEEKLY" => td_string!(locale, models.gateway_quota_window_weekly).to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn format_pool_usage(locale: Locale, remaining: i64, quota: i64, used: i64, unit: &str) -> String {
+    format!(
+        "{} {} / {} ({} {})",
+        td_string!(locale, models.gateway_quota_remaining_label),
+        format_pool_amount(locale, remaining, unit),
+        format_pool_amount(locale, quota, unit),
+        td_string!(locale, models.gateway_quota_used_label),
+        format_pool_amount(locale, used, unit),
+    )
+}
+
+fn build_subscription_pool_view(
+    locale: Locale,
+    pool: &SdkGatewaySubscriptionPool,
+) -> SubscriptionPoolView {
+    let usage_line = format_pool_usage(locale, pool.remaining, pool.quota, pool.used, &pool.unit);
+    let expires_line = pool
+        .expires_at
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .map(|timestamp| {
+            format!(
+                "{} {timestamp}",
+                td_string!(locale, models.gateway_quota_expires_label)
+            )
+        });
+    let booster_line = format_booster_line(locale, pool);
+    SubscriptionPoolView {
+        usage_line,
+        expires_line,
+        booster_line,
+    }
+}
+
+fn build_free_pool_view(locale: Locale, pool: &SdkGatewayFreePool) -> FreePoolView {
+    let usage_line = format_pool_usage(locale, pool.remaining, pool.quota, pool.used, &pool.unit);
+    let expires_line = pool
+        .expires_at
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .map(|timestamp| {
+            format!(
+                "{} {timestamp}",
+                td_string!(locale, models.gateway_quota_expires_label)
+            )
+        });
+    let eligible_models_line = if pool.eligible_models.is_empty() {
+        td_string!(locale, models.gateway_quota_eligible_models_empty).to_owned()
+    } else {
+        format!(
+            "{} ({}): {}",
+            td_string!(locale, models.gateway_quota_eligible_models_label),
+            pool.eligible_models.len(),
+            pool.eligible_models.join(", ")
+        )
+    };
+    FreePoolView {
+        usage_line,
+        expires_line,
+        eligible_models_line,
+    }
+}
+
+fn build_window_limit_view(locale: Locale, limit: &SdkGatewayWindowLimit) -> WindowLimitView {
+    let usage_line = format!(
+        "{} Credits / {} Credits",
+        format_micro_credits_as_credits(limit.used_credits),
+        format_micro_credits_as_credits(limit.limit_credits),
+    );
+    let reset_line = limit
+        .reset_at
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .map(|timestamp| {
+            format!(
+                "{} {timestamp}",
+                td_string!(locale, models.gateway_quota_window_reset_label)
+            )
+        });
+    let inflight_label = td_string!(locale, models.gateway_quota_window_inflight_label);
+    let inflight_line = match limit.inflight_held_credits {
+        Some(held) => format!(
+            "{inflight_label}: {} Credits",
+            format_micro_credits_as_credits(held)
+        ),
+        None => format!(
+            "{inflight_label}: {}",
+            td_string!(locale, models.gateway_quota_window_unknown)
+        ),
+    };
+    let soft_continuing_line = match limit.five_hour_soft_continuing {
+        Some(true) => {
+            Some(td_string!(locale, models.gateway_quota_window_soft_continuing_on).to_owned())
+        }
+        Some(false) => {
+            Some(td_string!(locale, models.gateway_quota_window_soft_continuing_off).to_owned())
+        }
+        None => None,
+    };
+    WindowLimitView {
+        kind_label: format_window_kind(locale, &limit.kind),
+        usage_line,
+        reset_line,
+        inflight_line,
+        soft_continuing_line,
+    }
+}
+
+/// Build the pure, honest two-pool display view model (`V53-11` rules 1, 3, 4, 5, 6).
+#[must_use]
+pub(crate) fn build_quota_summary_view(
+    locale: Locale,
+    summary: &SdkGatewayQuotaSummaryResponse,
+) -> QuotaSummaryView {
+    let window_section = summary.window_limits.as_ref().map(|limits| {
+        let continue_enabled_line = match summary.window_five_hour_continue_enabled {
+            Some(true) => {
+                Some(td_string!(locale, models.gateway_quota_window_continue_enabled).to_owned())
+            }
+            Some(false) => {
+                Some(td_string!(locale, models.gateway_quota_window_continue_disabled).to_owned())
+            }
+            None => None,
+        };
+        let items = limits
+            .iter()
+            .map(|limit| build_window_limit_view(locale, limit))
+            .collect();
+        WindowSectionView {
+            continue_enabled_line,
+            items,
+        }
+    });
+    QuotaSummaryView {
+        free_etu_value: format_free_total_etu(locale, summary.free_total_etu),
+        credit_unit_line: format_credit_unit_label(locale, summary.credit_unit.as_deref()),
+        subscription_pool: summary
+            .subscription_pool
+            .as_ref()
+            .map(|pool| build_subscription_pool_view(locale, pool)),
+        free_pool: summary
+            .free_pool
+            .as_ref()
+            .map(|pool| build_free_pool_view(locale, pool)),
+        window_section,
+    }
+}
+
+#[inline(never)]
+fn flatten_quota_summary_rows(
+    locale: Locale,
+    summary: &SdkGatewayQuotaSummaryResponse,
+) -> Vec<QuotaDisplayRow> {
+    let model = build_quota_summary_view(locale, summary);
+    let mut rows = Vec::with_capacity(8);
+    rows.push(QuotaDisplayRow {
+        label: Some(td_string!(locale, models.gateway_quota_title)),
+        text: model.credit_unit_line.unwrap_or_default(),
+    });
+    rows.push(QuotaDisplayRow {
+        label: Some(td_string!(locale, models.gateway_quota_free_etu_label)),
+        text: model.free_etu_value,
+    });
+    if let Some(pool) = model.subscription_pool {
+        let text = match pool.expires_line {
+            Some(exp) => format!("{} · {exp}", pool.usage_line),
+            None => pool.usage_line,
+        };
+        rows.push(QuotaDisplayRow {
+            label: Some(td_string!(locale, models.gateway_quota_subscription_pool)),
+            text,
+        });
+        if let Some(booster) = pool.booster_line {
+            rows.push(QuotaDisplayRow {
+                label: None,
+                text: booster,
+            });
+        }
+    }
+    if let Some(pool) = model.free_pool {
+        let text = match pool.expires_line {
+            Some(exp) => format!("{} · {exp}", pool.usage_line),
+            None => pool.usage_line,
+        };
+        rows.push(QuotaDisplayRow {
+            label: Some(td_string!(locale, models.gateway_quota_free_pool)),
+            text,
+        });
+        rows.push(QuotaDisplayRow {
+            label: None,
+            text: pool.eligible_models_line,
+        });
+    }
+    if let Some(section) = model.window_section {
+        rows.push(QuotaDisplayRow {
+            label: Some(td_string!(locale, models.gateway_quota_window_title)),
+            text: section.continue_enabled_line.unwrap_or_default(),
+        });
+        if section.items.is_empty() {
+            rows.push(QuotaDisplayRow {
+                label: None,
+                text: td_string!(locale, models.gateway_quota_window_empty).to_owned(),
+            });
+        } else {
+            for item in section.items {
+                let mut parts = vec![item.kind_label, item.usage_line, item.inflight_line];
+                if let Some(soft) = item.soft_continuing_line {
+                    parts.push(soft);
+                }
+                if let Some(reset) = item.reset_line {
+                    parts.push(reset);
+                }
+                rows.push(QuotaDisplayRow {
+                    label: None,
+                    text: parts.join(" · "),
+                });
+            }
+        }
+    }
+    rows
+}
+
+#[inline(never)]
+fn render_quota_summary_card(locale: Locale, summary: &SdkGatewayQuotaSummaryResponse) -> AnyView {
+    let rows = flatten_quota_summary_rows(locale, summary);
+    view! {
+        <div class="mt-2 flex flex-col gap-1 text-xs text-fg-secondary">
+            {rows
+                .into_iter()
+                .map(|row| {
+                    let label = row.label.unwrap_or("");
+                    view! {
+                        <div class="flex flex-wrap items-center gap-2">
+                            <span class="font-medium text-fg">{label}</span>
+                            <span>{row.text}</span>
+                        </div>
+                    }
+                })
+                .collect_view()}
+        </div>
+    }
+    .into_any()
+}
+
 /// SDK gateway management section mounted inside `/settings/models`.
 #[component]
 pub(super) fn SdkGatewaySection() -> impl IntoView {
@@ -338,6 +750,8 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
     let connections_status = RwSignal::new(ReadStatus::Idle);
     let catalog = RwSignal::new(Vec::<SdkGatewayModelCatalogEntry>::new());
     let catalog_status = RwSignal::new(ReadStatus::Idle);
+    let quota_summaries = RwSignal::new(BTreeMap::<String, ConnectionQuotaState>::new());
+    let quota_epochs = RwSignal::new(BTreeMap::<String, u64>::new());
     let read_epoch = RwSignal::new(0_u64);
 
     let connect_name = RwSignal::new(String::new());
@@ -353,6 +767,43 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
     // Leaving `/settings/models` or unmounting immediately cancels any in-flight poll timer.
     on_cleanup(move || {
         poll_epoch.try_update(|epoch| *epoch = epoch.saturating_add(1));
+    });
+
+    // On-demand quota summary reader for one operable ready connection (zero background polling).
+    let load_connection_quota = UnsyncCallback::new(move |connection_id: String| {
+        let mut next_epoch = 1_u64;
+        quota_epochs.update(|epochs| {
+            let entry = epochs.entry(connection_id.clone()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            next_epoch = *entry;
+        });
+        quota_summaries.update(|map| {
+            map.insert(connection_id.clone(), ConnectionQuotaState::Loading);
+        });
+        #[cfg(target_arch = "wasm32")]
+        leptos::task::spawn_local_scoped_with_cancellation(async move {
+            let result = get_sdk_gateway_quota_summary(&connection_id).await;
+            let current = quota_epochs
+                .try_with_untracked(|epochs| epochs.get(&connection_id).copied())
+                .flatten();
+            if current != Some(next_epoch) {
+                return;
+            }
+            let next_state = match result {
+                Ok(summary) => ConnectionQuotaState::Ready(Box::new(summary)),
+                Err(_) => ConnectionQuotaState::Failed,
+            };
+            _ = quota_summaries.try_update(|map| {
+                map.insert(connection_id, next_state);
+            });
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = next_epoch;
+            quota_summaries.update(|map| {
+                map.insert(connection_id, ConnectionQuotaState::Failed);
+            });
+        }
     });
 
     let reload_all = UnsyncCallback::new(move |()| {
@@ -390,9 +841,17 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                     None
                 }
             };
-            // Guarded one-shot auto-refresh (G4): if ProviderUnproven OR a ready connection has 0
-            // active persisted catalog rows, trigger at most one refresh per (id, revision).
+            // On-demand quota summary fetch for operable ready connections only (V53-11 rule 7).
             if let Some(conns) = loaded_connections {
+                let quota_targets = select_quota_summary_targets(&conns);
+                quota_summaries.update(|map| {
+                    map.retain(|id, _| quota_targets.iter().any(|target| target == id));
+                });
+                for target_id in quota_targets {
+                    load_connection_quota.run(target_id);
+                }
+                // Guarded one-shot auto-refresh (G4): if ProviderUnproven OR a ready connection has 0
+                // active persisted catalog rows, trigger at most one refresh per (id, revision).
                 let unproven = matches!(
                     policy.get_untracked(),
                     SourceSurfacePolicy::Interactive {
@@ -951,6 +1410,8 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                         children=move |row| {
                             let row_id = row.connection_id.clone();
                             let refresh_id = row.connection_id.clone();
+                            let quota_btn_id = row.connection_id.clone();
+                            let quota_view_id = row.connection_id.clone();
                             let disconnect_id = row.connection_id.clone();
                             let confirm_check_id = row.connection_id.clone();
                             let stored_disconnect_id = StoredValue::new(row.connection_id.clone());
@@ -990,6 +1451,30 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                                                 <span>{move || t!(i18n, models.gateway_needs_login)}</span>
                                             })}
                                         </div>
+                                        {can_refresh.then(|| {
+                                            let quota_id = quota_view_id.clone();
+                                            view! {
+                                                {move || {
+                                                    let state = quota_summaries.with(|map| map.get(&quota_id).cloned());
+                                                    match state {
+                                                        None => ().into_any(),
+                                                        Some(ConnectionQuotaState::Loading) => view! {
+                                                            <p class="text-xs text-fg-muted m-0" role="status">
+                                                                {move || t!(i18n, common.loading)}
+                                                            </p>
+                                                        }.into_any(),
+                                                        Some(ConnectionQuotaState::Failed) => view! {
+                                                            <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
+                                                                {move || t!(i18n, models.gateway_quota_load_failed)}
+                                                            </Notice>
+                                                        }.into_any(),
+                                                        Some(ConnectionQuotaState::Ready(summary)) => {
+                                                            render_quota_summary_card(i18n.get_locale(), &summary)
+                                                        }
+                                                    }
+                                                }}
+                                            }
+                                        })}
                                         <Show when=move || confirm_disconnect_id.get().as_deref() == Some(confirm_check_id.as_str())>
                                             <p class="text-xs text-fg-muted m-0">{move || t!(i18n, models.gateway_disconnect_help)}</p>
                                         </Show>
@@ -1004,6 +1489,15 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                                             >
                                                 <IconView icon=Icon::RefreshCw size=IconSize::Inline />
                                                 {move || t!(i18n, models.gateway_refresh_catalog)}
+                                            </Button>
+                                            <Button
+                                                variant=ButtonVariant::Chip
+                                                size=ButtonSize::Small
+                                                disabled=Signal::derive(move || write_busy.get())
+                                                on_activate=move |_| load_connection_quota.run(quota_btn_id.clone())
+                                            >
+                                                <IconView icon=Icon::RefreshCw size=IconSize::Inline />
+                                                {move || t!(i18n, models.gateway_quota_refresh)}
                                             </Button>
                                         })}
                                         {show_relogin.then(|| view! {
@@ -1079,10 +1573,12 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                             entry.catalog_revision,
                             entry.enabled,
                             entry.image_input,
+                            entry.free_pool_eligible,
                         )
                         children=move |entry| {
                             let protocol = entry.protocol;
                             let image_input = entry.image_input;
+                            let free_pool_eligible = entry.free_pool_eligible;
                             let enabled = entry.enabled;
                             view! {
                                 <div class="ob-compact-row">
@@ -1091,6 +1587,9 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                                             <strong class="text-sm font-semibold text-fg truncate">{entry.name}</strong>
                                             <code class="text-xs font-mono text-fg-secondary">{entry.model}</code>
                                             <Badge tone=BadgeTone::Neutral>{move || t!(i18n, models.unpriced_badge)}</Badge>
+                                            {move || free_pool_eligible_label(i18n.get_locale(), free_pool_eligible).map(|label| view! {
+                                                <Badge tone=BadgeTone::Neutral>{label}</Badge>
+                                            })}
                                             <Badge tone=if enabled { BadgeTone::Success } else { BadgeTone::Neutral }>
                                                 {move || if enabled {
                                                     t_string!(i18n, models.enabled).to_owned()
@@ -1298,5 +1797,279 @@ mod tests {
         assert!(feedback_text(Locale::zh_CN, &refreshed).contains("4 个可用模型"));
         assert!(feedback_text(Locale::ja, &refreshed).contains('4'));
         assert!(feedback_text(Locale::ko, &refreshed).contains('4'));
+    }
+
+    #[test]
+    fn quota_summary_units_never_divide_etu_or_unknown_units_and_never_default_credit_unit_to_cny()
+    {
+        assert_eq!(format_micro_credits_as_credits(0), "0");
+        assert_eq!(format_micro_credits_as_credits(1000), "1");
+        assert_eq!(format_micro_credits_as_credits(1500), "1.5");
+        assert_eq!(format_micro_credits_as_credits(1250), "1.25");
+        assert_eq!(format_micro_credits_as_credits(1005), "1.005");
+        assert_eq!(format_micro_credits_as_credits(-2500), "-2.5");
+        assert_eq!(format_micro_credits_as_credits(50_000_000), "50000");
+
+        // MICRO_CREDIT divides by 1000 into Credits.
+        assert_eq!(
+            format_pool_amount(Locale::en, 12_500, "MICRO_CREDIT"),
+            "12.5 Credits"
+        );
+        // Unknown unit NEVER divides by 1000; preserves raw value and raw unit.
+        assert_eq!(
+            format_pool_amount(Locale::en, 12_500, "POINTS"),
+            "12500 (POINTS)"
+        );
+        assert_eq!(
+            format_pool_amount(Locale::zh_CN, 12_500, "TOKENS"),
+            "12500 (TOKENS)"
+        );
+        assert_eq!(
+            format_pool_amount(Locale::en, 9_000, ""),
+            "9000 (unknown unit)"
+        );
+        assert_eq!(
+            format_pool_amount(Locale::zh_CN, 9_000, ""),
+            "9000 (未知单位)"
+        );
+        // ETU NEVER divides by 1000.
+        assert_eq!(format_free_total_etu(Locale::en, 50_000), "50000 ETU");
+        assert_eq!(format_free_total_etu(Locale::zh_CN, 50_000), "50000 ETU");
+
+        // creditUnit recognizes only OFFICIAL_CNY and COST_CNY; None omits and unknown never assumes CNY.
+        assert_eq!(format_credit_unit_label(Locale::en, None), None);
+        assert_eq!(
+            format_credit_unit_label(Locale::en, Some("OFFICIAL_CNY")).as_deref(),
+            Some("Credit basis: Official CNY")
+        );
+        assert_eq!(
+            format_credit_unit_label(Locale::en, Some("COST_CNY")).as_deref(),
+            Some("Credit basis: Cost CNY")
+        );
+        let unknown_credit =
+            format_credit_unit_label(Locale::en, Some("FUTURE_USD")).expect("unknown label");
+        assert!(unknown_credit.contains("FUTURE_USD"), "{unknown_credit}");
+        assert!(!unknown_credit.contains("CNY"), "{unknown_credit}");
+    }
+
+    #[test]
+    fn quota_summary_view_honors_two_pool_absence_booster_triplet_and_window_tristates() {
+        // Legacy / absent pools & windows: free_pool None != Some([]), window_limits None omits section.
+        let legacy = SdkGatewayQuotaSummaryResponse {
+            schema_version: 1,
+            connection_id: CONN_A.to_owned(),
+            free_total_etu: 120_000,
+            credit_unit: None,
+            subscription_pool: None,
+            free_pool: None,
+            window_limits: None,
+            window_five_hour_continue_enabled: Some(true),
+        };
+        let legacy_view = build_quota_summary_view(Locale::en, &legacy);
+        assert_eq!(legacy_view.free_etu_value, "120000 ETU");
+        assert!(legacy_view.credit_unit_line.is_none());
+        assert!(legacy_view.subscription_pool.is_none());
+        assert!(legacy_view.free_pool.is_none());
+        assert!(legacy_view.window_section.is_none());
+
+        // Free pool present with empty eligible_models is distinct from free_pool == None.
+        let empty_eligible = SdkGatewayQuotaSummaryResponse {
+            schema_version: 1,
+            connection_id: CONN_A.to_owned(),
+            free_total_etu: 500,
+            credit_unit: Some("COST_CNY".to_owned()),
+            subscription_pool: Some(SdkGatewaySubscriptionPool {
+                quota: 100_000,
+                used: 25_000,
+                remaining: 75_000,
+                expires_at: Some("2027-01-01T00:00:00Z".to_owned()),
+                unit: "MICRO_CREDIT".to_owned(),
+                // Missing booster_next_expires_at -> MUST omit booster line completely.
+                booster_remaining: Some(10_000),
+                booster_count: Some(1),
+                booster_next_expires_at: None,
+            }),
+            free_pool: Some(SdkGatewayFreePool {
+                quota: 20_000,
+                used: 0,
+                remaining: 20_000,
+                expires_at: None,
+                unit: "MICRO_CREDIT".to_owned(),
+                eligible_models: Vec::new(),
+            }),
+            window_limits: Some(vec![
+                SdkGatewayWindowLimit {
+                    kind: "FIVE_HOUR".to_owned(),
+                    limit_credits: 50_000,
+                    used_credits: 12_500,
+                    reset_at: Some("2026-12-25T12:00:00Z".to_owned()),
+                    overridable: Some(true),
+                    five_hour_soft_continuing: None,
+                    inflight_held_credits: None,
+                },
+                SdkGatewayWindowLimit {
+                    kind: "WEEKLY".to_owned(),
+                    limit_credits: 200_000,
+                    used_credits: 0,
+                    reset_at: None,
+                    overridable: None,
+                    five_hour_soft_continuing: Some(false),
+                    inflight_held_credits: Some(0),
+                },
+            ]),
+            window_five_hour_continue_enabled: Some(false),
+        };
+        let view = build_quota_summary_view(Locale::en, &empty_eligible);
+        assert_eq!(view.free_etu_value, "500 ETU");
+        let sub = view.subscription_pool.expect("subscription pool");
+        assert!(sub.usage_line.contains("75 Credits"), "{}", sub.usage_line);
+        assert!(sub.usage_line.contains("100 Credits"), "{}", sub.usage_line);
+        assert!(sub.usage_line.contains("25 Credits"), "{}", sub.usage_line);
+        // Incomplete booster triplet MUST be omitted.
+        assert!(sub.booster_line.is_none());
+
+        let free = view.free_pool.expect("free pool distinct from None");
+        assert!(
+            free.eligible_models_line
+                .contains("No eligible models listed"),
+            "{}",
+            free.eligible_models_line
+        );
+
+        let windows = view.window_section.expect("window section");
+        assert_eq!(windows.items.len(), 2);
+        // None inflight_held_credits shows unknown (never 0); None soft_continuing is omitted (never false).
+        assert_eq!(windows.items[0].inflight_line, "In-flight held: unknown");
+        assert!(windows.items[0].soft_continuing_line.is_none());
+        // Some(0) inflight_held_credits shows factual 0 Credits; Some(false) shows inactive.
+        assert_eq!(windows.items[1].inflight_line, "In-flight held: 0 Credits");
+        assert_eq!(
+            windows.items[1].soft_continuing_line.as_deref(),
+            Some("5h soft-continuing: inactive")
+        );
+
+        // Complete 3-field booster triplet renders cleanly across all 4 locales.
+        let complete_booster = SdkGatewaySubscriptionPool {
+            quota: 50_000,
+            used: 10_000,
+            remaining: 40_000,
+            expires_at: None,
+            unit: "MICRO_CREDIT".to_owned(),
+            booster_remaining: Some(15_500),
+            booster_count: Some(2),
+            booster_next_expires_at: Some("2027-02-01T00:00:00Z".to_owned()),
+        };
+        for locale in [Locale::en, Locale::zh_CN, Locale::ja, Locale::ko] {
+            let line = format_booster_line(locale, &complete_booster).expect("complete booster");
+            assert!(line.contains("15.5 Credits"), "{locale:?}: {line}");
+            assert!(line.contains('2'), "{locale:?}: {line}");
+            assert!(line.contains("2027-02-01T00:00:00Z"), "{locale:?}: {line}");
+        }
+    }
+
+    #[test]
+    fn quota_summary_targets_only_operable_ready_connections() {
+        let rows = vec![
+            SdkGatewayConnectionSummary {
+                connection_id: CONN_A.to_owned(),
+                revision: 2,
+                name: "Ready".to_owned(),
+                state: SdkGatewayConnectionState::Ready,
+                enabled: true,
+                needs_login: false,
+            },
+            SdkGatewayConnectionSummary {
+                connection_id: CONN_B.to_owned(),
+                revision: 1,
+                name: "Expired".to_owned(),
+                state: SdkGatewayConnectionState::AuthRequired,
+                enabled: true,
+                needs_login: true,
+            },
+            SdkGatewayConnectionSummary {
+                connection_id: "31234567-89ab-4def-8123-456789abcdef".to_owned(),
+                revision: 1,
+                name: "Disabled Ready".to_owned(),
+                state: SdkGatewayConnectionState::Ready,
+                enabled: false,
+                needs_login: false,
+            },
+            SdkGatewayConnectionSummary {
+                connection_id: "41234567-89ab-4def-8123-456789abcdef".to_owned(),
+                revision: 1,
+                name: "Rotating".to_owned(),
+                state: SdkGatewayConnectionState::RotationPending,
+                enabled: true,
+                needs_login: false,
+            },
+        ];
+        assert_eq!(select_quota_summary_targets(&rows), vec![CONN_A.to_owned()]);
+        assert!(select_quota_summary_targets(&rows[1..]).is_empty());
+    }
+
+    #[test]
+    fn flattened_quota_rows_keep_pools_separate_and_omit_absent_sections() {
+        let legacy = SdkGatewayQuotaSummaryResponse {
+            schema_version: 1,
+            connection_id: CONN_A.to_owned(),
+            free_total_etu: 120_000,
+            credit_unit: None,
+            subscription_pool: None,
+            free_pool: None,
+            window_limits: None,
+            window_five_hour_continue_enabled: None,
+        };
+        let legacy_rows = flatten_quota_summary_rows(Locale::en, &legacy);
+        // Only header + gift balance row; no subscription pool, no free pool, no window limits.
+        assert_eq!(legacy_rows.len(), 2);
+        assert_eq!(legacy_rows[1].text, "120000 ETU");
+
+        // Some(vec![]) window_limits is distinct from None and renders explicit empty notice.
+        let empty_windows = SdkGatewayQuotaSummaryResponse {
+            schema_version: 1,
+            connection_id: CONN_A.to_owned(),
+            free_total_etu: 1000,
+            credit_unit: Some("OFFICIAL_CNY".to_owned()),
+            subscription_pool: Some(SdkGatewaySubscriptionPool {
+                quota: 40_000,
+                used: 10_000,
+                remaining: 30_000,
+                expires_at: None,
+                unit: "MICRO_CREDIT".to_owned(),
+                booster_remaining: None,
+                booster_count: None,
+                booster_next_expires_at: None,
+            }),
+            free_pool: Some(SdkGatewayFreePool {
+                quota: 10_000,
+                used: 0,
+                remaining: 10_000,
+                expires_at: None,
+                unit: "MICRO_CREDIT".to_owned(),
+                eligible_models: vec!["gpt-5".to_owned()],
+            }),
+            window_limits: Some(Vec::new()),
+            window_five_hour_continue_enabled: Some(true),
+        };
+        let rows = flatten_quota_summary_rows(Locale::en, &empty_windows);
+        assert!(
+            rows.iter()
+                .any(|r| r.label == Some("Gift balance") && r.text == "1000 ETU")
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.label == Some("Subscription pool") && r.text.contains("30 Credits"))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.label == Some("Featured free pool") && r.text.contains("10 Credits"))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.text.contains("Eligible models (1): gpt-5"))
+        );
+        assert!(rows.iter().any(|r| r.text == "No active window limits"));
+        // Never sums Subscription pool (30 Credits) + Featured free pool (10 Credits) into 40 Credits remaining.
+        assert!(!rows.iter().any(|r| r.text.contains("remaining 40 Credits")));
     }
 }
