@@ -158,15 +158,12 @@ pub mod postgres_sidecar;
 pub mod preferences;
 #[cfg(all(feature = "desktop-launcher", target_os = "macos"))]
 pub mod recovery;
-#[cfg(all(
-    feature = "desktop-local-runtime",
-    any(target_os = "macos", target_os = "windows")
-))]
+#[cfg(all(feature = "desktop-local-runtime", target_os = "macos"))]
 pub(crate) mod sdk_gateway_login;
 pub mod session;
 #[cfg(any(
     all(
-        any(feature = "desktop-local-runtime", feature = "tauri-host"),
+        feature = "tauri-host",
         any(target_os = "macos", target_os = "windows")
     ),
     test
