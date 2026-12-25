@@ -1982,7 +1982,7 @@
       "relatedSpdxElement": "SPDXRef-Package-acosmi-sdk-6-0-0"
     },
     {
-      "spdxElementId": "SPDXRef-Package-acosmi-sdk-5-0-0",
+      "spdxElementId": "SPDXRef-Package-acosmi-sdk-6-0-0",
       "relationshipType": "DEPENDS_ON",
       "relatedSpdxElement": "SPDXRef-Package-async-stream-0-3-6"
     },

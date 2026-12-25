@@ -1452,7 +1452,7 @@ mod tests {
         )
         .await;
 
-        // Refresh refuses with 404 NotVisible (even when expected_connection_revision mismatches) and zero outbound DNS!
+        // Refresh and quota-summary both refuse with 404 NotVisible and zero outbound DNS!
         assert_eq!(
             catalog
                 .refresh(
@@ -1460,6 +1460,17 @@ mod tests {
                     &RefreshSdkGatewayModelCatalog {
                         connection_id: conn_id.to_string(),
                         expected_connection_revision: 99,
+                    },
+                )
+                .await,
+            Err(Error::NotVisible)
+        );
+        assert_eq!(
+            catalog
+                .get_quota_summary(
+                    &auth,
+                    &GetSdkGatewayQuotaSummary {
+                        connection_id: conn_id.to_string(),
                     },
                 )
                 .await,

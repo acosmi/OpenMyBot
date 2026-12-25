@@ -75,5 +75,11 @@ for path in (root/'crates').glob('*/src/**/*.rs'):
     text=path.read_text()
     if 'acosmi::' in text:require(path in allowed,'SDK type escaped adapter: '+str(path.relative_to(root)))
     require('async_stream::__private' not in text,'first-party bypass of reviewed macro pair')
+spdx=json.loads((root/'provenance/sources.spdx.json').read_text())
+spdx_ids={p['SPDXID'] for p in spdx['packages']}|{'SPDXRef-DOCUMENT'}
+for rel in spdx['relationships']:
+    require(rel['spdxElementId'] in spdx_ids,'dangling SPDX spdxElementId: '+rel['spdxElementId'])
+    require(rel['relatedSpdxElement'] in spdx_ids,'dangling SPDX relatedSpdxElement: '+rel['relatedSpdxElement'])
+require({'spdxElementId':'SPDXRef-Package-acosmi-sdk-6-0-0','relationshipType':'DEPENDS_ON','relatedSpdxElement':'SPDXRef-Package-async-stream-0-3-6'} in spdx['relationships'],'missing SPDX edge acosmi-sdk-6-0-0 -> async-stream-0-3-6')
 print('Gateway SDK dependency guard: PASS (exact 6.0.0, three fixed registry sources, macro bytes, sole Infra edge, no SDK HTTP/TLS/WS, no UI edge; no Vet/advisory/global-gate claim)')
 PY

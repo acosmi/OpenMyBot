@@ -704,7 +704,7 @@ impl<'de> Deserialize<'de> for SdkGatewayQuotaSummaryResponse {
     }
 }
 
-/// Validate canonical 36-byte UUID syntax without case normalization (`spec revision R492`).
+/// Validate 36-byte ASCII hexadecimal UUID syntax without case normalization (`spec revision R492`).
 #[must_use]
 pub fn valid_sdk_gateway_uuid(value: &str) -> bool {
     valid_uuid(value)

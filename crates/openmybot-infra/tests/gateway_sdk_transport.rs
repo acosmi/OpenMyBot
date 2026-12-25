@@ -1047,9 +1047,14 @@ async fn actual_sdk_quota_summary_enforces_exact_endpoint_framing_and_64k_cap() 
         "{{\"code\":0,\"data\":{{\"freeTotalEtu\":1,\"paidTotalEtu\":0,\"creditUnit\":\"{}\"}}}}",
         "x".repeat(65 * 1024)
     );
+    let redirect_target = TlsFixture::new(vec![]).await;
+    let mut redirect_response = ResponsePlan::ok("{}".into());
+    redirect_response.status = 307;
+    redirect_response.location = Some(format!("{}/redirected", redirect_target.endpoint()));
     let f = TlsFixture::new(vec![
         ResponsePlan::ok(summary_body),
         ResponsePlan::ok(oversized_body),
+        redirect_response,
     ])
     .await;
     let fence = Arc::new(Fence::default());
@@ -1110,5 +1115,12 @@ async fn actual_sdk_quota_summary_enforces_exact_endpoint_framing_and_64k_cap() 
     assert!(c.get_quota_summary(None).await.is_err());
     assert_eq!(f.count(), 2);
     assert_eq!(fence.permits.load(Ordering::SeqCst), 0);
+
+    // 4) 307 redirect on QuotaSummary is never followed and fails closed.
+    assert!(c.get_quota_summary(None).await.is_err());
+    assert_eq!(f.count(), 3);
+    assert_eq!(redirect_target.count(), 0);
+    assert_eq!(fence.permits.load(Ordering::SeqCst), 0);
+    redirect_target.stop().await;
     f.stop().await;
 }

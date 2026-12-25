@@ -1360,7 +1360,7 @@ async fn collect_in_snapshot(
     }
     verify_identity(&rows, expected)?;
     verify_frontier(&rows)?;
-    // The captured ledger length selects one exact frozen layout: strict prior 52..56, or current 57.
+    // The captured ledger length selects one exact frozen layout: strict prior 52..=58, or current 59.
     let migration_rows = rows.iter().filter(|r| r.projection == "migrations").count();
     let (latest, oracle, oracle_memory) = match migration_rows {
         40 => (

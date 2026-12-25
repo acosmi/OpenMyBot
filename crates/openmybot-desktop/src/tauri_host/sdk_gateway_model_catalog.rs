@@ -580,6 +580,21 @@ mod tests {
                 .status(),
             StatusCode::UNAUTHORIZED
         );
+        let unauth_quota_req = Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "/api/me/sdk-gateway-connections/{CONN}/quota-summary"
+            ))
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            fixture
+                .protocol
+                .handle("unbound", unauth_quota_req)
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
 
         // Refresh POST succeeds with 200 + Cache-Control: no-store
         let refresh_uri = format!("/api/me/sdk-gateway-connections/{CONN}/model-catalog/refresh");

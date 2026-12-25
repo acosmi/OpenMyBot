@@ -342,6 +342,11 @@ async fn sdk_gateway_quota_summary_projects_closed_two_pool_handles_401_refresh_
         })
         .to_string();
 
+        let redirect_target = TlsFixture::new(vec![]).await;
+        let mut redirect_plan = ResponsePlan::ok("{}".to_owned());
+        redirect_plan.status = 302;
+        redirect_plan.location = Some(format!("{}/redirected", redirect_target.endpoint()));
+
         let mut plans = enroll_token_owner_plans("QS1");
         plans.extend([
             // 1) Full two-pool summary
@@ -353,12 +358,14 @@ async fn sdk_gateway_quota_summary_projects_closed_two_pool_handles_401_refresh_
         ]);
         plans.extend(refresh_rotation_plans("QS2"));
         plans.push(json_plan(200, empty_lists_summary_json));
-        // 4) Upstream 500 while connection stays ready -> 502 VendorFailure
+        // 4) Upstream 302 redirect while connection stays ready -> zero redirect follow + 502 VendorFailure
+        plans.push(redirect_plan);
+        // 5) Upstream 500 while connection stays ready -> 502 VendorFailure
         plans.push(json_plan(
             500,
             json!({"code": 500, "message": "upstream down"}).to_string(),
         ));
-        // 5) First 401 whose token refresh fails -> connection stops in rotation_pending -> 409 Conflict
+        // 6) First 401 whose token refresh fails -> connection stops in rotation_pending -> 409 Conflict
         plans.extend([
             json_plan(
                 401,
@@ -470,7 +477,50 @@ async fn sdk_gateway_quota_summary_projects_closed_two_pool_handles_401_refresh_
         assert_eq!(auth_headers[2], "Bearer QA_SDK_ACCESS_QS1");
         assert_eq!(auth_headers[3], "Bearer QA_SDK_ROTATED_ACCESS_QS2");
 
-        // 4) Upstream 500 while connection remains ready -> 502 vendor_failure (sdk_gateway)
+        // 3b) Cross-actor unauthorized access on ready connection -> 404 NotVisible with ZERO outbound TLS!
+        let other_actor = recovery_admission::outside_domain(
+            AuthContextBuilder::from_verified_session(
+                DeploymentId::new(DEP),
+                TenantId::new(TENANT),
+                ActorId::new("bob"),
+                AuthGeneration::new(1),
+                false,
+            )
+            .with_roles([Role::User])
+            .build(),
+        );
+        let tls_before_bob = tls.count();
+        let err_cross_actor = get_sdk_gateway_quota_summary(
+            Some(&catalog),
+            &other_actor,
+            GetSdkGatewayQuotaSummary {
+                connection_id: conn_id.to_string(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_cross_actor, AppError::NotVisible);
+        assert_eq!(tls.count(), tls_before_bob);
+
+        // 4) Upstream 302 redirect while connection stays ready -> zero redirect follow + 502 vendor_failure
+        let err_redirect = get_sdk_gateway_quota_summary(
+            Some(&catalog),
+            &actor_auth(7),
+            GetSdkGatewayQuotaSummary {
+                connection_id: conn_id.to_string(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err_redirect,
+            AppError::VendorFailure {
+                vendor: "sdk_gateway"
+            }
+        );
+        assert_eq!(redirect_target.count(), 0);
+
+        // 5) Upstream 500 while connection stays ready -> 502 vendor_failure (sdk_gateway)
         let err_500 = get_sdk_gateway_quota_summary(
             Some(&catalog),
             &actor_auth(7),
@@ -487,7 +537,7 @@ async fn sdk_gateway_quota_summary_projects_closed_two_pool_handles_401_refresh_
             }
         );
 
-        // 5) 401 with failed refresh leaves connection in `rotation_pending` -> 409 request_conflict
+        // 6) 401 with failed refresh leaves connection in `rotation_pending` -> 409 request_conflict
         let err_refresh_fail = get_sdk_gateway_quota_summary(
             Some(&catalog),
             &actor_auth(7),
@@ -517,7 +567,7 @@ async fn sdk_gateway_quota_summary_projects_closed_two_pool_handles_401_refresh_
             .get(0);
         assert_eq!(state_after, "rotation_pending");
 
-        // 6) Inoperable connection (`rotation_pending`) returns 404 NotVisible with ZERO outbound TLS traffic!
+        // 7) Inoperable connection (`rotation_pending`) returns 404 NotVisible with ZERO outbound TLS traffic!
         let tls_before_inoperable = tls.count();
         let err_inoperable = get_sdk_gateway_quota_summary(
             Some(&catalog),
@@ -531,6 +581,7 @@ async fn sdk_gateway_quota_summary_projects_closed_two_pool_handles_401_refresh_
         assert_eq!(err_inoperable, AppError::NotVisible);
         assert_eq!(tls.count(), tls_before_inoperable);
 
+        redirect_target.stop().await;
         tls.stop().await;
         Ok(())
     })
