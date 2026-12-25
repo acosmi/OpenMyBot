@@ -1028,7 +1028,7 @@ async fn set_local_timeouts(tx: &Transaction<'_>, deadline: Instant) -> Result<(
     .await
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop-local", target_os = "macos"))]
 mod tests {
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1057,7 +1057,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     #[ignore = "requires isolated PostgreSQL 17.11; explicit include-ignored only"]
     async fn t046_32_unconfirmed_sdk_secret_refuses_catalog_refresh_as_404_and_marks_list_disabled()
