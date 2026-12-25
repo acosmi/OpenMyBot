@@ -170,8 +170,8 @@ pub(crate) fn run_all(workspace: &Path, args: &[String]) -> Result<()> {
     let profile = match (&identity, profile) {
         (Identity::AdHoc, None) => String::new(),
         (Identity::AdHoc, Some(_)) => bail!("ad-hoc identity `-` is never notarized"),
-        (Identity::Named(_) | Identity::Sha1(_), Some(profile)) => profile,
-        (Identity::Named(_) | Identity::Sha1(_), None) => {
+        (Identity::Named(_) | Identity::CertFingerprint(_), Some(profile)) => profile,
+        (Identity::Named(_) | Identity::CertFingerprint(_), None) => {
             bail!("release_option_missing: --keychain-profile")
         }
     };
@@ -213,7 +213,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            plan(&Identity::Sha1(
+            plan(&Identity::CertFingerprint(
                 "0123456789ABCDEF0123456789ABCDEF01234567".into()
             )),
             [

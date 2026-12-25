@@ -750,6 +750,21 @@ impl WireRelay {
                             // The exact response completes at ReadyForQuery. Capture both real
                             // frames before suppression/holding; neither is manufactured.
                             let (ready_tag, ready) = frame(&mut up_read).await?;
+                            // A savepoint rollback inside an outer transaction (e.g.
+                            // `ROLLBACK TO SAVEPOINT sp; RELEASE SAVEPOINT sp` or standalone
+                            // `ROLLBACK TO SAVEPOINT sp`) emits `CommandComplete("ROLLBACK\0")`
+                            // followed by `CommandComplete("RELEASE\0")` or `ReadyForQuery('T')`
+                            // rather than `ReadyForQuery('I')`. Forward it transparently without
+                            // counting it as a top-level transaction rollback.
+                            let savepoint_rollback = !row_gate
+                                && payload == b"ROLLBACK\0"
+                                && ((ready_tag == b'C' && ready.as_slice() == b"RELEASE\0")
+                                    || (ready_tag == b'Z' && ready.as_slice() == b"T"));
+                            if savepoint_rollback {
+                                send_frame(&mut down_write, tag, &payload).await?;
+                                send_frame(&mut down_write, ready_tag, &ready).await?;
+                                continue;
+                            }
                             if ready_tag != b'Z'
                                 || ready.as_slice() != if row_gate { b"T" } else { b"I" }
                             {
