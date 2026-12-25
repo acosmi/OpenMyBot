@@ -510,10 +510,14 @@ mod tests {
                 .status(),
             StatusCode::PAYLOAD_TOO_LARGE
         );
-        // Sibling `/api/me/sdk-gateway-connections` paths stay 404 (not swallowed before V7-IMPL-094).
+        // Unregistered sibling `/api/me/sdk-gateway-connections/{id}/...` subpaths stay 404.
         assert_eq!(
             fixture
-                .send(Method::GET, "/api/me/sdk-gateway-connections", Vec::new())
+                .send(
+                    Method::GET,
+                    &format!("/api/me/sdk-gateway-connections/{CONN}/unknown"),
+                    Vec::new(),
+                )
                 .await
                 .status(),
             StatusCode::NOT_FOUND
