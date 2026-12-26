@@ -255,6 +255,16 @@ fn append_page(
     Ok((merged, page.next_cursor))
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+fn channels_have_history(channels: &[ChannelSummary], next_cursor: Option<&str>) -> bool {
+    next_cursor.is_some()
+        || channels.iter().any(|channel| {
+            channel.thread_id.is_some()
+                || channel.last_message_at.is_some()
+                || channel.last_message.is_some()
+        })
+}
+
 fn install_roster_loader(
     reload_generation: RwSignal<u64>,
     channels: RwSignal<Vec<ChannelSummary>>,
@@ -278,11 +288,13 @@ fn install_roster_loader(
                     Ok(page) => match append_page(&[], page) {
                         Ok((loaded, cursor)) => {
                             if let Some(guide) = onboarding {
-                                guide.set_history_status(if loaded.is_empty() {
-                                    OnboardingHistoryStatus::Empty
-                                } else {
-                                    OnboardingHistoryStatus::HasHistory
-                                });
+                                guide.set_history_status(
+                                    if channels_have_history(&loaded, cursor.as_deref()) {
+                                        OnboardingHistoryStatus::HasHistory
+                                    } else {
+                                        OnboardingHistoryStatus::Empty
+                                    },
+                                );
                             }
                             channels.set(loaded);
                             next_cursor.set(cursor);
@@ -504,5 +516,37 @@ mod tests {
         assert_eq!(next_retry(500), 1_000);
         assert_eq!(next_retry(20_000), MAX_RETRY_MS);
         assert_eq!(next_retry(MAX_RETRY_MS), MAX_RETRY_MS);
+    }
+
+    #[test]
+    fn channels_have_history_ignores_seeded_empty_channels_and_detects_real_history() {
+        use openmybot_contracts::ids::ThreadId;
+
+        assert!(!channels_have_history(&[], None));
+
+        // Seeded default Desktop channel (`Workspace`) has no thread or messages yet.
+        let seeded = vec![channel("wrok-workspace", "Workspace", None)];
+        assert!(!channels_have_history(&seeded, None));
+
+        // Additional pages always indicate existing workspace channels beyond page 1.
+        assert!(channels_have_history(&seeded, Some("next-page")));
+
+        // Any channel message preview, message timestamp, or opened thread marks real history.
+        let with_preview = vec![channel("wrok-workspace", "Workspace", Some("Hello"))];
+        assert!(channels_have_history(&with_preview, None));
+
+        let mut with_timestamp = channel("wrok-workspace", "Workspace", None);
+        with_timestamp.last_message_at = Some(datetime!(2026-08-26 00:01 UTC));
+        assert!(channels_have_history(
+            std::slice::from_ref(&with_timestamp),
+            None
+        ));
+
+        let mut with_thread = channel("wrok-workspace", "Workspace", None);
+        with_thread.thread_id = Some(ThreadId::new("thr-1"));
+        assert!(channels_have_history(
+            std::slice::from_ref(&with_thread),
+            None
+        ));
     }
 }
