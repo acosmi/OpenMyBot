@@ -18,6 +18,37 @@ use tauri::{
 
 use crate::tauri_host::{DesktopTauriProtocol, TauriHostError, valid_scheme};
 
+/// Default initial inner width of the verified Desktop window in logical pixels (`spec revision R494`).
+pub const DESKTOP_WINDOW_DEFAULT_WIDTH: f64 = 1360.0;
+/// Default initial inner height of the verified Desktop window in logical pixels (`spec revision R494`).
+pub const DESKTOP_WINDOW_DEFAULT_HEIGHT: f64 = 860.0;
+/// Minimum allowed inner width of the verified Desktop window in logical pixels (`spec revision R494`).
+pub const DESKTOP_WINDOW_MIN_WIDTH: f64 = 960.0;
+/// Minimum allowed inner height of the verified Desktop window in logical pixels (`spec revision R494`).
+pub const DESKTOP_WINDOW_MIN_HEIGHT: f64 = 640.0;
+
+/// Left inset of the macOS close traffic-light button in logical pixels (`spec revision R494`).
+///
+/// With macOS standard 14 px antialiased button diameter and 23 px center-to-center pitch, the
+/// three buttons occupy `x ∈ [14, 74]`, leaving a symmetric 14 px margin before the 88 px
+/// `--window-toolbar-start` / `desktop_chrome.rs` drag-exclusion boundary (`14 + 14 + 46 + 14 = 88`).
+#[cfg(any(target_os = "macos", test))]
+pub const MACOS_TRAFFIC_LIGHT_X: f64 = 14.0;
+
+/// Vertical `wry` traffic-light inset parameter in logical pixels (`spec revision R494`).
+///
+/// `wry` sets `NSTitlebarContainerView.frame.size.height = close.frame.size.height + y`, while
+/// AppKit pins `close.frame.origin.y` 9 px above the container bottom, placing the 14 px button
+/// center at `y - 2.0`. `y = 25.0` centers all three buttons at `23.0 px` — the exact vertical
+/// midline of the 46 px `--size-native-toolbar` chrome row (`<= 0.5 px` empirical error).
+#[cfg(any(target_os = "macos", test))]
+pub const MACOS_TRAFFIC_LIGHT_Y: f64 = 25.0;
+
+/// Horizontal safe-zone width reserved for macOS traffic lights (`--window-toolbar-start: 88px`
+/// and `desktop_chrome.rs` `client_x < 88`).
+#[cfg(any(target_os = "macos", test))]
+pub const MACOS_TRAFFIC_LIGHT_SAFE_ZONE_PX: f64 = 88.0;
+
 /// Authority already derived by Rust from a verified local/remote session.
 ///
 /// The renderer cannot construct or send this type. The constructor name is intentionally an
@@ -144,6 +175,9 @@ impl DesktopWindowLifecycle {
             WebviewUrl::CustomProtocol(start_url),
         )
         .title(manager.package_info().name.clone())
+        .inner_size(DESKTOP_WINDOW_DEFAULT_WIDTH, DESKTOP_WINDOW_DEFAULT_HEIGHT)
+        .min_inner_size(DESKTOP_WINDOW_MIN_WIDTH, DESKTOP_WINDOW_MIN_HEIGHT)
+        .center()
         .devtools(false)
         .on_navigation(move |url| allows_local_navigation(&navigation_scheme, url))
         .on_new_window(|_, _| NewWindowResponse::Deny)
@@ -151,7 +185,11 @@ impl DesktopWindowLifecycle {
         #[cfg(target_os = "macos")]
         let builder = builder
             .title_bar_style(tauri::TitleBarStyle::Overlay)
-            .hidden_title(true);
+            .hidden_title(true)
+            .traffic_light_position(tauri::LogicalPosition::new(
+                MACOS_TRAFFIC_LIGHT_X,
+                MACOS_TRAFFIC_LIGHT_Y,
+            ));
         let builder = if self_owned_capture_fixture {
             builder.incognito(true)
         } else {
@@ -498,5 +536,33 @@ mod tests {
         assert_eq!(lifecycle.active_window_count(), 0);
         assert_eq!(protocol.bound_window_count().unwrap(), 0);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn r494_desktop_window_geometry_and_macos_traffic_light_safe_zone_are_synced() {
+        assert_eq!(DESKTOP_WINDOW_DEFAULT_WIDTH, 1360.0);
+        assert_eq!(DESKTOP_WINDOW_DEFAULT_HEIGHT, 860.0);
+        assert_eq!(DESKTOP_WINDOW_MIN_WIDTH, 960.0);
+        assert_eq!(DESKTOP_WINDOW_MIN_HEIGHT, 640.0);
+        const {
+            assert!(DESKTOP_WINDOW_DEFAULT_WIDTH >= DESKTOP_WINDOW_MIN_WIDTH);
+            assert!(DESKTOP_WINDOW_DEFAULT_HEIGHT >= DESKTOP_WINDOW_MIN_HEIGHT);
+        }
+
+        // macOS traffic-light geometry: 14 px antialiased diameter, 23 px pitch, symmetric 14 px
+        // left and right margins matching CSS `--window-toolbar-start: 88px` & `desktop_chrome.rs`.
+        const BUTTON_DIAMETER_PX: f64 = 14.0;
+        const BUTTON_PITCH_PX: f64 = 23.0;
+        const RIGHT_MARGIN_PX: f64 = 14.0;
+        const NATIVE_TOOLBAR_MIDLINE_PX: f64 = 23.0;
+
+        let green_right_edge = MACOS_TRAFFIC_LIGHT_X + BUTTON_DIAMETER_PX + BUTTON_PITCH_PX * 2.0;
+        assert_eq!(green_right_edge, 74.0);
+        assert_eq!(
+            green_right_edge + RIGHT_MARGIN_PX,
+            MACOS_TRAFFIC_LIGHT_SAFE_ZONE_PX
+        );
+        // Under wry's `tbH = close_h + y` with AppKit's 9 px bottom pin, centerY = y - 2.0.
+        assert!(((MACOS_TRAFFIC_LIGHT_Y - 2.0) - NATIVE_TOOLBAR_MIDLINE_PX).abs() <= 1.0);
     }
 }
