@@ -3775,6 +3775,15 @@ summary::-webkit-details-marker {
 .ob-account-panel .ob-button { justify-content: flex-start; }
 .ob-advanced-disclosure { margin-top: 6px; }
 .ob-advanced-disclosure > summary { cursor: pointer; color: var(--fg-muted); font-size: var(--text-sm); padding: 4px 0; }
+.ob-onboarding-steps { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.ob-onboarding-step { display: inline-flex; align-items: center; gap: 2px; padding: 5px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-subtle); color: var(--fg-secondary); font-size: var(--text-xs); font-weight: 500; cursor: pointer; }
+.ob-onboarding-step[aria-selected="true"] { border-color: var(--input-border-focus); background: var(--bg-agent-selected); color: var(--fg); font-weight: 600; }
+.ob-onboarding-panel { display: grid; gap: 10px; }
+.ob-onboarding-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-subtle); }
+.ob-onboarding-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ob-onboarding-link { display: inline-flex; align-items: center; gap: 6px; min-height: var(--size-control-sm); padding: 0 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-pane); color: var(--fg); font-size: var(--text-sm); font-weight: 500; text-decoration: none; }
+.ob-onboarding-link:is(:hover, :focus-visible) { background: var(--bg-row-hover); border-color: var(--input-border-focus); }
+.ob-onboarding-footer-end { display: inline-flex; align-items: center; gap: 8px; margin-inline-start: auto; }
 html[data-window-chrome="macos-overlay"] { --chrome-height: var(--size-native-toolbar); --window-toolbar-start: calc(var(--spacing) * 22); }
 html[data-window-chrome="macos-overlay"] .ob-icon-rail { padding-top: calc(var(--chrome-height) + 6px); }
 html[data-window-chrome="macos-overlay"] .ob-sidebar-header { padding-inline-start: calc(var(--window-toolbar-start) - var(--size-sidebar-rail)); }

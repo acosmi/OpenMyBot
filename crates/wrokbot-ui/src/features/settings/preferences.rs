@@ -12,6 +12,7 @@ use crate::primitives::{
     Button, ButtonSize, ButtonVariant, Field, Input, LocaleSwitch, Notice, NoticePresentation,
     NoticeTone, Switch, ThemeToggle,
 };
+use crate::shell::onboarding::OnboardingControl;
 
 const MICRO_UNITS_PER_UNIT: u128 = 1_000_000;
 const MAX_COST_MICRO_UNITS: u128 = i64::MAX as u128;
@@ -35,6 +36,7 @@ enum AmountInputError {
 #[component]
 pub fn SettingsPage() -> impl IntoView {
     let i18n = use_i18n();
+    let onboarding = use_context::<OnboardingControl>();
     let cap_enabled = RwSignal::new(false);
     let currency = RwSignal::new("USD".to_owned());
     let amount = RwSignal::new(String::new());
@@ -263,6 +265,24 @@ pub fn SettingsPage() -> impl IntoView {
                             </Show>
                         </div>
                     </div>
+                    {onboarding.map(|guide| view! {
+                        <div class="ob-settings-preference-row">
+                            <div class="ob-settings-preference-copy">
+                                <h3>{move || t!(i18n, onboarding.settings_row_title)}</h3>
+                                <p>{move || t!(i18n, onboarding.settings_row_help)}</p>
+                            </div>
+                            <div class="ob-settings-preference-actions">
+                                <Button
+                                    id="settings-open-onboarding"
+                                    variant=ButtonVariant::Chip
+                                    size=ButtonSize::Small
+                                    on_activate=move |_| guide.open_guide()
+                                >
+                                    {move || t!(i18n, onboarding.open_guide)}
+                                </Button>
+                            </div>
+                        </div>
+                    })}
                 </div>
                 <div class="ob-settings-preference-status">
                     <PreferenceSaveStatus id_prefix="settings-preferences-editor"/>

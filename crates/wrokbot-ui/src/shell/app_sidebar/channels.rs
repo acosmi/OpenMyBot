@@ -27,6 +27,8 @@ use crate::primitives::{
     MenuTrigger, Notice, NoticePresentation, NoticeTone, SidebarGroup, SidebarGroupLabel,
     SidebarNavList, SidebarRow,
 };
+#[cfg(target_arch = "wasm32")]
+use crate::shell::onboarding::{OnboardingControl, OnboardingHistoryStatus};
 
 #[cfg(any(target_arch = "wasm32", test))]
 const FIRST_RETRY_MS: u32 = 500;
@@ -261,36 +263,52 @@ fn install_roster_loader(
     load_error: RwSignal<bool>,
 ) {
     #[cfg(target_arch = "wasm32")]
-    Effect::new(move |_| {
-        let generation = reload_generation.get();
-        loading.set(true);
-        load_error.set(false);
-        leptos::task::spawn_local_scoped_with_cancellation(async move {
-            let outcome = list_channels(None).await;
-            if reload_generation.get_untracked() != generation {
-                return;
-            }
-            match outcome {
-                Ok(page) => match append_page(&[], page) {
-                    Ok((loaded, cursor)) => {
-                        channels.set(loaded);
-                        next_cursor.set(cursor);
-                    }
-                    Err(()) => {
+    {
+        let onboarding = use_context::<OnboardingControl>();
+        Effect::new(move |_| {
+            let generation = reload_generation.get();
+            loading.set(true);
+            load_error.set(false);
+            leptos::task::spawn_local_scoped_with_cancellation(async move {
+                let outcome = list_channels(None).await;
+                if reload_generation.get_untracked() != generation {
+                    return;
+                }
+                match outcome {
+                    Ok(page) => match append_page(&[], page) {
+                        Ok((loaded, cursor)) => {
+                            if let Some(guide) = onboarding {
+                                guide.set_history_status(if loaded.is_empty() {
+                                    OnboardingHistoryStatus::Empty
+                                } else {
+                                    OnboardingHistoryStatus::HasHistory
+                                });
+                            }
+                            channels.set(loaded);
+                            next_cursor.set(cursor);
+                        }
+                        Err(()) => {
+                            if let Some(guide) = onboarding {
+                                guide.set_history_status(OnboardingHistoryStatus::Failed);
+                            }
+                            channels.set(Vec::new());
+                            next_cursor.set(None);
+                            load_error.set(true);
+                        }
+                    },
+                    Err(_) => {
+                        if let Some(guide) = onboarding {
+                            guide.set_history_status(OnboardingHistoryStatus::Failed);
+                        }
                         channels.set(Vec::new());
                         next_cursor.set(None);
                         load_error.set(true);
                     }
-                },
-                Err(_) => {
-                    channels.set(Vec::new());
-                    next_cursor.set(None);
-                    load_error.set(true);
                 }
-            }
-            loading.set(false);
+                loading.set(false);
+            });
         });
-    });
+    }
     #[cfg(not(target_arch = "wasm32"))]
     let _ = (
         reload_generation,
