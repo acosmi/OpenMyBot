@@ -250,7 +250,7 @@ mod tests {
             _auth: &AuthContext,
             input: BeginSdkGatewayLogin,
         ) -> Result<SdkGatewayLogin, AppError> {
-            assert_eq!(input.name, "Personal");
+            assert!(matches!(input.name.as_str(), "Personal" | "Acosmi"));
             Ok(SdkGatewayLogin {
                 login_id: SAMPLE_UUID.to_owned(),
                 state: SdkGatewayLoginState::Starting,
@@ -326,12 +326,22 @@ mod tests {
                 Some(&port),
                 &auth,
                 BeginSdkGatewayLogin {
-                    name: "   ".to_owned(),
+                    name: "bad\nname".to_owned(),
                 },
             )
             .await,
             Err(AppError::MalformedPayload { field: "name" })
         );
+        let defaulted = begin_sdk_gateway_login(
+            Some(&port),
+            &auth,
+            BeginSdkGatewayLogin {
+                name: "   ".to_owned(),
+            },
+        )
+        .await
+        .expect("blank name defaults to Acosmi");
+        assert_eq!(defaulted.state, SdkGatewayLoginState::Starting);
         let started = begin_sdk_gateway_login(
             Some(&port),
             &auth,

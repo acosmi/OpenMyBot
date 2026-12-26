@@ -101,6 +101,7 @@ pub struct GatewayAccountIdentity {
     issuer: String,
     account_id: String,
     organization_id: Option<String>,
+    display_summary: Option<String>,
 }
 
 impl GatewayAccountIdentity {
@@ -120,6 +121,14 @@ impl GatewayAccountIdentity {
     #[must_use]
     pub fn organization_id(&self) -> Option<&str> {
         self.organization_id.as_deref()
+    }
+
+    /// Optional sanitized non-secret user display summary (`<display_name> · <email>` or single
+    /// field, `<= 100` UTF-8 bytes, control-character free) for Desktop Local default-name
+    /// backfill (`spec revision R494`). Never falls back to `account_id` or `organization_id`.
+    #[must_use]
+    pub fn display_summary(&self) -> Option<&str> {
+        self.display_summary.as_deref()
     }
 }
 
@@ -245,10 +254,23 @@ impl GatewayAccountClient {
             value if valid_identifier(&value) => Some(value),
             _ => return Err(GatewayAccountError::ProfileInvalid),
         };
+        let display_name = first_non_empty_text([
+            raw.display_name.as_ref().and_then(|v| v.as_deref()),
+            account.display_name.as_ref().and_then(|v| v.as_deref()),
+            raw.name.as_ref().and_then(|v| v.as_deref()),
+            account.name.as_ref().and_then(|v| v.as_deref()),
+        ]);
+        let email = first_non_empty_text([
+            raw.email.as_ref().and_then(|v| v.as_deref()),
+            account.email.as_ref().and_then(|v| v.as_deref()),
+        ]);
+        let display_summary =
+            format_profile_display_summary(display_name.as_deref(), email.as_deref());
         Ok(GatewayAccountIdentity {
             issuer: self.origin.clone(),
             account_id: id,
             organization_id,
+            display_summary,
         })
     }
 
@@ -751,10 +773,63 @@ impl<'de> Deserialize<'de> for RawMetadata {
     }
 }
 
+fn sanitize_profile_text(raw: &str) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn first_non_empty_text<const N: usize>(candidates: [Option<&str>; N]) -> Option<String> {
+    candidates
+        .into_iter()
+        .flatten()
+        .find_map(sanitize_profile_text)
+}
+
+fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+/// Format optional profile `display_name` and `email` into a sanitized non-secret Desktop Local
+/// connection summary (`<= 100` UTF-8 bytes, no C0/C1 control characters; `spec revision R494`).
+pub(crate) fn format_profile_display_summary(
+    display_name: Option<&str>,
+    email: Option<&str>,
+) -> Option<String> {
+    let display = display_name.and_then(sanitize_profile_text);
+    let email = email.and_then(sanitize_profile_text);
+    let combined = match (display, email) {
+        (Some(d), Some(e)) if !d.eq_ignore_ascii_case(&e) => format!("{d} · {e}"),
+        (Some(d), _) => d,
+        (None, Some(e)) => e,
+        (None, None) => return None,
+    };
+    let max_bytes = openmybot_contracts::sdk_gateway_login::MAX_SDK_GATEWAY_CONNECTION_NAME_BYTES;
+    let candidate = if combined.len() > max_bytes {
+        truncate_utf8_bytes(&combined, max_bytes)
+            .trim_end_matches(|ch: char| ch.is_whitespace() || ch == '·')
+            .trim()
+    } else {
+        combined.as_str()
+    };
+    openmybot_contracts::sdk_gateway_login::valid_sdk_gateway_connection_name(candidate)
+        .then(|| candidate.to_owned())
+}
+
 #[derive(Default)]
 struct RawProfile {
     id: Option<String>,
     uuid: Option<String>,
+    display_name: Option<Option<String>>,
+    name: Option<Option<String>>,
+    email: Option<Option<String>>,
     account: Option<RawIdentityObject>,
     organization: Option<RawIdentityObject>,
 }
@@ -781,6 +856,11 @@ impl<'de> Deserialize<'de> for RawProfile {
                     match key.as_str() {
                         "id" => set_once::<_, M::Error>(&mut value.id, map.next_value()?)?,
                         "uuid" => set_once::<_, M::Error>(&mut value.uuid, map.next_value()?)?,
+                        "display_name" => {
+                            set_once::<_, M::Error>(&mut value.display_name, map.next_value()?)?
+                        }
+                        "name" => set_once::<_, M::Error>(&mut value.name, map.next_value()?)?,
+                        "email" => set_once::<_, M::Error>(&mut value.email, map.next_value()?)?,
                         "account" => {
                             set_once::<_, M::Error>(&mut value.account, map.next_value()?)?
                         }
@@ -802,6 +882,9 @@ impl<'de> Deserialize<'de> for RawProfile {
 #[derive(Default)]
 struct RawIdentityObject {
     uuid: Option<String>,
+    display_name: Option<Option<String>>,
+    name: Option<Option<String>>,
+    email: Option<Option<String>>,
 }
 
 impl<'de> Deserialize<'de> for RawIdentityObject {
@@ -823,10 +906,16 @@ impl<'de> Deserialize<'de> for RawIdentityObject {
             {
                 let mut value = RawIdentityObject::default();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key == "uuid" {
-                        set_once::<_, M::Error>(&mut value.uuid, map.next_value()?)?;
-                    } else {
-                        map.next_value::<IgnoredAny>()?;
+                    match key.as_str() {
+                        "uuid" => set_once::<_, M::Error>(&mut value.uuid, map.next_value()?)?,
+                        "display_name" => {
+                            set_once::<_, M::Error>(&mut value.display_name, map.next_value()?)?
+                        }
+                        "name" => set_once::<_, M::Error>(&mut value.name, map.next_value()?)?,
+                        "email" => set_once::<_, M::Error>(&mut value.email, map.next_value()?)?,
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
                     }
                 }
                 Ok(value)
@@ -903,5 +992,65 @@ mod enrollment_bookend_tests {
             assert_eq!(result, Poll::Ready(Ok(raw)));
         }
         assert_eq!(checks.get(), 6);
+    }
+
+    #[test]
+    fn r494_profile_display_summary_sanitizes_truncates_utf8_and_never_exposes_ids() {
+        use super::{GatewayAccountClient, format_profile_display_summary};
+        use acosmi::{HttpRequest, HttpResponse, HttpTransport, TransportError};
+        use async_trait::async_trait;
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+
+        struct UnusedTransport;
+        #[async_trait]
+        impl HttpTransport for UnusedTransport {
+            async fn execute(
+                &self,
+                _request: HttpRequest,
+                _cancel: CancellationToken,
+            ) -> Result<HttpResponse, TransportError> {
+                Err(TransportError::Rejected)
+            }
+        }
+
+        let client =
+            GatewayAccountClient::new("https://api.acosmi.com", Arc::new(UnusedTransport)).unwrap();
+
+        // Top-level display_name + email joined with middle dot; Debug stays fully redacted.
+        let both = br#"{"id":"acct-secret-1","uuid":"acct-secret-1","display_name":"  Alice\r\n\u0085 ","email":"alice@example.com\u0000","account":{"uuid":"acct-secret-1"},"organization":{"uuid":"org-secret-9"}}"#;
+        let id_both = client.decode_profile(both).unwrap();
+        assert_eq!(id_both.display_summary(), Some("Alice · alice@example.com"));
+        let debug = format!("{id_both:?}");
+        assert!(!debug.contains("Alice"));
+        assert!(!debug.contains("alice@example.com"));
+        assert!(!debug.contains("acct-secret-1"));
+        assert!(!debug.contains("org-secret-9"));
+
+        // Phone-registered account with nested account.display_name and empty email.
+        let phone_only = r#"{"id":"acct-2","uuid":"acct-2","account":{"uuid":"acct-2","display_name":"测试账号","email":""},"organization":{"uuid":""}}"#.as_bytes();
+        let id_phone = client.decode_profile(phone_only).unwrap();
+        assert_eq!(id_phone.display_summary(), Some("测试账号"));
+
+        // Minimal profile with no display_name/email yields None (NEVER falls back to account/org ID).
+        let minimal = br#"{"id":"acct-3","uuid":"acct-3","email":null,"account":{"uuid":"acct-3"},"organization":{"uuid":"org-3"}}"#;
+        let id_min = client.decode_profile(minimal).unwrap();
+        assert_eq!(id_min.display_summary(), None);
+
+        // Identical display_name and email collapses to single value without duplication.
+        assert_eq!(
+            format_profile_display_summary(Some("user@example.com"), Some("USER@example.com")),
+            Some("user@example.com".to_owned())
+        );
+
+        // Multi-byte CJK truncation stays on valid UTF-8 boundary and <= 100 bytes.
+        let long_cjk = "测".repeat(40); // 120 UTF-8 bytes
+        let summary = format_profile_display_summary(Some(&long_cjk), Some("u@example.com"))
+            .expect("truncated summary");
+        assert!(summary.len() <= 100);
+        assert!(
+            openmybot_contracts::sdk_gateway_login::valid_sdk_gateway_connection_name(&summary)
+        );
+        assert_eq!(summary, "测".repeat(33)); // 99 bytes
     }
 }

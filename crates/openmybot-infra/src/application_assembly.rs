@@ -540,6 +540,7 @@ async fn assemble_with_automation(
         )
         .map_err(|_| fail("remote_interrupts"))?,
     );
+    let desktop_local_egress = sdk_gateway.is_some();
     let (sdk_gateway_config, account_bridge_input, native_computer_input) = match sdk_gateway {
         Some(desktop) => (
             desktop.sdk_gateway,
@@ -701,8 +702,10 @@ async fn assemble_with_automation(
         .with_effect_audit_key(audit_key.to_vec())
         .map_err(|_| fail("memory_effect_audit"))?;
 
+    let default_egress =
+        || EgressPolicy::default().with_desktop_dns_benchmarking_tls_only(desktop_local_egress);
     let mcp_client = SafeRmcpClient::new(
-        SafeDialer::new(EgressPolicy::default()),
+        SafeDialer::new(default_egress()),
         SchemePolicy::HttpsOnly,
         stall_timeout,
     );
@@ -710,9 +713,9 @@ async fn assemble_with_automation(
         PostgresMcpCatalog::new(pool.clone(), mcp_client.clone(), audit_key.to_vec())
             .map_err(|_| fail("mcp_catalog"))?,
     );
-    let drive_oauth = GoogleDriveOAuthClient::new(SafeDialer::new(EgressPolicy::default()))
+    let drive_oauth = GoogleDriveOAuthClient::new(SafeDialer::new(default_egress()))
         .map_err(|_| fail("drive_oauth"))?;
-    let drive_transport = GoogleDriveRestTransport::new(SafeDialer::new(EgressPolicy::default()))
+    let drive_transport = GoogleDriveRestTransport::new(SafeDialer::new(default_egress()))
         .map_err(|_| fail("drive_transport"))?;
     let mcp_credentials = Arc::new(
         PostgresMcpCredentialBroker::new(
@@ -721,7 +724,7 @@ async fn assemble_with_automation(
             recovery_gate.clone(),
         )
         .with_user_oauth(
-            SafeDialer::new(EgressPolicy::default()),
+            SafeDialer::new(default_egress()),
             SchemePolicy::HttpsOnly,
             audit_key.to_vec(),
         )
@@ -750,10 +753,7 @@ async fn assemble_with_automation(
         PostgresMcpConnections::new(
             pool.clone(),
             credential_vault.clone(),
-            McpOAuthClient::new(
-                SafeDialer::new(EgressPolicy::default()),
-                SchemePolicy::HttpsOnly,
-            ),
+            McpOAuthClient::new(SafeDialer::new(default_egress()), SchemePolicy::HttpsOnly),
             mcp_catalog.clone(),
             deployment.clone(),
             tenant.clone(),
@@ -933,6 +933,7 @@ async fn assemble_with_automation(
         audit_key.to_vec(),
         stall_timeout,
         channel_routing_provider,
+        desktop_local_egress,
     )?;
     let components = Arc::new(
         PostgresComponentAdministration::new(pool.clone(), audit_key.to_vec())
@@ -1059,6 +1060,7 @@ async fn assemble_with_automation(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_channel_routing(
     pool: Pool,
     model: String,
@@ -1067,6 +1069,7 @@ fn build_channel_routing(
     audit_key: Vec<u8>,
     stall_timeout: Option<Duration>,
     provider: ChannelRoutingProviderInput,
+    desktop_local_egress: bool,
 ) -> Result<PostgresChannelRouting, PostgresApplicationAssemblyError> {
     let environment_fallback = provider
         .environment_api_key
@@ -1085,7 +1088,8 @@ fn build_channel_routing(
     let egress = EgressPolicy::new(
         CidrAllowlist::parse_exact(provider.egress_allow_cidrs.iter().map(String::as_str))
             .map_err(|_| fail("channel_egress"))?,
-    );
+    )
+    .with_desktop_dns_benchmarking_tls_only(desktop_local_egress);
     let adapter: Arc<dyn ProviderAdapter> = Arc::new(OpenAiProvider::new_with_credential_source(
         OpenAiProviderConfig::new_with_transport_policy(
             provider.endpoint,

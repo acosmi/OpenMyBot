@@ -378,12 +378,14 @@ impl PostgresGatewayAccounts {
         };
         store::validate_token(tokens, &scope, 1)?;
         let session = DetachedSession::acquire(&self.pool, &cancel, deadline).await?;
+        let effective_name =
+            store::resolve_effective_connection_name(&enrollment.name, identity.display_summary());
         store::insert_enrollment(
             &session,
             &self.vault,
             self.audit_key.expose(),
             &scope,
-            &enrollment.name,
+            effective_name,
             tokens,
         )
         .await?;

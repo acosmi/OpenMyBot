@@ -111,6 +111,7 @@ pub struct GatewayPolicy {
     deny: Vec<GatewayHostRule>,
     ports: BTreeSet<u16>,
     exact_endpoints: Option<BTreeSet<(String, u16)>>,
+    connect_only: bool,
     requirements: BTreeSet<EgressRequirement>,
 }
 
@@ -137,6 +138,7 @@ impl GatewayPolicy {
             deny,
             ports,
             exact_endpoints: None,
+            connect_only: false,
             requirements,
         })
     }
@@ -171,8 +173,17 @@ impl GatewayPolicy {
             deny: Vec::new(),
             ports,
             exact_endpoints: Some(exact_endpoints),
+            connect_only: false,
             requirements,
         })
+    }
+
+    /// Restrict this gateway to `CONNECT` tunnels only, refusing plaintext HTTP proxy requests
+    /// before DNS resolution (`spec revision R494`).
+    #[must_use]
+    pub const fn with_connect_only(mut self) -> Self {
+        self.connect_only = true;
+        self
     }
 
     /// Require TLS inner request authority / path rules.
@@ -847,7 +858,7 @@ async fn handle_authenticated(
         flushed: AtomicBool::new(false),
     });
     let _ = connection.tracker.set(Arc::clone(&tracker));
-    if !shared.policy.permits(&target) {
+    if (shared.policy.connect_only && !is_connect) || !shared.policy.permits(&target) {
         return Err(GatewayError::Denied);
     }
     let declared = content_length(request.headers())?;
@@ -873,7 +884,7 @@ async fn handle_authenticated(
     );
     let hop = tokio::time::timeout(
         shared.budget.handshake,
-        shared.dialer.connect_proxy_hop(&target),
+        shared.dialer.connect_proxy_hop(&target, is_connect),
     )
     .await
     .map_err(|_| GatewayError::Unavailable)?

@@ -134,6 +134,22 @@ impl VerifiedAccountBridge {
         &self.vendor_hosts
     }
 
+    /// Lowercase hex SHA-256 digest of the verified plugin executable (`spec revision R494`).
+    #[must_use]
+    pub fn executable_sha256_hex(&self) -> Option<String> {
+        self.files
+            .iter()
+            .find(|file| file.path == self.executable_rel)
+            .map(|file| {
+                let mut hex = String::with_capacity(64);
+                for byte in file.sha256 {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut hex, "{byte:02x}");
+                }
+                hex
+            })
+    }
+
     /// Re-verify the exact `account-bridge/` directory inventory and streaming SHA-256 digests on
     /// disk without following symlinks or buffering whole binaries in memory.
     pub(crate) fn verify_on_disk(&self) -> Result<(), AccountBridgeVerifyError> {
@@ -1092,12 +1108,28 @@ impl AccountBridgeSupervisor {
             .iter()
             .map(|entry| (entry.host.clone(), entry.port))
             .collect();
-        AccountBridgeEgress::start(&vendor_hosts)
-            .await
-            .map_err(|_| AccountBridgeError::SourceBlocked {
+        if vendor_hosts.is_empty()
+            || vendor_hosts.iter().any(|(_, port)| {
+                *port != openmybot_infra::account_bridge_egress::ACCOUNT_BRIDGE_EGRESS_PORT
+            })
+        {
+            return Err(AccountBridgeError::SourceBlocked {
                 reason: AccountBridgeBlockedReason::EgressFailed,
                 stderr_tail: StderrTail::default(),
-            })
+            });
+        }
+        AccountBridgeEgress::start_with_dialer(
+            openmybot_infra::net::safe_http::SafeDialer::new(
+                openmybot_infra::net::safe_http::EgressPolicy::default()
+                    .with_desktop_dns_benchmarking_tls_only(true),
+            ),
+            &vendor_hosts,
+        )
+        .await
+        .map_err(|_| AccountBridgeError::SourceBlocked {
+            reason: AccountBridgeBlockedReason::EgressFailed,
+            stderr_tail: StderrTail::default(),
+        })
     }
 
     async fn ensure_instance(&self) -> Result<Arc<RunningInstance>, AccountBridgeError> {

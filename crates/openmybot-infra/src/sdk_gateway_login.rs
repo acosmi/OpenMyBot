@@ -2116,5 +2116,193 @@ print(json.dumps({'stopped':True}),flush=True)
             runtime_owner.close();
             service.shutdown().await;
         }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "requires isolated PostgreSQL 17.11 and OPENBOT_TEST_TLS_PYTHON; explicit opt-in"]
+        async fn r494_default_name_backfills_profile_summary_and_reauth_preserves_revision_and_custom_alias()
+         {
+            let restored = RestoreCurrentFixture::publish(
+                "ALTER DATABASE openmybot SET TimeZone = 'UTC';",
+                async |_| {},
+            )
+            .await;
+            let tls = MiniTls::new("r494-profile-backfill");
+            let (pool, dep, ten) = (
+                restored.pool.clone(),
+                DeploymentId::new("dep"),
+                TenantId::new("ten"),
+            );
+            let origin = tls.origin();
+            {
+                let db = pool.get().await.unwrap();
+                db.execute(
+                    "INSERT INTO public.users(id,email,auth_generation) VALUES($1,$2,1)",
+                    &[&DESKTOP_LOCAL_ACTOR_ID, &DESKTOP_LOCAL_EMAIL],
+                )
+                .await
+                .unwrap();
+                db.execute(
+                    "INSERT INTO public.user_roles(user_id,role) VALUES($1,'admin')",
+                    &[&DESKTOP_LOCAL_ACTOR_ID],
+                )
+                .await
+                .unwrap();
+            }
+
+            let vault = CredentialRecordVault::single_key(
+                ten.clone(),
+                KeyVersion::new(1),
+                WrappingKey::from_bytes(vec![0x7A; 32]).unwrap(),
+            );
+            let audit_key = SecretBytes::new(vec![0x3C; 32]);
+            let runtime_owner = Arc::new(
+                GatewayAuthorizationJournalRuntimeOwner::new(
+                    pool.clone(),
+                    dep.clone(),
+                    ten.clone(),
+                    &"c".repeat(64),
+                )
+                .unwrap(),
+            );
+            let journal = Arc::new(
+                GatewayAuthorizationJournal::new(
+                    pool.clone(),
+                    dep.clone(),
+                    ten.clone(),
+                    SecretBytes::new(audit_key.expose().to_vec()),
+                    &runtime_owner,
+                )
+                .unwrap(),
+            );
+            let accounts = Arc::new(
+                PostgresGatewayAccounts::new(
+                    pool.clone(),
+                    vault,
+                    dep.clone(),
+                    ten.clone(),
+                    audit_key,
+                    tls.dialer(),
+                    &origin,
+                    restored.read_gate(),
+                )
+                .unwrap(),
+            );
+            let catalog = Arc::new(
+                PostgresSdkGatewayModelCatalog::new(
+                    pool.clone(),
+                    dep.clone(),
+                    ten.clone(),
+                    Arc::clone(&accounts),
+                    &origin,
+                    restored.read_gate(),
+                )
+                .unwrap(),
+            );
+            let service = PostgresSdkGatewayLoginService::new(
+                dep.clone(),
+                ten.clone(),
+                Arc::clone(&accounts),
+                Arc::clone(&journal),
+                Arc::clone(&catalog) as Arc<dyn SdkGatewayModelCatalog>,
+            );
+            let (auth, _lease, _state) = build_desktop_window_auth(
+                pool.clone(),
+                dep,
+                ten,
+                1,
+                &journal,
+                Arc::new(AutoApproveReceiver),
+            );
+
+            async fn complete_login(
+                service: &PostgresSdkGatewayLoginService,
+                auth: &AuthContext,
+                raw_name: &str,
+            ) -> String {
+                let started = service
+                    .begin_login(
+                        auth,
+                        BeginSdkGatewayLogin {
+                            name: raw_name.to_owned(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let deadline = StdInstant::now() + Duration::from_secs(10);
+                let mut current = started.clone();
+                while StdInstant::now() < deadline {
+                    current = service
+                        .get_login(auth, started.login_id.clone())
+                        .await
+                        .unwrap();
+                    if current.state.is_terminal() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                assert_eq!(current.state, SdkGatewayLoginState::Enrolled);
+                current.connection_id.expect("enrolled connection_id")
+            }
+
+            // 1. Blank name normalizes to "Acosmi" and immediately backfills sanitized profile
+            // summary (`Restored Account · hidden@example.test`) without exposing account/org IDs.
+            let conn_id = complete_login(&service, &auth, "   ").await;
+            let list1 = service.list_connections(&auth).await.unwrap();
+            assert_eq!(list1.connections.len(), 1);
+            assert_eq!(list1.connections[0].connection_id, conn_id);
+            assert_eq!(
+                list1.connections[0].name,
+                "Restored Account · hidden@example.test"
+            );
+            assert_eq!(list1.connections[0].revision, 1);
+            let list1_json = serde_json::to_string(&list1).unwrap();
+            assert!(!list1_json.contains("acct-restore-r490"));
+            assert!(!list1_json.contains("org-restore-1"));
+
+            // 2. Simulate an existing connection still holding the default `"Acosmi"` placeholder:
+            // in-place re-authorization backfills the profile summary WITHOUT bumping `revision`.
+            let conn_uuid = Uuid::parse_str(&conn_id).unwrap();
+            {
+                let db = pool.get().await.unwrap();
+                db.execute(
+                    "UPDATE public.sdk_gateway_connections SET name = 'Acosmi' WHERE id = $1",
+                    &[&conn_uuid],
+                )
+                .await
+                .unwrap();
+            }
+            let reauth_id = complete_login(&service, &auth, "").await;
+            assert_eq!(reauth_id, conn_id);
+            let list2 = service.list_connections(&auth).await.unwrap();
+            assert_eq!(list2.connections.len(), 1);
+            assert_eq!(
+                list2.connections[0].name,
+                "Restored Account · hidden@example.test"
+            );
+            assert_eq!(
+                list2.connections[0].revision, 1,
+                "backfilling default Acosmi name on re-auth must NOT bump revision"
+            );
+
+            // 3. User-customized alias is NEVER overwritten on re-authorization.
+            {
+                let db = pool.get().await.unwrap();
+                db.execute(
+                    "UPDATE public.sdk_gateway_connections SET name = 'My Work Acosmi' WHERE id = $1",
+                    &[&conn_uuid],
+                )
+                .await
+                .unwrap();
+            }
+            let reauth_custom_id = complete_login(&service, &auth, "").await;
+            assert_eq!(reauth_custom_id, conn_id);
+            let list3 = service.list_connections(&auth).await.unwrap();
+            assert_eq!(list3.connections.len(), 1);
+            assert_eq!(list3.connections[0].name, "My Work Acosmi");
+            assert_eq!(list3.connections[0].revision, 1);
+
+            runtime_owner.close();
+            service.shutdown().await;
+        }
     }
 }

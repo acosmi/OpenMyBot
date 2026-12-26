@@ -11,20 +11,34 @@ use time::OffsetDateTime;
 pub const MAX_SDK_GATEWAY_CONNECTIONS: usize = 100;
 /// Maximum UTF-8 bytes in a user-visible SDK gateway connection display name.
 pub const MAX_SDK_GATEWAY_CONNECTION_NAME_BYTES: usize = 100;
+/// Default SDK gateway connection display name when omitted or blank (`spec revision R494`).
+pub const DEFAULT_SDK_GATEWAY_CONNECTION_NAME: &str = "Acosmi";
 
 /// Request payload for `POST /api/me/sdk-gateway-logins` (`BeginSdkGatewayLogin`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BeginSdkGatewayLogin {
-    /// User-supplied display name (trimmed to 1..=100 UTF-8 bytes without control characters).
+    /// Optional user-supplied display name (trimmed to 1..=100 UTF-8 bytes without control
+    /// characters; omitted or whitespace-only normalizes to [`DEFAULT_SDK_GATEWAY_CONNECTION_NAME`]).
+    #[serde(default)]
     pub name: String,
 }
 
 impl BeginSdkGatewayLogin {
     /// Trim leading and trailing whitespace and validate the bounded non-control display name.
+    /// Omitted or space-only input normalizes to [`DEFAULT_SDK_GATEWAY_CONNECTION_NAME`]
+    /// (`spec revision R494`); control characters and oversized input remain rejected (`None`).
     #[must_use]
     pub fn trimmed_name(&self) -> Option<&str> {
         let trimmed = self.name.trim();
+        if trimmed.is_empty() {
+            if self.name.len() > MAX_SDK_GATEWAY_CONNECTION_NAME_BYTES
+                || self.name.chars().any(char::is_control)
+            {
+                return None;
+            }
+            return Some(DEFAULT_SDK_GATEWAY_CONNECTION_NAME);
+        }
         valid_sdk_gateway_connection_name(trimmed).then_some(trimmed)
     }
 }
@@ -277,16 +291,35 @@ mod tests {
     const SAMPLE_UUID: &str = "01234567-89ab-4def-8123-456789abcdef";
 
     #[test]
-    fn begin_login_trims_and_rejects_empty_oversized_or_control_names() {
+    fn begin_login_trims_defaults_blank_and_rejects_oversized_or_control_names() {
         let ok = BeginSdkGatewayLogin {
             name: "  Personal Gateway  ".to_owned(),
         };
         assert_eq!(ok.trimmed_name(), Some("Personal Gateway"));
 
-        let blank = BeginSdkGatewayLogin {
+        let omitted: BeginSdkGatewayLogin = serde_json::from_str("{}").expect("default empty");
+        assert_eq!(
+            omitted.trimmed_name(),
+            Some(DEFAULT_SDK_GATEWAY_CONNECTION_NAME)
+        );
+
+        let spaces = BeginSdkGatewayLogin {
+            name: "   ".to_owned(),
+        };
+        assert_eq!(
+            spaces.trimmed_name(),
+            Some(DEFAULT_SDK_GATEWAY_CONNECTION_NAME)
+        );
+
+        let blank_control = BeginSdkGatewayLogin {
             name: "   \t ".to_owned(),
         };
-        assert_eq!(blank.trimmed_name(), None);
+        assert_eq!(blank_control.trimmed_name(), None);
+
+        let oversized_spaces = BeginSdkGatewayLogin {
+            name: " ".repeat(101),
+        };
+        assert_eq!(oversized_spaces.trimmed_name(), None);
 
         let control = BeginSdkGatewayLogin {
             name: "bad\nname".to_owned(),
