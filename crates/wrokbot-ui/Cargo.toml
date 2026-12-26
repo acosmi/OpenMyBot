@@ -45,7 +45,7 @@ uuid = { workspace = true, features = ["js"] }
 
 # UI transcript consumers; versions retained from the audited G candidate, not floated.
 pulldown-cmark = { version = "=0.13.4", default-features = false }
-syntect = { version = "=5.3.0", default-features = false, features = ["default-fancy"] }
+syntect = { workspace = true, features = ["parsing", "dump-load", "regex-fancy"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 futures-util.workspace = true
@@ -63,4 +63,5 @@ sha2.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+syntect = { workspace = true, features = ["default-fancy"] }
 toml.workspace = true

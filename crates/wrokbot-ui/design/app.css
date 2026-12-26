@@ -182,7 +182,6 @@ summary:focus-visible,
 
 .ob-button,
 .ob-badge,
-.ob-approval-title-group,
 .ob-approval-actions,
 .ob-approval-fact dt {
   display: flex;
@@ -1613,14 +1612,6 @@ summary:focus-visible,
   width: 100%;
 }
 
-.ob-memory-control {
-  max-width: var(--size-content-max-chat);
-  margin-block-start: calc(var(--spacing) * 4);
-  padding: calc(var(--spacing) * 4);
-  border-radius: var(--radius-lg);
-  background: var(--bg-subtle);
-}
-
 .ob-memory-row {
   display: grid;
   gap: calc(var(--spacing) * 3);
@@ -1628,7 +1619,6 @@ summary:focus-visible,
 }
 
 .ob-memory-row-header,
-.ob-memory-actions,
 .ob-memory-tags,
 .ob-agent-connection-row,
 .ob-design-row {
@@ -1666,7 +1656,6 @@ summary:focus-visible,
   font-size: var(--text-xs);
 }
 
-.ob-memory-actions,
 .ob-message[data-align="end"] :is(.ob-message-header, .ob-message-footer) {
   justify-content: flex-end;
 }
@@ -3269,7 +3258,7 @@ summary:focus-visible,
 .ob-modal-trigger:disabled,
 :is(.ob-menu-trigger, .ob-menu-item, .ob-listbox-option, .ob-combobox-input, .ob-select-trigger)[data-state~="disabled"],
 .ob-item:is([aria-disabled="true"], :disabled),
-:is(.ob-input, .ob-textarea, .ob-draft-suggestions > button, .ob-home-mention-results > button):disabled,
+:is(.ob-input, .ob-textarea, .ob-home-mention-results > button):disabled,
 .ob-gallery-choice-option:disabled:not([data-selected="true"]),
 .ob-field[data-state~="disabled"] > :is(.ob-label, .ob-field-description) {
   cursor: not-allowed;
@@ -3290,11 +3279,7 @@ summary:focus-visible,
 }
 
 .ob-approval-card, .ob-review-card { margin: 0; border: 1px solid var(--review-border); border-radius: 16px; background: var(--bg); overflow: hidden; font-size: 13px; line-height: 1.65; }
-.ob-approval-card-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 14px 18px 12px; color: var(--fg-review-header); }
-.ob-approval-title-group { align-items: flex-start; gap: 12px; }
-.ob-approval-title { margin: 0; font-size: 20px; font-weight: 550; line-height: 1.5; }
-.ob-approval-server, .ob-approval-source, .ob-approval-observation { margin: 8px 18px; overflow-wrap: anywhere; font-size: 12px; color: var(--fg-muted); }
-.ob-approval-facts { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px; padding: 18px 22px; margin: 0; }
+.ob-approval-source, .ob-approval-observation { margin: 8px 18px; overflow-wrap: anywhere; font-size: 12px; color: var(--fg-muted); }
 .ob-approval-fact dt { color: var(--fg-muted); font-size: 11px; }
 .ob-approval-fact dd { margin: 0; display: flex; flex-wrap: wrap; gap: 8px; }
 .ob-target-id, .ob-target-kind { overflow-wrap: anywhere; }
@@ -3636,7 +3621,7 @@ summary::-webkit-details-marker {
   align-items: center;
   gap: 6px;
 }
-.ob-rail-control, .ob-rail-brand {
+.ob-rail-control {
   position: relative;
   display: grid;
   place-items: center;
@@ -3651,20 +3636,11 @@ summary::-webkit-details-marker {
   cursor: pointer;
   transition: background var(--motion-duration-hover) var(--motion-ease-enter), color var(--motion-duration-hover) var(--motion-ease-enter);
 }
-.ob-rail-badge {
-  position: absolute;
-  top: 5px;
-  inset-inline-end: 5px;
-  width: 6px;
-  height: 6px;
-  border-radius: var(--radius-full);
-  background: var(--caution);
-}
-:is(.ob-rail-control, .ob-rail-brand):is(:hover, :focus-visible),
+.ob-rail-control:is(:hover, :focus-visible),
 .ob-sidebar-row-line:hover,
 .ob-account-disclosure > summary:hover,
 .ob-rail-control[aria-expanded="true"] { background: var(--bg-row-hover); }
-:is(.ob-rail-control, .ob-rail-brand):is(:hover, :focus-visible, [aria-current="page"]),
+.ob-rail-control:is(:hover, :focus-visible, [aria-current="page"]),
 .ob-sidebar-row-line:is(:hover, :has(> [aria-current="page"])),
 .ob-rail-control[aria-expanded="true"] { color: var(--fg); }
 .ob-rail-control[aria-current="page"],
@@ -3672,9 +3648,7 @@ summary::-webkit-details-marker {
 .ob-sidebar-row-main[aria-current="page"] .ob-sidebar-row-label { font-weight: 600; }
 
 .ob-rail-control .ob-icon { width: var(--size-rail-icon); height: var(--size-rail-icon); }
-.ob-rail-brand .ob-brand-mark,
 .ob-sidebar-brand .ob-brand-mark { width: 24px; height: 24px; object-fit: contain; }
-.ob-rail-settings { margin-block-start: auto; }
 .ob-sidebar-provider { width: 100%; min-height: 100dvh; min-width: 0; }
 .ob-sidebar {
   display: flex;
@@ -3928,9 +3902,6 @@ html[data-window-chrome="macos-overlay"] .ob-sidebar-provider[data-state="rail"]
 .ob-chat-send .ob-button:disabled {
   background: var(--transcript-scrollbar); color: var(--fg-inverse); border-color: transparent; opacity: .7;
 }
-.ob-draft-suggestions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 12px; }
-.ob-draft-suggestions > button { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg); padding: 7px 10px; color: var(--fg-muted); font-size: 12px; cursor: pointer; }
-.ob-draft-suggestions > button:is(:hover, :focus-visible) { color: var(--fg); background: var(--bg-subtle); }
 .ob-suggestion-list { display: grid; gap: 2px; margin-top: 12px; }
 .ob-suggestion-item {
   display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 34px;
@@ -4066,12 +4037,8 @@ html[data-window-chrome="macos-overlay"] .ob-sidebar-provider[data-state="rail"]
 
 /* Direct-Bot work list and pending inputs; the Server's list is the only work identity. */
 .ob-bot-pending { display: flex; flex-direction: column; gap: calc(var(--spacing) * 2); margin-block-end: calc(var(--spacing) * 4); }
-.ob-bot-pending-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: calc(var(--spacing) * 2); }
 .ob-bot-pending-rows { display: flex; flex-direction: column; gap: calc(var(--spacing) * 2); margin: 0; padding: 0; list-style: none; }
-.ob-bot-work-rename { display: flex; flex-wrap: wrap; align-items: flex-end; gap: calc(var(--spacing) * 2); }
-.ob-bot-work-rename-actions { display: flex; gap: calc(var(--spacing) * 2); }
 .ob-bot-attention { display: flex; margin-block-end: calc(var(--spacing) * 2); }
-.ob-bot-pending-header h3 { margin: 0; font-size: var(--text-sm); font-weight: 550; }
 .ob-bot-pending-row { display: flex; flex-direction: column; gap: calc(var(--spacing) * 1); padding: calc(var(--spacing) * 3); border: 1px solid var(--border); border-radius: var(--radius-md); }
 .ob-bot-pending-head { display: flex; flex-wrap: wrap; align-items: center; gap: calc(var(--spacing) * 2); }
 .ob-bot-pending-message { margin: 0; overflow-wrap: anywhere; }

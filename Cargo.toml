@@ -197,6 +197,7 @@ leptos_router = "=0.8.13"
 leptos_meta = "=0.8.6"
 leptos_i18n = { version = "=0.6.2", features = ["csr", "plurals", "format_datetime", "format_nums", "icu_compiled_data"] }
 leptos_i18n_build = "=0.6.2"
+syntect = { version = "=5.3.0", default-features = false }
 tauri = { version = "=2.11.5", default-features = false, features = ["wry"] }
 # Opt-in macOS product context generation; already pinned transitively before the launcher.
 tauri-build = { version = "=2.6.3", default-features = false, features = ["config-json"] }
@@ -349,4 +350,4 @@ url = "2.5.8"
 # Optimize the shared Web/Desktop UI for the existing bundle size budget.
 # Backend packages and dependency release profiles retain their defaults.
 [profile.release.package.wrokbot-ui]
-opt-level = "s"
+opt-level = "z"
