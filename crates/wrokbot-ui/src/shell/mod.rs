@@ -6,6 +6,7 @@ pub mod auth;
 pub mod bot;
 pub mod home;
 pub mod layout;
+pub mod onboarding;
 
 pub use admin_components::{AdminComponentDetailPage, AdminComponentsPage};
 pub use app_sidebar::AppSidebar;

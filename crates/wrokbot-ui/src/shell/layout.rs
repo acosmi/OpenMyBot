@@ -20,6 +20,7 @@ use crate::shell::AppSidebar;
 use crate::shell::app_sidebar::{
     AccountMenu, ShellAccount, is_capabilities_route, use_shell_account,
 };
+use crate::shell::onboarding::{OnboardingControl, OnboardingModal, use_onboarding};
 
 /// The mounted page's title for the top bar, as segments read left to right
 /// (for example the assistant, then the conversation).
@@ -53,6 +54,7 @@ pub fn AppLayout(children: Children) -> impl IntoView {
     BotWork::provide();
     crate::features::channels::thread_history_deletion::ThreadHistoryDeletionControl::provide();
     ShellAccount::provide();
+    OnboardingControl::provide();
     provide_context(ShellTitle(RwSignal::new(Vec::new())));
 
     let controls = WorkspaceControls::new();
@@ -125,6 +127,7 @@ pub fn AppLayout(children: Children) -> impl IntoView {
             </div>
             <crate::features::agents::NewBotModal />
             <crate::features::channels::thread_history_deletion::ThreadHistoryDeletionDialog />
+            <OnboardingModal />
             <crate::local_confirmation::LocalConfirmationDialog />
         </SidebarProvider>
     }
@@ -137,6 +140,7 @@ fn IconRail() -> impl IntoView {
     let location = use_location();
     let sidebar = use_sidebar();
     let account = use_shell_account();
+    let onboarding = use_onboarding();
     let loc_chat = location.clone();
     let loc_approvals = location.clone();
     let loc_agents = location.clone();
@@ -189,6 +193,16 @@ fn IconRail() -> impl IntoView {
                 <IconView icon=Icon::Blocks size=IconSize::Navigation />
             </a>
             <div class="ob-rail-footer">
+                <button
+                    id="rail-onboarding-trigger"
+                    type="button"
+                    class="ob-rail-control"
+                    aria-label=move || t_string!(i18n, onboarding.open_guide).to_owned()
+                    title=move || t_string!(i18n, onboarding.open_guide).to_owned()
+                    on:click=move |_| onboarding.open_guide()
+                >
+                    <IconView icon=Icon::Info size=IconSize::Navigation />
+                </button>
                 <a
                     class="ob-rail-control"
                     href="/settings"
