@@ -21,6 +21,14 @@ use openmybot_contracts::sdk_gateway_model_catalog::{
     SdkGatewayWindowLimit,
 };
 
+#[cfg(test)]
+use super::oauth_login_shared::LOGIN_EXPIRY_GRACE_MS;
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) use super::oauth_login_shared::LOGIN_POLL_INTERVAL_MS;
+pub(crate) use super::oauth_login_shared::ReloginPrior;
+#[cfg(any(target_arch = "wasm32", test))]
+use super::oauth_login_shared::{PollTiming, evaluate_poll_timing, relogin_needs_repick};
+use super::oauth_login_shared::{ReadStatus, render_non_interactive_capability_gate};
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::api::ApiError;
 #[cfg(target_arch = "wasm32")]
@@ -40,31 +48,8 @@ use crate::primitives::{
     InputType, Notice, NoticePresentation, NoticeTone,
 };
 use crate::runtime_capabilities::{
-    RuntimeCapabilitiesDirectory, SourceSurfacePolicy, capability_reason_text,
-    source_surface_policy,
+    RuntimeCapabilitiesDirectory, SourceSurfacePolicy, source_surface_policy,
 };
-
-/// Post-response serial polling delay in milliseconds during an active host-memory login task.
-#[cfg(any(target_arch = "wasm32", test))]
-pub(crate) const LOGIN_POLL_INTERVAL_MS: i32 = 1500;
-/// Grace window past `expires_at` before issuing one final converging poll and stopping.
-#[cfg(any(target_arch = "wasm32", test))]
-const LOGIN_EXPIRY_GRACE_MS: f64 = 5000.0;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReadStatus {
-    Idle,
-    Loading,
-    Ready,
-    Failed,
-}
-
-/// Snapshot captured before initiating a re-login on an existing SDK gateway row.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ReloginPrior {
-    pub(crate) connection_id: String,
-    pub(crate) revision: i64,
-}
 
 /// Pure decision produced after inspecting one polled `SdkGatewayLogin` snapshot.
 #[cfg(any(target_arch = "wasm32", test))]
@@ -91,15 +76,14 @@ pub(crate) fn poll_step_decision(
     if login.state.is_terminal() {
         return PollDecision::Stop(login.state);
     }
-    let expires_ms = login.expires_at.unix_timestamp_nanos() as f64 / 1_000_000.0;
-    if now_ms >= expires_ms + LOGIN_EXPIRY_GRACE_MS {
-        if final_poll_done {
-            PollDecision::StopTimedOut
-        } else {
-            PollDecision::FinalPoll
-        }
-    } else {
-        PollDecision::ScheduleNext(LOGIN_POLL_INTERVAL_MS)
+    match evaluate_poll_timing(
+        login.expires_at.unix_timestamp_nanos(),
+        now_ms,
+        final_poll_done,
+    ) {
+        PollTiming::ScheduleNext(delay) => PollDecision::ScheduleNext(delay),
+        PollTiming::FinalPoll => PollDecision::FinalPoll,
+        PollTiming::StopTimedOut => PollDecision::StopTimedOut,
     }
 }
 
@@ -112,22 +96,14 @@ pub(crate) fn relogin_requires_repick(
     refreshed_connections: &[SdkGatewayConnectionSummary],
     enrolled_connection_id: &str,
 ) -> bool {
-    let Some(prior) = prior else {
-        return false;
-    };
-    if !prior
-        .connection_id
-        .eq_ignore_ascii_case(enrolled_connection_id)
-    {
-        return true;
-    }
-    refreshed_connections
+    let matched_revision = refreshed_connections
         .iter()
         .find(|row| {
             row.connection_id
                 .eq_ignore_ascii_case(enrolled_connection_id)
         })
-        .is_none_or(|row| row.revision != prior.revision)
+        .map(|row| row.revision);
+    relogin_needs_repick(prior, enrolled_connection_id, matched_revision)
 }
 
 /// Closed feedback shown after a write action (`begin`, `cancel`, `refresh`, `disconnect`).
@@ -697,7 +673,6 @@ fn render_quota_summary_card(locale: Locale, summary: &SdkGatewayQuotaSummaryRes
 /// SDK gateway management section mounted inside `/settings/models`.
 #[component]
 pub(super) fn SdkGatewaySection() -> impl IntoView {
-    let i18n = use_i18n();
     let caps = expect_context::<RuntimeCapabilitiesDirectory>();
     if caps.status.get_untracked() == crate::runtime_capabilities::RuntimeCapabilitiesStatus::Idle {
         caps.reload();
@@ -710,30 +685,10 @@ pub(super) fn SdkGatewaySection() -> impl IntoView {
     });
 
     view! {
-        {move || match policy.get() {
-            SourceSurfacePolicy::Loading => view! {
-                <p class="ob-loading" role="status">{move || t!(i18n, common.loading)}</p>
-            }.into_any(),
-            SourceSurfacePolicy::LoadFailed => view! {
-                <div class="ob-readonly-capability-bar" role="status">
-                    <span>{move || t!(i18n, models.capability_load_failed)}</span>
-                    <Button
-                        variant=ButtonVariant::Chip
-                        size=ButtonSize::Small
-                        on_activate=move |_| caps.reload()
-                    >
-                        {move || t!(i18n, common.retry)}
-                    </Button>
-                </div>
-            }.into_any(),
-            SourceSurfacePolicy::ReadOnlyBlocked(reason) => view! {
-                <div class="ob-readonly-capability-bar" role="status">
-                    <span>{move || capability_reason_text(i18n.get_locale(), reason)}</span>
-                </div>
-            }.into_any(),
-            SourceSurfacePolicy::Interactive { .. } => view! {
-                <SdkGatewayInteractive policy/>
-            }.into_any(),
+        {move || {
+            render_non_interactive_capability_gate(policy.get(), caps).unwrap_or_else(|| {
+                view! { <SdkGatewayInteractive policy/> }.into_any()
+            })
         }}
     }
 }

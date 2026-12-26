@@ -1,6 +1,7 @@
 //! Model-service settings. Personal custom inventory uses the authoritative management API.
 mod account_bridge;
 mod form;
+mod oauth_login_shared;
 mod revision;
 mod sdk_gateway;
 mod state;
