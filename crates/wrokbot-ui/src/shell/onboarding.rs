@@ -6,14 +6,16 @@
 //! startup — `POST /api/native/os-permission` runs strictly on explicit user button click in Step 3.
 
 use leptos::prelude::*;
+#[cfg(target_arch = "wasm32")]
+use openmybot_contracts::native_control::NativeAccessibilityPermissionState;
 use openmybot_contracts::runtime_capabilities::{
     RuntimeCapabilityEntry, RuntimeCapabilityId, RuntimeCapabilityReasonCode,
     RuntimeCapabilityState,
 };
+#[cfg(any(target_arch = "wasm32", test))]
+use openmybot_contracts::sdk_gateway_login::SdkGatewayConnectionSummary;
 #[cfg(target_arch = "wasm32")]
-use openmybot_contracts::sdk_gateway_login::{
-    SdkGatewayConnectionSummary, SdkGatewayLogin, SdkGatewayLoginState,
-};
+use openmybot_contracts::sdk_gateway_login::{SdkGatewayLogin, SdkGatewayLoginState};
 
 #[cfg(target_arch = "wasm32")]
 use crate::api::desktop_transport::is_tauri_host;
@@ -43,11 +45,12 @@ use crate::runtime_capabilities::{
     HomeModelReadiness, RuntimeCapabilitiesDirectory, RuntimeCapabilitiesStatus,
     SourceSurfacePolicy, capability_reason_text, source_surface_policy,
 };
+#[cfg(any(target_arch = "wasm32", test))]
+use crate::shell::app_sidebar::account::gateway_connection_operable;
 #[cfg(target_arch = "wasm32")]
 use crate::shell::app_sidebar::account::{
     CardLoginNotice, card_login_error_notice, card_login_refresh_notice,
-    gateway_connection_operable, primary_gateway_connection, should_clear_card_login_on_cancel,
-    split_profile_summary,
+    primary_gateway_connection, should_clear_card_login_on_cancel, split_profile_summary,
 };
 
 /// Pure UI boolean key stored in browser `localStorage` from Rust `wasm32` only when the user
@@ -66,6 +69,16 @@ pub(crate) enum OnboardingStep {
     Computer,
 }
 
+impl OnboardingStep {
+    const fn tab_id(self) -> &'static str {
+        match self {
+            Self::Account => "onboarding-tab-account",
+            Self::Models => "onboarding-tab-models",
+            Self::Computer => "onboarding-tab-computer",
+        }
+    }
+}
+
 const DESKTOP_STEPS: &[OnboardingStep] = &[
     OnboardingStep::Account,
     OnboardingStep::Models,
@@ -77,6 +90,32 @@ const WEB_STEPS: &[OnboardingStep] = &[OnboardingStep::Account, OnboardingStep::
 #[must_use]
 pub(crate) const fn onboarding_steps_for_host(is_tauri: bool) -> &'static [OnboardingStep] {
     if is_tauri { DESKTOP_STEPS } else { WEB_STEPS }
+}
+
+/// Closed Step 1 presentation state for an optional primary SDK gateway connection.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step1ConnectionState {
+    /// No persisted connection yet; show 1-click Acosmi sign-in CTA.
+    Disconnected,
+    /// Connection exists but is expired, disabled, or requires re-authentication;
+    /// show Caution badge AND keep 1-click sign-in CTA available.
+    ReauthRequired,
+    /// Connection is `Ready`, enabled, and does not need login; show green Connected badge.
+    Connected,
+}
+
+/// Classify Step 1's Acosmi connection honesty state without ever marking expired/disabled rows ready.
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) fn step1_connection_state(
+    conn: Option<&SdkGatewayConnectionSummary>,
+) -> Step1ConnectionState {
+    match conn {
+        None => Step1ConnectionState::Disconnected,
+        Some(row) if gateway_connection_operable(row) => Step1ConnectionState::Connected,
+        Some(_) => Step1ConnectionState::ReauthRequired,
+    }
 }
 
 /// Closed observation of whether the signed-in workspace already has persisted channel history.
@@ -98,23 +137,35 @@ const fn entry_has_configured_model(entry: Option<RuntimeCapabilityEntry>) -> bo
                     RuntimeCapabilityReasonCode::ProviderUnproven
                         | RuntimeCapabilityReasonCode::ProviderExpired
                         | RuntimeCapabilityReasonCode::ProviderDisconnected
+                        | RuntimeCapabilityReasonCode::ModelKeyUnproven
+                        | RuntimeCapabilityReasonCode::ConfigurationInvalid
                 )
         }
         None => false,
     }
 }
 
-const fn entry_is_unconfigured(entry: Option<RuntimeCapabilityEntry>) -> bool {
+const fn entry_is_configurable_unconfigured(entry: Option<RuntimeCapabilityEntry>) -> bool {
     match entry {
-        Some(entry) => matches!(entry.state(), RuntimeCapabilityState::Unconfigured),
+        Some(entry) => matches!(
+            (entry.state(), entry.reason_code()),
+            (
+                RuntimeCapabilityState::Unconfigured,
+                RuntimeCapabilityReasonCode::ModelKeyMissing
+            ) | (
+                RuntimeCapabilityState::Unavailable,
+                RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven
+            )
+        ),
         None => false,
     }
 }
 
 /// Two-tier authoritative onboarding trigger predicate (`UI v5.3 V53-12` §7.1a):
 /// auto-opens at most once per mount ONLY when capabilities loaded cleanly, zero model sources are
-/// configured/connected, at least one model source is configurable (`Unconfigured`), persisted
-/// conversation history is confirmed empty, and the user has not dismissed the guide.
+/// configured/connected, at least one model source is genuinely configurable (`ModelKeyMissing` or
+/// verified `AccountBridgeSourceUnproven`, never hard-blocked `AccountBridgeSourceBlocked`),
+/// persisted conversation history is confirmed empty, and the user has not dismissed the guide.
 #[must_use]
 pub(crate) const fn should_auto_open_onboarding(
     already_evaluated: bool,
@@ -136,10 +187,10 @@ pub(crate) const fn should_auto_open_onboarding(
     let any_configured = entry_has_configured_model(custom)
         || entry_has_configured_model(sdk_gateway)
         || entry_has_configured_model(account_bridge);
-    let any_unconfigured = entry_is_unconfigured(custom)
-        || entry_is_unconfigured(sdk_gateway)
-        || entry_is_unconfigured(account_bridge);
-    !any_configured && any_unconfigured
+    let any_configurable = entry_is_configurable_unconfigured(custom)
+        || entry_is_configurable_unconfigured(sdk_gateway)
+        || entry_is_configurable_unconfigured(account_bridge);
+    !any_configured && any_configurable
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -216,7 +267,8 @@ pub(crate) fn use_onboarding() -> OnboardingControl {
     expect_context::<OnboardingControl>()
 }
 
-/// First-login onboarding modal mounted once inside `AppLayout`.
+/// First-login onboarding modal mounted once inside `AppLayout` (strictly BEFORE
+/// `LocalConfirmationDialog` so stacked confirmation prompts always paint above it).
 #[component]
 pub(crate) fn OnboardingModal() -> impl IntoView {
     let i18n = use_i18n();
@@ -321,24 +373,31 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
             let interactive = matches!(sdk_policy.get(), SourceSurfacePolicy::Interactive { .. });
             let _catalog_epoch = caps.map(|dir| dir.v2_catalog_epoch.get());
             if !interactive {
-                gateway_connections.set(Vec::new());
+                _ = gateway_connections.try_set(Vec::new());
                 return;
             }
-            let epoch = read_epoch.get_untracked().saturating_add(1);
-            read_epoch.set(epoch);
-            leptos::task::spawn_local_scoped_with_cancellation(async move {
+            let Some(epoch) = read_epoch
+                .try_get_untracked()
+                .map(|val| val.saturating_add(1))
+            else {
+                return;
+            };
+            _ = read_epoch.try_set(epoch);
+            leptos::task::spawn_local(async move {
                 if let Ok(list) = list_sdk_gateway_connections().await
                     && read_epoch.try_get_untracked() == Some(epoch)
                 {
-                    gateway_connections.set(list.connections);
+                    _ = gateway_connections.try_set(list.connections);
                 }
             });
         });
     }
 
+    // Use `spawn_local` (with fallible `try_set` on modal-local signals) so closing the modal
+    // mid-enrollment never panics on disposed signals and still updates session-scoped `caps`.
     #[cfg(target_arch = "wasm32")]
     let finalize_enrolled = UnsyncCallback::new(move |enrolled_id: String| {
-        leptos::task::spawn_local_scoped_with_cancellation(async move {
+        leptos::task::spawn_local(async move {
             if let Ok(list) = list_sdk_gateway_connections().await {
                 if let Some(conn) = list.connections.iter().find(|row| {
                     row.connection_id.eq_ignore_ascii_case(&enrolled_id)
@@ -349,9 +408,9 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                     if let Err(error) = &refresh_result {
                         crate::local_confirmation::prompt_if_required(local_confirmation, *error);
                     }
-                    login_notice.set(card_login_refresh_notice(&refresh_result));
+                    _ = login_notice.try_set(card_login_refresh_notice(&refresh_result));
                 }
-                gateway_connections.set(list.connections);
+                _ = gateway_connections.try_set(list.connections);
             }
             if let Some(dir) = caps {
                 dir.bump_v2_catalog();
@@ -384,22 +443,24 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                     let now_ms = js_sys::Date::now();
                     match poll_step_decision(&snapshot, now_ms, final_poll_done) {
                         PollDecision::ScheduleNext(delay_ms) => {
-                            active_login.set(Some(snapshot));
-                            schedule_timeout(delay_ms, move || {
-                                poll_onboarding_login(
-                                    login_id,
-                                    expected_epoch,
-                                    false,
-                                    poll_epoch,
-                                    active_login,
-                                    login_notice,
-                                    caps,
-                                    finalize_enrolled,
-                                );
-                            });
+                            _ = active_login.try_set(Some(snapshot));
+                            if poll_epoch.try_get_untracked() == Some(expected_epoch) {
+                                schedule_timeout(delay_ms, move || {
+                                    poll_onboarding_login(
+                                        login_id,
+                                        expected_epoch,
+                                        false,
+                                        poll_epoch,
+                                        active_login,
+                                        login_notice,
+                                        caps,
+                                        finalize_enrolled,
+                                    );
+                                });
+                            }
                         }
                         PollDecision::FinalPoll => {
-                            active_login.set(Some(snapshot));
+                            _ = active_login.try_set(Some(snapshot));
                             poll_onboarding_login(
                                 login_id,
                                 expected_epoch,
@@ -412,15 +473,16 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                             );
                         }
                         PollDecision::StopTimedOut => {
-                            active_login.set(None);
-                            login_notice
-                                .set(Some(CardLoginNotice::State(SdkGatewayLoginState::Expired)));
+                            _ = active_login.try_set(None);
+                            _ = login_notice.try_set(Some(CardLoginNotice::State(
+                                SdkGatewayLoginState::Expired,
+                            )));
                             if let Some(dir) = caps {
                                 dir.reload();
                             }
                         }
                         PollDecision::Stop(terminal) => {
-                            active_login.set(None);
+                            _ = active_login.try_set(None);
                             if terminal == SdkGatewayLoginState::Enrolled {
                                 if let Some(conn_id) = snapshot.connection_id {
                                     finalize_enrolled.run(conn_id);
@@ -429,7 +491,7 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                                     dir.reload();
                                 }
                             } else {
-                                login_notice.set(Some(CardLoginNotice::State(terminal)));
+                                _ = login_notice.try_set(Some(CardLoginNotice::State(terminal)));
                                 if let Some(dir) = caps {
                                     dir.reload();
                                 }
@@ -438,8 +500,8 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                     }
                 }
                 Err(_) => {
-                    active_login.set(None);
-                    login_notice.set(Some(CardLoginNotice::Failed));
+                    _ = active_login.try_set(None);
+                    _ = login_notice.try_set(Some(CardLoginNotice::Failed));
                 }
             }
         });
@@ -447,47 +509,58 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
 
     #[cfg(target_arch = "wasm32")]
     let start_login = UnsyncCallback::new(move |()| {
-        if login_busy.get_untracked() || active_login.get_untracked().is_some() {
+        if login_busy.try_get_untracked().unwrap_or(true)
+            || active_login
+                .try_get_untracked()
+                .is_none_or(|opt| opt.is_some())
+        {
             return;
         }
-        login_busy.set(true);
-        login_notice.set(None);
-        leptos::task::spawn_local_scoped_with_cancellation(async move {
+        _ = login_busy.try_set(true);
+        _ = login_notice.try_set(None);
+        leptos::task::spawn_local(async move {
             let result = begin_sdk_gateway_login("").await;
-            login_busy.set(false);
+            _ = login_busy.try_set(false);
             match result {
                 Ok(login) => {
-                    let next_epoch = poll_epoch.get_untracked().saturating_add(1);
-                    poll_epoch.set(next_epoch);
+                    let Some(next_epoch) = poll_epoch
+                        .try_get_untracked()
+                        .map(|epoch| epoch.saturating_add(1))
+                    else {
+                        return;
+                    };
+                    _ = poll_epoch.try_set(next_epoch);
                     let login_id = login.login_id.clone();
                     if login.state.is_terminal() {
-                        active_login.set(None);
+                        _ = active_login.try_set(None);
                         if login.state == SdkGatewayLoginState::Enrolled
                             && let Some(conn_id) = login.connection_id
                         {
                             finalize_enrolled.run(conn_id);
                         } else {
-                            login_notice.set(Some(CardLoginNotice::State(login.state)));
+                            _ = login_notice.try_set(Some(CardLoginNotice::State(login.state)));
                         }
                     } else {
-                        active_login.set(Some(login));
-                        schedule_timeout(LOGIN_POLL_INTERVAL_MS, move || {
-                            poll_onboarding_login(
-                                login_id,
-                                next_epoch,
-                                false,
-                                poll_epoch,
-                                active_login,
-                                login_notice,
-                                caps,
-                                finalize_enrolled,
-                            );
-                        });
+                        _ = active_login.try_set(Some(login));
+                        if poll_epoch.try_get_untracked() == Some(next_epoch) {
+                            schedule_timeout(LOGIN_POLL_INTERVAL_MS, move || {
+                                poll_onboarding_login(
+                                    login_id,
+                                    next_epoch,
+                                    false,
+                                    poll_epoch,
+                                    active_login,
+                                    login_notice,
+                                    caps,
+                                    finalize_enrolled,
+                                );
+                            });
+                        }
                     }
                 }
                 Err(error) => {
                     crate::local_confirmation::prompt_if_required(local_confirmation, error);
-                    login_notice.set(Some(card_login_error_notice(error)));
+                    _ = login_notice.try_set(Some(card_login_error_notice(error)));
                 }
             }
         });
@@ -495,20 +568,25 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
 
     #[cfg(target_arch = "wasm32")]
     let cancel_login = UnsyncCallback::new(move |()| {
-        let Some(current) = active_login.get_untracked() else {
+        let Some(current) = active_login.try_get_untracked().flatten() else {
             return;
         };
-        if login_busy.get_untracked() {
+        if login_busy.try_get_untracked().unwrap_or(true) {
             return;
         }
-        login_busy.set(true);
-        let cancel_epoch = poll_epoch.get_untracked().saturating_add(1);
-        poll_epoch.set(cancel_epoch);
-        leptos::task::spawn_local_scoped_with_cancellation(async move {
+        let Some(cancel_epoch) = poll_epoch
+            .try_get_untracked()
+            .map(|epoch| epoch.saturating_add(1))
+        else {
+            return;
+        };
+        _ = login_busy.try_set(true);
+        _ = poll_epoch.try_set(cancel_epoch);
+        leptos::task::spawn_local(async move {
             let result = cancel_sdk_gateway_login(&current.login_id).await;
-            login_busy.set(false);
+            _ = login_busy.try_set(false);
             if should_clear_card_login_on_cancel(&result) {
-                active_login.set(None);
+                _ = active_login.try_set(None);
             }
             match result {
                 Ok(login) => {
@@ -517,13 +595,16 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                     {
                         finalize_enrolled.run(conn_id);
                     } else {
-                        login_notice.set(Some(CardLoginNotice::State(login.state)));
+                        _ = login_notice.try_set(Some(CardLoginNotice::State(login.state)));
                     }
                 }
                 Err(error) => {
                     crate::local_confirmation::prompt_if_required(local_confirmation, error);
-                    login_notice.set(Some(card_login_error_notice(error)));
-                    if error != crate::api::ApiError::NotFound && !current.state.is_terminal() {
+                    _ = login_notice.try_set(Some(card_login_error_notice(error)));
+                    if error != crate::api::ApiError::NotFound
+                        && !current.state.is_terminal()
+                        && poll_epoch.try_get_untracked() == Some(cancel_epoch)
+                    {
                         schedule_timeout(LOGIN_POLL_INTERVAL_MS, move || {
                             poll_onboarding_login(
                                 current.login_id,
@@ -543,21 +624,26 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
     });
 
     let request_accessibility = move |_| {
-        if permission_busy.get_untracked() {
+        if permission_busy.try_get_untracked().unwrap_or(true) {
             return;
         }
-        permission_busy.set(true);
-        permission_feedback.set(None);
+        _ = permission_busy.try_set(true);
+        _ = permission_feedback.try_set(None);
         #[cfg(target_arch = "wasm32")]
-        leptos::task::spawn_local_scoped_with_cancellation(async move {
+        leptos::task::spawn_local(async move {
             let result = crate::api::native_control::request_accessibility_permission().await;
-            permission_busy.set(false);
+            _ = permission_busy.try_set(false);
             match result {
-                Ok(_) => {
-                    permission_feedback.set(Some((
-                        NoticeTone::Status,
-                        t_string!(i18n, onboarding.step3_permission_requested).to_owned(),
-                    )));
+                Ok(resp) => {
+                    if resp.permissions.accessibility == NativeAccessibilityPermissionState::Granted
+                    {
+                        _ = permission_feedback.try_set(None);
+                    } else {
+                        _ = permission_feedback.try_set(Some((
+                            NoticeTone::Status,
+                            t_string!(i18n, onboarding.step3_permission_requested).to_owned(),
+                        )));
+                    }
                     if let Some(dir) = caps {
                         dir.reload();
                     }
@@ -569,14 +655,14 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                     } else {
                         t_string!(i18n, onboarding.step3_permission_failed).to_owned()
                     };
-                    permission_feedback.set(Some((NoticeTone::Error, text)));
+                    _ = permission_feedback.try_set(Some((NoticeTone::Error, text)));
                 }
             }
         });
         #[cfg(not(target_arch = "wasm32"))]
         {
-            permission_busy.set(false);
-            permission_feedback.set(Some((
+            _ = permission_busy.try_set(false);
+            _ = permission_feedback.try_set(Some((
                 NoticeTone::Error,
                 t_string!(i18n, onboarding.step3_permission_failed).to_owned(),
             )));
@@ -600,6 +686,33 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
         let idx = current_index.get_untracked();
         if idx + 1 < steps.len() {
             control.step.set(steps[idx + 1]);
+        }
+    };
+
+    let on_tablist_keydown = move |event: leptos::ev::KeyboardEvent| {
+        let idx = current_index.get_untracked();
+        let next = match event.key().as_str() {
+            "ArrowRight" => Some((idx + 1) % steps.len()),
+            "ArrowLeft" => Some((idx + steps.len() - 1) % steps.len()),
+            "Home" => Some(0),
+            "End" => Some(steps.len() - 1),
+            _ => None,
+        };
+        if let Some(target_idx) = next {
+            event.prevent_default();
+            let target_step = steps[target_idx];
+            control.step.set(target_step);
+            #[cfg(target_arch = "wasm32")]
+            {
+                use wasm_bindgen::JsCast as _;
+                if let Some(el) = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.get_element_by_id(target_step.tab_id()))
+                    .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+                {
+                    let _ = el.focus();
+                }
+            }
         }
     };
 
@@ -652,12 +765,19 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
         }
     };
 
-    let source_badge = move |entry: Option<RuntimeCapabilityEntry>| {
+    let source_badge = move |status: RuntimeCapabilitiesStatus,
+                             entry: Option<RuntimeCapabilityEntry>| {
         let Some(entry) = entry else {
-            return (
-                BadgeTone::Neutral,
-                t_string!(i18n, common.loading).to_owned(),
-            );
+            return match status {
+                RuntimeCapabilitiesStatus::Failed | RuntimeCapabilitiesStatus::Ready => (
+                    BadgeTone::Caution,
+                    t_string!(i18n, onboarding.status_attention).to_owned(),
+                ),
+                RuntimeCapabilitiesStatus::Idle | RuntimeCapabilitiesStatus::Loading => (
+                    BadgeTone::Neutral,
+                    t_string!(i18n, common.loading).to_owned(),
+                ),
+            };
         };
         match (entry.state(), entry.reason_code()) {
             (RuntimeCapabilityState::Ready, _) => (
@@ -671,7 +791,10 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                 BadgeTone::Caution,
                 t_string!(i18n, models.bridge_unproven_candidate_badge).to_owned(),
             ),
-            (RuntimeCapabilityState::Unconfigured, _) => (
+            (
+                RuntimeCapabilityState::Unconfigured,
+                RuntimeCapabilityReasonCode::ModelKeyMissing,
+            ) => (
                 BadgeTone::Neutral,
                 t_string!(i18n, onboarding.status_unconfigured).to_owned(),
             ),
@@ -688,7 +811,12 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
 
     view! {
         <DialogBody>
-            <div class="ob-onboarding-steps" role="tablist" aria-label=move || t_string!(i18n, onboarding.steps_label).to_owned()>
+            <div
+                class="ob-onboarding-steps"
+                role="tablist"
+                aria-label=move || t_string!(i18n, onboarding.steps_label).to_owned()
+                on:keydown=on_tablist_keydown
+            >
                 {steps
                     .iter()
                     .enumerate()
@@ -700,10 +828,13 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                         };
                         view! {
                             <button
+                                id=step_item.tab_id()
                                 type="button"
                                 role="tab"
                                 class="ob-onboarding-step"
+                                aria-controls="onboarding-step-panel"
                                 aria-selected=move || (control.step.get() == step_item).to_string()
+                                tabindex=move || if control.step.get() == step_item { "0" } else { "-1" }
                                 on:click=move |_| control.step.set(step_item)
                             >
                                 <span>{format!("{}. ", index + 1)}</span>
@@ -716,7 +847,12 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
 
             {move || match control.step.get() {
                 OnboardingStep::Account => view! {
-                    <div class="ob-onboarding-panel">
+                    <div
+                        id="onboarding-step-panel"
+                        class="ob-onboarding-panel"
+                        role="tabpanel"
+                        aria-labelledby=OnboardingStep::Account.tab_id()
+                    >
                         <h3 class="text-base font-semibold text-fg m-0">
                             {move || t!(i18n, onboarding.step1_title)}
                         </h3>
@@ -742,28 +878,37 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                                 {
                                     view! {
                                         {move || {
-                                            if let Some(conn) = gateway_connections
-                                                .with(|rows| primary_gateway_connection(rows).cloned())
-                                            {
-                                                let (primary, secondary) = split_profile_summary(&conn.name);
-                                                let primary = primary.to_owned();
+                                            let primary = gateway_connections
+                                                .with(|rows| primary_gateway_connection(rows).cloned());
+                                            let state = step1_connection_state(primary.as_ref());
+                                            let in_flight = Signal::derive(move || active_login.get().is_some());
+                                            let conn_row = primary.map(|conn| {
+                                                let (primary_name, secondary) = split_profile_summary(&conn.name);
+                                                let primary_name = primary_name.to_owned();
                                                 let secondary = secondary.map(str::to_owned);
+                                                let is_connected = state == Step1ConnectionState::Connected;
                                                 view! {
                                                     <div class="ob-onboarding-row">
                                                         <div class="ob-compact-row-main">
-                                                            <strong class="text-sm font-semibold text-fg">{primary}</strong>
+                                                            <strong class="text-sm font-semibold text-fg">{primary_name}</strong>
                                                             {secondary.map(|sub| view! {
                                                                 <span class="text-xs text-fg-muted">{sub}</span>
                                                             })}
                                                         </div>
-                                                        <Badge tone=BadgeTone::Success>
-                                                            {move || t!(i18n, shell.account_connected)}
+                                                        <Badge tone=if is_connected { BadgeTone::Success } else { BadgeTone::Caution }>
+                                                            {move || if is_connected {
+                                                                t_string!(i18n, shell.account_connected).to_owned()
+                                                            } else {
+                                                                t_string!(i18n, shell.account_relogin_needed).to_owned()
+                                                            }}
                                                         </Badge>
                                                     </div>
-                                                }.into_any()
-                                            } else {
-                                                let in_flight = Signal::derive(move || active_login.get().is_some());
-                                                view! {
+                                                }
+                                            });
+                                            let show_signin_cta = state != Step1ConnectionState::Connected;
+                                            view! {
+                                                {conn_row}
+                                                {show_signin_cta.then(|| view! {
                                                     <div class="ob-onboarding-actions">
                                                         <Button
                                                             id="onboarding-acosmi-login"
@@ -792,8 +937,8 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                                                             {move || t!(i18n, models.gateway_login_waiting)}
                                                         </p>
                                                     </Show>
-                                                }.into_any()
-                                            }
+                                                })}
+                                            }.into_any()
                                         }}
                                         <Show when=move || login_notice.get().is_some()>
                                             {move || login_notice.get().map(render_login_notice)}
@@ -814,7 +959,12 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                 }.into_any(),
 
                 OnboardingStep::Models => view! {
-                    <div class="ob-onboarding-panel">
+                    <div
+                        id="onboarding-step-panel"
+                        class="ob-onboarding-panel"
+                        role="tabpanel"
+                        aria-labelledby=OnboardingStep::Models.tab_id()
+                    >
                         <h3 class="text-base font-semibold text-fg m-0">
                             {move || t!(i18n, onboarding.step2_title)}
                         </h3>
@@ -837,7 +987,9 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                         <div class="ob-onboarding-row">
                             <span class="text-sm font-medium text-fg">{move || t!(i18n, models.sdk_gateway_source)}</span>
                             {move || {
+                                let status = caps.map_or(RuntimeCapabilitiesStatus::Loading, |dir| dir.status.get());
                                 let (tone, text) = source_badge(
+                                    status,
                                     caps.and_then(|dir| dir.entry(RuntimeCapabilityId::ModelSdkGateway)),
                                 );
                                 view! { <Badge tone=tone>{text}</Badge> }
@@ -846,7 +998,9 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                         <div class="ob-onboarding-row">
                             <span class="text-sm font-medium text-fg">{move || t!(i18n, models.custom_source)}</span>
                             {move || {
+                                let status = caps.map_or(RuntimeCapabilitiesStatus::Loading, |dir| dir.status.get());
                                 let (tone, text) = source_badge(
+                                    status,
                                     caps.and_then(|dir| dir.entry(RuntimeCapabilityId::ModelCustomV1)),
                                 );
                                 view! { <Badge tone=tone>{text}</Badge> }
@@ -855,7 +1009,9 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                         <div class="ob-onboarding-row">
                             <span class="text-sm font-medium text-fg">{move || t!(i18n, models.account_bridge_source)}</span>
                             {move || {
+                                let status = caps.map_or(RuntimeCapabilitiesStatus::Loading, |dir| dir.status.get());
                                 let (tone, text) = source_badge(
+                                    status,
                                     caps.and_then(|dir| dir.entry(RuntimeCapabilityId::ModelAccountBridge)),
                                 );
                                 view! { <Badge tone=tone>{text}</Badge> }
@@ -865,7 +1021,7 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                             <a
                                 class="ob-onboarding-link"
                                 href="/settings/models"
-                                on:click=move |_| control.open.set(false)
+                                on:click=move |_| control.dismiss()
                             >
                                 <IconView icon=Icon::Box size=IconSize::Inline />
                                 <span>{move || t!(i18n, onboarding.step2_open_models)}</span>
@@ -887,7 +1043,12 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                 }.into_any(),
 
                 OnboardingStep::Computer => view! {
-                    <div class="ob-onboarding-panel">
+                    <div
+                        id="onboarding-step-panel"
+                        class="ob-onboarding-panel"
+                        role="tabpanel"
+                        aria-labelledby=OnboardingStep::Computer.tab_id()
+                    >
                         <h3 class="text-base font-semibold text-fg m-0">
                             {move || t!(i18n, onboarding.step3_title)}
                         </h3>
@@ -940,6 +1101,7 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                                         size=ButtonSize::Small
                                         disabled=permission_busy
                                         on_activate=move |_| {
+                                            _ = permission_feedback.try_set(None);
                                             if let Some(dir) = caps {
                                                 dir.reload();
                                             }
@@ -961,7 +1123,10 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                                 </Notice>
                             }.into_any(),
                         }}
-                        <Show when=move || permission_feedback.get().is_some()>
+                        <Show when=move || {
+                            native_policy.get() != NativeSurfacePolicy::Interactive
+                                && permission_feedback.get().is_some()
+                        }>
                             {move || permission_feedback.get().map(|(tone, text)| view! {
                                 <Notice tone=tone presentation=NoticePresentation::Inline>
                                     {text}
@@ -1043,6 +1208,8 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
+    use openmybot_contracts::sdk_gateway_login::SdkGatewayConnectionState;
+
     use super::*;
 
     fn cap(id: RuntimeCapabilityId, reason: RuntimeCapabilityReasonCode) -> RuntimeCapabilityEntry {
@@ -1066,6 +1233,44 @@ mod tests {
     }
 
     #[test]
+    fn step1_connection_state_never_claims_connected_for_inoperable_connections() {
+        let ready = SdkGatewayConnectionSummary {
+            connection_id: "01234567-89ab-4def-8123-456789abcdef".to_owned(),
+            revision: 1,
+            name: "Alice · alice@example.com".to_owned(),
+            state: SdkGatewayConnectionState::Ready,
+            enabled: true,
+            needs_login: false,
+        };
+        let auth_required = SdkGatewayConnectionSummary {
+            state: SdkGatewayConnectionState::AuthRequired,
+            needs_login: true,
+            ..ready.clone()
+        };
+        let disabled = SdkGatewayConnectionSummary {
+            enabled: false,
+            ..ready.clone()
+        };
+
+        assert_eq!(
+            step1_connection_state(None),
+            Step1ConnectionState::Disconnected
+        );
+        assert_eq!(
+            step1_connection_state(Some(&ready)),
+            Step1ConnectionState::Connected
+        );
+        assert_eq!(
+            step1_connection_state(Some(&auth_required)),
+            Step1ConnectionState::ReauthRequired
+        );
+        assert_eq!(
+            step1_connection_state(Some(&disabled)),
+            Step1ConnectionState::ReauthRequired
+        );
+    }
+
+    #[test]
     fn auto_open_triggers_only_on_fresh_empty_unconfigured_workspaces_and_never_after_setup() {
         let custom_unconf = cap(
             RuntimeCapabilityId::ModelCustomV1,
@@ -1078,6 +1283,10 @@ mod tests {
         let bridge_unproven = cap(
             RuntimeCapabilityId::ModelAccountBridge,
             RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven,
+        );
+        let bridge_blocked = cap(
+            RuntimeCapabilityId::ModelAccountBridge,
+            RuntimeCapabilityReasonCode::AccountBridgeSourceBlocked,
         );
         let sdk_unsupported = cap(
             RuntimeCapabilityId::ModelSdkGateway,
@@ -1147,12 +1356,14 @@ mod tests {
             ));
         }
 
-        // Any configured/connected model source (Ready, ProviderUnproven, ProviderExpired) -> permanently suppressed
+        // Any configured/connected model source (Ready, Provider*, ModelKeyUnproven, ConfigurationInvalid) -> permanently suppressed
         for reason in [
             RuntimeCapabilityReasonCode::CurrentChecksAvailable,
             RuntimeCapabilityReasonCode::ProviderUnproven,
             RuntimeCapabilityReasonCode::ProviderExpired,
             RuntimeCapabilityReasonCode::ProviderDisconnected,
+            RuntimeCapabilityReasonCode::ModelKeyUnproven,
+            RuntimeCapabilityReasonCode::ConfigurationInvalid,
         ] {
             let sdk_configured = cap(RuntimeCapabilityId::ModelSdkGateway, reason);
             assert!(!should_auto_open_onboarding(
@@ -1166,7 +1377,19 @@ mod tests {
             ));
         }
 
-        // Host with zero configurable model sources -> never auto-pops
+        // Host with zero genuinely configurable model sources (even with AccountBridgeSourceBlocked) -> never auto-pops
+        assert!(!should_auto_open_onboarding(
+            false,
+            false,
+            RuntimeCapabilitiesStatus::Ready,
+            OnboardingHistoryStatus::Empty,
+            Some(cap(
+                RuntimeCapabilityId::ModelCustomV1,
+                RuntimeCapabilityReasonCode::PlatformUnimplemented,
+            )),
+            Some(sdk_unsupported),
+            Some(bridge_blocked),
+        ));
         assert!(!should_auto_open_onboarding(
             false,
             false,

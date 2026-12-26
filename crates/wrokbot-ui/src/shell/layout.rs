@@ -127,8 +127,8 @@ pub fn AppLayout(children: Children) -> impl IntoView {
             </div>
             <crate::features::agents::NewBotModal />
             <crate::features::channels::thread_history_deletion::ThreadHistoryDeletionDialog />
-            <crate::local_confirmation::LocalConfirmationDialog />
             <OnboardingModal />
+            <crate::local_confirmation::LocalConfirmationDialog />
         </SidebarProvider>
     }
 }
