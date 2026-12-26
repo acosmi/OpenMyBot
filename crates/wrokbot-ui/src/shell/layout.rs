@@ -13,7 +13,9 @@ use crate::features::layout::tab_current;
 use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;
 use crate::preferences::provide_ui_preferences;
-use crate::primitives::{IconSize, IconView, Sidebar, SidebarProvider, SidebarTrigger};
+use crate::primitives::{
+    IconSize, IconView, Sidebar, SidebarProvider, SidebarTrigger, use_sidebar,
+};
 use crate::shell::AppSidebar;
 use crate::shell::app_sidebar::{
     AccountMenu, ShellAccount, is_capabilities_route, use_shell_account,
@@ -133,6 +135,7 @@ pub fn AppLayout(children: Children) -> impl IntoView {
 fn IconRail() -> impl IntoView {
     let i18n = use_i18n();
     let location = use_location();
+    let sidebar = use_sidebar();
     let account = use_shell_account();
     let loc_chat = location.clone();
     let loc_approvals = location.clone();
@@ -210,7 +213,9 @@ fn IconRail() -> impl IntoView {
                         <IconView icon=Icon::ShieldCheck size=IconSize::Navigation />
                     </a>
                 </Show>
-                <AccountMenu compact_rail=true />
+                <Show when=move || sidebar.state() == "rail">
+                    <AccountMenu compact_rail=true />
+                </Show>
             </div>
         </nav>
     }

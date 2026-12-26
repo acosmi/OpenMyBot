@@ -29,7 +29,7 @@ use crate::primitives::{
 };
 use crate::runtime_capabilities::RuntimeCapabilitiesDirectory;
 #[cfg(target_arch = "wasm32")]
-use crate::runtime_capabilities::allow_catalog_in_picker;
+use crate::runtime_capabilities::{allow_catalog_in_picker, is_account_bridge_source_unproven};
 #[cfg(target_arch = "wasm32")]
 use openmybot_contracts::runtime_capabilities::RuntimeCapabilityId;
 
@@ -68,6 +68,9 @@ pub(crate) struct CatalogChoice {
     pub(crate) free_pool_eligible: Option<bool>,
     /// True for sources whose catalog entries carry no unit price table (`Unpriced`).
     pub(crate) unpriced: bool,
+    /// True when the entry comes from an Account Bridge in `AccountBridgeSourceUnproven`
+    /// candidate mode (`V53-12` / `R494`), requiring an explicit "Unproven candidate" badge.
+    pub(crate) candidate_unproven: bool,
     /// The exact v2 selection this entry produces; `None` exactly for a disabled entry, which is
     /// shown but can never be chosen.
     pub(crate) selection: Option<RunModelSelectionV2>,
@@ -134,6 +137,7 @@ pub(crate) fn choice_from_custom(entry: &CustomModelCatalogEntry) -> CatalogChoi
         image_input: None,
         free_pool_eligible: None,
         unpriced: false,
+        candidate_unproven: false,
         selection: selection_v2(entry),
     }
 }
@@ -149,12 +153,23 @@ pub(crate) fn choice_from_sdk_gateway(entry: &SdkGatewayModelCatalogEntry) -> Ca
         image_input: entry.image_input,
         free_pool_eligible: entry.free_pool_eligible,
         unpriced: true,
+        candidate_unproven: false,
         selection: selection_v2_sdk_gateway(entry),
     }
 }
 
 /// Convert one account bridge catalog entry into a unified picker row.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn choice_from_account_bridge(entry: &AccountBridgeModelCatalogEntry) -> CatalogChoice {
+    choice_from_account_bridge_with_status(entry, false)
+}
+
+/// Convert one account bridge catalog entry into a unified picker row, explicitly marking whether
+/// the source is in `AccountBridgeSourceUnproven` candidate mode (`V53-12`).
+pub(crate) fn choice_from_account_bridge_with_status(
+    entry: &AccountBridgeModelCatalogEntry,
+    candidate_unproven: bool,
+) -> CatalogChoice {
     CatalogChoice {
         source: ModelSelectionIntentSource::AccountBridge,
         connection_id: entry.connection_id.clone(),
@@ -164,6 +179,7 @@ pub(crate) fn choice_from_account_bridge(entry: &AccountBridgeModelCatalogEntry)
         image_input: entry.image_input,
         free_pool_eligible: None,
         unpriced: true,
+        candidate_unproven,
         selection: selection_v2_account_bridge(entry),
     }
 }
@@ -207,13 +223,16 @@ pub(crate) fn free_pool_eligible_label(
     }
 }
 
-/// Compact metadata line for one picker row (`model · source [· Unpriced] [· Free pool] [· image] [· Disabled]`).
+/// Compact metadata line for one picker row (`model · source [· Unproven candidate] [· Unpriced] [· Free pool] [· image] [· Disabled]`).
 #[must_use]
 pub(crate) fn choice_summary(locale: Locale, choice: &CatalogChoice) -> String {
     let mut parts = vec![
         choice.model.as_str(),
         source_badge_label(locale, choice.source),
     ];
+    if choice.candidate_unproven {
+        parts.push(td_string!(locale, models.bridge_unproven_candidate_badge));
+    }
     if choice.unpriced {
         parts.push(td_string!(locale, models.unpriced_badge));
     }
@@ -310,11 +329,11 @@ impl ModelComposerV2 {
                     caps.model_selection_v2_ready_untracked(),
                 )
             });
+            let bridge_entry =
+                caps.and_then(|caps| caps.entry_untracked(RuntimeCapabilityId::ModelAccountBridge));
+            let bridge_candidate_unproven = is_account_bridge_source_unproven(bridge_entry);
             let include_account_bridge = caps.is_some_and(|caps| {
-                allow_catalog_in_picker(
-                    caps.entry_untracked(RuntimeCapabilityId::ModelAccountBridge),
-                    caps.model_selection_v2_ready_untracked(),
-                )
+                allow_catalog_in_picker(bridge_entry, caps.picker_v2_enabled_untracked())
             });
             leptos::task::spawn_local(async move {
                 let custom = list_all_custom_model_catalog().await;
@@ -355,7 +374,9 @@ impl ModelComposerV2 {
                 let mut choices: Vec<CatalogChoice> =
                     custom_entries.iter().map(choice_from_custom).collect();
                 choices.extend(sdk_entries.iter().map(choice_from_sdk_gateway));
-                choices.extend(bridge_entries.iter().map(choice_from_account_bridge));
+                choices.extend(bridge_entries.iter().map(|entry| {
+                    choice_from_account_bridge_with_status(entry, bridge_candidate_unproven)
+                }));
                 self.install(choices);
             });
         }
@@ -584,30 +605,31 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
         state.reload();
     }
     if let Some(caps) = caps {
-        // Reload whenever v2 catalogs or capabilities change (login, refresh, disconnect, custom edit).
-        Effect::new(
-            move |previous: Option<(
-                u64,
-                bool,
-                Option<openmybot_contracts::runtime_capabilities::RuntimeCapabilityEntry>,
-                Option<openmybot_contracts::runtime_capabilities::RuntimeCapabilityEntry>,
-            )>| {
-                let current = (
-                    caps.v2_catalog_epoch.get(),
-                    caps.model_selection_v2_ready(),
-                    caps.entry(
-                        openmybot_contracts::runtime_capabilities::RuntimeCapabilityId::ModelSdkGateway,
-                    ),
-                    caps.entry(
-                        openmybot_contracts::runtime_capabilities::RuntimeCapabilityId::ModelAccountBridge,
-                    ),
-                );
-                if previous.is_some_and(|prev| prev != current) {
-                    state.reload();
-                }
-                current
-            },
+        type PickerReloadKey = (
+            u64,
+            bool,
+            bool,
+            Option<openmybot_contracts::runtime_capabilities::RuntimeCapabilityEntry>,
+            Option<openmybot_contracts::runtime_capabilities::RuntimeCapabilityEntry>,
         );
+        // Reload whenever v2 catalogs or capabilities change (login, refresh, disconnect, custom edit).
+        Effect::new(move |previous: Option<PickerReloadKey>| {
+            let current = (
+                caps.v2_catalog_epoch.get(),
+                caps.model_selection_v2_ready(),
+                caps.picker_v2_enabled(),
+                caps.entry(
+                    openmybot_contracts::runtime_capabilities::RuntimeCapabilityId::ModelSdkGateway,
+                ),
+                caps.entry(
+                    openmybot_contracts::runtime_capabilities::RuntimeCapabilityId::ModelAccountBridge,
+                ),
+            );
+            if previous.is_some_and(|prev| prev != current) {
+                state.reload();
+            }
+            current
+        });
         // Guarded one-shot auto-refresh on picker open when SDK gateway is ProviderUnproven (G4).
         Effect::new(move |_| {
             if state.open.get() {
@@ -719,7 +741,7 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
                                 t_string!(i18n, bot_work.model_repick).to_owned()
                             }
                             CatalogStatus::Ready => {
-                                if caps.is_some_and(RuntimeCapabilitiesDirectory::model_selection_v2_ready) {
+                                if caps.is_some_and(RuntimeCapabilitiesDirectory::picker_v2_enabled) {
                                     t_string!(i18n, bot_work.model_choose_v2).to_owned()
                                 } else {
                                     t_string!(i18n, bot_work.model_choose).to_owned()
@@ -757,6 +779,7 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
                             choice.image_input,
                             choice.free_pool_eligible,
                             choice.unpriced,
+                            choice.candidate_unproven,
                         )
                         children=move |choice| {
                             let value = choice
@@ -1209,7 +1232,7 @@ mod tests {
     }
 
     #[test]
-    fn blocked_or_unproven_account_bridge_never_fetches_catalog_in_picker() {
+    fn blocked_account_bridge_never_fetches_while_unproven_candidate_is_badged_across_locales() {
         use crate::runtime_capabilities::allow_catalog_in_picker;
         use openmybot_contracts::runtime_capabilities::{
             RuntimeCapabilityEntry, RuntimeCapabilityId, RuntimeCapabilityReasonCode,
@@ -1217,7 +1240,6 @@ mod tests {
 
         for reason in [
             RuntimeCapabilityReasonCode::AccountBridgeSourceBlocked,
-            RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven,
             RuntimeCapabilityReasonCode::PlatformUnimplemented,
             RuntimeCapabilityReasonCode::IndependentApiMissing,
             RuntimeCapabilityReasonCode::ReleaseDependencyMissing,
@@ -1233,6 +1255,29 @@ mod tests {
                 !allow_catalog_in_picker(Some(entry), true),
                 "{reason:?} must never fetch catalog in picker"
             );
+        }
+
+        let unproven = RuntimeCapabilityEntry::try_new(
+            RuntimeCapabilityId::ModelAccountBridge,
+            RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven.state(),
+            RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven,
+        )
+        .expect("unproven entry");
+        assert!(allow_catalog_in_picker(Some(unproven), true));
+        assert!(!allow_catalog_in_picker(Some(unproven), false));
+
+        let candidate = choice_from_account_bridge_with_status(
+            &bridge_entry("gpt-5", "GPT-5", None, false, true),
+            true,
+        );
+        for (locale, expected_badge) in [
+            (Locale::en, "Unproven candidate"),
+            (Locale::zh_CN, "待验候选"),
+            (Locale::ja, "未検証候補"),
+            (Locale::ko, "미검증 후보"),
+        ] {
+            let summary = choice_summary(locale, &candidate);
+            assert!(summary.contains(expected_badge), "{locale:?}: {summary}");
         }
 
         let ready = RuntimeCapabilityEntry::try_new(

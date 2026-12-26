@@ -78,54 +78,56 @@ pub fn AppSidebar() -> impl IntoView {
                 aria_label=move || t_string!(i18n, shell.sidebar_toggle).to_owned()
             />
         </SidebarHeader>
-        <SidebarContent>
-            // Keep Chat mode mounted (hidden on other modes) so the live channel socket and
-            // expanded Bot chevrons persist across route navigation.
-            <div class="ob-sidebar-group" hidden=move || mode.get() != SidebarMode::Chat>
-                <div class="ob-sidebar-top-actions">
-                    <a class="ob-sidebar-new-btn" href="/">
-                        <IconView icon=Icon::Plus size=IconSize::Inline />
-                        <span>{move || t!(i18n, shell.nav_chat)}</span>
-                    </a>
-                    <button
-                        class="ob-sidebar-search-toggle"
-                        type="button"
-                        aria-label=move || t_string!(i18n, shell.search_toggle).to_owned()
-                        aria-expanded=move || search_open.get().to_string()
-                        aria-controls="sidebar-search-panel"
-                        on:click=move |_| search_open.update(|open| *open = !*open)
-                    >
-                        <IconView icon=Icon::Search size=IconSize::Inline />
-                    </button>
+        <div class="ob-sidebar-card">
+            <SidebarContent>
+                // Keep Chat mode mounted (hidden on other modes) so the live channel socket and
+                // expanded Bot chevrons persist across route navigation.
+                <div class="ob-sidebar-group" hidden=move || mode.get() != SidebarMode::Chat>
+                    <div class="ob-sidebar-top-actions">
+                        <a class="ob-sidebar-new-btn" href="/">
+                            <IconView icon=Icon::Plus size=IconSize::Inline />
+                            <span>{move || t!(i18n, shell.nav_chat)}</span>
+                        </a>
+                        <button
+                            class="ob-sidebar-search-toggle"
+                            type="button"
+                            aria-label=move || t_string!(i18n, shell.search_toggle).to_owned()
+                            aria-expanded=move || search_open.get().to_string()
+                            aria-controls="sidebar-search-panel"
+                            on:click=move |_| search_open.update(|open| *open = !*open)
+                        >
+                            <IconView icon=Icon::Search size=IconSize::Inline />
+                        </button>
+                    </div>
+                    <div id="sidebar-search-panel" hidden=move || !search_open.get()>
+                        <Input
+                            value=search
+                            input_type=InputType::Search
+                            aria_label=move || t_string!(i18n, channels.search_label).to_owned()
+                            placeholder=move || t_string!(i18n, channels.search_placeholder)
+                        />
+                    </div>
+                    <SidebarAssistants />
+                    <SidebarChannels search />
                 </div>
-                <div id="sidebar-search-panel" hidden=move || !search_open.get()>
-                    <Input
-                        value=search
-                        input_type=InputType::Search
-                        aria_label=move || t_string!(i18n, channels.search_label).to_owned()
-                        placeholder=move || t_string!(i18n, channels.search_placeholder)
-                    />
-                </div>
-                <SidebarAssistants />
-                <SidebarChannels search />
-            </div>
 
-            <Show when=move || mode.get() == SidebarMode::Capabilities>
-                <CapabilitiesNav />
-            </Show>
-            <Show when=move || mode.get() == SidebarMode::Settings>
-                <SettingsNav />
-            </Show>
-            <Show when=move || mode.get() == SidebarMode::Admin && account.admin_visible.get()>
-                <AdminNav />
-            </Show>
-        </SidebarContent>
-        <Show when=move || sidebar.viewport() == SidebarViewport::Compact>
+                <Show when=move || mode.get() == SidebarMode::Capabilities>
+                    <CapabilitiesNav />
+                </Show>
+                <Show when=move || mode.get() == SidebarMode::Settings>
+                    <SettingsNav />
+                </Show>
+                <Show when=move || mode.get() == SidebarMode::Admin && account.admin_visible.get()>
+                    <AdminNav />
+                </Show>
+            </SidebarContent>
             <SidebarFooter>
-                <MobilePrimaryNav />
+                <Show when=move || sidebar.viewport() == SidebarViewport::Compact>
+                    <MobilePrimaryNav />
+                </Show>
                 <AccountMenu compact_rail=false />
             </SidebarFooter>
-        </Show>
+        </div>
     }
 }
 

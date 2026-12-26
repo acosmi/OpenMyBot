@@ -825,6 +825,11 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
     });
 
     view! {
+        <Show when=move || matches!(policy.get(), SourceSurfacePolicy::Interactive { source_unproven: true, .. })>
+            <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
+                {move || t!(i18n, models.bridge_source_unproven_banner)}
+            </Notice>
+        </Show>
         <PageActions>
             <p class="text-sm text-fg-muted m-0">{move || t!(i18n, models.bridge_description)}</p>
             <div class="ob-compact-row-actions">

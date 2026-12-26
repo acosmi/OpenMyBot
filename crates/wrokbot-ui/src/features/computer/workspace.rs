@@ -543,7 +543,12 @@ mod tests {
         assert!(!fits_inline(1100.0, 1100.0));
         assert!(!fits_inline(1101.0, 815.0));
         assert!(fits_inline(1280.0, 994.0));
+        // V53-12 Plan alpha (52px rail + 248px sidebar + 4px outer right bezel):
+        // 1280 - 52 - 248 - 4 = 976px available; 976 - 435.2 = 540.8 >= 540px.
+        assert!(fits_inline(1280.0, 976.0));
+        assert!(!fits_inline(1280.0, 975.0));
         assert!(fits_inline(1440.0, 1154.0));
+        assert!(fits_inline(1440.0, 1136.0));
         assert!(fits_inline(1440.0, 1030.0));
         assert!(!fits_inline(1440.0, 1029.0));
         assert!(fits_inline(1800.0, 1514.0));

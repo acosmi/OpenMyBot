@@ -67,35 +67,59 @@ pub(crate) fn DraftSuggestions(
     let i18n = use_i18n();
     view! {
         <div
-            class="ob-suggestion-list"
+            class="ob-starter-grid"
             aria-label=move || t_string!(i18n, home.suggestions_label).to_owned()
         >
             <button
                 type="button"
-                class="ob-suggestion-item"
+                class="ob-starter-card"
                 disabled=move || disabled.get()
                 on:click=move |_| on_choose.run(t_string!(i18n, home.suggestion_examine).to_owned())
             >
-                <span>{move || t!(i18n, home.suggestion_examine)}</span>
-                <IconView icon=Icon::ArrowUpRight size=IconSize::Inline />
+                <span class="ob-starter-head" aria-hidden="true">
+                    <span class="ob-starter-icon">
+                        <IconView icon=Icon::ListChecks size=IconSize::Inline />
+                    </span>
+                    <span class="ob-starter-arrow">
+                        <IconView icon=Icon::ArrowUpRight size=IconSize::Inline />
+                    </span>
+                </span>
+                <span class="ob-starter-title">{move || t!(i18n, home.suggestion_examine)}</span>
+                <span class="ob-starter-desc">{move || t!(i18n, home.suggestion_examine_desc)}</span>
             </button>
             <button
                 type="button"
-                class="ob-suggestion-item"
+                class="ob-starter-card"
                 disabled=move || disabled.get()
                 on:click=move |_| on_choose.run(t_string!(i18n, home.suggestion_plan).to_owned())
             >
-                <span>{move || t!(i18n, home.suggestion_plan)}</span>
-                <IconView icon=Icon::ArrowUpRight size=IconSize::Inline />
+                <span class="ob-starter-head" aria-hidden="true">
+                    <span class="ob-starter-icon">
+                        <IconView icon=Icon::Sparkles size=IconSize::Inline />
+                    </span>
+                    <span class="ob-starter-arrow">
+                        <IconView icon=Icon::ArrowUpRight size=IconSize::Inline />
+                    </span>
+                </span>
+                <span class="ob-starter-title">{move || t!(i18n, home.suggestion_plan)}</span>
+                <span class="ob-starter-desc">{move || t!(i18n, home.suggestion_plan_desc)}</span>
             </button>
             <button
                 type="button"
-                class="ob-suggestion-item"
+                class="ob-starter-card"
                 disabled=move || disabled.get()
                 on:click=move |_| on_choose.run(t_string!(i18n, home.suggestion_review).to_owned())
             >
-                <span>{move || t!(i18n, home.suggestion_review)}</span>
-                <IconView icon=Icon::ArrowUpRight size=IconSize::Inline />
+                <span class="ob-starter-head" aria-hidden="true">
+                    <span class="ob-starter-icon">
+                        <IconView icon=Icon::FileText size=IconSize::Inline />
+                    </span>
+                    <span class="ob-starter-arrow">
+                        <IconView icon=Icon::ArrowUpRight size=IconSize::Inline />
+                    </span>
+                </span>
+                <span class="ob-starter-title">{move || t!(i18n, home.suggestion_review)}</span>
+                <span class="ob-starter-desc">{move || t!(i18n, home.suggestion_review_desc)}</span>
             </button>
         </div>
     }

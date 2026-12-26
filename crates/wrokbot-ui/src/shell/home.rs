@@ -38,7 +38,7 @@ use crate::primitives::{
     Avatar, AvatarSize, NoticeTone, Select, SelectContent, SelectItem, SelectTrigger, Textarea,
     bot_mascot_src, use_sidebar,
 };
-use crate::runtime_capabilities::RuntimeCapabilitiesDirectory;
+use crate::runtime_capabilities::{HomeModelReadiness, RuntimeCapabilitiesDirectory};
 use crate::shell::layout::set_shell_title;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,7 +106,7 @@ pub fn HomePage() -> impl IntoView {
         if let Some(intent) = submissions.create_unknown(SubmissionSource::Home) {
             return intent.model_selection_v2.is_some();
         }
-        caps.is_some_and(RuntimeCapabilitiesDirectory::model_selection_v2_ready)
+        caps.is_some_and(RuntimeCapabilitiesDirectory::picker_v2_enabled)
     });
 
     Effect::new(move |_| {
@@ -630,6 +630,25 @@ pub fn HomePage() -> impl IntoView {
                         </Select>
                     </ComposerControls>
                 </ComposerFrame>
+                {move || match caps.map_or(HomeModelReadiness::Hidden, RuntimeCapabilitiesDirectory::home_readiness) {
+                    HomeModelReadiness::Hidden => ().into_any(),
+                    HomeModelReadiness::Ready => view! {
+                        <div class="ob-home-status-row">
+                            <a class="ob-status-pill" data-state="ready" href="/settings/models">
+                                <span class="ob-status-dot" aria-hidden="true" />
+                                <span>{move || t!(i18n, home.status_connected)}</span>
+                            </a>
+                        </div>
+                    }.into_any(),
+                    HomeModelReadiness::Unconfigured => view! {
+                        <div class="ob-home-status-row">
+                            <a class="ob-status-pill" data-state="unconfigured" href="/settings/models">
+                                <span class="ob-status-dot" aria-hidden="true" />
+                                <span>{move || t!(i18n, home.status_unconfigured)}</span>
+                            </a>
+                        </div>
+                    }.into_any(),
+                }}
                 <DraftSuggestions on_choose=suggest disabled=inputs_locked/>
                 </div>
             </div>

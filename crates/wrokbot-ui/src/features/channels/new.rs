@@ -455,7 +455,7 @@ pub fn ChannelNewPage() -> impl IntoView {
         if let Some(intent) = submissions.create_unknown(SubmissionSource::ChannelNew) {
             return intent.model_selection_v2.is_some();
         }
-        caps.is_some_and(RuntimeCapabilitiesDirectory::model_selection_v2_ready)
+        caps.is_some_and(RuntimeCapabilitiesDirectory::picker_v2_enabled)
     });
 
     Effect::new(move |_| {

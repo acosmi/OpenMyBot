@@ -92,7 +92,11 @@
     "nav_capabilities": "機能",
     "toggle_third_pane": "ワークスペースパネルを切り替え",
     "expand_third_pane": "パネルを広げる",
-    "collapse_third_pane": "既定の幅に戻す"
+    "collapse_third_pane": "既定の幅に戻す",
+    "manage_models": "モデルサービス",
+    "account_signin_acosmi": "Acosmi にサインイン",
+    "account_connected": "接続済み",
+    "account_relogin_needed": "再サインインが必要"
   },
   "auth": {
     "sign_in_title": "Wrok Bot にサインイン",
@@ -131,7 +135,12 @@
     "suggestion_examine": "課題を整理する",
     "suggestion_plan": "実行計画を立てる",
     "suggestion_review": "資料をレビューする",
-    "routing_failed": "アシスタントを確定できませんでした。再試行するか、手動で選択してください。"
+    "routing_failed": "アシスタントを確定できませんでした。再試行するか、手動で選択してください。",
+    "status_connected": "接続済み",
+    "status_unconfigured": "モデル未設定 · 設定する",
+    "suggestion_examine_desc": "曖昧な課題を明確な論点・範囲・事実に整理します。",
+    "suggestion_plan_desc": "目標を実行可能な手順・マイルストーン・検証項目に分解します。",
+    "suggestion_review_desc": "下書き・資料・変更内容の抜け漏れやリスクを確認します。"
   },
   "bot_chat": {
     "agent_load_error": "アシスタントを読み込めませんでした。",
@@ -1369,7 +1378,13 @@
     "bridge_write_forbidden": "この操作にはアクティブウィンドウでの新しい認可が必要です。セッションを確認して最新状態を見直してください。",
     "bridge_write_failed": "モデルアカウント操作を完了できませんでした。更新後の状態を確認してやり直してください。",
     "bridge_provider_unproven_note": "サインイン済みのモデルアカウントがありますが、モデルカタログが最近更新されていません。モデルを更新して利用可否を確認してください。",
-    "bridge_provider_expired_note": "その接続のモデルを実行するには、モデルアカウント認証情報の再サインインが必要です。"
+    "bridge_provider_expired_note": "その接続のモデルを実行するには、モデルアカウント認証情報の再サインインが必要です。",
+    "gateway_signin_acosmi": "Acosmi にサインイン",
+    "gateway_signin_hint": "システムブラウザで Acosmi アカウントにサインインし、利用可能なモデルと利用枠を同期します。",
+    "gateway_advanced_custom_name": "詳細設定：カスタム接続名",
+    "gateway_login_enrolled_confirm_refresh": "Acosmi アカウントを接続しました。ローカル確認を完了してから「モデルを更新」をクリックしてください。",
+    "bridge_source_unproven_banner": "アカウントブリッジプラグインは署名とハンドシェイク検証を通過し、このビルドで 6 コネクタ実機検証待ちです。このソースのモデルは「未検証候補」として表示されます。",
+    "bridge_unproven_candidate_badge": "未検証候補"
   },
   "artifacts": {
     "save": "アーティファクトとして保存",

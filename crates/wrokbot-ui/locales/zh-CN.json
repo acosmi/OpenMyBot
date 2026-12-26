@@ -92,7 +92,11 @@
     "nav_capabilities": "能力",
     "toggle_third_pane": "切换工作区侧栏",
     "expand_third_pane": "宽屏展开",
-    "collapse_third_pane": "恢复默认宽度"
+    "collapse_third_pane": "恢复默认宽度",
+    "manage_models": "模型服务",
+    "account_signin_acosmi": "登录 Acosmi 账号",
+    "account_connected": "已连接",
+    "account_relogin_needed": "需要重新登录"
   },
   "auth": {
     "sign_in_title": "登录 Wrok Bot",
@@ -131,7 +135,12 @@
     "suggestion_examine": "梳理一个问题",
     "suggestion_plan": "制定可执行计划",
     "suggestion_review": "检查一段材料",
-    "routing_failed": "暂时无法确认助手。请重试或明确选择助手。"
+    "routing_failed": "暂时无法确认助手。请重试或明确选择助手。",
+    "status_connected": "已连接",
+    "status_unconfigured": "未配置模型 · 去设置",
+    "suggestion_examine_desc": "把模糊需求拆解为清晰的问题、边界与关键事实。",
+    "suggestion_plan_desc": "将目标拆成可执行步骤、里程碑与验证清单。",
+    "suggestion_review_desc": "审阅草稿、文档或改动，找出遗漏、风险与可优化之处。"
   },
   "bot_chat": {
     "agent_load_error": "无法加载助手。",
@@ -1369,7 +1378,13 @@
     "bridge_write_forbidden": "此操作需要当前窗口的新鲜授权。请确认会话后核对已刷新的状态。",
     "bridge_write_failed": "模型账号操作未完成，请核对已刷新的状态后再试。",
     "bridge_provider_unproven_note": "已有就绪的模型账号连接，但近期尚未刷新出非空模型目录。请刷新目录以验证可用性。",
-    "bridge_provider_expired_note": "模型账号凭据需要重新登录后才能继续调用该连接下的模型。"
+    "bridge_provider_expired_note": "模型账号凭据需要重新登录后才能继续调用该连接下的模型。",
+    "gateway_signin_acosmi": "登录 Acosmi 账号",
+    "gateway_signin_hint": "将在系统浏览器中登录你的 Acosmi 账号，并自动同步可用模型与订阅额度。",
+    "gateway_advanced_custom_name": "高级：自定义连接名称",
+    "gateway_login_enrolled_confirm_refresh": "Acosmi 账号已连接；请完成本机系统确认后点击“刷新目录”。",
+    "bridge_source_unproven_banner": "账户桥插件已通过签名与握手校验，当前构建正处于 6 连接器真机实测待验阶段。来自此来源的模型将在选择器中标注为“待验候选”。",
+    "bridge_unproven_candidate_badge": "待验候选"
   },
   "artifacts": {
     "save": "保存为成果",
