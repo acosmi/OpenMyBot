@@ -201,15 +201,38 @@ impl CidrAllowlist {
 }
 
 /// 默认拒绝特殊地址，只有精确 CIDR 可显式覆盖。
+///
+/// Desktop Local 宿主可显式启用窄策略 `allow_desktop_dns_benchmarking_tls_only`（`spec revision R494`），
+/// 仅对每跳均为 `url::Host::Domain` 且经端到端 TLS（直连 `https`/`wss` + 内置 Mozilla `webpki_roots`，
+/// 或代理 `CONNECT:443` 隧道）且 DNS 解析未混入其它私网/保留段的原生 IPv4 `198.18.0.0/15` 生效；
+/// Server 与默认 `EgressPolicy` 保持永久为 `false`。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EgressPolicy {
     allowlist: CidrAllowlist,
+    allow_desktop_dns_benchmarking_tls_only: bool,
 }
 
 impl EgressPolicy {
     #[must_use]
     pub const fn new(allowlist: CidrAllowlist) -> Self {
-        Self { allowlist }
+        Self {
+            allowlist,
+            allow_desktop_dns_benchmarking_tls_only: false,
+        }
+    }
+
+    /// 仅限 Desktop Local 宿主显式启用窄 RFC 2544（`198.18.0.0/15`）域名 TLS 放行（`spec revision R494`）。
+    /// 不改变 [`Self::permits`] 对裸 IP 或非 TLS 路径的默认拒绝；Server 路径必须保持 `false`。
+    #[must_use]
+    pub const fn with_desktop_dns_benchmarking_tls_only(mut self, enabled: bool) -> Self {
+        self.allow_desktop_dns_benchmarking_tls_only = enabled;
+        self
+    }
+
+    /// 返回当前策略是否启用了 Desktop Local 窄 RFC 2544 域名 TLS 放行。
+    #[must_use]
+    pub const fn allows_desktop_dns_benchmarking_tls_only(&self) -> bool {
+        self.allow_desktop_dns_benchmarking_tls_only
     }
 
     #[must_use]
@@ -765,10 +788,14 @@ impl fmt::Debug for SafeDialer {
 
 impl SafeDialer {
     /// Clone this transport with a different explicit destination policy while preserving the
-    /// resolver and TLS roots. This is used for per-resource policy, never caller-controlled
-    /// request state; every redirect still resolves and re-checks through the cloned policy.
+    /// resolver, TLS roots, and any host-level Desktop Local narrow RFC 2544 TLS override.
+    /// This is used for per-resource policy, never caller-controlled request state; every redirect
+    /// still resolves and re-checks through the cloned policy.
     #[must_use]
     pub(crate) fn with_egress_policy(&self, policy: EgressPolicy) -> Self {
+        let allow_benchmarking = self.policy.allow_desktop_dns_benchmarking_tls_only
+            || policy.allow_desktop_dns_benchmarking_tls_only;
+        let policy = policy.with_desktop_dns_benchmarking_tls_only(allow_benchmarking);
         Self {
             resolver: self.resolver.clone(),
             policy,
@@ -784,15 +811,26 @@ impl SafeDialer {
         scheme_policy: SchemePolicy,
     ) -> Result<(), SafeHttpError> {
         validate_url(url, scheme_policy)?;
-        self.resolve_and_filter(url).await.map(|_| ())
+        self.resolve_and_filter(url, ResolveMode::Direct)
+            .await
+            .map(|_| ())
     }
 
     /// Open a proxy hop only after the same fresh DNS/IP validation used by every protocol
     /// adapter. The returned socket is pinned to a vetted SocketAddr; no proxy resolver exists.
     /// Scope authentication, host/port policy, lifetimes and byte limits belong to scope_gateway.
-    pub(super) async fn connect_proxy_hop(&self, url: &Url) -> Result<ProxyHop, SafeHttpError> {
+    pub(super) async fn connect_proxy_hop(
+        &self,
+        url: &Url,
+        is_connect: bool,
+    ) -> Result<ProxyHop, SafeHttpError> {
         validate_url(url, SchemePolicy::HttpOrHttps)?;
-        let addresses = self.resolve_and_filter(url).await?;
+        let mode = if is_connect {
+            ResolveMode::ProxyConnect443Only
+        } else {
+            ResolveMode::ProxyPlainHttp
+        };
+        let addresses = self.resolve_and_filter(url, mode).await?;
         connect_validated(&addresses)
             .await
             .map(|(stream, _peer)| ProxyHop(stream))
@@ -876,7 +914,7 @@ impl SafeDialer {
         }
         validate_url_shape(url)?;
         let connect = async {
-            let addresses = self.resolve_and_filter(url).await?;
+            let addresses = self.resolve_and_filter(url, ResolveMode::Direct).await?;
             let (stream, peer) = connect_validated(&addresses).await?;
             Ok::<_, SafeHttpError>(SafeStream(if tls {
                 StreamTransport::Tls(Box::new(self.connect_tls(url, stream, peer).await?))
@@ -931,7 +969,9 @@ impl SafeDialer {
 
         loop {
             validate_url(&request.url, request.scheme_policy)?;
-            let resolved = self.resolve_and_filter(&request.url).await?;
+            let resolved = self
+                .resolve_and_filter(&request.url, ResolveMode::Direct)
+                .await?;
             let raw = self.send_one(&request, &resolved).await?;
 
             if !request.follow_redirects || !is_redirect(raw.status) {
@@ -1013,27 +1053,54 @@ impl SafeDialer {
         }
     }
 
-    async fn resolve_and_filter(&self, url: &Url) -> Result<Vec<SocketAddr>, SafeHttpError> {
+    async fn resolve_and_filter(
+        &self,
+        url: &Url,
+        mode: ResolveMode,
+    ) -> Result<Vec<SocketAddr>, SafeHttpError> {
         let port = url
             .port_or_known_default()
             .ok_or(SafeHttpError::InvalidUrl)?;
 
         // URL host_str keeps the brackets around IPv6. Match the typed host instead of treating
         // `[::1]` as a DNS name; numeric IPs never enter an alternate resolver path.
-        let raw = match url.host().ok_or(SafeHttpError::InvalidUrl)? {
-            url::Host::Ipv4(ip) => vec![SocketAddr::new(IpAddr::V4(ip), port)],
-            url::Host::Ipv6(ip) => vec![SocketAddr::new(IpAddr::V6(ip), port)],
-            url::Host::Domain(host) => self
-                .resolver
-                .resolve(host, port)
-                .await
-                .map_err(|_| SafeHttpError::DnsUnavailable)?,
+        let (is_domain, raw) = match url.host().ok_or(SafeHttpError::InvalidUrl)? {
+            url::Host::Ipv4(ip) => (false, vec![SocketAddr::new(IpAddr::V4(ip), port)]),
+            url::Host::Ipv6(ip) => (false, vec![SocketAddr::new(IpAddr::V6(ip), port)]),
+            url::Host::Domain(host) => (
+                true,
+                self.resolver
+                    .resolve(host, port)
+                    .await
+                    .map_err(|_| SafeHttpError::DnsUnavailable)?,
+            ),
         };
+
+        let tls_eligible = match mode {
+            ResolveMode::Direct => matches!(url.scheme(), "https" | "wss"),
+            ResolveMode::ProxyConnect443Only => url.scheme() == "https" && port == 443,
+            ResolveMode::ProxyPlainHttp => false,
+        };
+        let allow_benchmarking =
+            self.policy.allow_desktop_dns_benchmarking_tls_only && is_domain && tls_eligible;
+
+        if allow_benchmarking
+            && raw
+                .iter()
+                .any(|address| is_native_ipv4_benchmarking(address.ip()))
+            && raw.iter().any(|address| {
+                !self.policy.permits(address.ip()) && !is_native_ipv4_benchmarking(address.ip())
+            })
+        {
+            return Err(SafeHttpError::DestinationDenied);
+        }
 
         let mut unique = BTreeSet::new();
         for address in raw {
             let normalized = SocketAddr::new(address.ip(), port);
-            if self.policy.permits(normalized.ip()) {
+            let permitted = self.policy.permits(normalized.ip())
+                || (allow_benchmarking && is_native_ipv4_benchmarking(normalized.ip()));
+            if permitted {
                 unique.insert(normalized);
             }
         }
@@ -1086,6 +1153,22 @@ impl SafeDialer {
             return Err(SafeHttpError::PeerMismatch);
         }
         Ok(tls)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolveMode {
+    Direct,
+    ProxyConnect443Only,
+    ProxyPlainHttp,
+}
+
+/// Native IPv4 RFC 2544 benchmarking range (`198.18.0.0/15`). Deliberately excludes IPv4-mapped
+/// IPv6 (`::ffff:198.18.x.x`) by matching only `IpAddr::V4`.
+fn is_native_ipv4_benchmarking(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => u32::from(v4) & prefix_mask_v4(15) == 0xc612_0000,
+        IpAddr::V6(_) => false,
     }
 }
 
@@ -2337,5 +2420,335 @@ mod tests {
         assert_eq!(result.unwrap_err(), SafeHttpError::TlsFailed);
         assert_eq!(resolver.calls(), vec!["other.test"]);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn r494_default_and_server_policy_unconditionally_deny_benchmarking_range() {
+        let policy = EgressPolicy::default();
+        assert!(!policy.allows_desktop_dns_benchmarking_tls_only());
+        assert!(!policy.permits("198.18.0.1".parse().unwrap()));
+        assert!(!policy.permits("198.19.255.254".parse().unwrap()));
+
+        let resolver = Arc::new(ScriptedResolver::default());
+        resolver.push("api.example.com", vec!["198.18.0.1:443".parse().unwrap()]);
+        let dialer = SafeDialer::with_resolver(policy, resolver.clone());
+        let url = Url::parse("https://api.example.com/v1").unwrap();
+        assert_eq!(
+            dialer
+                .validate_destination(&url, SchemePolicy::HttpsOnly)
+                .await
+                .unwrap_err(),
+            SafeHttpError::DestinationDenied
+        );
+        assert_eq!(resolver.calls(), vec!["api.example.com"]);
+    }
+
+    #[tokio::test]
+    async fn r494_desktop_benchmarking_override_enforces_domain_tls_and_mixed_dns_invariants() {
+        let desktop_policy = EgressPolicy::default().with_desktop_dns_benchmarking_tls_only(true);
+        // Bare permits() remains false even with desktop override enabled.
+        assert!(!desktop_policy.permits("198.18.0.1".parse().unwrap()));
+
+        // 1. Bare IPv4 literal and IPv4-mapped IPv6 literal are rejected before DNS.
+        let resolver = Arc::new(ScriptedResolver::default());
+        let dialer = SafeDialer::with_resolver(desktop_policy.clone(), resolver.clone());
+        for raw in [
+            "https://198.18.0.1/v1",
+            "https://198.19.255.254/v1",
+            "https://[::ffff:198.18.0.1]/v1",
+        ] {
+            let url = Url::parse(raw).unwrap();
+            assert_eq!(
+                dialer
+                    .validate_destination(&url, SchemePolicy::HttpsOnly)
+                    .await
+                    .unwrap_err(),
+                SafeHttpError::DestinationDenied,
+                "literal must be denied: {raw}"
+            );
+        }
+        assert!(resolver.calls().is_empty());
+
+        // 2. DNS returning IPv4-mapped IPv6 ::ffff:198.18.0.1 is rejected.
+        resolver.push(
+            "mapped.example.com",
+            vec!["[::ffff:198.18.0.1]:443".parse().unwrap()],
+        );
+        assert_eq!(
+            dialer
+                .validate_destination(
+                    &Url::parse("https://mapped.example.com/").unwrap(),
+                    SchemePolicy::HttpsOnly,
+                )
+                .await
+                .unwrap_err(),
+            SafeHttpError::DestinationDenied
+        );
+
+        // 3. Plaintext HTTP and plaintext WS are rejected even for Host::Domain -> 198.18.0.1.
+        resolver.push("plain.example.com", vec!["198.18.0.1:80".parse().unwrap()]);
+        assert_eq!(
+            dialer
+                .validate_destination(
+                    &Url::parse("http://plain.example.com/").unwrap(),
+                    SchemePolicy::HttpOrHttps,
+                )
+                .await
+                .unwrap_err(),
+            SafeHttpError::DestinationDenied
+        );
+        resolver.push("plain.example.com", vec!["198.18.0.1:80".parse().unwrap()]);
+        assert_eq!(
+            dialer
+                .connect_websocket_stream(
+                    &Url::parse("ws://plain.example.com/ws").unwrap(),
+                    SchemePolicy::HttpOrHttps,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap_err(),
+            SafeHttpError::DestinationDenied
+        );
+
+        // 4. Mixed DNS (198.18.0.0/15 + any private/loopback/metadata/CGNAT/ULA/mapped IP) rejects
+        // the entire batch fail-closed.
+        for poisoned in [
+            "127.0.0.1:443",
+            "10.0.0.1:443",
+            "169.254.169.254:443",
+            "100.64.0.1:443",
+            "[fc00::1]:443",
+            "[fe80::1]:443",
+            "[::ffff:198.18.0.2]:443",
+        ] {
+            resolver.push(
+                "mixed.example.com",
+                vec!["198.18.0.1:443".parse().unwrap(), poisoned.parse().unwrap()],
+            );
+            assert_eq!(
+                dialer
+                    .validate_destination(
+                        &Url::parse("https://mixed.example.com/").unwrap(),
+                        SchemePolicy::HttpsOnly,
+                    )
+                    .await
+                    .unwrap_err(),
+                SafeHttpError::DestinationDenied,
+                "mixed batch with {poisoned} must fail closed"
+            );
+        }
+
+        // 5. All non-benchmarking private/loopback/metadata/CGNAT ranges remain 100% denied.
+        for denied in [
+            "127.0.0.1:443",
+            "10.0.0.1:443",
+            "172.16.0.1:443",
+            "192.168.1.1:443",
+            "169.254.169.254:443",
+            "100.64.0.1:443",
+            "[::1]:443",
+            "[fc00::1]:443",
+        ] {
+            resolver.push("private.example.com", vec![denied.parse().unwrap()]);
+            assert_eq!(
+                dialer
+                    .validate_destination(
+                        &Url::parse("https://private.example.com/").unwrap(),
+                        SchemePolicy::HttpsOnly,
+                    )
+                    .await
+                    .unwrap_err(),
+                SafeHttpError::DestinationDenied,
+                "{denied} must remain denied"
+            );
+        }
+
+        // 6. Legitimate Host::Domain + HTTPS/WSS resolving to 198.18.0.0/15 is admitted, and
+        // with_egress_policy preserves the host-level desktop override across per-resource clones.
+        resolver.push("api.acosmi.com", vec!["198.18.0.42:443".parse().unwrap()]);
+        dialer
+            .validate_destination(
+                &Url::parse("https://api.acosmi.com/api/v4").unwrap(),
+                SchemePolicy::HttpsOnly,
+            )
+            .await
+            .expect("https domain -> 198.18.0.42 must be admitted on Desktop Local");
+
+        resolver.push("ws.acosmi.com", vec!["198.19.0.7:443".parse().unwrap()]);
+        let resolved_wss = dialer
+            .resolve_and_filter(
+                &Url::parse("wss://ws.acosmi.com/stream").unwrap(),
+                ResolveMode::Direct,
+            )
+            .await
+            .expect("wss domain -> 198.19.0.7 must be admitted on Desktop Local");
+        assert_eq!(resolved_wss, vec!["198.19.0.7:443".parse().unwrap()]);
+
+        let cloned = dialer.with_egress_policy(EgressPolicy::default());
+        assert!(cloned.policy.allows_desktop_dns_benchmarking_tls_only());
+        resolver.push("mcp.example.com", vec!["198.18.1.2:443".parse().unwrap()]);
+        cloned
+            .validate_destination(
+                &Url::parse("https://mcp.example.com/mcp").unwrap(),
+                SchemePolicy::HttpsOnly,
+            )
+            .await
+            .expect("cloned per-resource dialer must preserve desktop override");
+
+        // 7. Proxy hop resolution permits 198.18.0.0/15 ONLY for CONNECT on port 443.
+        resolver.push("api.openai.com", vec!["198.18.0.9:443".parse().unwrap()]);
+        let proxy_ok = dialer
+            .resolve_and_filter(
+                &Url::parse("https://api.openai.com:443/").unwrap(),
+                ResolveMode::ProxyConnect443Only,
+            )
+            .await
+            .expect("CONNECT:443 domain -> 198.18.0.9 must be admitted");
+        assert_eq!(proxy_ok, vec!["198.18.0.9:443".parse().unwrap()]);
+
+        for (raw, mode) in [
+            (
+                "https://api.openai.com:8443/",
+                ResolveMode::ProxyConnect443Only,
+            ),
+            ("http://api.openai.com:443/", ResolveMode::ProxyPlainHttp),
+            ("http://api.openai.com:80/", ResolveMode::ProxyPlainHttp),
+        ] {
+            resolver.push("api.openai.com", vec!["198.18.0.9:443".parse().unwrap()]);
+            assert_eq!(
+                dialer
+                    .resolve_and_filter(&Url::parse(raw).unwrap(), mode)
+                    .await
+                    .unwrap_err(),
+                SafeHttpError::DestinationDenied,
+                "proxy hop must deny {raw} ({mode:?})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn r494_desktop_benchmarking_override_keeps_strict_webpki_tls_and_rejects_untrusted_cert()
+    {
+        // Even with allow_desktop_dns_benchmarking_tls_only enabled, SafeDialer::with_resolver
+        // trusts ONLY compile-time Mozilla webpki_roots (zero system/self-signed CA trust) and
+        // verifies original-domain SNI.
+        let (address, _root, server) = tls_response_server().await;
+        let resolver = Arc::new(ScriptedResolver::default());
+        resolver.push("idp.test", vec![address]);
+        let policy = loopback_policy().with_desktop_dns_benchmarking_tls_only(true);
+        let dialer = SafeDialer::with_resolver(policy, resolver.clone());
+        let request = SafeHttpRequest::get(
+            Url::parse(&format!("https://idp.test:{}/check", address.port())).unwrap(),
+            SchemePolicy::HttpsOnly,
+            budget(1024),
+        )
+        .unwrap();
+        assert_eq!(
+            dialer.execute(request).await.unwrap_err(),
+            SafeHttpError::TlsFailed
+        );
+        assert_eq!(resolver.calls(), vec!["idp.test"]);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn r494_account_bridge_egress_refuses_plaintext_http_mixed_dns_and_non_443_fakeip() {
+        use crate::account_bridge_egress::AccountBridgeEgress;
+
+        async fn proxy_exchange(
+            binding: &crate::net::scope_gateway::GatewayBinding,
+            request: &str,
+        ) -> String {
+            let mut stream = TcpStream::connect(binding.address()).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut buf = vec![0_u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        }
+
+        let resolver = Arc::new(ScriptedResolver::default());
+        resolver.push(
+            "api.openai.com",
+            vec![
+                "198.18.0.1:443".parse().unwrap(),
+                "127.0.0.1:443".parse().unwrap(),
+            ],
+        );
+        let dialer = SafeDialer::with_resolver(
+            EgressPolicy::default().with_desktop_dns_benchmarking_tls_only(true),
+            resolver.clone(),
+        );
+        let egress =
+            AccountBridgeEgress::start_with_dialer(dialer, &[("api.openai.com".to_owned(), 443)])
+                .await
+                .unwrap();
+        let binding = egress.binding();
+        let auth = format!(
+            "Basic {}",
+            BASE64_STANDARD.encode(format!(
+                "{}:{}",
+                binding.username(),
+                binding.expose_password()
+            ))
+        );
+
+        // Plaintext HTTP GET on port 443 is refused with 403 BEFORE DNS resolution.
+        let plain_req = format!(
+            "GET http://api.openai.com:443/v1 HTTP/1.1\r\nHost: api.openai.com:443\r\nProxy-Authorization: {auth}\r\n\r\n"
+        );
+        let plain_resp = proxy_exchange(&binding, &plain_req).await;
+        assert!(
+            plain_resp.starts_with("HTTP/1.1 403 "),
+            "plaintext HTTP must be 403: {plain_resp}"
+        );
+        assert!(resolver.calls().is_empty());
+
+        // CONNECT:443 reaches DNS, then mixed [198.18.0.1, 127.0.0.1] fails closed with 403.
+        let connect_req = format!(
+            "CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\nProxy-Authorization: {auth}\r\n\r\n"
+        );
+        let connect_resp = proxy_exchange(&binding, &connect_req).await;
+        assert!(
+            connect_resp.starts_with("HTTP/1.1 403 "),
+            "mixed fake-ip + loopback DNS must be 403: {connect_resp}"
+        );
+        assert_eq!(resolver.calls(), vec!["api.openai.com"]);
+        let (records, dropped) = egress.shutdown().await.unwrap();
+        assert_eq!(dropped, 0);
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|r| !r.admitted));
+
+        // Non-443 CONNECT resolving to 198.18.0.10 fails closed with 403 even on Desktop policy.
+        let resolver_8443 = Arc::new(ScriptedResolver::default());
+        resolver_8443.push("api.openai.com", vec!["198.18.0.10:8443".parse().unwrap()]);
+        let dialer_8443 = SafeDialer::with_resolver(
+            EgressPolicy::default().with_desktop_dns_benchmarking_tls_only(true),
+            resolver_8443.clone(),
+        );
+        let egress_8443 = AccountBridgeEgress::start_with_dialer(
+            dialer_8443,
+            &[("api.openai.com".to_owned(), 8443)],
+        )
+        .await
+        .unwrap();
+        let binding_8443 = egress_8443.binding();
+        let auth_8443 = format!(
+            "Basic {}",
+            BASE64_STANDARD.encode(format!(
+                "{}:{}",
+                binding_8443.username(),
+                binding_8443.expose_password()
+            ))
+        );
+        let req_8443 = format!(
+            "CONNECT api.openai.com:8443 HTTP/1.1\r\nHost: api.openai.com:8443\r\nProxy-Authorization: {auth_8443}\r\n\r\n"
+        );
+        let resp_8443 = proxy_exchange(&binding_8443, &req_8443).await;
+        assert!(
+            resp_8443.starts_with("HTTP/1.1 403 "),
+            "non-443 fake-ip CONNECT must be 403: {resp_8443}"
+        );
+        assert_eq!(resolver_8443.calls(), vec!["api.openai.com"]);
+        let _ = egress_8443.shutdown().await.unwrap();
     }
 }

@@ -1414,12 +1414,31 @@ async fn insert_new_connection_in_tx(
     Ok(secret_id)
 }
 
+/// Backfill the sanitized `/api/oauth/profile` display summary ONLY when the connection holds the
+/// default `"Acosmi"` placeholder name (`spec revision R494`). User-customized aliases are never
+/// overwritten.
+pub(super) fn resolve_effective_connection_name<'a>(
+    current_name: &'a str,
+    profile_display_summary: Option<&'a str>,
+) -> &'a str {
+    if current_name == openmybot_contracts::sdk_gateway_login::DEFAULT_SDK_GATEWAY_CONNECTION_NAME
+        && let Some(summary) = profile_display_summary
+        && openmybot_contracts::sdk_gateway_login::valid_sdk_gateway_connection_name(summary)
+    {
+        summary
+    } else {
+        current_name
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn adopt_enrollment_in_transaction(
     tx: &tokio_postgres::Transaction<'_>,
     vault: &CredentialRecordVault,
     audit_key: &[u8],
     scope: &Scope,
     name: &str,
+    profile_display_summary: Option<&str>,
     tokens: &acosmi::TokenSet,
     restore_cohort: Option<openmybot_contracts::recovery::RestoreCohortRef>,
 ) -> Result<CommittedAdoption, GatewayAuthorityError> {
@@ -1452,12 +1471,21 @@ pub(super) async fn adopt_enrollment_in_transaction(
     if existing_rows.len() > 1 {
         return Err(GatewayAuthorityError::Corrupt);
     }
+    let effective_new_name = resolve_effective_connection_name(name, profile_display_summary);
     let Some(existing) = existing_rows.into_iter().next() else {
-        let secret_id =
-            insert_new_connection_in_tx(tx, vault, audit_key, scope, name, tokens, now).await?;
+        let secret_id = insert_new_connection_in_tx(
+            tx,
+            vault,
+            audit_key,
+            scope,
+            effective_new_name,
+            tokens,
+            now,
+        )
+        .await?;
         return Ok(CommittedAdoption {
             connection_id: scope.connection_id,
-            name: name.to_owned(),
+            name: effective_new_name.to_owned(),
             revision: 1,
             credential_generation: 1,
             secret_id,
@@ -1526,11 +1554,19 @@ pub(super) async fn adopt_enrollment_in_transaction(
             audit_key,
         )
         .await?;
-        let secret_id =
-            insert_new_connection_in_tx(tx, vault, audit_key, scope, name, tokens, now).await?;
+        let secret_id = insert_new_connection_in_tx(
+            tx,
+            vault,
+            audit_key,
+            scope,
+            effective_new_name,
+            tokens,
+            now,
+        )
+        .await?;
         return Ok(CommittedAdoption {
             connection_id: scope.connection_id,
-            name: name.to_owned(),
+            name: effective_new_name.to_owned(),
             revision: 1,
             credential_generation: 1,
             secret_id,
@@ -1538,7 +1574,11 @@ pub(super) async fn adopt_enrollment_in_transaction(
         });
     }
 
-    // Case (b): same-ID in-place re-authorization preserving name and advancing generation.
+    // Case (b): same-ID in-place re-authorization preserving user-customized name and advancing
+    // generation. Under R494, when the existing connection still carries the default `"Acosmi"`
+    // placeholder, backfill the sanitized profile display summary WITHOUT advancing `revision`
+    // (only an `organization_id` change advances `revision`).
+    let target_name = resolve_effective_connection_name(&existing_name, profile_display_summary);
     let target_revision = if existing_org == scope.organization_id {
         existing_revision
     } else {
@@ -1640,7 +1680,7 @@ pub(super) async fn adopt_enrollment_in_transaction(
             "UPDATE public.sdk_gateway_connections \
              SET client_id=$5,organization_id=$6,enabled=true,revision=$7,\
                  credential_generation=$8,auth_generation=$9,state='ready',\
-                 current_secret_id=$10,pending_operation_id=NULL,updated_at=$11 \
+                 current_secret_id=$10,pending_operation_id=NULL,updated_at=$11,name=$13 \
              WHERE id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4 \
                AND deleted_at IS NULL AND revision=$12",
             &[
@@ -1656,6 +1696,7 @@ pub(super) async fn adopt_enrollment_in_transaction(
                 &secret_id,
                 &now,
                 &existing_revision,
+                &target_name,
             ],
         ),
         |_| GatewayAuthorityError::Unavailable,
@@ -1697,7 +1738,7 @@ pub(super) async fn adopt_enrollment_in_transaction(
     .await?;
     Ok(CommittedAdoption {
         connection_id: existing_id,
-        name: existing_name,
+        name: target_name.to_owned(),
         revision: target_revision,
         credential_generation: target_cred_gen,
         secret_id,
@@ -2395,5 +2436,34 @@ mod tests {
             open_tokens(&vault, secret, &over_limit, &scope, 3),
             Err(GatewayAuthorityError::Corrupt)
         ));
+    }
+
+    #[test]
+    fn r494_resolve_effective_connection_name_backfills_default_only_and_preserves_custom_alias() {
+        assert_eq!(
+            resolve_effective_connection_name("Acosmi", Some("Alice · alice@example.com")),
+            "Alice · alice@example.com"
+        );
+        assert_eq!(resolve_effective_connection_name("Acosmi", None), "Acosmi");
+        assert_eq!(
+            resolve_effective_connection_name("My Work Key", Some("Alice · alice@example.com")),
+            "My Work Key"
+        );
+        assert_eq!(
+            resolve_effective_connection_name(
+                "Existing · old@example.com",
+                Some("New · new@example.com")
+            ),
+            "Existing · old@example.com"
+        );
+        assert_eq!(
+            resolve_effective_connection_name("Acosmi", Some("bad\nctrl")),
+            "Acosmi"
+        );
+        let oversized = "a".repeat(101);
+        assert_eq!(
+            resolve_effective_connection_name("Acosmi", Some(&oversized)),
+            "Acosmi"
+        );
     }
 }

@@ -4350,7 +4350,8 @@ pub(crate) async fn prepare_desktop_local_runtime(
             None => (
                 openmybot_infra::gateway_authority::DEFAULT_SDK_GATEWAY_ORIGIN.to_owned(),
                 openmybot_infra::net::safe_http::SafeDialer::new(
-                    openmybot_infra::net::safe_http::EgressPolicy::default(),
+                    openmybot_infra::net::safe_http::EgressPolicy::default()
+                        .with_desktop_dns_benchmarking_tls_only(true),
                 ),
             ),
         };
@@ -4358,7 +4359,8 @@ pub(crate) async fn prepare_desktop_local_runtime(
         let (origin, dialer) = (
             openmybot_infra::gateway_authority::DEFAULT_SDK_GATEWAY_ORIGIN.to_owned(),
             openmybot_infra::net::safe_http::SafeDialer::new(
-                openmybot_infra::net::safe_http::EgressPolicy::default(),
+                openmybot_infra::net::safe_http::EgressPolicy::default()
+                    .with_desktop_dns_benchmarking_tls_only(true),
             ),
         );
         Some(DesktopSdkGatewayConfig {
@@ -4415,18 +4417,11 @@ pub(crate) async fn prepare_desktop_local_runtime(
     let expose_native_tools = native_computer_assembly
         .as_ref()
         .is_some_and(|native| native.expose_tools);
-    let sdk_gateway_assembly = if sdk_gateway_config.is_some()
-        || account_bridge_assembly.is_some()
-        || native_computer_assembly.is_some()
-    {
-        Some(DesktopSdkGatewayAssemblyInput {
-            sdk_gateway: sdk_gateway_config,
-            account_bridge: account_bridge_assembly,
-            native_computer: native_computer_assembly,
-        })
-    } else {
-        None
-    };
+    let sdk_gateway_assembly = Some(DesktopSdkGatewayAssemblyInput {
+        sdk_gateway: sdk_gateway_config,
+        account_bridge: account_bridge_assembly,
+        native_computer: native_computer_assembly,
+    });
     let assembly = match Box::pin(assemble_postgres_desktop_application(
         PostgresApplicationAssemblyInput {
             recovery_gate: recovery_gate.clone(),

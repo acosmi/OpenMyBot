@@ -467,6 +467,37 @@ mod tests {
         let disc_json: Value = serde_json::from_slice(disconnect_resp.body()).expect("disc json");
         assert_eq!(disc_json["vendorRevocation"], "not_attempted");
 
+        // Omitted name `{}` and blank spaces `{"name": "   "}` normalize to `"Acosmi"` (201);
+        // control characters remain rejected with 400 `name` (`spec revision R494`).
+        for body in [
+            b"{}".to_vec(),
+            json!({"name": "   "}).to_string().into_bytes(),
+        ] {
+            let defaulted_resp = fresh_protocol
+                .handle(
+                    "main",
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/me/sdk-gateway-logins")
+                        .body(body)
+                        .expect("defaulted begin req"),
+                )
+                .await;
+            assert_eq!(defaulted_resp.status(), StatusCode::CREATED);
+            assert_eq!(defaulted_resp.headers()[CACHE_CONTROL], "no-store");
+        }
+        let bad_name_resp = fresh_protocol
+            .handle(
+                "main",
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/me/sdk-gateway-logins")
+                    .body(json!({"name": "bad\nname"}).to_string().into_bytes())
+                    .expect("bad name req"),
+            )
+            .await;
+        assert_eq!(bad_name_resp.status(), StatusCode::BAD_REQUEST);
+
         // Wrong method on disconnect returns 405 (DELETE is NOT accepted for SDK gateway).
         let delete_resp = fresh_protocol
             .handle(

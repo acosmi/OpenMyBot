@@ -34,6 +34,30 @@ use crate::account_bridge_supervisor::{
     AccountBridgeError, AccountBridgeHelloState, AccountBridgeInferStream, AccountBridgeSupervisor,
 };
 
+/// Reviewed plugin executable SHA-256 attested by archived 6-connector real-machine `A2-2`
+/// evidence (`spec revision R494` / `§7.3a R486` #10).
+///
+/// Remains `None` until complete 6-connector `A2-2` evidence is archived and bound via a reviewed
+/// PR; any subsequent plugin binary change automatically drops `a2_2_proven` back to `false`.
+pub const ATTESTED_A2_2_PLUGIN_SHA256: Option<&str> = None;
+
+fn matches_attested_plugin_sha256(
+    attested: Option<&str>,
+    actual_executable_sha256: Option<&str>,
+) -> bool {
+    match (attested, actual_executable_sha256) {
+        (Some(expected), Some(actual))
+            if expected.len() == 64
+                && expected
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) =>
+        {
+            expected == actual
+        }
+        _ => false,
+    }
+}
+
 /// Single Desktop-owned adapter wrapping [`AccountBridgeSupervisor`] with a permanent shutdown
 /// latch shared across administration (`AccountBridgePlugin`), model inference
 /// (`AccountBridgeRuntimeTransport`), and lifecycle shutdown.
@@ -45,12 +69,17 @@ pub struct AccountBridgeDesktopAdapter {
 
 impl AccountBridgeDesktopAdapter {
     /// Wrap a verified [`AccountBridgeSupervisor`] for Desktop Local administration and inference.
-    /// Production construction defaults `a2_2_proven = false` until candidate A2-2 evidence exists.
+    /// Production construction binds `a2_2_proven` strictly to [`ATTESTED_A2_2_PLUGIN_SHA256`]
+    /// matching the staged executable SHA-256 (`false` while `None` or on any plugin rebuild).
     #[must_use]
     pub fn new(supervisor: Arc<AccountBridgeSupervisor>) -> Self {
+        let a2_2_proven = matches_attested_plugin_sha256(
+            ATTESTED_A2_2_PLUGIN_SHA256,
+            supervisor.release().executable_sha256_hex().as_deref(),
+        );
         Self {
             supervisor,
-            a2_2_proven: false,
+            a2_2_proven,
             closed: AtomicBool::new(false),
         }
     }
@@ -774,5 +803,29 @@ fn map_plugin_error_code(code: ErrorCode, is_login_poll: bool) -> AccountBridgeP
         | ErrorCode::ConnectorUnavailable
         | ErrorCode::UpstreamRejected
         | ErrorCode::Internal => AccountBridgePluginError::VendorFailure,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ATTESTED_A2_2_PLUGIN_SHA256, matches_attested_plugin_sha256};
+
+    #[test]
+    fn r494_attested_a2_2_plugin_sha256_defaults_to_none_and_drops_on_binary_change() {
+        assert!(ATTESTED_A2_2_PLUGIN_SHA256.is_none());
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        assert!(!matches_attested_plugin_sha256(None, Some(&sha_a)));
+        assert!(matches_attested_plugin_sha256(Some(&sha_a), Some(&sha_a)));
+        assert!(!matches_attested_plugin_sha256(Some(&sha_a), Some(&sha_b)));
+        assert!(!matches_attested_plugin_sha256(Some(&sha_a), None));
+        assert!(!matches_attested_plugin_sha256(
+            Some(&"A".repeat(64)),
+            Some(&"A".repeat(64))
+        ));
+        assert!(!matches_attested_plugin_sha256(
+            Some("short"),
+            Some("short")
+        ));
     }
 }

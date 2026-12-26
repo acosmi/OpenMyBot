@@ -124,7 +124,9 @@ impl DesktopOpenAiProviderInput {
     }
 
     fn dialer(&self) -> SafeDialer {
-        SafeDialer::new(EgressPolicy::new(self.egress.clone()))
+        SafeDialer::new(
+            EgressPolicy::new(self.egress.clone()).with_desktop_dns_benchmarking_tls_only(true),
+        )
     }
 
     #[cfg(test)]

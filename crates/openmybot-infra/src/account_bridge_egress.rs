@@ -50,7 +50,8 @@ impl AccountBridgeEgress {
     }
 
     /// Start a per-instance egress proxy with an injected [`SafeDialer`] and closed exact
-    /// `(domain, port)` destination pairs (no wildcards, no IP literals, no duplicate pairs).
+    /// `(domain, port)` destination pairs (no wildcards, no IP literals, no duplicate pairs),
+    /// enforcing `CONNECT`-only tunneling (`spec revision R486`/`R494`).
     pub async fn start_with_dialer(
         dialer: SafeDialer,
         vendor_hosts: &[(String, u16)],
@@ -59,7 +60,8 @@ impl AccountBridgeEgress {
             vendor_hosts
                 .iter()
                 .map(|(host, port)| (host.as_str(), *port)),
-        )?;
+        )?
+        .with_connect_only();
         let gateway = ScopedEgressGateway::start(dialer, policy, GatewayBudget::default()).await?;
         Ok(Self { gateway })
     }

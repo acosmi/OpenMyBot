@@ -20,6 +20,7 @@ pub(crate) struct EnrollmentAdoption<'a> {
     auth: &'a AuthContext,
     reservation_id: Uuid,
     name: &'a str,
+    profile_display_summary: Option<String>,
     tokens: &'a acosmi::TokenSet,
     scope: Scope,
 }
@@ -133,6 +134,7 @@ impl PostgresGatewayAccounts {
             auth,
             reservation_id: connection_id,
             name,
+            profile_display_summary: profile.display_summary().map(str::to_owned),
             tokens,
             scope,
         })
@@ -169,6 +171,7 @@ impl EnrollmentAdoption<'_> {
             self.accounts.audit_key.expose(),
             &self.scope,
             self.name,
+            self.profile_display_summary.as_deref(),
             self.tokens,
             restore_cohort,
         )
