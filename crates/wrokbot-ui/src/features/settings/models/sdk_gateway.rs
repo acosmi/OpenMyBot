@@ -115,6 +115,9 @@ pub(crate) enum GatewayFeedback {
     Disconnected(SdkGatewayVendorRevocation),
     /// Catalog refresh succeeded with server-reported counts.
     CatalogRefreshed(SdkGatewayModelCatalogRefresh),
+    /// Sign-in enrolled while external browser unfocused the desktop window; prompt local
+    /// confirmation before refreshing models (`V53-12` / `R494`).
+    EnrolledNeedsRefreshConfirmation,
     /// `202 ReconciliationRequired`: authority changed mid-write; reload without replay.
     WriteReconcileRequired,
     /// `403 Forbidden` or `401 Unauthorized`: fresh window session required; reload without replay.
@@ -158,6 +161,21 @@ pub(crate) fn should_clear_active_login_on_cancel(
     matches!(result, Ok(_) | Err(ApiError::NotFound))
 }
 
+/// Preserve the post-enrollment success message when external OAuth unfocused the desktop window.
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) fn post_login_refresh_feedback(
+    result: Result<SdkGatewayModelCatalogRefresh, ApiError>,
+) -> GatewayFeedback {
+    match result {
+        Ok(receipt) => GatewayFeedback::CatalogRefreshed(receipt),
+        Err(ApiError::LocalConfirmationRequired) => {
+            GatewayFeedback::EnrolledNeedsRefreshConfirmation
+        }
+        Err(error) => write_error_feedback(error),
+    }
+}
+
 /// Map one disconnect confirmation to closed UI feedback.
 #[cfg(any(target_arch = "wasm32", test))]
 #[must_use]
@@ -177,7 +195,8 @@ fn feedback_tone(feedback: &GatewayFeedback) -> NoticeTone {
             | SdkGatewayLoginState::Cancelled,
         )
         | GatewayFeedback::Disconnected(SdkGatewayVendorRevocation::NotAttempted)
-        | GatewayFeedback::CatalogRefreshed(_) => NoticeTone::Status,
+        | GatewayFeedback::CatalogRefreshed(_)
+        | GatewayFeedback::EnrolledNeedsRefreshConfirmation => NoticeTone::Status,
         GatewayFeedback::LoginState(
             SdkGatewayLoginState::Expired | SdkGatewayLoginState::Denied,
         ) => NoticeTone::Caution,
@@ -217,6 +236,9 @@ fn feedback_text(locale: Locale, feedback: &GatewayFeedback) -> String {
             retired = receipt.retired
         )
         .to_owned(),
+        GatewayFeedback::EnrolledNeedsRefreshConfirmation => {
+            td_string!(locale, models.gateway_login_enrolled_confirm_refresh).to_owned()
+        }
         GatewayFeedback::WriteReconcileRequired => {
             td_string!(locale, models.gateway_write_reconcile).to_owned()
         }
@@ -649,7 +671,10 @@ fn flatten_quota_summary_rows(
 }
 
 #[inline(never)]
-fn render_quota_summary_card(locale: Locale, summary: &SdkGatewayQuotaSummaryResponse) -> AnyView {
+pub(crate) fn render_quota_summary_card(
+    locale: Locale,
+    summary: &SdkGatewayQuotaSummaryResponse,
+) -> AnyView {
     let rows = flatten_quota_summary_rows(locale, summary);
     view! {
         <div class="mt-2 flex flex-col gap-1 text-xs text-fg-secondary">
@@ -872,16 +897,12 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                         && row.enabled
                         && !row.needs_login
                 }) {
-                    match refresh_sdk_gateway_model_catalog(&conn.connection_id, conn.revision)
-                        .await
-                    {
-                        Ok(receipt) => {
-                            feedback.set(Some(GatewayFeedback::CatalogRefreshed(receipt)));
-                        }
-                        Err(error) => {
-                            feedback.set(Some(write_error_feedback(error)));
-                        }
+                    let refresh_result =
+                        refresh_sdk_gateway_model_catalog(&conn.connection_id, conn.revision).await;
+                    if let Err(error) = &refresh_result {
+                        crate::local_confirmation::prompt_if_required(local_confirmation, *error);
                     }
+                    feedback.set(Some(post_login_refresh_feedback(refresh_result)));
                 }
             }
             caps.bump_v2_catalog();
@@ -1317,35 +1338,57 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
 
         <div class="ob-compact-row">
             <div class="ob-compact-row-main">
-                <Field
-                    control_id="sdk-gateway-name"
-                    label=move || t_string!(i18n, models.gateway_name_label).to_owned()
-                    error=move || t_string!(i18n, models.gateway_name_invalid).to_owned()
-                    invalid=name_invalid
-                    disabled=controls_disabled
-                >
-                    <Input
-                        value=connect_name
-                        input_type=InputType::Text
-                        placeholder=move || t_string!(i18n, models.gateway_name_placeholder).to_owned()
-                        on_submit=submit_connect
-                    />
-                </Field>
+                <p class="text-sm text-fg m-0">{move || t!(i18n, models.gateway_signin_hint)}</p>
             </div>
             <div class="ob-compact-row-actions">
                 <Button
                     id="sdk-gateway-connect"
                     variant=ButtonVariant::Primary
-                    size=ButtonSize::Small
+                    size=ButtonSize::Medium
                     disabled=controls_disabled
                     loading=Signal::derive(move || write_busy.get() && !login_in_progress.get())
-                    on_activate=move |_| submit_connect.run(())
+                    on_activate=move |_| start_login.run((String::new(), None))
                 >
-                    <IconView icon=Icon::Plus size=IconSize::Inline />
-                    {move || t!(i18n, models.gateway_connect)}
+                    <IconView icon=Icon::LogIn size=IconSize::Inline />
+                    {move || t!(i18n, models.gateway_signin_acosmi)}
                 </Button>
             </div>
         </div>
+
+        <details class="ob-advanced-disclosure">
+            <summary>{move || t!(i18n, models.gateway_advanced_custom_name)}</summary>
+            <div class="ob-compact-row">
+                <div class="ob-compact-row-main">
+                    <Field
+                        control_id="sdk-gateway-name"
+                        label=move || t_string!(i18n, models.gateway_name_label).to_owned()
+                        error=move || t_string!(i18n, models.gateway_name_invalid).to_owned()
+                        invalid=name_invalid
+                        disabled=controls_disabled
+                    >
+                        <Input
+                            value=connect_name
+                            input_type=InputType::Text
+                            placeholder=move || t_string!(i18n, models.gateway_name_placeholder).to_owned()
+                            on_submit=submit_connect
+                        />
+                    </Field>
+                </div>
+                <div class="ob-compact-row-actions">
+                    <Button
+                        id="sdk-gateway-connect-custom"
+                        variant=ButtonVariant::Chip
+                        size=ButtonSize::Small
+                        disabled=controls_disabled
+                        loading=Signal::derive(move || write_busy.get() && !login_in_progress.get())
+                        on_activate=move |_| submit_connect.run(())
+                    >
+                        <IconView icon=Icon::Plus size=IconSize::Inline />
+                        {move || t!(i18n, models.gateway_connect)}
+                    </Button>
+                </div>
+            </div>
+        </details>
 
         <Show when=move || connections_truncated.get()>
             <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
@@ -2101,5 +2144,15 @@ mod tests {
         assert!(rows.iter().any(|r| r.text == "No active window limits"));
         // Never sums Subscription pool (30 Credits) + Featured free pool (10 Credits) into 40 Credits remaining.
         assert!(!rows.iter().any(|r| r.text.contains("remaining 40 Credits")));
+    }
+
+    #[test]
+    fn post_login_refresh_feedback_preserves_enrollment_on_focus_loss_confirmation() {
+        let feedback = post_login_refresh_feedback(Err(ApiError::LocalConfirmationRequired));
+        assert_eq!(feedback, GatewayFeedback::EnrolledNeedsRefreshConfirmation);
+        assert_eq!(feedback_tone(&feedback), NoticeTone::Status);
+        for locale in [Locale::en, Locale::zh_CN, Locale::ja, Locale::ko] {
+            assert!(!feedback_text(locale, &feedback).is_empty());
+        }
     }
 }

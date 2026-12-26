@@ -3,7 +3,7 @@ mod account_bridge;
 mod form;
 mod oauth_login_shared;
 mod revision;
-mod sdk_gateway;
+pub(crate) mod sdk_gateway;
 mod state;
 use crate::api::model_connections::WriteError;
 use crate::features::channels::composer::models::{DirectoryStatus, ModelDirectory};

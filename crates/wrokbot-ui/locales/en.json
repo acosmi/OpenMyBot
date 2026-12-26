@@ -92,7 +92,11 @@
     "nav_capabilities": "Capabilities",
     "toggle_third_pane": "Toggle workspace pane",
     "expand_third_pane": "Expand pane",
-    "collapse_third_pane": "Restore pane width"
+    "collapse_third_pane": "Restore pane width",
+    "manage_models": "Model services",
+    "account_signin_acosmi": "Sign in to Acosmi",
+    "account_connected": "Connected",
+    "account_relogin_needed": "Sign in required"
   },
   "auth": {
     "sign_in_title": "Sign in to Wrok Bot",
@@ -131,7 +135,12 @@
     "suggestion_examine": "Clarify a problem",
     "suggestion_plan": "Make an actionable plan",
     "suggestion_review": "Review some material",
-    "routing_failed": "The assistant could not be confirmed. Retry or choose an assistant explicitly."
+    "routing_failed": "The assistant could not be confirmed. Retry or choose an assistant explicitly.",
+    "status_connected": "Connected",
+    "status_unconfigured": "No model configured · Set up",
+    "suggestion_examine_desc": "Break down an ambiguous task into clear questions, scope, and facts.",
+    "suggestion_plan_desc": "Turn your goal into concrete steps, milestones, and verification checks.",
+    "suggestion_review_desc": "Check a draft, doc, or diff for gaps, risks, and clearer phrasing."
   },
   "bot_chat": {
     "agent_load_error": "Could not load assistants.",
@@ -1369,7 +1378,13 @@
     "bridge_write_forbidden": "This action requires fresh authorization in the active window. Confirm your session and review the refreshed state.",
     "bridge_write_failed": "The model account action did not complete. Review the refreshed status before trying again.",
     "bridge_provider_unproven_note": "At least one model account is signed in, but its model catalog has not been refreshed recently. Refresh models to verify availability.",
-    "bridge_provider_expired_note": "Model account credentials need sign-in again before models from that connection can run."
+    "bridge_provider_expired_note": "Model account credentials need sign-in again before models from that connection can run.",
+    "gateway_signin_acosmi": "Sign in to Acosmi",
+    "gateway_signin_hint": "Sign in with your Acosmi account in the system browser to sync available models and subscription quota.",
+    "gateway_advanced_custom_name": "Advanced: custom connection name",
+    "gateway_login_enrolled_confirm_refresh": "Acosmi account connected. Complete local confirmation, then click Refresh models.",
+    "bridge_source_unproven_banner": "Account bridge plugin passed signature and handshake checks and is awaiting real-machine 6-connector verification on this build. Models from this source are marked as unproven candidates.",
+    "bridge_unproven_candidate_badge": "Unproven candidate"
   },
   "artifacts": {
     "save": "Save as artifact",

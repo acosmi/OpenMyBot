@@ -92,7 +92,11 @@
     "nav_capabilities": "기능",
     "toggle_third_pane": "작업 영역 창 전환",
     "expand_third_pane": "창 넓히기",
-    "collapse_third_pane": "창 너비 복원"
+    "collapse_third_pane": "창 너비 복원",
+    "manage_models": "모델 서비스",
+    "account_signin_acosmi": "Acosmi 로그인",
+    "account_connected": "연결됨",
+    "account_relogin_needed": "다시 로그인 필요"
   },
   "auth": {
     "sign_in_title": "Wrok Bot에 로그인",
@@ -131,7 +135,12 @@
     "suggestion_examine": "문제 명확히 정리하기",
     "suggestion_plan": "실행 가능한 계획 세우기",
     "suggestion_review": "자료 검토하기",
-    "routing_failed": "어시스턴트를 확인하지 못했습니다. 다시 시도하거나 어시스턴트를 직접 선택하세요."
+    "routing_failed": "어시스턴트를 확인하지 못했습니다. 다시 시도하거나 어시스턴트를 직접 선택하세요.",
+    "status_connected": "연결됨",
+    "status_unconfigured": "모델 미설정 · 설정하기",
+    "suggestion_examine_desc": "모호한 과제를 명확한 질문, 범위, 핵심 사실로 정리합니다.",
+    "suggestion_plan_desc": "목표를 실행 가능한 단계, 마일스톤, 검증 항목으로 나눕니다.",
+    "suggestion_review_desc": "초안, 문서 또는 변경 사항의 누락과 위험을 점검합니다."
   },
   "bot_chat": {
     "agent_load_error": "어시스턴트를 불러올 수 없습니다.",
@@ -1369,7 +1378,13 @@
     "bridge_write_forbidden": "이 작업은 활성 창에서 새 인증이 필요합니다. 세션을 확인하고 새로 고쳐진 상태를 검토하세요.",
     "bridge_write_failed": "모델 계정 작업을 완료하지 못했습니다. 다시 시도하기 전에 새로 고쳐진 상태를 확인하세요.",
     "bridge_provider_unproven_note": "로그인된 모델 계정이 하나 이상 있지만 모델 카탈로그가 최근에 새로 고쳐지지 않았습니다. 사용 가능 여부를 확인하려면 모델을 새로 고치세요.",
-    "bridge_provider_expired_note": "해당 연결의 모델을 실행하려면 모델 계정 자격 증명에 다시 로그인해야 합니다."
+    "bridge_provider_expired_note": "해당 연결의 모델을 실행하려면 모델 계정 자격 증명에 다시 로그인해야 합니다.",
+    "gateway_signin_acosmi": "Acosmi 로그인",
+    "gateway_signin_hint": "시스템 브라우저에서 Acosmi 계정에 로그인하고 사용 가능한 모델과 구독 할당량을 동기화합니다.",
+    "gateway_advanced_custom_name": "고급: 사용자 지정 연결 이름",
+    "gateway_login_enrolled_confirm_refresh": "Acosmi 계정이 연결되었습니다. 로컬 확인을 완료한 뒤 모델 새로고침을 클릭하세요.",
+    "bridge_source_unproven_banner": "계정 브리지 플러그인이 서명 및 핸드셰이크 검증을 통과했으며 이 빌드에서 6개 커넥터 실기기 검증을 기다리고 있습니다. 이 소스의 모델은 '미검증 후보'로 표시됩니다.",
+    "bridge_unproven_candidate_badge": "미검증 후보"
   },
   "artifacts": {
     "save": "아티팩트로 저장",

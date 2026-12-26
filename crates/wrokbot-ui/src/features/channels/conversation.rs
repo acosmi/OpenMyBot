@@ -1133,7 +1133,7 @@ fn ConversationSurface(
         if let Some(attempt) = resumable.get() {
             return attempt.model_selection_v2.is_some();
         }
-        caps.is_some_and(RuntimeCapabilitiesDirectory::model_selection_v2_ready)
+        caps.is_some_and(RuntimeCapabilitiesDirectory::picker_v2_enabled)
     });
     // Direct input recovery uses the same app-owned barrier as the other send entries.
     let direct_retry = Signal::derive(move || if direct { resumable.get() } else { None });

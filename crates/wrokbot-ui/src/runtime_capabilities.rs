@@ -50,12 +50,15 @@ pub(crate) enum SourceSurfacePolicy {
     Interactive {
         /// Ready connections may trigger catalog refresh.
         can_refresh_catalog: bool,
-        /// No active connection exists yet (`ModelKeyMissing`); show onboarding login flow.
+        /// No active connection exists yet (`ModelKeyMissing` or unproven bridge onboarding).
         needs_onboarding: bool,
         /// Ready connection exists without a fresh non-empty catalog (`ProviderUnproven`).
         provider_unproven: bool,
         /// Existing connection requires re-authentication (`ProviderExpired | ProviderDisconnected`).
         provider_expired: bool,
+        /// Account bridge plugin passed signature/handshake checks and is awaiting 6-connector
+        /// real-machine A2-2 evidence (`AccountBridgeSourceUnproven`, `V53-12` / `R494`).
+        source_unproven: bool,
     },
 }
 
@@ -82,6 +85,7 @@ pub(crate) const fn source_surface_policy(
                 needs_onboarding: false,
                 provider_unproven: false,
                 provider_expired: false,
+                source_unproven: false,
             }
         }
         (RuntimeCapabilityState::Unconfigured, RuntimeCapabilityReasonCode::ModelKeyMissing) => {
@@ -90,6 +94,7 @@ pub(crate) const fn source_surface_policy(
                 needs_onboarding: true,
                 provider_unproven: false,
                 provider_expired: false,
+                source_unproven: false,
             }
         }
         (RuntimeCapabilityState::Unavailable, RuntimeCapabilityReasonCode::ProviderUnproven) => {
@@ -98,6 +103,7 @@ pub(crate) const fn source_surface_policy(
                 needs_onboarding: false,
                 provider_unproven: true,
                 provider_expired: false,
+                source_unproven: false,
             }
         }
         (
@@ -109,15 +115,118 @@ pub(crate) const fn source_surface_policy(
             needs_onboarding: false,
             provider_unproven: false,
             provider_expired: true,
+            source_unproven: false,
+        },
+        (
+            RuntimeCapabilityState::Unavailable,
+            RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven,
+        ) => SourceSurfacePolicy::Interactive {
+            can_refresh_catalog: true,
+            needs_onboarding: true,
+            provider_unproven: false,
+            provider_expired: false,
+            source_unproven: true,
         },
         _ => SourceSurfacePolicy::ReadOnlyBlocked(entry.reason_code()),
     }
 }
 
+/// True iff the entry represents the verified-plugin, A2-2-pending candidate state
+/// (`AccountBridgeSourceUnproven`, `V53-12` / `R494`).
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) const fn is_account_bridge_source_unproven(
+    entry: Option<RuntimeCapabilityEntry>,
+) -> bool {
+    match entry {
+        Some(entry) => matches!(
+            (entry.state(), entry.reason_code()),
+            (
+                RuntimeCapabilityState::Unavailable,
+                RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven,
+            )
+        ),
+        None => false,
+    }
+}
+
+/// True iff the v2 model picker may activate on the current host: either `model_selection_v2` is
+/// `Ready`, or `model_selection_v2` is only `Unconfigured(ConfigurationMissing)` while the
+/// verified Account Bridge is in `AccountBridgeSourceUnproven` candidate mode (`V53-12` / `R494`).
+/// Hard-blocked / unsupported / permission-required hosts remain fail-closed (`false`).
+#[must_use]
+pub(crate) const fn picker_v2_enabled_for_entries(
+    v2_entry: Option<RuntimeCapabilityEntry>,
+    bridge_entry: Option<RuntimeCapabilityEntry>,
+) -> bool {
+    let Some(v2) = v2_entry else {
+        return false;
+    };
+    if matches!(v2.state(), RuntimeCapabilityState::Ready) {
+        return true;
+    }
+    if !matches!(
+        (v2.state(), v2.reason_code()),
+        (
+            RuntimeCapabilityState::Unconfigured,
+            RuntimeCapabilityReasonCode::ConfigurationMissing,
+        )
+    ) {
+        return false;
+    }
+    match bridge_entry {
+        Some(bridge) => matches!(
+            (bridge.state(), bridge.reason_code()),
+            (
+                RuntimeCapabilityState::Unavailable,
+                RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven,
+            )
+        ),
+        None => false,
+    }
+}
+
+/// Honest Home capability status pill state derived strictly from `RuntimeCapabilitiesDirectory`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HomeModelReadiness {
+    /// Capabilities have not finished loading (or failed); hide pill to avoid false state.
+    Hidden,
+    /// At least one model source (`custom`, `sdk_gateway`, or `account_bridge`) is `Ready`.
+    Ready,
+    /// Capabilities loaded cleanly and no model source is `Ready` yet.
+    Unconfigured,
+}
+
+const fn entry_is_ready(entry: Option<RuntimeCapabilityEntry>) -> bool {
+    match entry {
+        Some(entry) => matches!(entry.state(), RuntimeCapabilityState::Ready),
+        None => false,
+    }
+}
+
+/// Derive the honest Home status pill state from the three model-source capability entries.
+#[must_use]
+pub(crate) const fn home_model_readiness(
+    status: RuntimeCapabilitiesStatus,
+    custom: Option<RuntimeCapabilityEntry>,
+    sdk_gateway: Option<RuntimeCapabilityEntry>,
+    account_bridge: Option<RuntimeCapabilityEntry>,
+) -> HomeModelReadiness {
+    if !matches!(status, RuntimeCapabilitiesStatus::Ready) {
+        return HomeModelReadiness::Hidden;
+    }
+    if entry_is_ready(custom) || entry_is_ready(sdk_gateway) || entry_is_ready(account_bridge) {
+        HomeModelReadiness::Ready
+    } else {
+        HomeModelReadiness::Unconfigured
+    }
+}
+
 /// Whether the v2 model picker may load and display catalog entries for a non-custom source.
 ///
-/// Enforces fail-closed gating: blocked, unproven, unsupported, or missing-key sources never
-/// trigger catalog fetches or surface entries in the composer.
+/// Enforces fail-closed gating: blocked, unsupported, missing-release, or missing-key sources
+/// never trigger catalog fetches or surface entries in the composer. `AccountBridgeSourceUnproven`
+/// is allowed solely as a badged candidate once `picker_v2_available` holds (`V53-12` / `R494`).
 #[cfg(any(target_arch = "wasm32", test))]
 #[must_use]
 pub(crate) const fn allow_catalog_in_picker(
@@ -140,6 +249,7 @@ pub(crate) const fn allow_catalog_in_picker(
             RuntimeCapabilityReasonCode::ProviderUnproven
                 | RuntimeCapabilityReasonCode::ProviderExpired
                 | RuntimeCapabilityReasonCode::ProviderDisconnected
+                | RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven
         )
     )
 }
@@ -347,6 +457,34 @@ impl RuntimeCapabilitiesDirectory {
             .is_some_and(|entry| entry.state() == RuntimeCapabilityState::Ready)
     }
 
+    /// True iff the v2 picker should activate (either `model_selection_v2 == Ready`, or
+    /// `Unconfigured(ConfigurationMissing)` paired with verified `AccountBridgeSourceUnproven`).
+    pub(crate) fn picker_v2_enabled(self) -> bool {
+        picker_v2_enabled_for_entries(
+            self.entry(RuntimeCapabilityId::ModelSelectionV2),
+            self.entry(RuntimeCapabilityId::ModelAccountBridge),
+        )
+    }
+
+    /// Non-reactive variant of `picker_v2_enabled`.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn picker_v2_enabled_untracked(self) -> bool {
+        picker_v2_enabled_for_entries(
+            self.entry_untracked(RuntimeCapabilityId::ModelSelectionV2),
+            self.entry_untracked(RuntimeCapabilityId::ModelAccountBridge),
+        )
+    }
+
+    /// Honest Home model-readiness pill state bound to `GET /api/me/capabilities`.
+    pub(crate) fn home_readiness(self) -> HomeModelReadiness {
+        home_model_readiness(
+            self.status.get(),
+            self.entry(RuntimeCapabilityId::ModelCustomV1),
+            self.entry(RuntimeCapabilityId::ModelSdkGateway),
+            self.entry(RuntimeCapabilityId::ModelAccountBridge),
+        )
+    }
+
     /// Guarded one-shot SDK gateway catalog auto-refresh for known connections when the
     /// `model_sdk_gateway` capability is `ProviderUnproven` (or when an active connection has no
     /// cached models yet). Never retries on error.
@@ -451,6 +589,7 @@ mod tests {
                 needs_onboarding: false,
                 provider_unproven: false,
                 provider_expired: false,
+                source_unproven: false,
             }
         );
 
@@ -468,6 +607,7 @@ mod tests {
                 needs_onboarding: true,
                 provider_unproven: false,
                 provider_expired: false,
+                source_unproven: false,
             }
         );
 
@@ -485,6 +625,7 @@ mod tests {
                 needs_onboarding: false,
                 provider_unproven: true,
                 provider_expired: false,
+                source_unproven: false,
             }
         );
 
@@ -503,9 +644,28 @@ mod tests {
                     needs_onboarding: false,
                     provider_unproven: false,
                     provider_expired: true,
+                    source_unproven: false,
                 }
             );
         }
+
+        // AccountBridgeSourceUnproven -> interactive candidate mode with unclosable Caution banner
+        assert_eq!(
+            source_surface_policy(
+                RuntimeCapabilitiesStatus::Ready,
+                Some(entry(
+                    RuntimeCapabilityId::ModelAccountBridge,
+                    RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven,
+                )),
+            ),
+            SourceSurfacePolicy::Interactive {
+                can_refresh_catalog: true,
+                needs_onboarding: true,
+                provider_unproven: false,
+                provider_expired: false,
+                source_unproven: true,
+            }
+        );
 
         // All hard-blocked reasons collapse to ReadOnlyBlocked (zero writes, zero reads)
         for (id, reason) in [
@@ -559,7 +719,7 @@ mod tests {
             ),
             (
                 RuntimeCapabilityId::ModelAccountBridge,
-                RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven,
+                RuntimeCapabilityReasonCode::ReleaseDependencyMissing,
             ),
         ] {
             assert_eq!(
@@ -587,11 +747,19 @@ mod tests {
             RuntimeCapabilityId::ModelSdkGateway,
             RuntimeCapabilityReasonCode::ProviderExpired,
         );
+        let unproven_bridge = entry(
+            RuntimeCapabilityId::ModelAccountBridge,
+            RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven,
+        );
         assert!(allow_catalog_in_picker(Some(ready_sdk), true));
         assert!(allow_catalog_in_picker(Some(unproven_sdk), true));
         assert!(allow_catalog_in_picker(Some(expired_sdk), true));
+        assert!(allow_catalog_in_picker(Some(unproven_bridge), true));
+        assert!(!allow_catalog_in_picker(Some(unproven_bridge), false));
         assert!(!allow_catalog_in_picker(Some(ready_sdk), false));
         assert!(!allow_catalog_in_picker(None, true));
+        assert!(is_account_bridge_source_unproven(Some(unproven_bridge)));
+        assert!(!is_account_bridge_source_unproven(Some(ready_sdk)));
 
         for blocked in [
             entry(
@@ -608,15 +776,91 @@ mod tests {
             ),
             entry(
                 RuntimeCapabilityId::ModelAccountBridge,
-                RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven,
-            ),
-            entry(
-                RuntimeCapabilityId::ModelAccountBridge,
                 RuntimeCapabilityReasonCode::ReleaseDependencyMissing,
             ),
         ] {
             assert!(!allow_catalog_in_picker(Some(blocked), true), "{blocked:?}");
         }
+    }
+
+    #[test]
+    fn picker_v2_and_home_readiness_stay_honest_for_unproven_bridge_and_blocked_hosts() {
+        let v2_ready = entry(
+            RuntimeCapabilityId::ModelSelectionV2,
+            RuntimeCapabilityReasonCode::CurrentChecksAvailable,
+        );
+        let v2_unconf = entry(
+            RuntimeCapabilityId::ModelSelectionV2,
+            RuntimeCapabilityReasonCode::ConfigurationMissing,
+        );
+        let v2_unsupported = entry(
+            RuntimeCapabilityId::ModelSelectionV2,
+            RuntimeCapabilityReasonCode::PlatformUnimplemented,
+        );
+        let bridge_unproven = entry(
+            RuntimeCapabilityId::ModelAccountBridge,
+            RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven,
+        );
+        let bridge_blocked = entry(
+            RuntimeCapabilityId::ModelAccountBridge,
+            RuntimeCapabilityReasonCode::AccountBridgeSourceBlocked,
+        );
+        let sdk_ready = entry(
+            RuntimeCapabilityId::ModelSdkGateway,
+            RuntimeCapabilityReasonCode::CurrentChecksAvailable,
+        );
+        let sdk_missing = entry(
+            RuntimeCapabilityId::ModelSdkGateway,
+            RuntimeCapabilityReasonCode::ModelKeyMissing,
+        );
+        let custom_missing = entry(
+            RuntimeCapabilityId::ModelCustomV1,
+            RuntimeCapabilityReasonCode::ModelKeyMissing,
+        );
+
+        assert!(picker_v2_enabled_for_entries(Some(v2_ready), None));
+        assert!(picker_v2_enabled_for_entries(
+            Some(v2_unconf),
+            Some(bridge_unproven)
+        ));
+        assert!(!picker_v2_enabled_for_entries(
+            Some(v2_unconf),
+            Some(bridge_blocked)
+        ));
+        assert!(!picker_v2_enabled_for_entries(
+            Some(v2_unsupported),
+            Some(bridge_unproven)
+        ));
+        assert!(!picker_v2_enabled_for_entries(None, Some(bridge_unproven)));
+
+        assert_eq!(
+            home_model_readiness(
+                RuntimeCapabilitiesStatus::Loading,
+                None,
+                Some(sdk_ready),
+                None,
+            ),
+            HomeModelReadiness::Hidden
+        );
+        assert_eq!(
+            home_model_readiness(
+                RuntimeCapabilitiesStatus::Ready,
+                Some(custom_missing),
+                Some(sdk_ready),
+                Some(bridge_unproven),
+            ),
+            HomeModelReadiness::Ready
+        );
+        // Unproven bridge alone never pretends M0 ready status on Home.
+        assert_eq!(
+            home_model_readiness(
+                RuntimeCapabilitiesStatus::Ready,
+                Some(custom_missing),
+                Some(sdk_missing),
+                Some(bridge_unproven),
+            ),
+            HomeModelReadiness::Unconfigured
+        );
     }
 
     #[test]
@@ -690,10 +934,12 @@ mod tests {
 
             assert!(!dir.complete(1, Ok(response.clone())));
             assert!(!dir.model_selection_v2_ready_untracked());
+            assert!(!dir.picker_v2_enabled_untracked());
 
             assert!(dir.complete(2, Ok(response)));
             assert_eq!(dir.status.get_untracked(), RuntimeCapabilitiesStatus::Ready);
             assert!(dir.model_selection_v2_ready_untracked());
+            assert!(dir.picker_v2_enabled_untracked());
             assert_eq!(
                 dir.entry_untracked(RuntimeCapabilityId::ModelSdkGateway)
                     .map(RuntimeCapabilityEntry::state),

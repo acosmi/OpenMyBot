@@ -163,12 +163,10 @@ use openmybot_contracts::sandboxed::{
     SaveSandboxedComponentRequest, is_sandboxed_component_name,
 };
 #[cfg(target_arch = "wasm32")]
+use openmybot_contracts::sdk_gateway_login::DisconnectSdkGatewayConnectionBody;
 use openmybot_contracts::sdk_gateway_login::{
-    BeginSdkGatewayLogin, DisconnectSdkGatewayConnectionBody,
-};
-use openmybot_contracts::sdk_gateway_login::{
-    SdkGatewayConnectionList, SdkGatewayDisconnected, SdkGatewayLogin,
-    valid_sdk_gateway_connection_name, valid_sdk_gateway_uuid,
+    BeginSdkGatewayLogin, SdkGatewayConnectionList, SdkGatewayDisconnected, SdkGatewayLogin,
+    valid_sdk_gateway_uuid,
 };
 #[cfg(target_arch = "wasm32")]
 use openmybot_contracts::sdk_gateway_model_catalog::RefreshSdkGatewayModelCatalogBody;
@@ -1999,10 +1997,12 @@ pub async fn list_sdk_gateway_connections() -> Result<SdkGatewayConnectionList, 
 
 /// Begin one host-memory SDK gateway OAuth login task (`POST /api/me/sdk-gateway-logins`).
 pub async fn begin_sdk_gateway_login(name: &str) -> Result<SdkGatewayLogin, ApiError> {
-    let trimmed = name.trim();
-    if !valid_sdk_gateway_connection_name(trimmed) {
+    let candidate = BeginSdkGatewayLogin {
+        name: name.to_owned(),
+    };
+    let Some(trimmed) = candidate.trimmed_name() else {
         return Err(ApiError::NotSubmitted);
-    }
+    };
     #[cfg(target_arch = "wasm32")]
     {
         use crate::api::request::Request;
