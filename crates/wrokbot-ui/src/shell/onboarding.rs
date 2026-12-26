@@ -584,6 +584,16 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
         _ = poll_epoch.try_set(cancel_epoch);
         leptos::task::spawn_local(async move {
             let result = cancel_sdk_gateway_login(&current.login_id).await;
+            if poll_epoch.try_get_untracked() != Some(cancel_epoch) {
+                if let Ok(login) = &result
+                    && login.state == SdkGatewayLoginState::Enrolled
+                    && let Some(dir) = caps
+                {
+                    dir.bump_v2_catalog();
+                    dir.reload();
+                }
+                return;
+            }
             _ = login_busy.try_set(false);
             if should_clear_card_login_on_cancel(&result) {
                 _ = active_login.try_set(None);
