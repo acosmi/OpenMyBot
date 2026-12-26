@@ -3751,8 +3751,9 @@ summary::-webkit-details-marker {
 .ob-account-copy { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; gap: 1px; }
 .ob-account-primary { font-size: var(--text-base); font-weight: 600; color: var(--fg); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .ob-account-secondary { font-size: var(--text-xs); color: var(--fg-muted); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ob-account-card-wrap { display: grid; gap: 6px; }
 .ob-account-card-unauth { display: grid; gap: 6px; padding: 8px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-subtle); }
-.ob-account-card-unauth-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.ob-account-card-unauth-row { position: relative; display: flex; align-items: center; gap: 6px; min-width: 0; }
 .ob-account-card-unauth-row > .ob-button { flex: 1 1 auto; min-width: 0; justify-content: center; }
 .ob-account-card-more > summary { justify-content: center; width: var(--size-control-md); height: var(--size-control-md); min-height: var(--size-control-md); padding: 0; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-pane); }
 .ob-account-card-more .ob-account-panel { inset-inline-start: auto; inset-inline-end: 0; }
@@ -3766,6 +3767,9 @@ summary::-webkit-details-marker {
 
 .ob-account-chevron { margin-inline-start: auto; color: var(--fg-muted); flex: 0 0 auto; }
 .ob-account-panel { position: absolute; inset-block-end: calc(100% + 6px); inset-inline-start: 0; z-index: var(--z-menu); width: 260px; max-width: calc(100vw - 24px); max-height: 70dvh; overflow: auto; display: grid; gap: 4px; }
+.ob-sidebar-nav[data-mobile] .ob-account-panel { width: 100%; max-width: none; }
+.ob-sidebar-nav[data-mobile] .ob-account-card-more { position: static; }
+.ob-sidebar-nav[data-mobile] .ob-account-card-more .ob-account-panel { inset-inline: 0; width: auto; }
 .ob-account-panel .ob-sidebar-preferences { padding: 9px; border-block: 1px solid var(--border); }
 .ob-account-panel .ob-segmented-button { display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; padding-inline: 4px; white-space: nowrap; }
 .ob-account-panel .ob-button { justify-content: flex-start; }

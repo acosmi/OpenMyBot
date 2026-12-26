@@ -1382,7 +1382,7 @@
     "gateway_signin_acosmi": "Acosmi にサインイン",
     "gateway_signin_hint": "システムブラウザで Acosmi アカウントにサインインし、利用可能なモデルと利用枠を同期します。",
     "gateway_advanced_custom_name": "詳細設定：カスタム接続名",
-    "gateway_login_enrolled_confirm_refresh": "Acosmi アカウントを接続しました。ローカル確認を完了してから「カタログを更新」をクリックしてください。",
+    "gateway_login_enrolled_confirm_refresh": "Acosmi アカウントを接続しました。ローカル確認を完了してから「モデルを更新」をクリックしてください。",
     "bridge_source_unproven_banner": "アカウントブリッジプラグインは署名とハンドシェイク検証を通過し、このビルドで 6 コネクタ実機検証待ちです。このソースのモデルは「未検証候補」として表示されます。",
     "bridge_unproven_candidate_badge": "未検証候補"
   },

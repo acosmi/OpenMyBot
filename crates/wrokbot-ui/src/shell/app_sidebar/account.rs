@@ -11,10 +11,8 @@ use openmybot_contracts::people::CurrentUser;
 use openmybot_contracts::runtime_capabilities::RuntimeCapabilityId;
 #[cfg(any(target_arch = "wasm32", test))]
 use openmybot_contracts::sdk_gateway_login::{
-    SdkGatewayConnectionState, SdkGatewayConnectionSummary,
+    SdkGatewayConnectionState, SdkGatewayConnectionSummary, SdkGatewayLogin, SdkGatewayLoginState,
 };
-#[cfg(target_arch = "wasm32")]
-use openmybot_contracts::sdk_gateway_login::{SdkGatewayLogin, SdkGatewayLoginState};
 #[cfg(target_arch = "wasm32")]
 use openmybot_contracts::sdk_gateway_model_catalog::SdkGatewayQuotaSummaryResponse;
 
@@ -163,12 +161,45 @@ enum CardQuotaState {
     Failed,
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CardLoginNotice {
+pub(crate) enum CardLoginNotice {
     State(SdkGatewayLoginState),
     ConfirmRefresh,
+    FreshAuthRequired,
     Failed,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) const fn card_login_error_notice(error: crate::api::ApiError) -> CardLoginNotice {
+    match error {
+        crate::api::ApiError::LocalConfirmationRequired
+        | crate::api::ApiError::Forbidden
+        | crate::api::ApiError::Unauthorized => CardLoginNotice::FreshAuthRequired,
+        _ => CardLoginNotice::Failed,
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) fn card_login_refresh_notice<T>(
+    result: &Result<T, crate::api::ApiError>,
+) -> Option<CardLoginNotice> {
+    match result {
+        Err(crate::api::ApiError::LocalConfirmationRequired) => {
+            Some(CardLoginNotice::ConfirmRefresh)
+        }
+        Ok(_) | Err(_) => None,
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) fn should_clear_card_login_on_cancel(
+    result: &Result<SdkGatewayLogin, crate::api::ApiError>,
+) -> bool {
+    matches!(result, Ok(_) | Err(crate::api::ApiError::NotFound))
 }
 
 /// Zone 2 full-width Account Card (`compact_rail = false`) or Zone 1 rail-collapsed fallback
@@ -205,6 +236,8 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
     let gateway_connections = RwSignal::new(Vec::<SdkGatewayConnectionSummary>::new());
     #[cfg(target_arch = "wasm32")]
     let quota_state = RwSignal::new(CardQuotaState::Idle);
+    #[cfg(target_arch = "wasm32")]
+    let quota_connection_id = RwSignal::new(None::<String>);
     #[cfg(target_arch = "wasm32")]
     let quota_epoch = RwSignal::new(0_u64);
     #[cfg(target_arch = "wasm32")]
@@ -244,6 +277,8 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
             let _catalog_epoch = caps.map(|dir| dir.v2_catalog_epoch.get());
             if !interactive {
                 gateway_connections.set(Vec::new());
+                quota_connection_id.set(None);
+                quota_epoch.update(|e| *e = e.saturating_add(1));
                 quota_state.set(CardQuotaState::Idle);
                 return;
             }
@@ -253,6 +288,14 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
                 if let Ok(list) = list_sdk_gateway_connections().await
                     && read_epoch.try_get_untracked() == Some(epoch)
                 {
+                    let next_operable_id = primary_gateway_connection(&list.connections)
+                        .filter(|row| gateway_connection_operable(row))
+                        .map(|row| row.connection_id.clone());
+                    if quota_connection_id.get_untracked() != next_operable_id {
+                        quota_connection_id.set(next_operable_id);
+                        quota_epoch.update(|e| *e = e.saturating_add(1));
+                        quota_state.set(CardQuotaState::Idle);
+                    }
                     gateway_connections.set(list.connections);
                 }
             });
@@ -272,14 +315,19 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
         if !opened {
             return;
         }
+        if login_notice.get_untracked() == Some(CardLoginNotice::ConfirmRefresh) {
+            login_notice.set(None);
+        }
         let Some(conn_id) = gateway_connections.with_untracked(|rows| {
             primary_gateway_connection(rows)
                 .filter(|row| gateway_connection_operable(row))
                 .map(|row| row.connection_id.clone())
         }) else {
+            quota_connection_id.set(None);
             quota_state.set(CardQuotaState::Idle);
             return;
         };
+        quota_connection_id.set(Some(conn_id.clone()));
         let epoch = quota_epoch.get_untracked().saturating_add(1);
         quota_epoch.set(epoch);
         quota_state.set(CardQuotaState::Loading);
@@ -303,19 +351,12 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
                     row.connection_id.eq_ignore_ascii_case(&enrolled_id)
                         && gateway_connection_operable(row)
                 }) {
-                    match refresh_sdk_gateway_model_catalog(&conn.connection_id, conn.revision)
-                        .await
-                    {
-                        Ok(_) => login_notice.set(None),
-                        Err(crate::api::ApiError::LocalConfirmationRequired) => {
-                            crate::local_confirmation::prompt_if_required(
-                                local_confirmation,
-                                crate::api::ApiError::LocalConfirmationRequired,
-                            );
-                            login_notice.set(Some(CardLoginNotice::ConfirmRefresh));
-                        }
-                        Err(_) => login_notice.set(None),
+                    let refresh_result =
+                        refresh_sdk_gateway_model_catalog(&conn.connection_id, conn.revision).await;
+                    if let Err(error) = &refresh_result {
+                        crate::local_confirmation::prompt_if_required(local_confirmation, *error);
                     }
+                    login_notice.set(card_login_refresh_notice(&refresh_result));
                 }
                 gateway_connections.set(list.connections);
             }
@@ -350,9 +391,7 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
                     let now_ms = js_sys::Date::now();
                     match poll_step_decision(&snapshot, now_ms, final_poll_done) {
                         PollDecision::ScheduleNext(delay_ms) => {
-                            let state = snapshot.state;
                             active_login.set(Some(snapshot));
-                            login_notice.set(Some(CardLoginNotice::State(state)));
                             schedule_timeout(delay_ms, move || {
                                 poll_card_login(
                                     login_id,
@@ -438,9 +477,7 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
                             login_notice.set(Some(CardLoginNotice::State(login.state)));
                         }
                     } else {
-                        let state = login.state;
                         active_login.set(Some(login));
-                        login_notice.set(Some(CardLoginNotice::State(state)));
                         schedule_timeout(LOGIN_POLL_INTERVAL_MS, move || {
                             poll_card_login(
                                 login_id,
@@ -457,7 +494,7 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
                 }
                 Err(error) => {
                     crate::local_confirmation::prompt_if_required(local_confirmation, error);
-                    login_notice.set(Some(CardLoginNotice::Failed));
+                    login_notice.set(Some(card_login_error_notice(error)));
                 }
             }
         });
@@ -477,9 +514,11 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
         leptos::task::spawn_local_scoped_with_cancellation(async move {
             let result = cancel_sdk_gateway_login(&current.login_id).await;
             login_busy.set(false);
+            if should_clear_card_login_on_cancel(&result) {
+                active_login.set(None);
+            }
             match result {
                 Ok(login) => {
-                    active_login.set(None);
                     if login.state == SdkGatewayLoginState::Enrolled
                         && let Some(conn_id) = login.connection_id
                     {
@@ -490,10 +529,20 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
                 }
                 Err(error) => {
                     crate::local_confirmation::prompt_if_required(local_confirmation, error);
-                    if error == crate::api::ApiError::NotFound {
-                        active_login.set(None);
-                    } else {
-                        login_notice.set(Some(CardLoginNotice::Failed));
+                    login_notice.set(Some(card_login_error_notice(error)));
+                    if error != crate::api::ApiError::NotFound && !current.state.is_terminal() {
+                        schedule_timeout(LOGIN_POLL_INTERVAL_MS, move || {
+                            poll_card_login(
+                                current.login_id,
+                                cancel_epoch,
+                                false,
+                                poll_epoch,
+                                active_login,
+                                login_notice,
+                                caps,
+                                finalize_card_enrolled,
+                            );
+                        });
                     }
                 }
             }
@@ -604,21 +653,69 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
     let panel_unauth = render_panel_body;
     let panel_card = render_panel_body;
 
+    #[cfg(target_arch = "wasm32")]
+    let render_login_notice = move |notice: CardLoginNotice| {
+        let (tone, text) = match notice {
+            CardLoginNotice::ConfirmRefresh => (
+                NoticeTone::Status,
+                t_string!(i18n, models.gateway_login_enrolled_confirm_refresh),
+            ),
+            CardLoginNotice::FreshAuthRequired => (
+                NoticeTone::Error,
+                t_string!(i18n, models.gateway_write_forbidden),
+            ),
+            CardLoginNotice::State(SdkGatewayLoginState::Cancelled) => (
+                NoticeTone::Status,
+                t_string!(i18n, models.gateway_login_cancelled),
+            ),
+            CardLoginNotice::State(SdkGatewayLoginState::Expired) => (
+                NoticeTone::Caution,
+                t_string!(i18n, models.gateway_login_expired),
+            ),
+            CardLoginNotice::State(SdkGatewayLoginState::Denied) => (
+                NoticeTone::Caution,
+                t_string!(i18n, models.gateway_login_denied),
+            ),
+            CardLoginNotice::State(SdkGatewayLoginState::Unknown) => (
+                NoticeTone::Error,
+                t_string!(i18n, models.gateway_login_unknown),
+            ),
+            CardLoginNotice::State(_) | CardLoginNotice::Failed => (
+                NoticeTone::Error,
+                t_string!(i18n, models.gateway_login_failed),
+            ),
+        };
+        view! {
+            <Notice tone=tone presentation=NoticePresentation::Inline>
+                {text}
+            </Notice>
+        }
+    };
+
     view! {
         <Show
             when=move || show_desktop_signin_card.get()
             fallback=move || {
                 view! {
-                    <details
-                        class="ob-account-disclosure"
-                        data-card=(!compact_rail).then_some("true")
-                        on:keydown=crate::primitives::dismiss_disclosure
-                        on:click=crate::primitives::dismiss_disclosure_link
-                        on:toggle=move |_event| {
-                            #[cfg(target_arch = "wasm32")]
-                            load_quota_on_open(_event);
-                        }
-                    >
+                    <div class="ob-account-card-wrap">
+                        {#[cfg(target_arch = "wasm32")]
+                        {
+                            move || {
+                                (!compact_rail
+                                    && login_notice.get() == Some(CardLoginNotice::ConfirmRefresh))
+                                .then(|| render_login_notice(CardLoginNotice::ConfirmRefresh))
+                            }
+                        }}
+                        <details
+                            class="ob-account-disclosure"
+                            data-card=(!compact_rail).then_some("true")
+                            on:keydown=crate::primitives::dismiss_disclosure
+                            on:click=crate::primitives::dismiss_disclosure_link
+                            on:toggle=move |_event| {
+                                #[cfg(target_arch = "wasm32")]
+                                load_quota_on_open(_event);
+                            }
+                        >
                         <summary
                             aria-label=move || t_string!(i18n, shell.account_menu).to_owned()
                             title=move || t_string!(i18n, shell.account_menu).to_owned()
@@ -704,7 +801,8 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
                             })}
                         </summary>
                         {panel_card()}
-                    </details>
+                        </details>
+                    </div>
                 }
             }
         >
@@ -766,36 +864,8 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
                                 </Button>
                             </div>
                         </Show>
-                        <Show when=move || active_login.get().is_none() && login_notice.get().is_some()>
-                            {move || login_notice.get().map(|notice| {
-                                let (tone, text) = match notice {
-                                    CardLoginNotice::ConfirmRefresh => (
-                                        NoticeTone::Status,
-                                        t_string!(i18n, models.gateway_login_enrolled_confirm_refresh),
-                                    ),
-                                    CardLoginNotice::State(SdkGatewayLoginState::Cancelled) => (
-                                        NoticeTone::Status,
-                                        t_string!(i18n, models.gateway_login_cancelled),
-                                    ),
-                                    CardLoginNotice::State(SdkGatewayLoginState::Expired) => (
-                                        NoticeTone::Caution,
-                                        t_string!(i18n, models.gateway_login_expired),
-                                    ),
-                                    CardLoginNotice::State(SdkGatewayLoginState::Denied) => (
-                                        NoticeTone::Caution,
-                                        t_string!(i18n, models.gateway_login_denied),
-                                    ),
-                                    CardLoginNotice::State(_) | CardLoginNotice::Failed => (
-                                        NoticeTone::Error,
-                                        t_string!(i18n, models.gateway_login_failed),
-                                    ),
-                                };
-                                view! {
-                                    <Notice tone=tone presentation=NoticePresentation::Inline>
-                                        {text}
-                                    </Notice>
-                                }
-                            })}
+                        <Show when=move || login_notice.get().is_some()>
+                            {move || login_notice.get().map(render_login_notice)}
                         </Show>
                     }
                 }}
@@ -821,9 +891,13 @@ mod tests {
     };
 
     use super::{
+        CardLoginNotice, card_login_error_notice, card_login_refresh_notice,
         gateway_connection_operable, is_section_path, primary_gateway_connection,
-        split_profile_summary,
+        should_clear_card_login_on_cancel, split_profile_summary,
     };
+    use crate::api::ApiError;
+    use openmybot_contracts::sdk_gateway_login::{SdkGatewayLogin, SdkGatewayLoginState};
+    use time::OffsetDateTime;
 
     #[test]
     fn a_section_is_current_on_its_root_and_pages_beneath_it_only() {
@@ -879,5 +953,47 @@ mod tests {
             Some(auth_required.connection_id.as_str())
         );
         assert!(primary_gateway_connection(&[]).is_none());
+    }
+
+    #[test]
+    fn card_login_error_and_cancel_helpers_preserve_focus_loss_confirmation_flow() {
+        assert_eq!(
+            card_login_error_notice(ApiError::LocalConfirmationRequired),
+            CardLoginNotice::FreshAuthRequired
+        );
+        assert_eq!(
+            card_login_error_notice(ApiError::Forbidden),
+            CardLoginNotice::FreshAuthRequired
+        );
+        assert_eq!(
+            card_login_error_notice(ApiError::Unauthorized),
+            CardLoginNotice::FreshAuthRequired
+        );
+        assert_eq!(
+            card_login_error_notice(ApiError::Network),
+            CardLoginNotice::Failed
+        );
+
+        let cancelled = SdkGatewayLogin {
+            login_id: "01234567-89ab-4def-8123-456789abcdef".to_owned(),
+            state: SdkGatewayLoginState::Cancelled,
+            expires_at: OffsetDateTime::UNIX_EPOCH,
+            connection_id: None,
+        };
+        assert!(should_clear_card_login_on_cancel(&Ok(cancelled)));
+        assert!(should_clear_card_login_on_cancel(&Err(ApiError::NotFound)));
+        assert!(!should_clear_card_login_on_cancel(&Err(
+            ApiError::LocalConfirmationRequired
+        )));
+        assert!(!should_clear_card_login_on_cancel(&Err(ApiError::Network)));
+        assert_eq!(
+            card_login_refresh_notice::<()>(&Err(ApiError::LocalConfirmationRequired)),
+            Some(CardLoginNotice::ConfirmRefresh)
+        );
+        assert_eq!(card_login_refresh_notice(&Ok(())), None);
+        assert_eq!(
+            CardLoginNotice::State(SdkGatewayLoginState::Expired),
+            CardLoginNotice::State(SdkGatewayLoginState::Expired)
+        );
     }
 }

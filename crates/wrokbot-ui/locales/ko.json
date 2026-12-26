@@ -1382,7 +1382,7 @@
     "gateway_signin_acosmi": "Acosmi 로그인",
     "gateway_signin_hint": "시스템 브라우저에서 Acosmi 계정에 로그인하고 사용 가능한 모델과 구독 할당량을 동기화합니다.",
     "gateway_advanced_custom_name": "고급: 사용자 지정 연결 이름",
-    "gateway_login_enrolled_confirm_refresh": "Acosmi 계정이 연결되었습니다. 로컬 확인을 완료한 뒤 모델 새로고침을 클릭하세요.",
+    "gateway_login_enrolled_confirm_refresh": "Acosmi 계정이 연결되었습니다. 로컬 확인을 완료한 뒤 '모델 새로 고침'을 클릭하세요.",
     "bridge_source_unproven_banner": "계정 브리지 플러그인이 서명 및 핸드셰이크 검증을 통과했으며 이 빌드에서 6개 커넥터 실기기 검증을 기다리고 있습니다. 이 소스의 모델은 '미검증 후보'로 표시됩니다.",
     "bridge_unproven_candidate_badge": "미검증 후보"
   },
