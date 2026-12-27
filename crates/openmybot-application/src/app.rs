@@ -844,6 +844,14 @@ where
                 )
                 .await?,
             )),
+            AppCommand::PrewarmSdkGatewayLogin => {
+                crate::sdk_gateway_login::prewarm_sdk_gateway_login(
+                    self.sdk_gateway_login.as_deref(),
+                    auth,
+                )
+                .await?;
+                Ok(AppReply::SdkGatewayLoginPrewarmed)
+            }
             AppCommand::GetSdkGatewayLogin { login_id } => Ok(AppReply::SdkGatewayLogin(
                 crate::sdk_gateway_login::get_sdk_gateway_login(
                     self.sdk_gateway_login.as_deref(),
@@ -2783,6 +2791,10 @@ mod tests {
                     name: "Work".to_owned(),
                 }),
                 "begin_sdk_gateway_login",
+            ),
+            (
+                AppCommand::PrewarmSdkGatewayLogin,
+                "prewarm_sdk_gateway_login",
             ),
             (
                 AppCommand::GetSdkGatewayLogin {

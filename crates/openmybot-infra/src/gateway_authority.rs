@@ -29,7 +29,7 @@ use crate::gateway_transport::{
     GatewayHttpOutcomes, GatewayModelWire, GatewayOAuthEndpoints, GatewayOAuthProfile,
     GatewayTransportFactory, GatewayTransportLimits, VerifiedGatewayEndpoints,
 };
-use crate::net::safe_http::SafeDialer;
+use crate::net::safe_http::{SafeDialer, SafeHttpKeepAliveSlot};
 use crate::vault::CredentialRecordVault;
 
 use fence::EnrollmentFence;
@@ -183,6 +183,7 @@ pub struct PostgresGatewayAccounts {
     dialer: SafeDialer,
     origin: String,
     recovery_gate: crate::recovery_control::RecoveryReadGate,
+    keep_alive_slot: Option<SafeHttpKeepAliveSlot>,
 }
 
 impl PostgresGatewayAccounts {
@@ -213,7 +214,19 @@ impl PostgresGatewayAccounts {
             dialer,
             origin,
             recovery_gate,
+            keep_alive_slot: None,
         })
+    }
+
+    /// Enable the Desktop Local single-slot non-streaming HTTP/1.1 Keep-Alive lease shared across
+    /// short-lived `GatewayTransportFactory` instances (`spec revision R495`).
+    ///
+    /// Deliberately opt-in and enabled ONLY during Desktop Local application assembly; `new()`
+    /// leaves it `None` so Server paths and standard unit tests never reuse connections.
+    #[must_use]
+    pub fn with_desktop_keep_alive_slot(mut self) -> Self {
+        self.keep_alive_slot = Some(SafeHttpKeepAliveSlot::new());
+        self
     }
 
     /// The same gate for the enrollment header fences built outside this owner.
@@ -247,7 +260,8 @@ impl PostgresGatewayAccounts {
             endpoints,
             GatewayTransportLimits::new(Duration::from_secs(30), 64 * 1024 * 1024)
                 .map_err(|_| GatewayAuthorityError::InvalidInput)?,
-        ))
+        )
+        .with_keep_alive_slot(self.keep_alive_slot.clone()))
     }
 
     /// Construct a bounded account metadata client over the sole reviewed transport without exposing SDK types.
@@ -617,6 +631,7 @@ impl PostgresGatewayAccounts {
             GatewayTransportLimits::new(Duration::from_secs(30), 64 * 1024 * 1024)
                 .map_err(|_| GatewayAuthorityError::InvalidInput)?,
         )
+        .with_keep_alive_slot(self.keep_alive_slot.clone())
         .for_operation(authority, outcomes, deadline, stall)
         .map_err(|_| GatewayAuthorityError::InvalidInput)
     }

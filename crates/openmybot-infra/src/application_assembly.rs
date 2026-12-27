@@ -571,7 +571,8 @@ async fn assemble_with_automation(
                         &sdk_gateway_origin,
                         recovery_gate.clone(),
                     )
-                    .map_err(|_| fail("sdk_gateway_accounts"))?,
+                    .map_err(|_| fail("sdk_gateway_accounts"))?
+                    .with_desktop_keep_alive_slot(),
                 );
                 let journal_runtime = Arc::new(
                     crate::gateway_authorization::journal::GatewayAuthorizationJournalRuntimeOwner::new(

@@ -434,6 +434,7 @@ async fn server_exposes_no_sdk_gateway_login_http_routes_and_returns_503_for_all
             "/api/me/sdk-gateway-logins",
             json!({"name": "Work"}).to_string(),
         ),
+        ("POST", "/api/me/sdk-gateway-logins/prewarm", String::new()),
         (
             "GET",
             &format!("/api/me/sdk-gateway-logins/{id}"),
@@ -489,6 +490,7 @@ async fn server_exposes_no_sdk_gateway_login_http_routes_and_returns_503_for_all
         AppCommand::BeginSdkGatewayLogin(BeginSdkGatewayLogin {
             name: "Work".to_owned(),
         }),
+        AppCommand::PrewarmSdkGatewayLogin,
         AppCommand::GetSdkGatewayLogin {
             login_id: id.to_owned(),
         },

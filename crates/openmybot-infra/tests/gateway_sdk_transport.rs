@@ -1124,3 +1124,293 @@ async fn actual_sdk_quota_summary_enforces_exact_endpoint_framing_and_64k_cap() 
     redirect_target.stop().await;
     f.stop().await;
 }
+
+#[tokio::test]
+async fn r495_gateway_transport_keep_alive_reuses_and_cancel_mid_body_drops_slot() {
+    use acosmi::core::{HttpContext, HttpPurpose, HttpRequest};
+
+    let root = CertificateDer::from(STANDARD.decode(TEST_CA_DER_BASE64).unwrap());
+    let leaf = CertificateDer::from(STANDARD.decode(TEST_LEAF_DER_BASE64).unwrap());
+    let key = PrivateKeyDer::try_from(STANDARD.decode(TEST_KEY_DER_BASE64).unwrap()).unwrap();
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![leaf], key)
+    .unwrap();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let accept_clone = Arc::clone(&accept_count);
+    let slow_body_gate = Arc::new(tokio::sync::Notify::new());
+    let slow_body_gate_srv = Arc::clone(&slow_body_gate);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            accept_clone.fetch_add(1, Ordering::SeqCst);
+            let acceptor = acceptor.clone();
+            let gate = Arc::clone(&slow_body_gate_srv);
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                loop {
+                    let mut buf = vec![0u8; 4096];
+                    let mut filled = 0usize;
+                    let mut closed = false;
+                    while filled < buf.len() {
+                        match tls.read(&mut buf[filled..]).await {
+                            Ok(0) => {
+                                closed = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                filled += n;
+                                if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if closed || filled == 0 {
+                        break;
+                    }
+                    let req_text = String::from_utf8_lossy(&buf[..filled]);
+                    let first_line = req_text.lines().next().unwrap_or("");
+                    if first_line
+                        .starts_with("GET /.well-known/oauth-authorization-server/desktop ")
+                        || first_line
+                            .starts_with("GET /.well-known/oauth-authorization-server/web ")
+                    {
+                        let body = b"{\"ok\":1}";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                            body.len()
+                        );
+                        if tls.write_all(resp.as_bytes()).await.is_err()
+                            || tls.write_all(body).await.is_err()
+                            || tls.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    } else if first_line.starts_with("GET /api/v4/managed-models ") {
+                        // Send headers + partial body, then pause so caller cancels mid-body.
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: keep-alive\r\n\r\n{\"part\":";
+                        let _ = tls.write_all(resp.as_bytes()).await;
+                        let _ = tls.flush().await;
+                        gate.notified().await;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let origin = format!("https://idp.test:{}", address.port());
+    let policy = EgressPolicy::new(CidrAllowlist::parse_exact(vec!["127.0.0.1/32"]).unwrap());
+    let resolver = Arc::new(LocalResolver {
+        address,
+        expected_host: "idp.test".into(),
+        calls: AtomicUsize::new(0),
+        fail_after_first: false,
+    });
+    let dialer = SafeDialer::with_extra_roots(policy, resolver, [root]).unwrap();
+    let oauth = GatewayOAuthEndpoints::new(
+        GatewayOAuthProfile::Desktop,
+        &format!("{origin}/oauth/desktop/register"),
+        &format!("{origin}/oauth/desktop/token"),
+        Some(&format!("{origin}/oauth/desktop/revoke")),
+    )
+    .unwrap();
+    let endpoints = VerifiedGatewayEndpoints::new(&origin, None, Some(oauth)).unwrap();
+    let factory = GatewayTransportFactory::new(
+        dialer.clone(),
+        endpoints,
+        GatewayTransportLimits::new(Duration::from_secs(5), 64 * 1024).unwrap(),
+    )
+    .with_desktop_keep_alive();
+
+    let authority: Arc<dyn GatewayHttpAuthority> = Arc::new(Fence::default());
+    let outcomes: Arc<dyn GatewayHttpOutcomes> = Arc::new(Outcomes::default());
+
+    // 1. Operation #1 opens TLS connection #1 and returns it to shared slot on body EOF.
+    let t1 = factory
+        .for_operation(
+            Arc::clone(&authority),
+            Arc::clone(&outcomes),
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    let mut resp1 = t1
+        .execute(
+            HttpRequest {
+                method: http::Method::GET,
+                url: url::Url::parse(&format!(
+                    "{origin}/.well-known/oauth-authorization-server/desktop"
+                ))
+                .unwrap(),
+                headers: http::HeaderMap::new(),
+                body: Vec::new(),
+                context: HttpContext::buffered(HttpPurpose::OAuthDiscovery, 5_000),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    while let Some(chunk) = resp1.body.next().await {
+        chunk.unwrap();
+    }
+    assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+    // 2. Cloned factory / Operation #2 reuses the EXACT SAME TLS connection (accept_count == 1).
+    let t2 = factory
+        .clone()
+        .for_operation(
+            Arc::clone(&authority),
+            Arc::clone(&outcomes),
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    let mut resp2 = t2
+        .execute(
+            HttpRequest {
+                method: http::Method::GET,
+                url: url::Url::parse(&format!(
+                    "{origin}/.well-known/oauth-authorization-server/desktop"
+                ))
+                .unwrap(),
+                headers: http::HeaderMap::new(),
+                body: Vec::new(),
+                context: HttpContext::buffered(HttpPurpose::OAuthDiscovery, 5_000),
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    while let Some(chunk) = resp2.body.next().await {
+        chunk.unwrap();
+    }
+    assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+    // 3. Mid-body CancellationToken::cancel() on reused connection MUST NOT park it back in slot.
+    let cancel = CancellationToken::new();
+    let t3 = factory
+        .clone()
+        .for_operation(
+            Arc::clone(&authority),
+            Arc::clone(&outcomes),
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    let mut resp3 = t3
+        .execute(raw_catalogue(&origin), cancel.clone())
+        .await
+        .unwrap();
+    let first_chunk = resp3.body.next().await.unwrap().unwrap();
+    assert_eq!(&first_chunk[..], b"{\"part\":");
+    cancel.cancel();
+    let next = resp3.body.next().await;
+    assert!(matches!(next, Some(Err(_))));
+    drop(resp3);
+    assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+    // 4. Subsequent request dials fresh TLS connection #2 cleanly, and #5 reuses #2.
+    for expected_accepts in [2usize, 2] {
+        let t = factory
+            .clone()
+            .for_operation(
+                Arc::clone(&authority),
+                Arc::clone(&outcomes),
+                Instant::now() + Duration::from_secs(5),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        let mut resp = t
+            .execute(
+                HttpRequest {
+                    method: http::Method::GET,
+                    url: url::Url::parse(&format!(
+                        "{origin}/.well-known/oauth-authorization-server/desktop"
+                    ))
+                    .unwrap(),
+                    headers: http::HeaderMap::new(),
+                    body: Vec::new(),
+                    context: HttpContext::buffered(HttpPurpose::OAuthDiscovery, 5_000),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        while let Some(chunk) = resp.body.next().await {
+            chunk.unwrap();
+        }
+        assert_eq!(accept_count.load(Ordering::SeqCst), expected_accepts);
+    }
+
+    // 5. Web/Server OAuth profile ignores with_desktop_keep_alive() and never reuses sockets.
+    let web_oauth = GatewayOAuthEndpoints::new(
+        GatewayOAuthProfile::Web,
+        &format!("{origin}/oauth/web/register"),
+        &format!("{origin}/oauth/web/token"),
+        Some(&format!("{origin}/oauth/web/revoke")),
+    )
+    .unwrap();
+    let web_endpoints = VerifiedGatewayEndpoints::new(&origin, None, Some(web_oauth)).unwrap();
+    let web_factory = GatewayTransportFactory::new(
+        dialer,
+        web_endpoints,
+        GatewayTransportLimits::new(Duration::from_secs(5), 64 * 1024).unwrap(),
+    )
+    .with_desktop_keep_alive();
+    for expected_accepts in [3usize, 4] {
+        let t = web_factory
+            .clone()
+            .for_operation(
+                Arc::clone(&authority),
+                Arc::clone(&outcomes),
+                Instant::now() + Duration::from_secs(5),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        let mut resp = t
+            .execute(
+                HttpRequest {
+                    method: http::Method::GET,
+                    url: url::Url::parse(&format!(
+                        "{origin}/.well-known/oauth-authorization-server/web"
+                    ))
+                    .unwrap(),
+                    headers: http::HeaderMap::new(),
+                    body: Vec::new(),
+                    context: HttpContext::buffered(HttpPurpose::OAuthDiscovery, 5_000),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        while let Some(chunk) = resp.body.next().await {
+            chunk.unwrap();
+        }
+        assert_eq!(accept_count.load(Ordering::SeqCst), expected_accepts);
+    }
+
+    slow_body_gate.notify_waiters();
+    server.abort();
+}

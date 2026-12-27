@@ -32,6 +32,10 @@ pub trait SdkGatewayLoginAdministration: Send + Sync {
         input: BeginSdkGatewayLogin,
     ) -> Result<SdkGatewayLogin, AppError>;
 
+    /// Statelessly warm the Desktop Local SDK gateway connection without creating an attempt,
+    /// caching metadata, or launching a browser (`spec revision R495`).
+    async fn prewarm_login(&self, auth: &AuthContext) -> Result<(), AppError>;
+
     /// Poll one host-memory login task owned by the current actor.
     async fn get_login(
         &self,
@@ -70,6 +74,10 @@ impl SdkGatewayLoginAdministration for NoSdkGatewayLoginAdministration {
         _auth: &AuthContext,
         _input: BeginSdkGatewayLogin,
     ) -> Result<SdkGatewayLogin, AppError> {
+        Err(unavailable())
+    }
+
+    async fn prewarm_login(&self, _auth: &AuthContext) -> Result<(), AppError> {
         Err(unavailable())
     }
 
@@ -128,6 +136,16 @@ pub async fn begin_sdk_gateway_login(
         return Err(unavailable());
     }
     Ok(reply)
+}
+
+/// Dispatch helper: statelessly warm the Desktop Local SDK gateway connection or fail closed (503).
+pub async fn prewarm_sdk_gateway_login(
+    port: Option<&dyn SdkGatewayLoginAdministration>,
+    auth: &AuthContext,
+) -> Result<(), AppError> {
+    let port = port.ok_or_else(unavailable)?;
+    require_actor(auth)?;
+    port.prewarm_login(auth).await
 }
 
 /// Dispatch helper: poll a host-memory SDK gateway login task or fail closed (503).
@@ -259,6 +277,10 @@ mod tests {
             })
         }
 
+        async fn prewarm_login(&self, _auth: &AuthContext) -> Result<(), AppError> {
+            Ok(())
+        }
+
         async fn get_login(
             &self,
             _auth: &AuthContext,
@@ -352,6 +374,18 @@ mod tests {
         .await
         .expect("begin succeeds");
         assert_eq!(started.state, SdkGatewayLoginState::Starting);
+
+        assert_eq!(
+            prewarm_sdk_gateway_login(Some(&port), &roleless).await,
+            Err(AppError::NotVisible)
+        );
+        assert_eq!(
+            prewarm_sdk_gateway_login(None, &auth).await,
+            Err(unavailable())
+        );
+        prewarm_sdk_gateway_login(Some(&port), &auth)
+            .await
+            .expect("prewarm succeeds");
 
         assert_eq!(
             get_sdk_gateway_login(Some(&port), &auth, "not-a-uuid".to_owned()).await,

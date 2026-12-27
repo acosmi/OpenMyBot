@@ -4,7 +4,7 @@
 //! authenticated workspace mount and refreshes it after model-source mutations.
 
 #[cfg(any(target_arch = "wasm32", test))]
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use leptos::prelude::*;
 use openmybot_contracts::runtime_capabilities::{
@@ -18,10 +18,13 @@ use openmybot_contracts::sdk_gateway_login::{
 
 #[cfg(target_arch = "wasm32")]
 use crate::api::{
-    list_sdk_gateway_connections, load_runtime_capabilities, refresh_sdk_gateway_model_catalog,
+    list_all_sdk_gateway_model_catalog, list_sdk_gateway_connections, load_runtime_capabilities,
+    refresh_sdk_gateway_model_catalog,
 };
 use crate::features::settings::models::ModelActions;
 use crate::i18n::{Locale, td_string};
+#[cfg(target_arch = "wasm32")]
+use crate::primitives::timing::schedule_timeout;
 
 /// Closed read status for the session-scoped runtime-capability projection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -340,6 +343,36 @@ pub(crate) fn capability_reason_text(
     }
 }
 
+/// Session-wide window (30s) during which newly enrolled `(connection_id, revision)` pairs
+/// suppress redundant frontend `POST /refresh` auto-triggers while backend `run_login_task`
+/// completes its sole automatic `GET /api/v4/managed-models` refresh (`spec revision R495`).
+#[cfg(any(target_arch = "wasm32", test))]
+const NEWLY_ENROLLED_AUTO_REFRESH_SUPPRESS_MS: f64 = 30_000.0;
+
+/// Bounded session-scoped read-only catalog polling delays after `Enrolled` (`spec revision R495`).
+#[cfg(target_arch = "wasm32")]
+const POST_ENROLL_CATALOG_READ_DELAYS_MS: &[i32] = &[350, 700, 1200, 2000, 3000];
+
+/// Filter out connections that are within their post-enrollment backend-refresh suppression window.
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+fn filter_unsuppressed_sdk_connections(
+    connections: &[SdkGatewayConnectionSummary],
+    suppressed_until: &BTreeMap<(String, i64), f64>,
+    now_ms: f64,
+) -> Vec<SdkGatewayConnectionSummary> {
+    connections
+        .iter()
+        .filter(|conn| {
+            let key = (conn.connection_id.to_ascii_lowercase(), conn.revision);
+            suppressed_until
+                .get(&key)
+                .is_none_or(|&until_ms| now_ms >= until_ms)
+        })
+        .cloned()
+        .collect()
+}
+
 /// Authenticated-session runtime-capability directory and shared v2 catalog invalidation epoch.
 #[derive(Clone, Copy)]
 pub(crate) struct RuntimeCapabilitiesDirectory {
@@ -354,6 +387,10 @@ pub(crate) struct RuntimeCapabilitiesDirectory {
     sdk_auto_refreshed: RwSignal<BTreeSet<(String, i64)>>,
     #[cfg(target_arch = "wasm32")]
     sdk_auto_refresh_in_flight: RwSignal<bool>,
+    #[cfg(target_arch = "wasm32")]
+    sdk_recently_enrolled_until: RwSignal<BTreeMap<(String, i64), f64>>,
+    #[cfg(target_arch = "wasm32")]
+    sdk_convergence_epoch: RwSignal<u64>,
 }
 
 impl RuntimeCapabilitiesDirectory {
@@ -368,6 +405,10 @@ impl RuntimeCapabilitiesDirectory {
             sdk_auto_refreshed: RwSignal::new(BTreeSet::new()),
             #[cfg(target_arch = "wasm32")]
             sdk_auto_refresh_in_flight: RwSignal::new(false),
+            #[cfg(target_arch = "wasm32")]
+            sdk_recently_enrolled_until: RwSignal::new(BTreeMap::new()),
+            #[cfg(target_arch = "wasm32")]
+            sdk_convergence_epoch: RwSignal::new(0),
         };
         #[cfg(target_arch = "wasm32")]
         directory.reload();
@@ -485,18 +526,107 @@ impl RuntimeCapabilitiesDirectory {
         )
     }
 
+    /// Record a newly enrolled SDK gateway connection across the entire authenticated session:
+    /// 1. Suppresses redundant frontend `POST /refresh` auto-triggers for 30s across `/settings/models`,
+    ///    Account Card, Onboarding, and the v2 model picker while backend `run_login_task` finishes
+    ///    its sole automatic `GET /api/v4/managed-models` refresh;
+    /// 2. Drives bounded session-scoped read-only catalog convergence that survives closing modals
+    ///    or navigating routes, without allocating detached `UnsyncCallback` arena nodes (`spec revision R495`).
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn record_sdk_gateway_enrolled_syncing(
+        self,
+        connection_id: String,
+        revision: Option<i64>,
+    ) {
+        let now_ms = js_sys::Date::now();
+        if let Some(rev) = revision {
+            let key = (connection_id.to_ascii_lowercase(), rev);
+            _ = self.sdk_recently_enrolled_until.try_update(|map| {
+                map.retain(|_, until_ms| *until_ms > now_ms);
+                map.insert(key, now_ms + NEWLY_ENROLLED_AUTO_REFRESH_SUPPRESS_MS);
+            });
+        }
+        self.bump_v2_catalog();
+        self.reload();
+
+        let Some(epoch) = self
+            .sdk_convergence_epoch
+            .try_get_untracked()
+            .map(|value| value.saturating_add(1))
+        else {
+            return;
+        };
+        _ = self.sdk_convergence_epoch.try_set(epoch);
+        self.schedule_post_enroll_convergence_step(connection_id, 0, epoch);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn schedule_post_enroll_convergence_step(
+        self,
+        enrolled_connection_id: String,
+        step_index: usize,
+        expected_epoch: u64,
+    ) {
+        let Some(&delay_ms) = POST_ENROLL_CATALOG_READ_DELAYS_MS.get(step_index) else {
+            return;
+        };
+        schedule_timeout(delay_ms, move || {
+            if self.sdk_convergence_epoch.try_get_untracked() != Some(expected_epoch) {
+                return;
+            }
+            leptos::task::spawn_local(async move {
+                if self.sdk_convergence_epoch.try_get_untracked() != Some(expected_epoch) {
+                    return;
+                }
+                let has_enabled_entries =
+                    list_all_sdk_gateway_model_catalog()
+                        .await
+                        .is_ok_and(|entries| {
+                            entries.iter().any(|entry| {
+                                entry.enabled
+                                    && entry
+                                        .connection_id
+                                        .eq_ignore_ascii_case(&enrolled_connection_id)
+                            })
+                        });
+                if self.sdk_convergence_epoch.try_get_untracked() != Some(expected_epoch) {
+                    return;
+                }
+                if has_enabled_entries {
+                    self.bump_v2_catalog();
+                    self.reload();
+                } else {
+                    self.schedule_post_enroll_convergence_step(
+                        enrolled_connection_id,
+                        step_index + 1,
+                        expected_epoch,
+                    );
+                }
+            });
+        });
+    }
+
     /// Guarded one-shot SDK gateway catalog auto-refresh for known connections when the
     /// `model_sdk_gateway` capability is `ProviderUnproven` (or when an active connection has no
-    /// cached models yet). Never retries on error.
+    /// cached models yet). Never retries on error, and respects session-wide post-enrollment
+    /// suppression (`spec revision R495`).
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn maybe_auto_refresh_sdk_gateway_connections(
         self,
         connections: &[SdkGatewayConnectionSummary],
     ) {
+        let now_ms = js_sys::Date::now();
+        let unsuppressed = self
+            .sdk_recently_enrolled_until
+            .try_update(|map| {
+                map.retain(|_, until_ms| *until_ms > now_ms);
+                filter_unsuppressed_sdk_connections(connections, map, now_ms)
+            })
+            .unwrap_or_else(|| connections.to_vec());
         let targets = self
             .sdk_auto_refreshed
             .try_update(|attempted| {
-                select_unproven_sdk_auto_refresh_targets(connections, attempted)
+                select_unproven_sdk_auto_refresh_targets(&unsuppressed, attempted)
             })
             .unwrap_or_default();
         if targets.is_empty() {
@@ -946,5 +1076,41 @@ mod tests {
                 Some(RuntimeCapabilityState::Ready)
             );
         });
+    }
+
+    #[test]
+    fn session_post_enroll_suppression_filters_exact_connection_until_window_expires() {
+        let conn_a = SdkGatewayConnectionSummary {
+            connection_id: "01950000-0000-7000-8000-000000000001".to_owned(),
+            revision: 1,
+            name: "Acosmi".to_owned(),
+            state: SdkGatewayConnectionState::Ready,
+            enabled: true,
+            needs_login: false,
+        };
+        let conn_a_rev2 = SdkGatewayConnectionSummary {
+            revision: 2,
+            ..conn_a.clone()
+        };
+        let conn_b = SdkGatewayConnectionSummary {
+            connection_id: "01950000-0000-7000-8000-000000000002".to_owned(),
+            ..conn_a.clone()
+        };
+        let mut suppressed = BTreeMap::new();
+        suppressed.insert(
+            (conn_a.connection_id.to_ascii_lowercase(), 1),
+            10_000.0 + NEWLY_ENROLLED_AUTO_REFRESH_SUPPRESS_MS,
+        );
+
+        let all = [conn_a.clone(), conn_a_rev2.clone(), conn_b.clone()];
+        let during = filter_unsuppressed_sdk_connections(&all, &suppressed, 20_000.0);
+        assert_eq!(during, vec![conn_a_rev2.clone(), conn_b.clone()]);
+
+        let after = filter_unsuppressed_sdk_connections(
+            &all,
+            &suppressed,
+            10_000.0 + NEWLY_ENROLLED_AUTO_REFRESH_SUPPRESS_MS,
+        );
+        assert_eq!(after.len(), 3);
     }
 }

@@ -262,6 +262,9 @@ pub enum AppCommand {
     GetSdkGatewayQuotaSummary(GetSdkGatewayQuotaSummary),
     /// Begin a host-memory Desktop Local SDK gateway login task (`spec revision R490`).
     BeginSdkGatewayLogin(BeginSdkGatewayLogin),
+    /// Statelessly warm the Desktop Local SDK gateway connection without creating a login attempt
+    /// or persisting state (`spec revision R495`).
+    PrewarmSdkGatewayLogin,
     /// Poll one host-memory Desktop Local SDK gateway login task (`spec revision R490`).
     #[serde(rename_all = "camelCase")]
     GetSdkGatewayLogin {
@@ -1105,6 +1108,8 @@ pub enum AppReply {
     SdkGatewayQuotaSummary(SdkGatewayQuotaSummaryResponse),
     /// [`AppCommand::BeginSdkGatewayLogin`], [`AppCommand::GetSdkGatewayLogin`], or [`AppCommand::CancelSdkGatewayLogin`] response.
     SdkGatewayLogin(SdkGatewayLogin),
+    /// [`AppCommand::PrewarmSdkGatewayLogin`] empty acknowledgement (`spec revision R495`).
+    SdkGatewayLoginPrewarmed,
     /// [`AppCommand::ListSdkGatewayConnections`] response.
     SdkGatewayConnections(SdkGatewayConnectionList),
     /// [`AppCommand::DisconnectSdkGatewayConnection`] response.

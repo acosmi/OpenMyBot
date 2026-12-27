@@ -32,7 +32,7 @@ use bytes::{Bytes, BytesMut};
 use http::header::{
     ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, HeaderName, HeaderValue, LOCATION,
 };
-use http::{HeaderMap, Method, Request, StatusCode};
+use http::{HeaderMap, Method, Request, StatusCode, Version};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Incoming};
 use hyper::client::conn::http1;
@@ -61,6 +61,97 @@ const JSON_ACCEPT: &str = "application/json";
 const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
 const JSON_CONTENT_TYPE: &str = "application/json";
 const STREAM_ACCEPT: &str = "text/event-stream, application/json";
+/// Idle TTL for the Desktop Local single-slot non-streaming HTTP/1.1 Keep-Alive lease
+/// (`spec revision R495`). Lazily evicted on the next borrow; no background timer task.
+const KEEP_ALIVE_IDLE_TTL: Duration = Duration::from_secs(30);
+
+struct IdleHttp1Connection {
+    origin: Origin,
+    sender: http1::SendRequest<Full<Bytes>>,
+    driver: AbortOnDrop,
+    idle_since: tokio::time::Instant,
+}
+
+/// Opaque single-slot HTTP/1.1 Keep-Alive lease shared only by Desktop Local
+/// `PostgresGatewayAccounts` across short-lived `GatewayTransportFactory` instances
+/// (`spec revision R495`).
+///
+/// Server paths and `PostgresGatewayAccounts::new()` keep this disabled (`None`).
+#[derive(Clone, Default)]
+pub(crate) struct SafeHttpKeepAliveSlot {
+    inner: Arc<std::sync::Mutex<Option<IdleHttp1Connection>>>,
+}
+
+impl SafeHttpKeepAliveSlot {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn take_matching(
+        &self,
+        origin: &Origin,
+        now: tokio::time::Instant,
+    ) -> Option<IdleHttp1Connection> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let candidate = guard.take()?;
+        let fresh = now.saturating_duration_since(candidate.idle_since) < KEEP_ALIVE_IDLE_TTL;
+        if fresh
+            && candidate.origin == *origin
+            && !candidate.sender.is_closed()
+            && !candidate.driver.0.is_finished()
+        {
+            Some(candidate)
+        } else {
+            drop(candidate);
+            None
+        }
+    }
+
+    fn park(&self, conn: IdleHttp1Connection) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(conn);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_live_connection_for_test(&self) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.as_ref().is_some_and(|conn| {
+            tokio::time::Instant::now().saturating_duration_since(conn.idle_since)
+                < KEEP_ALIVE_IDLE_TTL
+                && !conn.sender.is_closed()
+                && !conn.driver.0.is_finished()
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_for_test(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(conn) = guard.as_mut()
+            && let Some(past) = conn
+                .idle_since
+                .checked_sub(KEEP_ALIVE_IDLE_TTL + Duration::from_secs(1))
+        {
+            conn.idle_since = past;
+        }
+    }
+}
+
+struct ReusableHttp1Lease {
+    origin: Origin,
+    sender: http1::SendRequest<Full<Bytes>>,
+}
 
 /// safe dialer 的稳定、无载荷失败分类。
 ///
@@ -635,7 +726,9 @@ pub struct SafeHttpStreamResponse {
     status: StatusCode,
     headers: HeaderMap,
     body: Incoming,
-    _driver: AbortOnDrop,
+    driver: Option<AbortOnDrop>,
+    keep_alive_lease: Option<ReusableHttp1Lease>,
+    eof_reached: bool,
     read_bytes: usize,
     max_bytes: usize,
 }
@@ -649,7 +742,35 @@ impl SafeHttpStreamResponse {
     /// Narrow cancellation control for the gateway's unpolled-body deadline watcher.
     /// Aborting this handle drops only this response's HTTP/1 driver; it never reads the body.
     pub(crate) fn abort_handle(&self) -> tokio::task::AbortHandle {
-        self._driver.0.abort_handle()
+        self.driver
+            .as_ref()
+            .expect("HTTP/1 driver remains owned until EOF return or drop")
+            .0
+            .abort_handle()
+    }
+
+    /// Return the paired HTTP/1.1 Keep-Alive `(SendRequest, JoinHandle)` lease to `slot` ONLY
+    /// after body EOF was cleanly observed and the connection remains open (`spec revision R495`).
+    /// Never called from `Drop`.
+    pub(crate) fn return_reusable_connection(&mut self, slot: &SafeHttpKeepAliveSlot) {
+        if !self.eof_reached {
+            return;
+        }
+        let Some(lease) = self.keep_alive_lease.take() else {
+            return;
+        };
+        let Some(driver) = self.driver.take() else {
+            return;
+        };
+        if lease.sender.is_closed() || driver.0.is_finished() {
+            return;
+        }
+        slot.park(IdleHttp1Connection {
+            origin: lease.origin,
+            sender: lease.sender,
+            driver,
+            idle_since: tokio::time::Instant::now(),
+        });
     }
 
     /// HTTP status。
@@ -680,6 +801,7 @@ impl SafeHttpStreamResponse {
                 None => self.body.frame().await,
             };
             let Some(frame) = frame else {
+                self.eof_reached = true;
                 return Ok(None);
             };
             let frame = frame.map_err(|_| SafeHttpError::ProtocolFailed)?;
@@ -894,6 +1016,31 @@ impl SafeDialer {
         }
     }
 
+    /// Desktop Local non-streaming gateway path supporting an optional single-slot HTTP/1.1
+    /// Keep-Alive lease (`spec revision R495`). Falls back to standard `execute_stream` whenever
+    /// no slot is supplied, redirects are enabled, or scheme is not HTTPS.
+    pub(crate) async fn execute_stream_with_keep_alive(
+        &self,
+        request: SafeHttpRequest,
+        slot: Option<&SafeHttpKeepAliveSlot>,
+    ) -> Result<SafeHttpStreamResponse, SafeHttpError> {
+        let Some(slot) = slot else {
+            return self.execute_stream(request).await;
+        };
+        if request.follow_redirects || request.url.scheme() != "https" {
+            return self.execute_stream(request).await;
+        }
+        match tokio::time::timeout(
+            request.budget.timeout(),
+            self.execute_stream_keep_alive_inner(request, slot),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(SafeHttpError::DeadlineExceeded),
+        }
+    }
+
     /// 为 `ws`/`wss` URL 建立已验证的双向字节流：与 `execute` 同一条解析 → 出站策略 → 直连已验证地址 →
     /// TLS（SNI 取原 host、peer 复核、ALPN http/1.1）路径；不重定向、不重试；`timeout` 包住 DNS、连接与
     /// TLS。WebSocket 握手与帧由调用方在返回的流上完成。生产调用方传 `HttpsOnly`（只收 `wss`）；
@@ -955,7 +1102,51 @@ impl SafeDialer {
             status: raw.status,
             headers: raw.headers,
             body: raw.body,
-            _driver: raw._driver,
+            driver: Some(raw._driver),
+            keep_alive_lease: raw.keep_alive_lease,
+            eof_reached: false,
+            read_bytes: 0,
+            max_bytes: budget.max_response_bytes(),
+        })
+    }
+
+    async fn execute_stream_keep_alive_inner(
+        &self,
+        request: SafeHttpRequest,
+        slot: &SafeHttpKeepAliveSlot,
+    ) -> Result<SafeHttpStreamResponse, SafeHttpError> {
+        validate_url(&request.url, request.scheme_policy)?;
+        let origin = Origin::from_url(&request.url)?;
+        let budget = request.budget;
+
+        let raw = if let Some(mut idle) = slot.take_matching(&origin, tokio::time::Instant::now())
+            && idle.sender.ready().await.is_ok()
+        {
+            // Zero-byte liveness check passed; send exactly once with zero transparent retry.
+            let http_request = build_http_request_with_connection(&request, true)?;
+            send_on_existing_http1(idle.sender, idle.driver, http_request, origin).await?
+        } else {
+            let resolved = self
+                .resolve_and_filter(&request.url, ResolveMode::Direct)
+                .await?;
+            let (stream, peer) = connect_validated(&resolved).await?;
+            let tls = self.connect_tls(&request.url, stream, peer).await?;
+            let http_request = build_http_request_with_connection(&request, true)?;
+            send_http1_with_lease(tls, http_request, Some(origin)).await?
+        };
+
+        if let Some(upper) = raw.body.size_hint().upper()
+            && upper > budget.max_response_bytes() as u64
+        {
+            return Err(SafeHttpError::ResponseTooLarge);
+        }
+        Ok(SafeHttpStreamResponse {
+            status: raw.status,
+            headers: raw.headers,
+            body: raw.body,
+            driver: Some(raw._driver),
+            keep_alive_lease: raw.keep_alive_lease,
+            eof_reached: false,
             read_bytes: 0,
             max_bytes: budget.max_response_bytes(),
         })
@@ -1209,6 +1400,7 @@ struct RawResponse {
     headers: HeaderMap,
     body: Incoming,
     _driver: AbortOnDrop,
+    keep_alive_lease: Option<ReusableHttp1Lease>,
 }
 
 struct AbortOnDrop(JoinHandle<()>);
@@ -1243,26 +1435,86 @@ async fn send_http1<I>(io: I, request: Request<Full<Bytes>>) -> Result<RawRespon
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut sender, connection) = http1::handshake(TokioIo::new(io))
+    send_http1_with_lease(io, request, None).await
+}
+
+async fn send_http1_with_lease<I>(
+    io: I,
+    request: Request<Full<Bytes>>,
+    reusable_origin: Option<Origin>,
+) -> Result<RawResponse, SafeHttpError>
+where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (sender, connection) = http1::handshake(TokioIo::new(io))
         .await
         .map_err(|_| SafeHttpError::ProtocolFailed)?;
     let driver = AbortOnDrop(tokio::spawn(async move {
         let _ = connection.await;
     }));
+    match reusable_origin {
+        Some(origin) => send_on_existing_http1(sender, driver, request, origin).await,
+        None => {
+            let mut sender = sender;
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|_| SafeHttpError::ProtocolFailed)?;
+            let (parts, body) = response.into_parts();
+            Ok(RawResponse {
+                status: parts.status,
+                headers: parts.headers,
+                body,
+                _driver: driver,
+                keep_alive_lease: None,
+            })
+        }
+    }
+}
+
+async fn send_on_existing_http1(
+    mut sender: http1::SendRequest<Full<Bytes>>,
+    driver: AbortOnDrop,
+    request: Request<Full<Bytes>>,
+    origin: Origin,
+) -> Result<RawResponse, SafeHttpError> {
     let response = sender
         .send_request(request)
         .await
         .map_err(|_| SafeHttpError::ProtocolFailed)?;
     let (parts, body) = response.into_parts();
+    let keep_alive_lease =
+        if parts.version == Version::HTTP_11 && !response_has_connection_close(&parts.headers) {
+            Some(ReusableHttp1Lease { origin, sender })
+        } else {
+            None
+        };
     Ok(RawResponse {
         status: parts.status,
         headers: parts.headers,
         body,
         _driver: driver,
+        keep_alive_lease,
+    })
+}
+
+fn response_has_connection_close(headers: &HeaderMap) -> bool {
+    headers.get_all(CONNECTION).iter().any(|value| {
+        value.to_str().ok().is_none_or(|raw| {
+            raw.split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("close"))
+        })
     })
 }
 
 fn build_http_request(request: &SafeHttpRequest) -> Result<Request<Full<Bytes>>, SafeHttpError> {
+    build_http_request_with_connection(request, false)
+}
+
+fn build_http_request_with_connection(
+    request: &SafeHttpRequest,
+    keep_alive: bool,
+) -> Result<Request<Full<Bytes>>, SafeHttpError> {
     let path = match request.url.query() {
         Some(query) => format!("{}?{query}", request.url.path()),
         None => request.url.path().to_owned(),
@@ -1286,7 +1538,7 @@ fn build_http_request(request: &SafeHttpRequest) -> Result<Request<Full<Bytes>>,
         .method(request.method.as_http())
         .uri(path)
         .header(HOST, authority)
-        .header(CONNECTION, "close")
+        .header(CONNECTION, if keep_alive { "keep-alive" } else { "close" })
         .header(ACCEPT, accept);
     if request.method == SafeMethod::PostForm {
         builder = builder.header(CONTENT_TYPE, FORM_CONTENT_TYPE);
@@ -2750,5 +3002,358 @@ mod tests {
         );
         assert_eq!(resolver_8443.calls(), vec!["api.openai.com"]);
         let _ = egress_8443.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn r495_keep_alive_slot_reuses_hot_connection_evicts_expired_handles_peer_fin_and_never_retries_post()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (acceptor, root) = test_tls_acceptor();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let post_fail_count = Arc::new(AtomicUsize::new(0));
+        let accept_clone = Arc::clone(&accept_count);
+        let post_fail_clone = Arc::clone(&post_fail_count);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                accept_clone.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                let post_fail = Arc::clone(&post_fail_clone);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    loop {
+                        let mut buf = vec![0u8; 4096];
+                        let mut filled = 0usize;
+                        let mut closed = false;
+                        while filled < buf.len() {
+                            match tls.read(&mut buf[filled..]).await {
+                                Ok(0) => {
+                                    closed = true;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    filled += n;
+                                    if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if closed || filled == 0 {
+                            break;
+                        }
+                        let req_text = String::from_utf8_lossy(&buf[..filled]);
+                        let first_line = req_text.lines().next().unwrap_or("");
+                        if first_line.starts_with("GET /ok ") || first_line.starts_with("POST /ok ")
+                        {
+                            let body = b"{\"ok\":true}";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                body.len()
+                            );
+                            if tls.write_all(resp.as_bytes()).await.is_err()
+                                || tls.write_all(body).await.is_err()
+                                || tls.flush().await.is_err()
+                            {
+                                break;
+                            }
+                        } else if first_line.starts_with("GET /close-header ") {
+                            let body = b"{\"close\":true}";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = tls.write_all(resp.as_bytes()).await;
+                            let _ = tls.write_all(body).await;
+                            let _ = tls.shutdown().await;
+                            break;
+                        } else if first_line.starts_with("GET /ok-then-fin ") {
+                            let body = b"{\"fin\":true}";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = tls.write_all(resp.as_bytes()).await;
+                            let _ = tls.write_all(body).await;
+                            let _ = tls.flush().await;
+                            // Wait briefly for client to park the connection, then close cleanly.
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            let _ = tls.shutdown().await;
+                            break;
+                        } else if first_line.starts_with("POST /reset-after-recv ") {
+                            post_fail.fetch_add(1, Ordering::SeqCst);
+                            let _ = tls.shutdown().await;
+                            break;
+                        } else {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let resolver = Arc::new(ScriptedResolver::default());
+        for _ in 0..16 {
+            resolver.push("idp.test", vec![address]);
+        }
+        let dialer = SafeDialer::with_extra_roots(loopback_policy(), resolver, [root]).unwrap();
+        let slot = SafeHttpKeepAliveSlot::new();
+        let budget = SafeHttpBudget::new(64 * 1024, Duration::from_secs(5)).unwrap();
+
+        let make_get = |path: &str| {
+            SafeHttpRequest::gateway(
+                Url::parse(&format!("https://idp.test:{}{path}", address.port())).unwrap(),
+                GatewayHttpMethod::GetJson,
+                zeroize::Zeroizing::new(Vec::new()),
+                None,
+                GatewayAccept::Json,
+                budget,
+            )
+            .unwrap()
+        };
+        let make_post = |path: &str| {
+            SafeHttpRequest::gateway(
+                Url::parse(&format!("https://idp.test:{}{path}", address.port())).unwrap(),
+                GatewayHttpMethod::PostJson,
+                zeroize::Zeroizing::new(b"{}".to_vec()),
+                None,
+                GatewayAccept::Json,
+                budget,
+            )
+            .unwrap()
+        };
+
+        // 1. Cold GET opens connection #1 and returns it to slot after EOF.
+        let mut r1 = dialer
+            .execute_stream_with_keep_alive(make_get("/ok"), Some(&slot))
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let mut body1 = Vec::new();
+        while let Some(chunk) = r1.next_chunk(Some(Duration::from_secs(2))).await.unwrap() {
+            body1.extend_from_slice(&chunk);
+        }
+        assert_eq!(body1, b"{\"ok\":true}");
+        r1.return_reusable_connection(&slot);
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+        assert!(slot.has_live_connection_for_test());
+
+        // 2. Hot POST reuses connection #1 (zero new TCP/TLS accepts!).
+        let mut r2 = dialer
+            .execute_stream_with_keep_alive(make_post("/ok"), Some(&slot))
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        while r2
+            .next_chunk(Some(Duration::from_secs(2)))
+            .await
+            .unwrap()
+            .is_some()
+        {}
+        r2.return_reusable_connection(&slot);
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+        assert!(slot.has_live_connection_for_test());
+
+        // 3. Lazy >30s expiry evicts connection #1 and opens connection #2.
+        slot.expire_for_test();
+        assert!(!slot.has_live_connection_for_test());
+        let mut r3 = dialer
+            .execute_stream_with_keep_alive(make_get("/ok"), Some(&slot))
+            .await
+            .unwrap();
+        while r3
+            .next_chunk(Some(Duration::from_secs(2)))
+            .await
+            .unwrap()
+            .is_some()
+        {}
+        r3.return_reusable_connection(&slot);
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+
+        // 4. Early return attempt before EOF is rejected and Drop never returns to slot.
+        let mut r4 = dialer
+            .execute_stream_with_keep_alive(make_get("/ok"), Some(&slot))
+            .await
+            .unwrap();
+        r4.return_reusable_connection(&slot); // ignored because eof_reached == false
+        drop(r4);
+        assert!(!slot.has_live_connection_for_test());
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+
+        // 5. Server `Connection: close` is never parked in slot.
+        let mut r5 = dialer
+            .execute_stream_with_keep_alive(make_get("/close-header"), Some(&slot))
+            .await
+            .unwrap();
+        while r5
+            .next_chunk(Some(Duration::from_secs(2)))
+            .await
+            .unwrap()
+            .is_some()
+        {}
+        r5.return_reusable_connection(&slot);
+        assert_eq!(accept_count.load(Ordering::SeqCst), 3);
+        assert!(!slot.has_live_connection_for_test());
+
+        // 6. Idle connection closed by peer FIN is detected by zero-byte ready().await and redialed cleanly.
+        let mut r6 = dialer
+            .execute_stream_with_keep_alive(make_get("/ok-then-fin"), Some(&slot))
+            .await
+            .unwrap();
+        while r6
+            .next_chunk(Some(Duration::from_secs(2)))
+            .await
+            .unwrap()
+            .is_some()
+        {}
+        r6.return_reusable_connection(&slot);
+        assert_eq!(accept_count.load(Ordering::SeqCst), 4);
+        // Wait for server to send FIN and hyper driver to mark connection closed.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mut r7 = dialer
+            .execute_stream_with_keep_alive(make_get("/ok"), Some(&slot))
+            .await
+            .unwrap();
+        while r7
+            .next_chunk(Some(Duration::from_secs(2)))
+            .await
+            .unwrap()
+            .is_some()
+        {}
+        r7.return_reusable_connection(&slot);
+        assert_eq!(accept_count.load(Ordering::SeqCst), 5);
+        assert!(slot.has_live_connection_for_test());
+
+        // 7. Non-idempotent POST that fails AFTER send_request on a reused connection NEVER retries.
+        let err = dialer
+            .execute_stream_with_keep_alive(make_post("/reset-after-recv"), Some(&slot))
+            .await
+            .unwrap_err();
+        assert_eq!(err, SafeHttpError::ProtocolFailed);
+        assert_eq!(post_fail_count.load(Ordering::SeqCst), 1);
+        assert_eq!(accept_count.load(Ordering::SeqCst), 5);
+        assert!(!slot.has_live_connection_for_test());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn r495_desktop_302_first_hop_and_https_second_hop_omit_referer() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (acceptor, root) = test_tls_acceptor();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+
+        let saw_referer = Arc::new(AtomicBool::new(false));
+        let saw_path = Arc::new(std::sync::Mutex::new(String::new()));
+        let saw_referer_srv = Arc::clone(&saw_referer);
+        let saw_path_srv = Arc::clone(&saw_path);
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = tls.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if let Some(first) = req.lines().next() {
+                *saw_path_srv.lock().unwrap() = first.to_owned();
+            }
+            if req
+                .lines()
+                .any(|line| line.to_ascii_lowercase().starts_with("referer:"))
+            {
+                saw_referer_srv.store(true, Ordering::SeqCst);
+            }
+            let body = b"ok";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            tls.write_all(resp.as_bytes()).await.unwrap();
+            tls.write_all(body).await.unwrap();
+            let _ = tls.shutdown().await;
+        });
+
+        let origin = format!("https://idp.test:{}", upstream_addr.port());
+
+        // Step 1: Real loopback TCP first-hop response simulating Desktop callback server.
+        let callback_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let callback_addr = callback_listener.local_addr().unwrap();
+        let expected_location = format!("{origin}/oauth/code/success");
+        let first_hop_wire = format!(
+            "HTTP/1.1 302 Found\r\n\
+             Location: {expected_location}\r\n\
+             Content-Length: 0\r\n\
+             Content-Type: text/plain; charset=utf-8\r\n\
+             Connection: close\r\n\
+             Cache-Control: no-store\r\n\
+             Referrer-Policy: no-referrer\r\n\
+             \r\n"
+        );
+        let callback_server = tokio::spawn(async move {
+            let (mut sock, _) = callback_listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 2048];
+            let _ = sock.read(&mut req_buf).await.unwrap();
+            sock.write_all(first_hop_wire.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let mut client = TcpStream::connect(callback_addr).await.unwrap();
+        let raw_get = format!(
+            "GET /callback?code=TESTCODE&state=TESTSTATE HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            callback_addr.port()
+        );
+        client.write_all(raw_get.as_bytes()).await.unwrap();
+        let mut raw_resp = Vec::new();
+        client.read_to_end(&mut raw_resp).await.unwrap();
+        callback_server.await.unwrap();
+        let first_hop_text = std::str::from_utf8(&raw_resp).unwrap();
+        assert!(first_hop_text.starts_with("HTTP/1.1 302 Found\r\n"));
+        assert!(first_hop_text.contains("Content-Length: 0\r\n"));
+        assert!(first_hop_text.contains("Content-Type: text/plain; charset=utf-8\r\n"));
+        assert!(first_hop_text.contains("Connection: close\r\n"));
+        assert!(first_hop_text.contains("Cache-Control: no-store\r\n"));
+        assert!(first_hop_text.contains("Referrer-Policy: no-referrer\r\n"));
+        let location = first_hop_text
+            .lines()
+            .find_map(|line| line.strip_prefix("Location: "))
+            .expect("Location header");
+        assert_eq!(location, expected_location);
+
+        // Step 2: Follow second hop over owned TLS without Referer (honoring Referrer-Policy: no-referrer).
+        let resolver = Arc::new(ScriptedResolver::default());
+        resolver.push("idp.test", vec![upstream_addr]);
+        let dialer = SafeDialer::with_extra_roots(loopback_policy(), resolver, [root]).unwrap();
+        let req = SafeHttpRequest::get(
+            Url::parse(location).unwrap(),
+            SchemePolicy::HttpsOnly,
+            SafeHttpBudget::new(16 * 1024, Duration::from_secs(5)).unwrap(),
+        )
+        .unwrap();
+        let second_hop = dialer.execute(req).await.expect("second hop succeeds");
+        assert_eq!(second_hop.status(), StatusCode::OK);
+        assert_eq!(second_hop.body(), b"ok");
+        server.await.unwrap();
+        assert!(
+            saw_path
+                .lock()
+                .unwrap()
+                .starts_with("GET /oauth/code/success HTTP/1.1")
+        );
+        assert!(!saw_referer.load(Ordering::SeqCst));
     }
 }

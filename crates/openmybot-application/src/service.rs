@@ -270,6 +270,7 @@ pub const fn command_kind(command: &AppCommand) -> &'static str {
         AppCommand::ListSdkGatewayModelCatalog(_) => "list_sdk_gateway_model_catalog",
         AppCommand::GetSdkGatewayQuotaSummary(_) => "get_sdk_gateway_quota_summary",
         AppCommand::BeginSdkGatewayLogin(_) => "begin_sdk_gateway_login",
+        AppCommand::PrewarmSdkGatewayLogin => "prewarm_sdk_gateway_login",
         AppCommand::GetSdkGatewayLogin { .. } => "get_sdk_gateway_login",
         AppCommand::CancelSdkGatewayLogin { .. } => "cancel_sdk_gateway_login",
         AppCommand::ListSdkGatewayConnections => "list_sdk_gateway_connections",
@@ -719,6 +720,10 @@ mod tests {
                     },
                 ),
                 "begin_sdk_gateway_login",
+            ),
+            (
+                AppCommand::PrewarmSdkGatewayLogin,
+                "prewarm_sdk_gateway_login",
             ),
             (
                 AppCommand::GetSdkGatewayLogin {

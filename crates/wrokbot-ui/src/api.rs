@@ -2032,6 +2032,16 @@ pub async fn begin_sdk_gateway_login(name: &str) -> Result<SdkGatewayLogin, ApiE
     }
 }
 
+/// Statelessly warm the Desktop Local SDK gateway connection (`POST /api/me/sdk-gateway-logins/prewarm`).
+///
+/// Best-effort only: ignores transient network failures and returns no payload (`spec revision R495`).
+#[cfg(target_arch = "wasm32")]
+pub async fn prewarm_sdk_gateway_login() {
+    use crate::api::request::Request;
+
+    let _ = Request::send(Request::post("/api/me/sdk-gateway-logins/prewarm")).await;
+}
+
 /// Poll one host-memory SDK gateway login task (`GET /api/me/sdk-gateway-logins/{login_id}`).
 pub async fn get_sdk_gateway_login(login_id: &str) -> Result<SdkGatewayLogin, ApiError> {
     if !valid_sdk_gateway_uuid(login_id) {
