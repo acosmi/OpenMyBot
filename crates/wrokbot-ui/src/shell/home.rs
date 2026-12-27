@@ -217,6 +217,15 @@ pub fn HomePage() -> impl IntoView {
             .is_some_and(|selection| !selection_is_present(&text, selection))
         {
             selected_mention.set(None);
+            if frozen_model_agent.get_untracked().is_none()
+                && agents.with_untracked(|list| {
+                    list.iter()
+                        .any(|agent| valid_home_agent(agent) && agent.endpoint.is_none())
+                })
+            {
+                model_composer.rebind_local_agent(None);
+                model_composer_v2.rebind_local_agent(None);
+            }
         }
     });
 

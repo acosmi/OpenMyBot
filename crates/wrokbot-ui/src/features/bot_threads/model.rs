@@ -543,7 +543,7 @@ impl ModelComposerV2 {
     /// Smoothly rebind an explicit selection on a user-initiated switch to a local built-in
     /// assistant (leaves underlying `freeze_channel()`/`classify_channel_selection()` drift guards intact).
     pub(crate) fn rebind_local_agent(self, new_agent: Option<BotId>) {
-        if self.selected.get_untracked().is_some() && self.supports_explicit.get_untracked() {
+        if self.selected.get_untracked().is_some() {
             self.selected_agent.set(new_agent);
         }
     }
@@ -802,6 +802,7 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
             c.status.get() == crate::runtime_capabilities::RuntimeCapabilitiesStatus::Ready
         });
         let principal_ready = pref_control.is_some_and(ModelPreferenceControl::principal_ready);
+        let principal_error = pref_control.is_some_and(ModelPreferenceControl::principal_error);
         if state.hydrated.get()
             || state.selected.get().is_some()
             || state.repick.get()
@@ -812,6 +813,13 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
             return;
         }
         if let Some(pref_control) = pref_control {
+            if principal_error {
+                if state.pending_hydration.get_untracked() {
+                    state.repick.set(true);
+                }
+                state.mark_hydrated();
+                return;
+            }
             if !principal_ready {
                 return;
             }
@@ -1670,10 +1678,14 @@ mod tests {
             assert_eq!(composer.freeze(), None);
             composer.status.set(CatalogStatus::Ready);
 
-            // Smooth rebind on explicit local built-in switch; unconfirmed drift still fails.
+            // Smooth rebind on explicit local built-in switch works even from a transient remote
+            // state; unconfirmed drift still fails.
             agent.set(Some(BotId::new("builtin-b")));
             assert_eq!(composer.freeze_channel(), Err(ApiError::Conflict));
+            supports.set(false);
             composer.rebind_local_agent(Some(BotId::new("builtin-b")));
+            assert_eq!(composer.freeze_channel(), Err(ApiError::Conflict));
+            supports.set(true);
             assert_eq!(composer.freeze_channel(), Ok(Some(expected)));
 
             // Missing V2 preference sets repick = true rather than falling back to AgentDefault.

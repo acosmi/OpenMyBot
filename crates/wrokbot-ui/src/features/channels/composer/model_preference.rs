@@ -170,6 +170,12 @@ impl ModelPreferenceControl {
             .with(|user| user.as_ref().is_some_and(|u| !u.id.as_str().is_empty()))
     }
 
+    /// True if `ShellAccount` failed to resolve the current user.
+    #[must_use]
+    pub(crate) fn principal_error(self) -> bool {
+        self.account.account_error.get()
+    }
+
     /// Untracked current principal identifier (`ShellAccount.current_user.id`).
     #[must_use]
     pub(crate) fn principal_id_untracked(self) -> Option<String> {

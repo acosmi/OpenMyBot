@@ -1228,7 +1228,7 @@ fn ConversationSurface(
             .selected
             .set(intent.selected_skill_slugs.clone());
         if direct {
-            direct_model.selected.set(intent.model_selection_v2.clone());
+            direct_model.restore_selection(intent.model_selection_v2.clone(), None);
             direct_local_item.set(Some(intent.clone()));
         } else if intent.model_selection_v2.is_some() {
             model_composer.clear();
@@ -1580,9 +1580,12 @@ fn ConversationSurface(
                         if draft.get_untracked() == attempt.message
                             && skill_composer.selected.get_untracked()
                                 == attempt.selected_skill_slugs
-                            && model_composer.selected.get_untracked() == attempt.model_selection
-                            && channel_model_v2.selected.get_untracked()
-                                == attempt.model_selection_v2
+                            && if use_channel_v2.get_untracked() {
+                                channel_model_v2.selected.get_untracked()
+                                    == attempt.model_selection_v2
+                            } else {
+                                model_composer.selected.get_untracked() == attempt.model_selection
+                            }
                         {
                             skill_composer.clear();
                         }
@@ -1622,8 +1625,11 @@ fn ConversationSurface(
                     });
                     if draft.get_untracked() == attempt.message
                         && skill_composer.selected.get_untracked() == attempt.selected_skill_slugs
-                        && model_composer.selected.get_untracked() == attempt.model_selection
-                        && channel_model_v2.selected.get_untracked() == attempt.model_selection_v2
+                        && if use_channel_v2.get_untracked() {
+                            channel_model_v2.selected.get_untracked() == attempt.model_selection_v2
+                        } else {
+                            model_composer.selected.get_untracked() == attempt.model_selection
+                        }
                     {
                         skill_composer.clear();
                     }
@@ -1831,43 +1837,51 @@ fn ConversationSurface(
         }
         Some((model_selection, model_selection_v2))
     };
-    let ask_from_component = UnsyncCallback::new(move |(agent_id, message): (BotId, String)| {
-        if component_ask_disabled.get_untracked() || trim_ecmascript(&message).is_empty() {
-            return;
-        }
-        if direct {
-            let Some(selection) = direct_model.freeze() else {
-                direct_notice.set(Some(DirectNotice::ModelRequired));
+    let ask_from_component =
+        UnsyncCallback::new(move |(component_agent_id, message): (BotId, String)| {
+            if component_ask_disabled.get_untracked() || trim_ecmascript(&message).is_empty() {
+                return;
+            }
+            if direct {
+                let Some(selection) = direct_model.freeze() else {
+                    direct_notice.set(Some(DirectNotice::ModelRequired));
+                    return;
+                };
+                let intent = RunIntent {
+                    thread_id: thread_id.get_untracked(),
+                    run_id: mint_run_id(),
+                    agent_id: component_agent_id,
+                    anchor: run_anchor.get_value(),
+                    message,
+                    selected_skill_slugs: Vec::new(),
+                    model_selection: None,
+                    model_selection_v2: Some(selection),
+                };
+                direct_local_item.set(Some(intent.clone()));
+                direct_submit.run((intent, false));
+                return;
+            }
+            let Some((model_selection, model_selection_v2)) = freeze_channel_model_for_send()
+            else {
                 return;
             };
-            let intent = RunIntent {
+            if (model_selection.is_some() || model_selection_v2.is_some())
+                && agent_id.get_value().as_ref() != Some(&component_agent_id)
+            {
+                send_notice.set(Some(SubmissionNotice::ModelAgentConflict));
+                return;
+            }
+            send_now.run(RunIntent {
                 thread_id: thread_id.get_untracked(),
                 run_id: mint_run_id(),
-                agent_id,
+                agent_id: component_agent_id,
                 anchor: run_anchor.get_value(),
                 message,
                 selected_skill_slugs: Vec::new(),
-                model_selection: None,
-                model_selection_v2: Some(selection),
-            };
-            direct_local_item.set(Some(intent.clone()));
-            direct_submit.run((intent, false));
-            return;
-        }
-        let Some((model_selection, model_selection_v2)) = freeze_channel_model_for_send() else {
-            return;
-        };
-        send_now.run(RunIntent {
-            thread_id: thread_id.get_untracked(),
-            run_id: mint_run_id(),
-            agent_id,
-            anchor: run_anchor.get_value(),
-            message,
-            selected_skill_slugs: Vec::new(),
-            model_selection,
-            model_selection_v2,
+                model_selection,
+                model_selection_v2,
+            });
         });
-    });
     let submit = UnsyncCallback::new(move |_| {
         if send_disabled.get_untracked() {
             return;
@@ -1935,6 +1949,7 @@ fn ConversationSurface(
         queued.set(next_queue);
         if submitted_queued {
             skill_composer.clear();
+            send_notice.set(None);
         }
         if let Some(run) = run {
             send_now.run(run);

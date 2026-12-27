@@ -294,9 +294,9 @@ impl ModelComposer {
     }
 
     /// Smoothly rebind an explicit selection on a user-initiated switch to a local built-in
-    /// assistant (leaves underlying `freeze()`/`classify_selection()` drift guards intact).
+    /// assistant (leaves underlying `freeze()`/`classify_selection_with_hydration()` drift guards intact).
     pub(crate) fn rebind_local_agent(self, new_agent: Option<BotId>) {
-        if self.selected.get_untracked().is_some() && self.supports_explicit.get_untracked() {
+        if self.selected.get_untracked().is_some() {
             self.selected_agent.set(new_agent);
         }
     }
@@ -437,6 +437,8 @@ pub(crate) fn ModelPicker(state: ModelComposer, disabled: Signal<bool>) -> impl 
         });
         let principal_ready = pref_control
             .is_some_and(super::model_preference::ModelPreferenceControl::principal_ready);
+        let principal_error = pref_control
+            .is_some_and(super::model_preference::ModelPreferenceControl::principal_error);
         if state.hydrated.get()
             || state.selected.get().is_some()
             || state.repick.get()
@@ -447,12 +449,19 @@ pub(crate) fn ModelPicker(state: ModelComposer, disabled: Signal<bool>) -> impl 
             return;
         }
         if let Some(pref_control) = pref_control {
-            if !principal_ready {
-                return;
-            }
             if caps.is_some_and(
                 crate::runtime_capabilities::RuntimeCapabilitiesDirectory::picker_v2_enabled,
             ) {
+                return;
+            }
+            if principal_error {
+                if state.pending_hydration.get_untracked() {
+                    state.repick.set(true);
+                }
+                state.mark_hydrated();
+                return;
+            }
+            if !principal_ready {
                 return;
             }
             state.hydrate_from_preference(pref_control.load_untracked());
@@ -920,10 +929,14 @@ mod tests {
             assert!(!composer.pending_hydration.get_untracked());
             assert!(composer.hydrated.get_untracked());
 
-            // Explicit local built-in switch smoothly rebinds; unconfirmed drift still fails.
+            // Explicit local built-in switch smoothly rebinds even from a transient remote state;
+            // unconfirmed drift still fails.
             agent.set(Some(BotId::new("builtin-b")));
             assert_eq!(composer.freeze(), Err(ApiError::Conflict));
+            supports.set(false);
             composer.rebind_local_agent(Some(BotId::new("builtin-b")));
+            assert_eq!(composer.freeze(), Err(ApiError::Conflict));
+            supports.set(true);
             assert_eq!(composer.freeze(), Ok(Some(expected)));
 
             // Missing, disabled, credential-less, or non-Custom V2 preferences force repick.
