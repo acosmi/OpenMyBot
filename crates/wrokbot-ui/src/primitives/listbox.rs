@@ -55,6 +55,7 @@ pub(crate) struct ListboxContext {
     input_ref: NodeRef<html::Input>,
     trigger_ref: NodeRef<html::Button>,
     content_ref: NodeRef<html::Div>,
+    framed_ref: NodeRef<html::Div>,
     on_value_change: Option<UnsyncCallback<Option<String>>>,
     query_dirty: StoredValue<bool>,
     pending_initial: StoredValue<InitialActive>,
@@ -121,6 +122,7 @@ pub(crate) fn listbox_root(options: ListboxRootOptions, children: Children) -> i
         input_ref: NodeRef::new(),
         trigger_ref: NodeRef::new(),
         content_ref: NodeRef::new(),
+        framed_ref: NodeRef::new(),
         on_value_change,
         query_dirty: StoredValue::new(false),
         pending_initial: StoredValue::new(InitialActive::CommittedOrFirst),
@@ -171,7 +173,7 @@ pub(crate) fn listbox_popup_framed(
     context.framed.set_value(true);
     let listbox_id = listbox_id(&context);
     let dismiss_context = context.clone();
-    let escape_context = context.clone();
+    let key_context = context.clone();
     view! {
         <div
             class="ob-listbox-dismiss"
@@ -182,10 +184,18 @@ pub(crate) fn listbox_popup_framed(
             class="ob-listbox-popup ob-listbox-framed"
             data-state=move || if context.open.get() { "open" } else { "closed" }
             hidden=move || !context.open.get()
+            node_ref=context.framed_ref
             on:keydown=move |event: KeyboardEvent| {
-                if event.key() == "Escape" && escape_context.open.get_untracked() {
-                    event.prevent_default();
-                    close_cancel(escape_context.clone(), true);
+                if !key_context.open.get_untracked() {
+                    return;
+                }
+                match event.key().as_str() {
+                    "Escape" => {
+                        event.prevent_default();
+                        close_cancel(key_context.clone(), true);
+                    }
+                    "Tab" => schedule_framed_tab_dismiss(key_context.clone()),
+                    _ => {}
                 }
             }
         >
@@ -444,8 +454,10 @@ pub(crate) fn handle_select_key(event: KeyboardEvent, context: ListboxContext) {
             event.prevent_default();
             close_cancel(context, true);
         }
-        "Tab" if context.open.get_untracked() && !context.framed.get_value() => {
-            if !select_active(context.clone(), false) {
+        "Tab" if context.open.get_untracked() => {
+            if context.framed.get_value() {
+                schedule_framed_tab_dismiss(context);
+            } else if !select_active(context.clone(), false) {
                 close_cancel(context, false);
             }
         }
@@ -744,6 +756,37 @@ fn set_active_element(context: &ListboxContext, option: &web_sys::Element) {
             }
         }
     }
+}
+
+fn schedule_framed_tab_dismiss(context: ListboxContext) {
+    #[cfg(target_arch = "wasm32")]
+    schedule_timeout(0, move || {
+        if context.open.try_get_untracked() != Some(true) {
+            return;
+        }
+        let active = web_sys::window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.active_element());
+        let inside_framed = active.as_ref().is_some_and(|el| {
+            context
+                .framed_ref
+                .try_get_untracked()
+                .flatten()
+                .is_some_and(|framed| framed.contains(Some(el)))
+        });
+        let on_trigger = active.as_ref().is_some_and(|el| {
+            context
+                .trigger_ref
+                .try_get_untracked()
+                .flatten()
+                .is_some_and(|trigger| trigger.contains(Some(el)))
+        });
+        if !inside_framed && !on_trigger {
+            close_cancel(context, false);
+        }
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = context;
 }
 
 fn focus_owner_later(context: ListboxContext) {

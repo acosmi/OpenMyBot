@@ -653,6 +653,21 @@ pub(crate) fn ModelPicker(state: ModelComposer, disabled: Signal<bool>) -> impl 
                             }
                         });
                         let label = move || presentation.with_value(|(_, _, name)| name.clone());
+                        let tooltip = move || presentation.with_value(|(source, model, _)| {
+                            let source_label = match source {
+                                ModelConnectionSource::Custom => t_string!(i18n, models.custom_source).to_owned(),
+                                ModelConnectionSource::SdkGateway => "SDK".to_owned(),
+                                ModelConnectionSource::AccountBridge => "Bridge".to_owned(),
+                            };
+                            let availability = if !enabled {
+                                t_string!(i18n, models.disabled).to_owned()
+                            } else if !has_credential {
+                                t_string!(i18n, models.key_missing).to_owned()
+                            } else {
+                                t_string!(i18n, models.key_stored).to_owned()
+                            };
+                            format!("{model} · {source_label} · {availability}")
+                        });
                         view! {
                             <SelectItem
                                 id=option_id
@@ -665,7 +680,7 @@ pub(crate) fn ModelPicker(state: ModelComposer, disabled: Signal<bool>) -> impl 
                                     )
                                 })
                             >
-                                <span class="ob-picker-row">
+                                <span class="ob-picker-row" title=tooltip>
                                     <IconView icon=source_icon size=IconSize::Inline />
                                     <span>{row.name}</span>
                                     <span class="ob-picker-tag">{quiet_tag}</span>

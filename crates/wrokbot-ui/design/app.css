@@ -146,7 +146,7 @@ summary:focus-visible,
 }
 
 /* Rows inside scrolling lists and popups draw the same ring inset so it is never clipped. */
-:is(.ob-memory-row, .ob-agent-roster-focus, .ob-admin-component-copy, .ob-menu-item, .ob-locale-option, .ob-home-mention-results > button, .ob-sidebar-row-main):focus-visible {
+:is(.ob-memory-row, .ob-agent-roster-focus, .ob-admin-component-copy, .ob-menu-item, .ob-locale-option, .ob-home-mention-results > button, .ob-sidebar-row-main, .ob-picker-footer):focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: -2px;
 }
@@ -3953,11 +3953,11 @@ html[data-window-chrome="macos-overlay"] .ob-sidebar-provider[data-state="rail"]
 .ob-picker-footer>.ob-icon:last-child{margin-inline-start:auto;color:var(--fg-muted)}
 .ob-picker-refresh{display:grid;place-items:center;width:24px;height:24px;padding:0;border:0;border-radius:var(--radius-sm);background:none;color:var(--fg-muted);cursor:pointer}
 .ob-listbox-list{flex:1;min-height:0;overflow-y:auto;padding:4px}
-.ob-model-picker .ob-listbox-option{flex-direction:row;align-items:center;min-height:32px;padding:5px 8px;gap:6px;border-radius:var(--radius-sm)}
+.ob-model-picker .ob-listbox-option{flex-direction:row;align-items:center;min-height:32px;padding:5px 28px 5px 8px;gap:6px;border-radius:var(--radius-sm)}
 .ob-model-picker .ob-listbox-option-content,.ob-picker-row{display:flex;align-items:center;flex:1;gap:7px;min-width:0}
 .ob-picker-row>.ob-icon{flex:none;color:var(--fg-muted)}
 .ob-picker-row>span:first-of-type{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--text-sm);font-weight:500;color:var(--fg)}
-.ob-picker-tag{flex:none;padding:1px 6px;border-radius:var(--radius-full);background:var(--bg-subtle);color:var(--fg-muted);font-size:11px;white-space:nowrap}
+.ob-picker-tag{flex:none;padding:1px 6px;border-radius:var(--radius-full);background:var(--bg-subtle);color:var(--fg-muted);font-size:var(--tx);white-space:nowrap}
 .ob-picker-empty{margin:0;padding:10px 8px;color:var(--fg-muted);font-size:var(--tx)}
 .ob-chat-send, .ob-chat-takeover { flex: 0 0 auto; margin-left: auto; }
 .ob-chat-takeover + .ob-chat-send { margin-left: 0; }
