@@ -964,7 +964,28 @@ async fn account_bridge_people_admin_cascade_and_persisted_model_catalog_revisio
             .unwrap();
 
         // 1. Model catalog refresh: insert (rev=1) -> display-name-only (rev=1) -> retire (rev=2) -> unretire (rev=3).
-        // Stale credential_generation must be rejected inside FOR SHARE tx without writing.
+        // Non-positive expected_credential_generation must be rejected as InvalidInput, and a
+        // mismatched generation must be rejected inside FOR SHARE tx as Conflict without writing.
+        for bad_gen in [0_i64, -1_i64] {
+            assert_eq!(
+                store
+                    .refresh_model_catalog(
+                        &alice7,
+                        conn.id,
+                        1,
+                        Some(bad_gen),
+                        &[AccountBridgeCatalogInput {
+                            model: "qwen3-invalid".to_owned(),
+                            name: "Qwen3 Invalid".to_owned(),
+                        }],
+                        &cancel,
+                        deadline(),
+                    )
+                    .await
+                    .unwrap_err(),
+                AccountBridgeAuthorityError::InvalidInput
+            );
+        }
         assert_eq!(
             store
                 .refresh_model_catalog(

@@ -1606,9 +1606,12 @@ async fn prepared_local_account_bridge_capabilities_unconfigured_ready_expiry_cr
         );
         checked!(!pid_file.exists());
 
-        // 2) Complete real login -> `get_login` performs bounded initial catalog sync inside the
-        //    sole permit branch (`spec revision R495`), so BOTH `model_account_bridge` and
-        //    `model_selection_v2` are immediately Ready without requiring a follow-up POST!
+        // 2) Complete real login with realistic external-browser focus loss (`Focused(false)`)
+        //    between `POST /api/me/account-bridge-logins` and `GET /api/me/account-bridge-logins/:id`:
+        //    `get_login` performs bounded initial catalog sync inside the sole permit branch
+        //    (`spec revision R495`), so BOTH `model_account_bridge` and `model_selection_v2` become
+        //    immediately Ready while unfocused, whereas manual `POST /model-catalog/refresh` stays
+        //    blocked with 401 `identity_sensitive_write_session_not_fresh` until re-confirmed!
         let begin_res = protocol
             .handle(
                 "main",
@@ -1623,6 +1626,15 @@ async fn prepared_local_account_bridge_capabilities_unconfigured_ready_expiry_cr
         checked_eq!(begin_res.status(), StatusCode::CREATED);
         let attempt: AccountBridgeLoginAttempt =
             serde_json::from_slice(begin_res.body()).map_err(|e| e.to_string())?;
+
+        // Simulate external-browser focus loss removing fresh window confirmation before `get_login`!
+        protocol
+            .unbind_window("main")
+            .map_err(|e| e.to_string())?;
+        protocol
+            .bind_window("main", prepared.auth_context().clone(), None)
+            .map_err(|e| e.to_string())?;
+
         let poll_res = protocol
             .handle(
                 "main",
@@ -1651,6 +1663,32 @@ async fn prepared_local_account_bridge_capabilities_unconfigured_ready_expiry_cr
             cap_entry(&caps_after_login, RuntimeCapabilityId::ModelSelectionV2)?.state(),
             RuntimeCapabilityState::Ready
         );
+
+        // While still unfocused, manual POST /model-catalog/refresh must fail closed with 401.
+        let unfocused_refresh = protocol
+            .handle(
+                "main",
+                json_request(
+                    Method::POST,
+                    &format!("/api/me/account-bridge-connections/{conn_id}/model-catalog/refresh"),
+                    serde_json::to_vec(&json!({ "expectedConnectionRevision": 1 }))
+                        .map_err(|e| e.to_string())?,
+                ),
+            )
+            .await;
+        checked_eq!(unfocused_refresh.status(), StatusCode::UNAUTHORIZED);
+
+        // Restore fresh confirmation for step 3's explicit manual refresh.
+        protocol
+            .unbind_window("main")
+            .map_err(|e| e.to_string())?;
+        protocol
+            .bind_window(
+                "main",
+                prepared.auth_context().clone(),
+                Some(Duration::from_secs(60)),
+            )
+            .map_err(|e| e.to_string())?;
 
         // 3) Manual catalog refresh remains idempotent and keeps both capabilities Ready.
         let refresh_res = protocol
@@ -2001,4 +2039,549 @@ async fn prepared_local_account_bridge_capabilities_unconfigured_ready_expiry_cr
     for pid in read_recorded_pids(&pid_file).expect("recorded PIDs") {
         assert!(!pid_is_alive(pid), "plugin PID {pid} leaked after shutdown");
     }
+}
+
+#[tokio::test]
+async fn r495_desktop_focus_loss_after_begin_login_completes_initial_sync_while_blocking_post_refresh()
+ {
+    use openmybot_application::account_bridge::{
+        AccountBridgeAttemptPermit, AccountBridgeAuthority, AccountBridgeAuthorityPortError,
+        AccountBridgeCatalogItemInput, AccountBridgeCatalogRefreshRecord, AccountBridgeCatalogRow,
+        AccountBridgeConnectionRecord, AccountBridgeCoordinator, AccountBridgeDisconnectRecord,
+        AccountBridgeFetchedModel, AccountBridgeLoginAttemptRecord, AccountBridgeLoginCompletion,
+        AccountBridgePlugin, AccountBridgePluginChallenge, AccountBridgePluginPoll,
+        AccountBridgePluginRefreshed, AccountBridgeReadyCredentials, AccountBridgeRefreshStart,
+    };
+    use openmybot_contracts::auth::{AuthContext, AuthContextBuilder, AuthGeneration, Role};
+    use openmybot_contracts::command::ChannelSummary;
+    use openmybot_contracts::ids::{ActorId, DeploymentId, TenantId};
+    use openmybot_contracts::model_connections::ModelConnectionSource;
+    use std::sync::Mutex;
+    use time::OffsetDateTime;
+
+    struct EmptyChannels;
+
+    #[async_trait]
+    impl openmybot_application::ports::ChannelReader for EmptyChannels {
+        async fn list_visible_channels(
+            &self,
+            _: &ActorId,
+            _: u32,
+            _: Option<openmybot_application::cursor::ChannelCursor>,
+        ) -> Result<Vec<ChannelSummary>, openmybot_application::ports::PortError> {
+            panic!("focus-loss test must not reach channel port")
+        }
+    }
+
+    struct MemAuthority {
+        attempts: Mutex<BTreeMap<uuid::Uuid, AccountBridgeLoginAttemptRecord>>,
+        connections: Mutex<BTreeMap<uuid::Uuid, AccountBridgeConnectionRecord>>,
+        catalog: Mutex<Vec<AccountBridgeCatalogRow>>,
+    }
+
+    #[async_trait]
+    impl AccountBridgeAuthority for MemAuthority {
+        async fn begin_login_attempt(
+            &self,
+            _auth: &AuthContext,
+            connector: AccountBridgeConnector,
+            target_connection_id: Option<uuid::Uuid>,
+        ) -> Result<AccountBridgeAttemptPermit, AccountBridgeAuthorityPortError> {
+            let now = OffsetDateTime::now_utc();
+            let expires_at = now + time::Duration::minutes(10);
+            let id = uuid::Uuid::now_v7();
+            let rec = AccountBridgeLoginAttemptRecord {
+                id,
+                connector,
+                connection_id: target_connection_id,
+                state: AccountBridgeLoginAttemptState::Pending,
+                created_at: now,
+                expires_at,
+                completed_at: None,
+            };
+            self.attempts.lock().unwrap().insert(id, rec);
+            Ok(AccountBridgeAttemptPermit::new(
+                id,
+                connector,
+                target_connection_id,
+                now,
+                expires_at,
+                (),
+            ))
+        }
+        async fn get_login_attempt(
+            &self,
+            _auth: &AuthContext,
+            attempt_id: uuid::Uuid,
+        ) -> Result<AccountBridgeLoginAttemptRecord, AccountBridgeAuthorityPortError> {
+            self.attempts
+                .lock()
+                .unwrap()
+                .get(&attempt_id)
+                .cloned()
+                .ok_or(AccountBridgeAuthorityPortError::NotVisible)
+        }
+        async fn cancel_login_attempt(
+            &self,
+            _auth: &AuthContext,
+            _attempt_id: uuid::Uuid,
+        ) -> Result<(), AccountBridgeAuthorityPortError> {
+            Ok(())
+        }
+        async fn fail_login_attempt(
+            &self,
+            _auth: &AuthContext,
+            attempt_id: uuid::Uuid,
+        ) -> Result<(), AccountBridgeAuthorityPortError> {
+            if let Some(a) = self.attempts.lock().unwrap().get_mut(&attempt_id) {
+                a.state = AccountBridgeLoginAttemptState::Failed;
+            }
+            Ok(())
+        }
+        async fn expire_login_attempt(
+            &self,
+            _auth: &AuthContext,
+            _attempt_id: uuid::Uuid,
+        ) -> Result<bool, AccountBridgeAuthorityPortError> {
+            Ok(false)
+        }
+        async fn complete_login_attempt(
+            &self,
+            _auth: &AuthContext,
+            permit: AccountBridgeAttemptPermit,
+            completion: AccountBridgeLoginCompletion<'_>,
+        ) -> Result<AccountBridgeConnectionRecord, AccountBridgeAuthorityPortError> {
+            let now = OffsetDateTime::now_utc();
+            let cid = permit
+                .target_connection_id()
+                .unwrap_or_else(uuid::Uuid::now_v7);
+            if let Some(a) = self.attempts.lock().unwrap().get_mut(&permit.attempt_id()) {
+                a.state = AccountBridgeLoginAttemptState::Completed;
+                a.connection_id = Some(cid);
+                a.completed_at = Some(now);
+            }
+            let conn = AccountBridgeConnectionRecord {
+                id: cid,
+                name: completion.connection_name.to_owned(),
+                connector: permit.connector(),
+                account_id: completion.account_id.to_owned(),
+                enabled: true,
+                revision: 1,
+                credential_generation: 1,
+                state: AccountBridgeConnectionState::Ready,
+                created_at: now,
+                updated_at: now,
+            };
+            self.connections.lock().unwrap().insert(cid, conn.clone());
+            Ok(conn)
+        }
+        async fn list_connections(
+            &self,
+            _auth: &AuthContext,
+        ) -> Result<Vec<AccountBridgeConnectionRecord>, AccountBridgeAuthorityPortError> {
+            Ok(self.connections.lock().unwrap().values().cloned().collect())
+        }
+        async fn get_connection(
+            &self,
+            _auth: &AuthContext,
+            connection_id: uuid::Uuid,
+        ) -> Result<AccountBridgeConnectionRecord, AccountBridgeAuthorityPortError> {
+            self.connections
+                .lock()
+                .unwrap()
+                .get(&connection_id)
+                .cloned()
+                .ok_or(AccountBridgeAuthorityPortError::NotVisible)
+        }
+        async fn disconnect_local(
+            &self,
+            _auth: &AuthContext,
+            _connection_id: uuid::Uuid,
+            _expected_revision: i64,
+        ) -> Result<AccountBridgeDisconnectRecord, AccountBridgeAuthorityPortError> {
+            Err(AccountBridgeAuthorityPortError::Unavailable)
+        }
+        async fn load_ready_credentials(
+            &self,
+            _auth: &AuthContext,
+            connection_id: uuid::Uuid,
+            _expected_revision: Option<i64>,
+        ) -> Result<AccountBridgeReadyCredentials, AccountBridgeAuthorityPortError> {
+            let connection = self
+                .connections
+                .lock()
+                .unwrap()
+                .get(&connection_id)
+                .cloned()
+                .ok_or(AccountBridgeAuthorityPortError::NotVisible)?;
+            Ok(AccountBridgeReadyCredentials {
+                connection,
+                token_set: SecretBytes::new(br#"{"access":"tok"}"#.to_vec()),
+                expires_at: 4_102_444_800,
+            })
+        }
+        async fn begin_refresh(
+            &self,
+            _auth: &AuthContext,
+            _connection_id: uuid::Uuid,
+            _expected_revision: i64,
+        ) -> Result<AccountBridgeRefreshStart, AccountBridgeAuthorityPortError> {
+            Err(AccountBridgeAuthorityPortError::Unavailable)
+        }
+        async fn refresh_model_catalog(
+            &self,
+            _auth: &AuthContext,
+            connection_id: uuid::Uuid,
+            expected_revision: i64,
+            expected_credential_generation: Option<i64>,
+            items: &[AccountBridgeCatalogItemInput],
+        ) -> Result<AccountBridgeCatalogRefreshRecord, AccountBridgeAuthorityPortError> {
+            let now = OffsetDateTime::now_utc();
+            let conn = self
+                .connections
+                .lock()
+                .unwrap()
+                .get(&connection_id)
+                .cloned()
+                .ok_or(AccountBridgeAuthorityPortError::NotVisible)?;
+            if conn.revision != expected_revision
+                || expected_credential_generation
+                    .is_some_and(|expected_gen| conn.credential_generation != expected_gen)
+            {
+                return Err(AccountBridgeAuthorityPortError::Conflict);
+            }
+            *self.catalog.lock().unwrap() = items
+                .iter()
+                .map(|item| AccountBridgeCatalogRow {
+                    model_id: format!("account_bridge:{connection_id}:{}", item.model),
+                    connection_id,
+                    connection_revision: expected_revision,
+                    connector: conn.connector,
+                    model: item.model.clone(),
+                    name: item.name.clone(),
+                    catalog_revision: 1,
+                    retired: false,
+                    enabled: true,
+                    refreshed_at: now,
+                })
+                .collect();
+            Ok(AccountBridgeCatalogRefreshRecord {
+                connection_revision: expected_revision,
+                active_count: items.len(),
+                retired_count: 0,
+                refreshed_at: now,
+            })
+        }
+        async fn list_model_catalog(
+            &self,
+            _auth: &AuthContext,
+            _connection_id: Option<uuid::Uuid>,
+            _include_retired: bool,
+            _after_model_id: Option<&str>,
+            limit: u32,
+        ) -> Result<Vec<AccountBridgeCatalogRow>, AccountBridgeAuthorityPortError> {
+            Ok(self
+                .catalog
+                .lock()
+                .unwrap()
+                .iter()
+                .take(limit as usize)
+                .cloned()
+                .collect())
+        }
+    }
+
+    struct MemPlugin;
+    #[async_trait]
+    impl AccountBridgePlugin for MemPlugin {
+        async fn login_start(
+            &self,
+            _attempt_id: uuid::Uuid,
+            _connector: AccountBridgeConnector,
+        ) -> Result<AccountBridgePluginChallenge, AccountBridgePluginError> {
+            Ok(AccountBridgePluginChallenge::Browser {
+                authorization_url: "https://auth.openai.com/oauth/authorize?state=s1".to_owned(),
+            })
+        }
+        async fn login_poll(
+            &self,
+            _attempt_id: uuid::Uuid,
+        ) -> Result<AccountBridgePluginPoll, AccountBridgePluginError> {
+            Ok(AccountBridgePluginPoll::Completed {
+                account_id: "acct-focus-loss".to_owned(),
+                token_set: SecretBytes::new(br#"{"access":"tok-focus"}"#.to_vec()),
+                expires_at: 4_102_444_800,
+            })
+        }
+        async fn login_cancel(
+            &self,
+            _attempt_id: uuid::Uuid,
+        ) -> Result<(), AccountBridgePluginError> {
+            Ok(())
+        }
+        async fn refresh(
+            &self,
+            _connection_id: uuid::Uuid,
+            _connector: AccountBridgeConnector,
+            _credential_generation: u64,
+            _current_token_set: &SecretBytes,
+        ) -> Result<AccountBridgePluginRefreshed, AccountBridgePluginError> {
+            Err(AccountBridgePluginError::Unavailable)
+        }
+        async fn fetch_models(
+            &self,
+            _connection_id: uuid::Uuid,
+            _connector: AccountBridgeConnector,
+            _credential_generation: u64,
+            _token_set: &SecretBytes,
+        ) -> Result<Vec<AccountBridgeFetchedModel>, AccountBridgePluginError> {
+            Ok(vec![AccountBridgeFetchedModel {
+                id: "gpt-5-focus".to_owned(),
+                display_name: "GPT-5 Focus".to_owned(),
+            }])
+        }
+        async fn revoke(
+            &self,
+            _connection_id: uuid::Uuid,
+            _connector: AccountBridgeConnector,
+            _token_set: &SecretBytes,
+        ) -> AccountBridgeRemoteRevocation {
+            AccountBridgeRemoteRevocation::NotSupported
+        }
+    }
+
+    let authority = Arc::new(MemAuthority {
+        attempts: Mutex::new(BTreeMap::new()),
+        connections: Mutex::new(BTreeMap::new()),
+        catalog: Mutex::new(Vec::new()),
+    });
+    let coord = Arc::new(AccountBridgeCoordinator::new(
+        authority,
+        Arc::new(MemPlugin),
+        Arc::new(RecordingBrowserOpener::default()),
+    ));
+    let app: Arc<dyn openmybot_application::service::ApplicationService> = Arc::new(
+        openmybot_application::OpenMyBotApplication::new(EmptyChannels).with_account_bridge(coord),
+    );
+    let assets_root = OwnedRoot::new("ab-focus-loss-assets").expect("assets root");
+    fs::write(
+        assets_root.0.join("index.html"),
+        "<!doctype html><html lang=\"en\"><head><script type=\"module\" src=\"/openmybot-bootstrap.mjs\"></script></head><body></body></html>",
+    )
+    .unwrap();
+    fs::write(assets_root.0.join("openmybot-bootstrap.mjs"), "export {};").unwrap();
+    use crate::local_confirmation::{
+        ConfirmationAttempt, NativeCompletionToken, NativeDisposition, NativeOutcome,
+    };
+    use crate::local_confirmation_authority::LocalConfirmationAuthority;
+    use crate::local_confirmation_host::{LocalConfirmationDispatcher, LocalConfirmationHost};
+    use crate::local_confirmation_service::{
+        FinishLocalConfirmation, LocalConfirmationNative, LocalConfirmationService,
+        PrepareLocalConfirmation, sample_now,
+    };
+    use openmybot_contracts::desktop::local_confirmation::{
+        LOCAL_CONFIRMATION_PATH, LocalConfirmationOutcome, LocalConfirmationReceipt,
+    };
+    use openmybot_contracts::ui::UiLocale;
+    use std::sync::Weak;
+    use tokio::sync::oneshot;
+
+    struct InstantAuthority;
+    #[async_trait]
+    impl LocalConfirmationAuthority for InstantAuthority {
+        async fn verify_current(&self, expected: &AuthContext) -> Result<AuthContext, AppError> {
+            Ok(expected.clone())
+        }
+    }
+
+    struct InstantNative;
+    impl LocalConfirmationNative for InstantNative {
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn start(
+            &self,
+            _: UiLocale,
+            completion: NativeCompletionToken,
+        ) -> Result<oneshot::Receiver<NativeDisposition>, AppError> {
+            let (tx, rx) = oneshot::channel();
+            let disp = completion
+                .record_outcome(NativeOutcome::Succeeded { at: sample_now() }, sample_now())
+                .unwrap();
+            let _ = tx.send(disp);
+            completion.native_stopped();
+            Ok(rx)
+        }
+        fn stop(&self) {}
+    }
+
+    struct InlineDispatcher(Weak<DesktopTauriProtocol>);
+    #[async_trait]
+    impl LocalConfirmationDispatcher for InlineDispatcher {
+        fn cleanup_on_main_thread(&self) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn is_native_stopped(&self) -> bool {
+            true
+        }
+        async fn prepare(
+            &self,
+            label: &str,
+            binding_id: u64,
+            job: PrepareLocalConfirmation,
+        ) -> Result<ConfirmationAttempt, AppError> {
+            self.0
+                .upgrade()
+                .ok_or(AppError::Unauthenticated)?
+                .prepare_local_confirmation(label, binding_id, job)
+        }
+        async fn finish(
+            &self,
+            label: &str,
+            binding_id: u64,
+            job: FinishLocalConfirmation,
+        ) -> Result<LocalConfirmationReceipt, AppError> {
+            self.0
+                .upgrade()
+                .ok_or(AppError::Unauthenticated)?
+                .finish_local_confirmation(label, binding_id, job)
+        }
+    }
+
+    let protocol = Arc::new(
+        DesktopTauriProtocol::open(
+            &assets_root.0,
+            Arc::new(crate::InProcessTransport::new(app)),
+        )
+        .unwrap(),
+    );
+    let local_service = Arc::new(
+        LocalConfirmationService::new(
+            "focus-loss-test-install",
+            Arc::new(InstantAuthority),
+            Some(Arc::new(InstantNative)),
+        )
+        .unwrap(),
+    );
+    protocol
+        .install_local_confirmation(LocalConfirmationHost {
+            service: local_service,
+            dispatcher: Arc::new(InlineDispatcher(Arc::downgrade(&protocol))),
+        })
+        .unwrap();
+
+    let owner_auth = AuthContextBuilder::from_verified_session(
+        DeploymentId::new("desktop-dep"),
+        TenantId::new("desktop-ten"),
+        ActorId::new("owner"),
+        AuthGeneration::new(0),
+        true,
+    )
+    .with_roles([Role::Admin])
+    .build();
+    protocol.bind_window("main", owner_auth, None).unwrap();
+
+    // 0) Confirm local presence -> fresh LocalConfirmationBinding grant.
+    let confirm_res = protocol
+        .handle(
+            "main",
+            Request::builder()
+                .method(Method::POST)
+                .uri(LOCAL_CONFIRMATION_PATH)
+                .body(Vec::new())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(confirm_res.status(), StatusCode::OK);
+    let receipt: LocalConfirmationReceipt = serde_json::from_slice(confirm_res.body()).unwrap();
+    assert_eq!(receipt.outcome, LocalConfirmationOutcome::Confirmed);
+
+    // 1) Begin login while focused/fresh -> 201 Created.
+    let begin_res = protocol
+        .handle(
+            "main",
+            json_request(
+                Method::POST,
+                "/api/me/account-bridge-logins",
+                serde_json::to_vec(&json!({ "connector": "openai", "name": "Focus Test" }))
+                    .unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(begin_res.status(), StatusCode::CREATED);
+    let attempt: AccountBridgeLoginAttempt = serde_json::from_slice(begin_res.body()).unwrap();
+
+    // 2) Simulate system browser stealing window focus (`Focused(false)`) -> revokes local grant!
+    let lifecycle =
+        crate::tauri_lifecycle::DesktopWindowLifecycle::new("openmybot", protocol.clone()).unwrap();
+    lifecycle
+        .handle_window_event("main", &tauri::WindowEvent::Focused(false))
+        .unwrap();
+
+    // 3) GET login poll succeeds WITHOUT freshness and populates initial catalog directly!
+    let poll_res = protocol
+        .handle(
+            "main",
+            empty_get(&format!(
+                "/api/me/account-bridge-logins/{}",
+                attempt.attempt_id
+            )),
+        )
+        .await;
+    assert_eq!(poll_res.status(), StatusCode::OK);
+    let completed: AccountBridgeLoginAttempt = serde_json::from_slice(poll_res.body()).unwrap();
+    assert_eq!(completed.state, AccountBridgeLoginAttemptState::Completed);
+    let conn_id = completed.connection_id.expect("connection_id");
+
+    // 4) GET model catalog immediately exposes the synced model while STILL unfocused!
+    let catalog_res = protocol
+        .handle("main", empty_get("/api/me/account-bridge-model-catalog"))
+        .await;
+    assert_eq!(catalog_res.status(), StatusCode::OK);
+    let page: AccountBridgeModelCatalogPage = serde_json::from_slice(catalog_res.body()).unwrap();
+    assert_eq!(page.models.len(), 1);
+    assert_eq!(page.models[0].source, ModelConnectionSource::AccountBridge);
+    assert_eq!(page.models[0].model, "gpt-5-focus");
+
+    // 5) Manual POST /model-catalog/refresh remains blocked with 401 while unfocused!
+    let blocked_refresh = protocol
+        .handle(
+            "main",
+            json_request(
+                Method::POST,
+                &format!("/api/me/account-bridge-connections/{conn_id}/model-catalog/refresh"),
+                serde_json::to_vec(&json!({ "expectedConnectionRevision": 1 })).unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(blocked_refresh.status(), StatusCode::UNAUTHORIZED);
+    let err_body: Value = serde_json::from_slice(blocked_refresh.body()).unwrap();
+    assert_eq!(
+        err_body["code"],
+        "identity_sensitive_write_session_not_fresh"
+    );
+
+    // 6) Re-confirming local presence re-enables manual POST /model-catalog/refresh.
+    let reconfirm = protocol
+        .handle(
+            "main",
+            Request::builder()
+                .method(Method::POST)
+                .uri(LOCAL_CONFIRMATION_PATH)
+                .body(Vec::new())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(reconfirm.status(), StatusCode::OK);
+    let ok_refresh = protocol
+        .handle(
+            "main",
+            json_request(
+                Method::POST,
+                &format!("/api/me/account-bridge-connections/{conn_id}/model-catalog/refresh"),
+                serde_json::to_vec(&json!({ "expectedConnectionRevision": 1 })).unwrap(),
+            ),
+        )
+        .await;
+    assert_eq!(ok_refresh.status(), StatusCode::OK);
 }

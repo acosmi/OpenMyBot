@@ -1013,19 +1013,19 @@ impl AccountBridgeAdministration for AccountBridgeCoordinator {
     ) -> Result<AccountBridgeLoginAttempt, AppError> {
         require_actor(auth)?;
         let attempt_id = parse_uuid(&attempt_id_raw, "attempt_id")?;
-        let slot_arc = self.get_slot(attempt_id);
 
+        // Check authorization and attempt existence before touching any in-memory slot.
         let record = self
             .authority
             .get_login_attempt(auth, attempt_id)
             .await
             .map_err(map_authority_error)?;
-        if record.state != AccountBridgeLoginAttemptState::Pending {
-            self.remove_slot(attempt_id);
-            return self.build_terminal_attempt_reply(auth, record, None).await;
-        }
+        let slot_arc = self.get_slot(attempt_id);
 
         let Some(slot_arc) = slot_arc else {
+            if record.state != AccountBridgeLoginAttemptState::Pending {
+                return self.build_terminal_attempt_reply(auth, record, None).await;
+            }
             // Host restarted or lost in-memory attempt permit; expire if overdue, else mark failed.
             if OffsetDateTime::now_utc() >= record.expires_at {
                 let _ = self.authority.expire_login_attempt(auth, attempt_id).await;
@@ -1040,6 +1040,9 @@ impl AccountBridgeAdministration for AccountBridgeCoordinator {
             return self.build_terminal_attempt_reply(auth, updated, None).await;
         };
 
+        // Hold the per-attempt mutex before checking terminal state so concurrent pollers
+        // serialize behind an in-flight `complete_login_attempt` + initial catalog sync
+        // (`spec revision R495`).
         let mut guard = slot_arc.lock().await;
         let record = self
             .authority
@@ -1120,11 +1123,14 @@ impl AccountBridgeAdministration for AccountBridgeCoordinator {
                         .map_err(map_authority_error)?;
                     return self.build_terminal_attempt_reply(auth, updated, None).await;
                 };
-                drop(guard);
-                self.remove_slot(attempt_id);
 
+                // Keep `guard` locked (and `slot_arc` installed) across `complete_login_attempt`
+                // and `sync_initial_catalog_best_effort` so a concurrent poller neither races into
+                // `fail_login_attempt` nor observes `Completed` before initial models are stored.
                 if !bounded_text(&account_id, MAX_ACCOUNT_BRIDGE_ACCOUNT_ID_BYTES) {
                     let _ = self.authority.fail_login_attempt(auth, attempt_id).await;
+                    drop(guard);
+                    self.remove_slot(attempt_id);
                     return Err(vendor_failure());
                 }
                 let connection_name = in_flight
@@ -1147,6 +1153,8 @@ impl AccountBridgeAdministration for AccountBridgeCoordinator {
                     Ok(conn) => {
                         self.sync_initial_catalog_best_effort(auth, &conn, &token_set)
                             .await;
+                        drop(guard);
+                        self.remove_slot(attempt_id);
                         let updated = self
                             .authority
                             .get_login_attempt(auth, attempt_id)
@@ -1156,6 +1164,8 @@ impl AccountBridgeAdministration for AccountBridgeCoordinator {
                             .await
                     }
                     Err(AccountBridgeAuthorityPortError::AttemptClosed) => {
+                        drop(guard);
+                        self.remove_slot(attempt_id);
                         let updated = self
                             .authority
                             .get_login_attempt(auth, attempt_id)
@@ -1165,9 +1175,15 @@ impl AccountBridgeAdministration for AccountBridgeCoordinator {
                     }
                     Err(AccountBridgeAuthorityPortError::AuthRequired) => {
                         let _ = self.authority.fail_login_attempt(auth, attempt_id).await;
+                        drop(guard);
+                        self.remove_slot(attempt_id);
                         Err(login_conflict())
                     }
-                    Err(error) => Err(map_authority_error(error)),
+                    Err(error) => {
+                        drop(guard);
+                        self.remove_slot(attempt_id);
+                        Err(map_authority_error(error))
+                    }
                 }
             }
             Err(
@@ -1776,6 +1792,11 @@ mod tests {
         }
     }
 
+    struct AsyncGate {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
     struct FakePlugin {
         start_challenge:
             Mutex<Option<Result<AccountBridgePluginChallenge, AccountBridgePluginError>>>,
@@ -1787,6 +1808,7 @@ mod tests {
         models_results:
             Mutex<VecDeque<Result<Vec<AccountBridgeFetchedModel>, AccountBridgePluginError>>>,
         fetch_models_calls: Mutex<usize>,
+        fetch_models_gate: Mutex<Option<Arc<AsyncGate>>>,
         revoke_outcome: AccountBridgeRemoteRevocation,
         revoked_calls: Mutex<usize>,
     }
@@ -1803,6 +1825,7 @@ mod tests {
                 refresh_calls: Mutex::new(0),
                 models_results: Mutex::new(VecDeque::new()),
                 fetch_models_calls: Mutex::new(0),
+                fetch_models_gate: Mutex::new(None),
                 revoke_outcome: AccountBridgeRemoteRevocation::Failed,
                 revoked_calls: Mutex::new(0),
             }
@@ -1862,6 +1885,11 @@ mod tests {
             _token_set: &SecretBytes,
         ) -> Result<Vec<AccountBridgeFetchedModel>, AccountBridgePluginError> {
             *self.fetch_models_calls.lock().unwrap() += 1;
+            let gate = self.fetch_models_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.entered.notify_waiters();
+                gate.release.notified().await;
+            }
             self.models_results
                 .lock()
                 .unwrap()
@@ -1897,6 +1925,7 @@ mod tests {
         connections: BTreeMap<Uuid, StoredConn>,
         attempts: BTreeMap<Uuid, StoredAttempt>,
         catalog: Vec<AccountBridgeCatalogRow>,
+        complete_gate: Option<Arc<AsyncGate>>,
     }
 
     struct FakeAuthority {
@@ -2072,6 +2101,11 @@ mod tests {
             permit: AccountBridgeAttemptPermit,
             completion: AccountBridgeLoginCompletion<'_>,
         ) -> Result<AccountBridgeConnectionRecord, AccountBridgeAuthorityPortError> {
+            let gate = self.state.lock().unwrap().complete_gate.take();
+            if let Some(gate) = gate {
+                gate.entered.notify_waiters();
+                gate.release.notified().await;
+            }
             let now = OffsetDateTime::now_utc();
             let cid = permit.target_connection_id().unwrap_or_else(Uuid::now_v7);
             let mut state = self.state.lock().unwrap();
@@ -2086,16 +2120,31 @@ mod tests {
             att.record.state = AccountBridgeLoginAttemptState::Completed;
             att.record.connection_id = Some(cid);
             att.record.completed_at = Some(now);
+            let (revision, credential_generation, created_at) =
+                if let Some(existing) = state.connections.get(&cid) {
+                    let next_rev = if existing.record.account_id == completion.account_id {
+                        existing.record.revision
+                    } else {
+                        existing.record.revision + 1
+                    };
+                    (
+                        next_rev,
+                        existing.record.credential_generation + 1,
+                        existing.record.created_at,
+                    )
+                } else {
+                    (1, 1, now)
+                };
             let record = AccountBridgeConnectionRecord {
                 id: cid,
                 name: completion.connection_name.to_owned(),
                 connector: permit.connector(),
                 account_id: completion.account_id.to_owned(),
                 enabled: true,
-                revision: 1,
-                credential_generation: 1,
+                revision,
+                credential_generation,
                 state: AccountBridgeConnectionState::Ready,
-                created_at: now,
+                created_at,
                 updated_at: now,
             };
             state.connections.insert(
@@ -2597,16 +2646,62 @@ mod tests {
         assert_eq!(*plugin.fetch_models_calls.lock().unwrap(), 1);
         assert_eq!(*plugin.refresh_calls.lock().unwrap(), 0);
 
-        // Direct stale-generation catalog write must fail with Conflict without clobbering.
+        // Same-account re-login preserves `revision == 1` while advancing `credential_generation`
+        // `1 -> 2`; initial catalog sync writes gen-2 models, and a stale `Some(1)` catalog write
+        // at `revision == 1` MUST fail with `Conflict` without overwriting the gen-2 catalog.
+        *plugin.start_challenge.lock().unwrap() = Some(Ok(AccountBridgePluginChallenge::Browser {
+            authorization_url: "https://vendor.example/oauth?state=RELOGIN-NONCE".to_owned(),
+        }));
+        plugin
+            .polls
+            .lock()
+            .unwrap()
+            .push_back(Ok(AccountBridgePluginPoll::Completed {
+                account_id: "acct-sync-1".to_owned(),
+                token_set: SecretBytes::new(br#"{"access":"tok-relogin-gen2"}"#.to_vec()),
+                expires_at: 4_102_444_800,
+            }));
+        plugin
+            .models_results
+            .lock()
+            .unwrap()
+            .push_back(Ok(vec![AccountBridgeFetchedModel {
+                id: "gpt-5-sync-gen2".to_owned(),
+                display_name: "GPT-5 Sync Gen2".to_owned(),
+            }]));
+        let relogin_started = coord
+            .begin_login(
+                &owner,
+                BeginAccountBridgeLogin {
+                    connector: AccountBridgeConnector::Openai,
+                    connection_id: Some(conn.id.clone()),
+                    name: Some("Auto Sync".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+        let relogged = coord
+            .get_login(&owner, relogin_started.attempt_id)
+            .await
+            .unwrap()
+            .connection
+            .expect("relogged connection");
+        assert_eq!(relogged.id, conn.id);
+        assert_eq!(relogged.revision, 1);
+        assert_eq!(relogged.credential_generation, 2);
+        assert_eq!(*plugin.fetch_models_calls.lock().unwrap(), 2);
+        assert_eq!(*plugin.refresh_calls.lock().unwrap(), 0);
+
+        // Stale gen-1 catalog write at same revision 1 must fail with Conflict without clobbering.
         let conn_uuid = Uuid::parse_str(&conn.id).unwrap();
         let err = authority
             .refresh_model_catalog(
                 &owner,
                 conn_uuid,
-                conn.revision,
-                Some(conn.credential_generation + 1),
+                relogged.revision,
+                Some(1),
                 &[AccountBridgeCatalogItemInput {
-                    model: "stale-model".to_owned(),
+                    model: "stale-gen1-model".to_owned(),
                     name: "Stale".to_owned(),
                 }],
             )
@@ -2618,7 +2713,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(page_after.models.len(), 1);
-        assert_eq!(page_after.models[0].model, "gpt-5-sync");
+        assert_eq!(page_after.models[0].model, "gpt-5-sync-gen2");
     }
 
     #[tokio::test]
@@ -2670,12 +2765,25 @@ mod tests {
 
     #[tokio::test]
     async fn r495_concurrent_get_login_runs_initial_catalog_sync_strictly_once() {
+        // Phase A: Overlap while Poller 1 is paused mid-`complete_login_attempt` (row still
+        // Pending in DB) AND mid-`fetch_models` (row Completed in DB, catalog still empty).
         let authority = Arc::new(FakeAuthority::new());
         let plugin = Arc::new(FakePlugin::new());
         let browser = Arc::new(FakeBrowser {
             fail: false,
             opened: Mutex::new(Vec::new()),
         });
+        let complete_gate = Arc::new(AsyncGate {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let fetch_gate = Arc::new(AsyncGate {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        authority.state.lock().unwrap().complete_gate = Some(complete_gate.clone());
+        *plugin.fetch_models_gate.lock().unwrap() = Some(fetch_gate.clone());
+
         plugin
             .polls
             .lock()
@@ -2712,14 +2820,75 @@ mod tests {
             .await
             .unwrap();
 
-        let (r1, r2) = tokio::join!(
-            coord.get_login(&owner, started.attempt_id.clone()),
-            coord.get_login(&owner, started.attempt_id.clone()),
+        let complete_entered = complete_gate.entered.notified();
+        tokio::pin!(complete_entered);
+        complete_entered.as_mut().enable();
+        let fetch_entered = fetch_gate.entered.notified();
+        tokio::pin!(fetch_entered);
+        fetch_entered.as_mut().enable();
+
+        let coord1 = coord.clone();
+        let owner1 = owner.clone();
+        let id1 = started.attempt_id.clone();
+        let poller1 = tokio::spawn(async move { coord1.get_login(&owner1, id1).await });
+
+        // Wait until Poller 1 is inside `complete_login_attempt` (DB attempt still Pending).
+        complete_entered.await;
+
+        // Spawn Poller 2 while Poller 1 is mid-`complete_login_attempt`. Poller 2 MUST wait on
+        // `slot_arc.lock().await` rather than marking the attempt Failed!
+        let coord2 = coord.clone();
+        let owner2 = owner.clone();
+        let id2 = started.attempt_id.clone();
+        let poller2 = tokio::spawn(async move {
+            let reply = coord2.get_login(&owner2, id2).await?;
+            let catalog_now = coord2
+                .list_model_catalog(&owner2, AccountBridgeModelCatalogPageRequest::default())
+                .await?;
+            Ok::<_, AppError>((reply, catalog_now.models.len()))
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !poller2.is_finished(),
+            "Poller 2 must block behind Poller 1 during complete_login_attempt"
         );
-        let a1 = r1.unwrap();
-        let a2 = r2.unwrap();
+
+        // Release `complete_login_attempt` -> DB attempt is now Completed, Poller 1 enters `fetch_models`.
+        complete_gate.release.notify_waiters();
+        fetch_entered.await;
+
+        // Spawn Poller 3 after DB row is Completed but while initial catalog sync is still in flight.
+        // Both Poller 2 and Poller 3 MUST keep waiting so neither observes premature 0-model Completed!
+        let coord3 = coord.clone();
+        let owner3 = owner.clone();
+        let id3 = started.attempt_id.clone();
+        let poller3 = tokio::spawn(async move {
+            let reply = coord3.get_login(&owner3, id3).await?;
+            let catalog_now = coord3
+                .list_model_catalog(&owner3, AccountBridgeModelCatalogPageRequest::default())
+                .await?;
+            Ok::<_, AppError>((reply, catalog_now.models.len()))
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !poller2.is_finished(),
+            "Poller 2 must block behind Poller 1 during sync_initial_catalog_best_effort"
+        );
+        assert!(
+            !poller3.is_finished(),
+            "Poller 3 must block behind Poller 1 during sync_initial_catalog_best_effort"
+        );
+
+        // Release `fetch_models` -> Poller 1 writes catalog, releases slot, all 3 pollers observe Completed + 1 model.
+        fetch_gate.release.notify_waiters();
+        let a1 = poller1.await.unwrap().unwrap();
+        let (a2, cat2) = poller2.await.unwrap().unwrap();
+        let (a3, cat3) = poller3.await.unwrap().unwrap();
         assert_eq!(a1.state, AccountBridgeLoginAttemptState::Completed);
         assert_eq!(a2.state, AccountBridgeLoginAttemptState::Completed);
+        assert_eq!(a3.state, AccountBridgeLoginAttemptState::Completed);
+        assert_eq!(cat2, 1, "Poller 2 must see populated catalog immediately");
+        assert_eq!(cat3, 1, "Poller 3 must see populated catalog immediately");
         assert_eq!(*plugin.fetch_models_calls.lock().unwrap(), 1);
         assert_eq!(*plugin.refresh_calls.lock().unwrap(), 0);
         let page = coord
