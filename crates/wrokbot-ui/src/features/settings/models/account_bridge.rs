@@ -143,6 +143,7 @@ pub(crate) enum BridgeFeedback {
     /// Catalog refresh succeeded with server-reported active and retired counts.
     CatalogRefreshed(AccountBridgeModelCatalogRefresh),
     /// Sign-in completed while the window was unfocused; prompt local confirmation before catalog refresh.
+    #[cfg_attr(not(test), allow(dead_code))]
     LoginCompletedNeedsRefreshConfirmation,
     /// `202 ReconciliationRequired`: authority changed mid-write; reload without replay.
     WriteReconcileRequired,
@@ -188,7 +189,7 @@ pub(crate) fn should_clear_active_attempt_on_cancel(
 }
 
 /// Preserve the post-login success message when external OAuth unfocused the desktop window.
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(test)]
 #[must_use]
 pub(crate) fn post_login_refresh_feedback(
     result: Result<AccountBridgeModelCatalogRefresh, ApiError>,
@@ -440,23 +441,14 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
         let prior = relogin_prior.get_untracked();
         relogin_prior.set(None);
         leptos::task::spawn_local_scoped_with_cancellation(async move {
-            if let Ok(list) = list_account_bridge_connections().await {
-                if relogin_requires_repick(prior.as_ref(), &list.connections, &completed_id) {
-                    repick_notice.set(true);
-                }
-                if let Some(conn) = list.connections.iter().find(|row| {
-                    row.id.eq_ignore_ascii_case(&completed_id)
-                        && row.state == AccountBridgeConnectionState::Ready
-                        && row.enabled
-                        && !row.needs_login
-                }) {
-                    let refresh_result =
-                        refresh_account_bridge_model_catalog(&conn.id, conn.revision).await;
-                    if let Err(error) = &refresh_result {
-                        crate::local_confirmation::prompt_if_required(local_confirmation, *error);
-                    }
-                    feedback.set(Some(post_login_refresh_feedback(refresh_result)));
-                }
+            // Backend `get_login` performs the sole bounded initial catalog sync right after
+            // `complete_login_attempt` succeeds (`spec revision R495`). Never auto-POST
+            // `/model-catalog/refresh` here because external OAuth focus-loss clears fresh window
+            // authority; only perform read-only convergence + repick detection.
+            if let Ok(list) = list_account_bridge_connections().await
+                && relogin_requires_repick(prior.as_ref(), &list.connections, &completed_id)
+            {
+                repick_notice.set(true);
             }
             caps.bump_v2_catalog();
             caps.reload();

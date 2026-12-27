@@ -891,15 +891,15 @@ router-for-me/CLIProxyAPI 构建，并与以下 37 个 Go 第三方模块静态�
 所有 39 个 SPDX 包（插件本身、CLIProxyAPI 上游源码与 37 个静态链接 Go 模块）
 均已与插件构建 SBOM 逐项对齐并登记至 `provenance/sources.spdx.json`。
 
-  插件包       : wrokbot-account-bridge 7.2.71-crabcode.41-wrok.1 (macos/aarch64)
+  插件包       : wrokbot-account-bridge 7.2.71-crabcode.41-wrok.2 (macos/aarch64)
   协议夹具摘要 : SHA-256 0928d15b8f790c178ddcac6261936efd27623be5908089252fd669c9b2a1e65f
-  签名前二进制 : 15,440,690 B，SHA-256
-                 ccf7b8253066a622a08798d4b5ff029d0301ac00fdda1306d8d5f70e038ba0f5
+  签名前二进制 : 15,457,250 B，SHA-256
+                 26d738845ce0c8e5c64aadb183bbba206a50ccd08daa16c31e4439820e4ec41f
   构建 SBOM    : 40,752 B，SHA-256
-                 d39b54d6b836b224911591a180069b520d8dde7634e2053fb6af18b961dc6b32
-  不透明源码钉 : commit 5dead859f630498bd439cbe55684836f5b2076e6
-                 tree   a47676cf01d2e3c81a203de14ae36b039d060452
-  构建配方引用 : scripts/build-macos-wrok.sh --commit 5dead859f630498bd439cbe55684836f5b2076e6
+                 12530eb00f5cdf74dc17ae1ff731aa79df550a0561a8c6b823bd5d5b4ec4c70c
+  不透明源码钉 : commit 4f7f4bbaa6b348171cb5fb301eb5c6e83d398d75
+                 tree   805c2ad0d59f7a87f90363be001ddfd8deaf54cc
+  构建配方引用 : scripts/build-macos-wrok.sh --commit 4f7f4bbaa6b348171cb5fb301eb5c6e83d398d75
   构建工具链   : go version go1.26.10 darwin/arm64
   复现校验     : 两次独立干净 GOCACHE 构建签名前 SHA-256 逐字节一致。
   上游开源基线 : router-for-me/CLIProxyAPI v7.2.71

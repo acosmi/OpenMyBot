@@ -2412,18 +2412,26 @@ impl PostgresAccountBridgeStore {
     /// Replace one ready connection's persisted model catalog inventory.
     ///
     /// `catalog_revision` starts at `1` and increments only when `retired` flips `false <-> true`;
-    /// display-name-only refreshes preserve `catalog_revision`.
+    /// display-name-only refreshes preserve `catalog_revision`. When
+    /// `expected_credential_generation` is supplied (`spec revision R495`), the `FOR SHARE` row
+    /// check also rejects stale-generation writes so an older login or refresh cannot overwrite a
+    /// newer re-login's catalog.
+    #[allow(clippy::too_many_arguments)]
     pub async fn refresh_model_catalog(
         &self,
         auth: &AuthContext,
         connection_id: Uuid,
         expected_revision: i64,
+        expected_credential_generation: Option<i64>,
         items: &[AccountBridgeCatalogInput],
         cancel: &CancellationToken,
         deadline: Instant,
     ) -> Result<AccountBridgeCatalogRefreshSummary, AccountBridgeAuthorityError> {
         let current_auth_generation = self.check_auth(auth)?;
-        if expected_revision <= 0 || items.len() > MAX_ACCOUNT_BRIDGE_CATALOG_ITEMS {
+        if expected_revision <= 0
+            || expected_credential_generation.is_some_and(|expected_gen| expected_gen <= 0)
+            || items.len() > MAX_ACCOUNT_BRIDGE_CATALOG_ITEMS
+        {
             return Err(AccountBridgeAuthorityError::InvalidInput);
         }
         let mut normalized = BTreeMap::new();
@@ -2455,7 +2463,7 @@ impl PostgresAccountBridgeStore {
             shared::verify_actor_tx(&tx, auth, current_auth_generation).await?;
             let conn_row = tx
                 .query_opt(
-                    "SELECT enabled,revision,auth_generation,state \
+                    "SELECT enabled,revision,credential_generation,auth_generation,state \
                      FROM public.account_bridge_connections \
                      WHERE id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4 \
                        AND deleted_at IS NULL FOR SHARE",
@@ -2474,6 +2482,9 @@ impl PostgresAccountBridgeStore {
                 .map_err(|_| AccountBridgeAuthorityError::Corrupt)?;
             let revision: i64 = conn_row
                 .try_get("revision")
+                .map_err(|_| AccountBridgeAuthorityError::Corrupt)?;
+            let credential_generation: i64 = conn_row
+                .try_get("credential_generation")
                 .map_err(|_| AccountBridgeAuthorityError::Corrupt)?;
             let conn_auth_gen: i64 = conn_row
                 .try_get("auth_generation")
@@ -2494,7 +2505,11 @@ impl PostgresAccountBridgeStore {
             if state == AccountBridgeConnectionState::RotationPending {
                 return Err(AccountBridgeAuthorityError::RotationPending);
             }
-            if state != AccountBridgeConnectionState::Ready || revision != expected_revision {
+            if state != AccountBridgeConnectionState::Ready
+                || revision != expected_revision
+                || expected_credential_generation
+                    .is_some_and(|expected_gen| credential_generation != expected_gen)
+            {
                 return Err(AccountBridgeAuthorityError::Conflict);
             }
             let existing_rows = tx
@@ -3286,6 +3301,7 @@ impl openmybot_application::account_bridge::AccountBridgeAuthority for PostgresA
         auth: &AuthContext,
         connection_id: Uuid,
         expected_revision: i64,
+        expected_credential_generation: Option<i64>,
         items: &[openmybot_application::account_bridge::AccountBridgeCatalogItemInput],
     ) -> Result<
         openmybot_application::account_bridge::AccountBridgeCatalogRefreshRecord,
@@ -3304,6 +3320,7 @@ impl openmybot_application::account_bridge::AccountBridgeAuthority for PostgresA
             auth,
             connection_id,
             expected_revision,
+            expected_credential_generation,
             &mapped,
             &cancel,
             Instant::now() + OPERATION_MAX,
