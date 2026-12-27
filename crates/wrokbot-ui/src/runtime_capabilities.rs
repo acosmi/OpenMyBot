@@ -207,10 +207,14 @@ const fn entry_is_ready(entry: Option<RuntimeCapabilityEntry>) -> bool {
     }
 }
 
-/// Derive the honest Home status pill state from the three model-source capability entries.
+/// Derive the honest Home status pill state from `model_selection_v2` and the three model-source
+/// capability entries (`>24h` active SDK catalogs or mixed ready+expired connections keep
+/// `ModelSelectionV2 == Ready` even while an individual source is `ProviderUnproven`, whereas an
+/// unproven Account Bridge alone keeps `ModelSelectionV2 == Unconfigured`).
 #[must_use]
 pub(crate) const fn home_model_readiness(
     status: RuntimeCapabilitiesStatus,
+    selection_v2: Option<RuntimeCapabilityEntry>,
     custom: Option<RuntimeCapabilityEntry>,
     sdk_gateway: Option<RuntimeCapabilityEntry>,
     account_bridge: Option<RuntimeCapabilityEntry>,
@@ -218,7 +222,11 @@ pub(crate) const fn home_model_readiness(
     if !matches!(status, RuntimeCapabilitiesStatus::Ready) {
         return HomeModelReadiness::Hidden;
     }
-    if entry_is_ready(custom) || entry_is_ready(sdk_gateway) || entry_is_ready(account_bridge) {
+    if entry_is_ready(selection_v2)
+        || entry_is_ready(custom)
+        || entry_is_ready(sdk_gateway)
+        || entry_is_ready(account_bridge)
+    {
         HomeModelReadiness::Ready
     } else {
         HomeModelReadiness::Unconfigured
@@ -520,6 +528,7 @@ impl RuntimeCapabilitiesDirectory {
     pub(crate) fn home_readiness(self) -> HomeModelReadiness {
         home_model_readiness(
             self.status.get(),
+            self.entry(RuntimeCapabilityId::ModelSelectionV2),
             self.entry(RuntimeCapabilityId::ModelCustomV1),
             self.entry(RuntimeCapabilityId::ModelSdkGateway),
             self.entry(RuntimeCapabilityId::ModelAccountBridge),
@@ -966,6 +975,7 @@ mod tests {
         assert_eq!(
             home_model_readiness(
                 RuntimeCapabilitiesStatus::Loading,
+                Some(v2_ready),
                 None,
                 Some(sdk_ready),
                 None,
@@ -975,8 +985,25 @@ mod tests {
         assert_eq!(
             home_model_readiness(
                 RuntimeCapabilitiesStatus::Ready,
+                Some(v2_ready),
                 Some(custom_missing),
                 Some(sdk_ready),
+                Some(bridge_unproven),
+            ),
+            HomeModelReadiness::Ready
+        );
+        // Active >24h SDK catalog projects ModelSelectionV2=Ready with ProviderUnproven source;
+        // Home must honestly report Ready instead of "no models configured".
+        let sdk_stale = entry(
+            RuntimeCapabilityId::ModelSdkGateway,
+            RuntimeCapabilityReasonCode::ProviderUnproven,
+        );
+        assert_eq!(
+            home_model_readiness(
+                RuntimeCapabilitiesStatus::Ready,
+                Some(v2_ready),
+                Some(custom_missing),
+                Some(sdk_stale),
                 Some(bridge_unproven),
             ),
             HomeModelReadiness::Ready
@@ -985,6 +1012,7 @@ mod tests {
         assert_eq!(
             home_model_readiness(
                 RuntimeCapabilitiesStatus::Ready,
+                Some(v2_unconf),
                 Some(custom_missing),
                 Some(sdk_missing),
                 Some(bridge_unproven),
