@@ -15,15 +15,21 @@ use openmybot_contracts::sdk_gateway_login::{
     BeginSdkGatewayLogin, SdkGatewayConnectionState, SdkGatewayConnectionSummary, SdkGatewayLogin,
     SdkGatewayLoginState, SdkGatewayVendorRevocation,
 };
+#[cfg(test)]
+use openmybot_contracts::sdk_gateway_model_catalog::{SdkGatewayFreePool, SdkGatewayWindowLimit};
 use openmybot_contracts::sdk_gateway_model_catalog::{
-    SdkGatewayFreePool, SdkGatewayModelCatalogEntry, SdkGatewayModelCatalogRefresh,
-    SdkGatewayModelProtocol, SdkGatewayQuotaSummaryResponse, SdkGatewaySubscriptionPool,
-    SdkGatewayWindowLimit,
+    SdkGatewayModelCatalogEntry, SdkGatewayModelCatalogRefresh, SdkGatewayModelProtocol,
+    SdkGatewayQuotaSummaryResponse, SdkGatewaySubscriptionPool,
 };
 
 #[cfg(test)]
 use super::oauth_login_shared::LOGIN_EXPIRY_GRACE_MS;
 pub(crate) use super::oauth_login_shared::ReloginPrior;
+use super::oauth_login_shared::{
+    CatalogRowView, ReadStatus, prewarm_on_focus, prewarm_on_mouseenter,
+    render_connection_tech_details, render_inline_notices, render_model_catalog_disclosure,
+    render_non_interactive_capability_gate, render_optional_name_field, split_connection_summary,
+};
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) use super::oauth_login_shared::{LOGIN_POLL_FAST_MS, LOGIN_POLL_WAITING_MS};
 #[cfg(target_arch = "wasm32")]
@@ -32,7 +38,6 @@ pub(crate) use super::oauth_login_shared::{
 };
 #[cfg(any(target_arch = "wasm32", test))]
 use super::oauth_login_shared::{PollTiming, evaluate_adaptive_poll_timing, relogin_needs_repick};
-use super::oauth_login_shared::{ReadStatus, render_non_interactive_capability_gate};
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::api::ApiError;
 #[cfg(target_arch = "wasm32")]
@@ -42,15 +47,12 @@ use crate::api::{
     list_sdk_gateway_connections, refresh_sdk_gateway_model_catalog,
 };
 use crate::features::bot_threads::model::{free_pool_eligible_label, image_input_label};
-use crate::features::layout::{PageActions, PageEmpty, PageRows};
+use crate::features::layout::PageEmpty;
 use crate::i18n::{Locale, t, t_string, td_string, use_i18n};
 use crate::icons::Icon;
 #[cfg(target_arch = "wasm32")]
 use crate::primitives::timing::schedule_timeout;
-use crate::primitives::{
-    Badge, BadgeTone, Button, ButtonSize, ButtonVariant, Field, IconSize, IconView, Input,
-    InputType, Notice, NoticePresentation, NoticeTone,
-};
+use crate::primitives::{IconSize, IconView, NoticeTone};
 use crate::runtime_capabilities::{
     RuntimeCapabilitiesDirectory, SourceSurfacePolicy, source_surface_policy,
 };
@@ -265,25 +267,27 @@ fn feedback_text(locale: Locale, feedback: &GatewayFeedback) -> String {
     }
 }
 
-fn connection_state_badge(
+fn connection_state_indicator(
     locale: Locale,
     state: SdkGatewayConnectionState,
-) -> (BadgeTone, &'static str) {
+    enabled: bool,
+) -> (&'static str, &'static str) {
+    if !enabled {
+        return ("muted", td_string!(locale, models.disabled));
+    }
     match state {
-        SdkGatewayConnectionState::Ready => (
-            BadgeTone::Success,
-            td_string!(locale, models.gateway_state_ready),
-        ),
-        SdkGatewayConnectionState::Missing => (
-            BadgeTone::Neutral,
-            td_string!(locale, models.gateway_state_missing),
-        ),
+        SdkGatewayConnectionState::Ready => {
+            ("ready", td_string!(locale, models.gateway_state_ready))
+        }
+        SdkGatewayConnectionState::Missing => {
+            ("muted", td_string!(locale, models.gateway_state_missing))
+        }
         SdkGatewayConnectionState::RotationPending => (
-            BadgeTone::Info,
+            "caution",
             td_string!(locale, models.gateway_state_rotation_pending),
         ),
         SdkGatewayConnectionState::AuthRequired => (
-            BadgeTone::Caution,
+            "caution",
             td_string!(locale, models.gateway_state_auth_required),
         ),
     }
@@ -409,29 +413,47 @@ pub(crate) fn format_booster_line(
     ))
 }
 
+/// Compute an integer usage percentage `0..=100` ONLY when a positive denominator exists and
+/// usage is non-negative (`UI spec v5.3` §8.1: never synthesize percentages when `total <= 0`).
+#[must_use]
+pub(crate) fn quota_used_percent(used: i64, total: i64) -> Option<u32> {
+    if total <= 0 || used < 0 {
+        return None;
+    }
+    let pct = (i128::from(used) * 100) / i128::from(total);
+    Some(pct.clamp(0, 100) as u32)
+}
+
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SubscriptionPoolView {
     pub(crate) usage_line: String,
+    pub(crate) used_percent: Option<u32>,
     pub(crate) expires_line: Option<String>,
     pub(crate) booster_line: Option<String>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FreePoolView {
     pub(crate) usage_line: String,
+    pub(crate) used_percent: Option<u32>,
     pub(crate) expires_line: Option<String>,
     pub(crate) eligible_models_line: String,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WindowLimitView {
     pub(crate) kind_label: String,
     pub(crate) usage_line: String,
+    pub(crate) used_percent: Option<u32>,
     pub(crate) reset_line: Option<String>,
     pub(crate) inflight_line: String,
     pub(crate) soft_continuing_line: Option<String>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WindowSectionView {
     pub(crate) continue_enabled_line: Option<String>,
@@ -439,6 +461,7 @@ pub(crate) struct WindowSectionView {
 }
 
 /// Pure, strictly separated display model for one `SdkGatewayQuotaSummaryResponse` (`V53-11`).
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct QuotaSummaryView {
     pub(crate) free_etu_value: String,
@@ -448,7 +471,17 @@ pub(crate) struct QuotaSummaryView {
     pub(crate) window_section: Option<WindowSectionView>,
 }
 
-/// One flat display row rendered by the lean non-generic quota card renderer.
+/// One structured metric tile rendered by the minimalist quota summary card (`UI spec v5.3`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QuotaTile {
+    title: String,
+    headline: String,
+    percent: Option<u32>,
+    details: Vec<String>,
+}
+
+/// One flat display row kept for quota separation test assertions.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct QuotaDisplayRow {
     label: Option<&'static str>,
@@ -474,58 +507,54 @@ fn format_pool_usage(locale: Locale, remaining: i64, quota: i64, used: i64, unit
     )
 }
 
-fn build_subscription_pool_view(
-    locale: Locale,
-    pool: &SdkGatewaySubscriptionPool,
-) -> SubscriptionPoolView {
-    let usage_line = format_pool_usage(locale, pool.remaining, pool.quota, pool.used, &pool.unit);
-    let expires_line = pool
-        .expires_at
-        .as_deref()
+fn format_optional_expires(locale: Locale, expires_at: Option<&str>) -> Option<String> {
+    expires_at
         .filter(|text| !text.trim().is_empty())
         .map(|timestamp| {
             format!(
                 "{} {timestamp}",
                 td_string!(locale, models.gateway_quota_expires_label)
             )
-        });
-    let booster_line = format_booster_line(locale, pool);
-    SubscriptionPoolView {
-        usage_line,
-        expires_line,
-        booster_line,
-    }
+        })
 }
 
-fn build_free_pool_view(locale: Locale, pool: &SdkGatewayFreePool) -> FreePoolView {
-    let usage_line = format_pool_usage(locale, pool.remaining, pool.quota, pool.used, &pool.unit);
-    let expires_line = pool
-        .expires_at
-        .as_deref()
-        .filter(|text| !text.trim().is_empty())
-        .map(|timestamp| {
-            format!(
-                "{} {timestamp}",
-                td_string!(locale, models.gateway_quota_expires_label)
-            )
-        });
-    let eligible_models_line = if pool.eligible_models.is_empty() {
+fn format_eligible_models(locale: Locale, eligible_models: &[String]) -> String {
+    if eligible_models.is_empty() {
         td_string!(locale, models.gateway_quota_eligible_models_empty).to_owned()
     } else {
         format!(
             "{} ({}): {}",
             td_string!(locale, models.gateway_quota_eligible_models_label),
-            pool.eligible_models.len(),
-            pool.eligible_models.join(", ")
+            eligible_models.len(),
+            eligible_models.join(", ")
         )
-    };
-    FreePoolView {
-        usage_line,
-        expires_line,
-        eligible_models_line,
     }
 }
 
+#[cfg(test)]
+fn build_subscription_pool_view(
+    locale: Locale,
+    pool: &SdkGatewaySubscriptionPool,
+) -> SubscriptionPoolView {
+    SubscriptionPoolView {
+        usage_line: format_pool_usage(locale, pool.remaining, pool.quota, pool.used, &pool.unit),
+        used_percent: quota_used_percent(pool.used, pool.quota),
+        expires_line: format_optional_expires(locale, pool.expires_at.as_deref()),
+        booster_line: format_booster_line(locale, pool),
+    }
+}
+
+#[cfg(test)]
+fn build_free_pool_view(locale: Locale, pool: &SdkGatewayFreePool) -> FreePoolView {
+    FreePoolView {
+        usage_line: format_pool_usage(locale, pool.remaining, pool.quota, pool.used, &pool.unit),
+        used_percent: quota_used_percent(pool.used, pool.quota),
+        expires_line: format_optional_expires(locale, pool.expires_at.as_deref()),
+        eligible_models_line: format_eligible_models(locale, &pool.eligible_models),
+    }
+}
+
+#[cfg(test)]
 fn build_window_limit_view(locale: Locale, limit: &SdkGatewayWindowLimit) -> WindowLimitView {
     let usage_line = format!(
         "{} Credits / {} Credits",
@@ -565,6 +594,7 @@ fn build_window_limit_view(locale: Locale, limit: &SdkGatewayWindowLimit) -> Win
     WindowLimitView {
         kind_label: format_window_kind(locale, &limit.kind),
         usage_line,
+        used_percent: quota_used_percent(limit.used_credits, limit.limit_credits),
         reset_line,
         inflight_line,
         soft_continuing_line,
@@ -572,6 +602,7 @@ fn build_window_limit_view(locale: Locale, limit: &SdkGatewayWindowLimit) -> Win
 }
 
 /// Build the pure, honest two-pool display view model (`V53-11` rules 1, 3, 4, 5, 6).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn build_quota_summary_view(
     locale: Locale,
@@ -611,6 +642,117 @@ pub(crate) fn build_quota_summary_view(
     }
 }
 
+#[inline(never)]
+fn build_quota_tiles(locale: Locale, summary: &SdkGatewayQuotaSummaryResponse) -> Vec<QuotaTile> {
+    let mut tiles = Vec::with_capacity(5);
+    let mut gift_details = Vec::new();
+    if let Some(credit_unit) = format_credit_unit_label(locale, summary.credit_unit.as_deref()) {
+        gift_details.push(credit_unit);
+    }
+    tiles.push(QuotaTile {
+        title: td_string!(locale, models.gateway_quota_free_etu_label).to_owned(),
+        headline: format_free_total_etu(locale, summary.free_total_etu),
+        percent: None,
+        details: gift_details,
+    });
+
+    if let Some(pool) = &summary.subscription_pool {
+        let mut details = Vec::new();
+        if let Some(exp) = format_optional_expires(locale, pool.expires_at.as_deref()) {
+            details.push(exp);
+        }
+        if let Some(booster) = format_booster_line(locale, pool) {
+            details.push(booster);
+        }
+        tiles.push(QuotaTile {
+            title: td_string!(locale, models.gateway_quota_subscription_pool).to_owned(),
+            headline: format_pool_usage(locale, pool.remaining, pool.quota, pool.used, &pool.unit),
+            percent: quota_used_percent(pool.used, pool.quota),
+            details,
+        });
+    }
+
+    if let Some(pool) = &summary.free_pool {
+        let mut details = Vec::new();
+        if let Some(exp) = format_optional_expires(locale, pool.expires_at.as_deref()) {
+            details.push(exp);
+        }
+        details.push(format_eligible_models(locale, &pool.eligible_models));
+        tiles.push(QuotaTile {
+            title: td_string!(locale, models.gateway_quota_free_pool).to_owned(),
+            headline: format_pool_usage(locale, pool.remaining, pool.quota, pool.used, &pool.unit),
+            percent: quota_used_percent(pool.used, pool.quota),
+            details,
+        });
+    }
+
+    if let Some(limits) = &summary.window_limits {
+        let mut cont_line = match summary.window_five_hour_continue_enabled {
+            Some(true) => {
+                Some(td_string!(locale, models.gateway_quota_window_continue_enabled).to_owned())
+            }
+            Some(false) => {
+                Some(td_string!(locale, models.gateway_quota_window_continue_disabled).to_owned())
+            }
+            None => None,
+        };
+        if limits.is_empty() {
+            tiles.push(QuotaTile {
+                title: td_string!(locale, models.gateway_quota_window_title).to_owned(),
+                headline: td_string!(locale, models.gateway_quota_window_empty).to_owned(),
+                percent: None,
+                details: cont_line.into_iter().collect(),
+            });
+        } else {
+            let inflight_label = td_string!(locale, models.gateway_quota_window_inflight_label);
+            let unknown = td_string!(locale, models.gateway_quota_window_unknown);
+            let reset_label = td_string!(locale, models.gateway_quota_window_reset_label);
+            for limit in limits {
+                let mut details = vec![match limit.inflight_held_credits {
+                    Some(held) => format!(
+                        "{inflight_label}: {} Credits",
+                        format_micro_credits_as_credits(held)
+                    ),
+                    None => format!("{inflight_label}: {unknown}"),
+                }];
+                match limit.five_hour_soft_continuing {
+                    Some(true) => details.push(
+                        td_string!(locale, models.gateway_quota_window_soft_continuing_on)
+                            .to_owned(),
+                    ),
+                    Some(false) => details.push(
+                        td_string!(locale, models.gateway_quota_window_soft_continuing_off)
+                            .to_owned(),
+                    ),
+                    None => {}
+                }
+                if let Some(ts) = limit
+                    .reset_at
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    details.push(format!("{reset_label} {ts}"));
+                }
+                if let Some(cont) = cont_line.take() {
+                    details.push(cont);
+                }
+                tiles.push(QuotaTile {
+                    title: format_window_kind(locale, &limit.kind),
+                    headline: format!(
+                        "{} Credits / {} Credits",
+                        format_micro_credits_as_credits(limit.used_credits),
+                        format_micro_credits_as_credits(limit.limit_credits),
+                    ),
+                    percent: quota_used_percent(limit.used_credits, limit.limit_credits),
+                    details,
+                });
+            }
+        }
+    }
+    tiles
+}
+
+#[cfg(test)]
 #[inline(never)]
 fn flatten_quota_summary_rows(
     locale: Locale,
@@ -690,17 +832,28 @@ pub(crate) fn render_quota_summary_card(
     locale: Locale,
     summary: &SdkGatewayQuotaSummaryResponse,
 ) -> AnyView {
-    let rows = flatten_quota_summary_rows(locale, summary);
+    let tiles = build_quota_tiles(locale, summary);
     view! {
-        <div class="mt-2 flex flex-col gap-1 text-xs text-fg-secondary">
-            {rows
+        <div class="ob-quota-grid">
+            {tiles
                 .into_iter()
-                .map(|row| {
-                    let label = row.label.unwrap_or("");
+                .map(|tile| {
+                    let pct_label = tile.percent.map(|pct| format!("{pct}%"));
+                    let meter = tile.percent.map(|pct| {
+                        view! {
+                            <progress class="ob-quota-meter" max="100" value=pct.to_string() />
+                        }
+                    });
+                    let details_line = (!tile.details.is_empty()).then(|| tile.details.join(" · "));
                     view! {
-                        <div class="flex flex-wrap items-center gap-2">
-                            <span class="font-medium text-fg">{label}</span>
-                            <span>{row.text}</span>
+                        <div class="ob-quota-tile">
+                            <div class="flex justify-between gap-2 font-semibold text-fg">
+                                <span>{tile.title}</span>
+                                {pct_label.map(|label| view! { <span class="text-fg-muted">{label}</span> })}
+                            </div>
+                            {meter}
+                            <div class="text-fg">{tile.headline}</div>
+                            {details_line.map(|line| view! { <div class="text-fg-muted">{line}</div> })}
                         </div>
                     }
                 })
@@ -783,12 +936,6 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
         poll_gate.reset();
     });
 
-    // Best-effort stateless connection prewarm on entering interactive SDK gateway settings.
-    #[cfg(target_arch = "wasm32")]
-    {
-        trigger_sdk_gateway_prewarm();
-    }
-
     // On-demand quota summary reader for one operable ready connection (zero background polling).
     let load_connection_quota = UnsyncCallback::new(move |connection_id: String| {
         let mut next_epoch = 1_u64;
@@ -801,7 +948,7 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
             map.insert(connection_id.clone(), ConnectionQuotaState::Loading);
         });
         #[cfg(target_arch = "wasm32")]
-        leptos::task::spawn_local_scoped_with_cancellation(async move {
+        leptos::task::spawn_local(async move {
             let result = get_sdk_gateway_quota_summary(&connection_id).await;
             let current = quota_epochs
                 .try_with_untracked(|epochs| epochs.get(&connection_id).copied())
@@ -832,7 +979,7 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
         connections_status.set(ReadStatus::Loading);
         catalog_status.set(ReadStatus::Loading);
         #[cfg(target_arch = "wasm32")]
-        leptos::task::spawn_local_scoped_with_cancellation(async move {
+        leptos::task::spawn_local(async move {
             let conn_result = list_sdk_gateway_connections().await;
             let cat_result = list_all_sdk_gateway_model_catalog().await;
             if read_epoch.try_get_untracked() != Some(epoch) {
@@ -927,11 +1074,11 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
     let finalize_enrolled = UnsyncCallback::new(move |enrolled_id: String| {
         let prior = relogin_prior.get_untracked();
         relogin_prior.set(None);
-        leptos::task::spawn_local_scoped_with_cancellation(async move {
+        leptos::task::spawn_local(async move {
             let mut enrolled_rev = None;
             if let Ok(list) = list_sdk_gateway_connections().await {
                 if relogin_requires_repick(prior.as_ref(), &list.connections, &enrolled_id) {
-                    repick_notice.set(true);
+                    _ = repick_notice.try_set(true);
                 }
                 enrolled_rev = list
                     .connections
@@ -948,7 +1095,9 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
             // read-only catalog convergence survive navigating away from `/settings/models` and
             // cover all entry points without duplicating `POST /refresh` (`spec revision R495`).
             caps.record_sdk_gateway_enrolled_syncing(enrolled_id, enrolled_rev);
-            reload_all.run(());
+            if read_epoch.try_get_untracked().is_some() {
+                reload_all.run(());
+            }
         });
     });
 
@@ -1189,8 +1338,11 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
             relogin_prior.set(prior);
             feedback.set(None);
             #[cfg(target_arch = "wasm32")]
-            leptos::task::spawn_local_scoped_with_cancellation(async move {
+            leptos::task::spawn_local(async move {
                 let result = begin_sdk_gateway_login(&trimmed).await;
+                if read_epoch.try_get_untracked().is_none() {
+                    return;
+                }
                 write_busy.set(false);
                 match result {
                     Ok(login) => {
@@ -1259,8 +1411,11 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
         let cancel_epoch = poll_epoch.get_untracked().saturating_add(1);
         poll_epoch.set(cancel_epoch);
         #[cfg(target_arch = "wasm32")]
-        leptos::task::spawn_local_scoped_with_cancellation(async move {
+        leptos::task::spawn_local(async move {
             let result = cancel_sdk_gateway_login(&current.login_id).await;
+            if read_epoch.try_get_untracked().is_none() {
+                return;
+            }
             write_busy.set(false);
             if should_clear_active_login_on_cancel(&result) {
                 active_login.set(None);
@@ -1317,20 +1472,25 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
         write_busy.set(true);
         feedback.set(None);
         #[cfg(target_arch = "wasm32")]
-        leptos::task::spawn_local_scoped_with_cancellation(async move {
+        leptos::task::spawn_local(async move {
             let result = refresh_sdk_gateway_model_catalog(&connection_id, revision).await;
+            if result.is_ok() {
+                caps.bump_v2_catalog();
+            }
+            caps.reload();
+            if read_epoch.try_get_untracked().is_none() {
+                return;
+            }
             write_busy.set(false);
             match result {
                 Ok(receipt) => {
                     feedback.set(Some(GatewayFeedback::CatalogRefreshed(receipt)));
-                    caps.bump_v2_catalog();
                 }
                 Err(error) => {
                     crate::local_confirmation::prompt_if_required(local_confirmation, error);
                     feedback.set(Some(write_error_feedback(error)));
                 }
             }
-            caps.reload();
             reload_all.run(());
         });
         #[cfg(not(target_arch = "wasm32"))]
@@ -1350,22 +1510,27 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
             confirm_disconnect_id.set(None);
             feedback.set(None);
             #[cfg(target_arch = "wasm32")]
-            leptos::task::spawn_local_scoped_with_cancellation(async move {
+            leptos::task::spawn_local(async move {
                 let result = disconnect_sdk_gateway_connection(&connection_id, revision).await;
+                if result.is_ok() {
+                    caps.bump_v2_catalog();
+                }
+                caps.reload();
+                if read_epoch.try_get_untracked().is_none() {
+                    return;
+                }
                 write_busy.set(false);
                 match result {
                     Ok(disconnected) => {
                         feedback.set(Some(disconnect_receipt_feedback(
                             disconnected.vendor_revocation,
                         )));
-                        caps.bump_v2_catalog();
                     }
                     Err(error) => {
                         crate::local_confirmation::prompt_if_required(local_confirmation, error);
                         feedback.set(Some(write_error_feedback(error)));
                     }
                 }
-                caps.reload();
                 reload_all.run(());
             });
             #[cfg(not(target_arch = "wasm32"))]
@@ -1387,366 +1552,345 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
     let submit_connect = UnsyncCallback::new(move |()| {
         start_login.run((connect_name.get_untracked(), None));
     });
+    let catalog_rows = Signal::derive(move || {
+        let locale = i18n.get_locale();
+        let unpriced = td_string!(locale, models.unpriced_badge);
+        catalog
+            .get()
+            .into_iter()
+            .map(|entry| {
+                let mut parts = vec![protocol_label(locale, entry.protocol)];
+                if let Some(img) = image_input_label(locale, entry.image_input) {
+                    parts.push(img);
+                }
+                parts.push(unpriced);
+                CatalogRowView {
+                    title: entry.name,
+                    raw_model: entry.model,
+                    tag: free_pool_eligible_label(locale, entry.free_pool_eligible),
+                    meta: parts.join(" · "),
+                    dot_tone: if entry.enabled { "ready" } else { "muted" },
+                    status_label: if entry.enabled {
+                        td_string!(locale, models.enabled)
+                    } else {
+                        td_string!(locale, models.disabled)
+                    },
+                }
+            })
+            .collect::<Vec<_>>()
+    });
 
     view! {
-        <PageActions>
-            <p class="text-sm text-fg-muted m-0">{move || t!(i18n, models.gateway_description)}</p>
-            <div class="ob-compact-row-actions">
-                <Button
-                    variant=ButtonVariant::Chip
-                    size=ButtonSize::Small
-                    disabled=Signal::derive(move || reading.get() || write_busy.get())
-                    on_activate=move |_| {
-                        caps.reload();
-                        reload_all.run(());
-                    }
-                >
-                    <IconView icon=Icon::RefreshCw size=IconSize::Inline />
-                    {move || t!(i18n, models.refresh)}
-                </Button>
-            </div>
-        </PageActions>
+        {move || {
+            let locale = i18n.get_locale();
+            let mut items = Vec::new();
+            if matches!(policy.get(), SourceSurfacePolicy::Interactive { provider_unproven: true, .. }) {
+                items.push((NoticeTone::Caution, td_string!(locale, models.gateway_provider_unproven_note).to_owned()));
+            }
+            if matches!(policy.get(), SourceSurfacePolicy::Interactive { provider_expired: true, .. }) {
+                items.push((NoticeTone::Caution, td_string!(locale, models.gateway_provider_expired_note).to_owned()));
+            }
+            if repick_notice.get() {
+                items.push((NoticeTone::Caution, td_string!(locale, models.gateway_relogin_repick).to_owned()));
+            }
+            if let Some(item) = feedback.get() {
+                items.push((feedback_tone(&item), feedback_text(locale, &item)));
+            }
+            if connections_truncated.get() {
+                items.push((NoticeTone::Caution, td_string!(locale, models.gateway_truncated).to_owned()));
+            }
+            render_inline_notices(items)
+        }}
 
-        <Show when=move || matches!(policy.get(), SourceSurfacePolicy::Interactive { provider_unproven: true, .. })>
-            <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
-                {move || t!(i18n, models.gateway_provider_unproven_note)}
-            </Notice>
-        </Show>
-        <Show when=move || matches!(policy.get(), SourceSurfacePolicy::Interactive { provider_expired: true, .. })>
-            <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
-                {move || t!(i18n, models.gateway_provider_expired_note)}
-            </Notice>
-        </Show>
-        <Show when=move || repick_notice.get()>
-            <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
-                {move || t!(i18n, models.gateway_relogin_repick)}
-            </Notice>
-        </Show>
-        <Show when=move || feedback.get().is_some()>
-            {move || feedback.get().map(|item| {
-                let tone = feedback_tone(&item);
+        <div class="ob-model-card">
+            <div class="ob-model-card-head">
+                <p class="text-xs text-fg-muted m-0">{move || t!(i18n, models.gateway_signin_hint)}</p>
+                <div class="ob-compact-row-actions">
+                    <button
+                        type="button"
+                        class="ob-button"
+                        data-variant="chip"
+                        data-size="sm"
+                        disabled=move || reading.get() || write_busy.get()
+                        on:click=move |_| {
+                            caps.reload();
+                            reload_all.run(());
+                        }
+                    >
+                        <IconView icon=Icon::RefreshCw size=IconSize::Inline />
+                        {move || t!(i18n, models.refresh)}
+                    </button>
+                    <button
+                        id="sdk-gateway-connect"
+                        type="button"
+                        class="ob-button"
+                        data-variant="primary"
+                        data-size="sm"
+                        disabled=move || controls_disabled.get()
+                        aria-busy=move || (write_busy.get() && !login_in_progress.get()).to_string()
+                        on:focus=prewarm_on_focus
+                        on:mouseenter=prewarm_on_mouseenter
+                        on:click=move |_| start_login.run((String::new(), None))
+                    >
+                        <IconView icon=Icon::LogIn size=IconSize::Inline />
+                        {move || t!(i18n, models.gateway_signin_acosmi)}
+                    </button>
+                </div>
+            </div>
+
+            {move || active_login.get().map(|login| {
+                let text = feedback_text(i18n.get_locale(), &GatewayFeedback::LoginState(login.state));
                 view! {
-                    <Notice tone=tone presentation=NoticePresentation::Inline>
-                        {move || feedback_text(i18n.get_locale(), &item)}
-                    </Notice>
+                    <div class="ob-model-card-row" role="status">
+                        <div class="ob-compact-row-main">
+                            <span class="text-sm text-fg">{text}</span>
+                        </div>
+                        <div class="ob-compact-row-actions">
+                            <button
+                                type="button"
+                                class="ob-button"
+                                data-variant="danger-text"
+                                data-size="sm"
+                                disabled=move || write_busy.get()
+                                on:click=move |_| cancel_login.run(())
+                            >
+                                {move || t!(i18n, models.gateway_login_cancel)}
+                            </button>
+                        </div>
+                    </div>
                 }
             })}
-        </Show>
-        <Show when=move || login_in_progress.get()>
-            <div class="ob-compact-row" role="status">
-                <div class="ob-compact-row-main">
-                    <span class="text-sm text-fg">
-                        {move || active_login.get().map(|login| {
-                            feedback_text(i18n.get_locale(), &GatewayFeedback::LoginState(login.state))
-                        })}
-                    </span>
-                </div>
-                <div class="ob-compact-row-actions">
-                    <Button
-                        variant=ButtonVariant::DangerText
-                        size=ButtonSize::Small
-                        disabled=Signal::derive(move || write_busy.get())
-                        on_activate=move |_| cancel_login.run(())
-                    >
-                        {move || t!(i18n, models.gateway_login_cancel)}
-                    </Button>
-                </div>
-            </div>
-        </Show>
 
-        <div class="ob-compact-row">
-            <div class="ob-compact-row-main">
-                <p class="text-sm text-fg m-0">{move || t!(i18n, models.gateway_signin_hint)}</p>
-            </div>
-            <div class="ob-compact-row-actions">
-                <Button
-                    id="sdk-gateway-connect"
-                    variant=ButtonVariant::Primary
-                    size=ButtonSize::Medium
-                    disabled=controls_disabled
-                    loading=Signal::derive(move || write_busy.get() && !login_in_progress.get())
-                    on_activate=move |_| start_login.run((String::new(), None))
-                >
-                    <IconView icon=Icon::LogIn size=IconSize::Inline />
-                    {move || t!(i18n, models.gateway_signin_acosmi)}
-                </Button>
+            {move || {
+                if reading.get() {
+                    return view! {
+                        <div class="ob-model-card-row">
+                            <p class="ob-loading m-0" role="status">{move || t!(i18n, common.loading)}</p>
+                        </div>
+                    }.into_any();
+                }
+                if connections_status.get() == ReadStatus::Failed {
+                    return view! {
+                        <div class="ob-model-card-row">
+                            {render_inline_notices(vec![(
+                                NoticeTone::Error,
+                                t_string!(i18n, models.load_failed).to_owned(),
+                            )])}
+                        </div>
+                    }.into_any();
+                }
+                let list = connections.get();
+                if list.is_empty() {
+                    if connections_status.get() != ReadStatus::Ready {
+                        return ().into_any();
+                    }
+                    return view! {
+                        <div class="ob-model-card-row">
+                            <PageEmpty>{move || t!(i18n, models.gateway_empty)}</PageEmpty>
+                        </div>
+                    }.into_any();
+                }
+                let locale = i18n.get_locale();
+                let disabled = controls_disabled.get();
+                let busy = write_busy.get();
+                let confirm_id = confirm_disconnect_id.get();
+                let quotas = quota_summaries.get();
+                list.into_iter()
+                    .map(|row| {
+                        let row_id = row.connection_id.clone();
+                        let refresh_id = row.connection_id.clone();
+                        let quota_btn_id = row.connection_id.clone();
+                        let disconnect_id = row.connection_id.clone();
+                        let relogin_name = row.name.clone();
+                        let relogin_id = row.connection_id.clone();
+                        let (primary_name, secondary_summary) = split_connection_summary(&row.name);
+                        let primary_name = primary_name.to_owned();
+                        let secondary_summary = secondary_summary.map(str::to_owned);
+                        let row_revision = row.revision;
+                        let row_state = row.state;
+                        let row_enabled = row.enabled;
+                        let row_needs_login = row.needs_login;
+                        let can_refresh = row_state == SdkGatewayConnectionState::Ready
+                            && row_enabled
+                            && !row_needs_login;
+                        let show_relogin = row_needs_login || row_state != SdkGatewayConnectionState::Ready;
+                        let confirming = confirm_id.as_deref() == Some(row.connection_id.as_str());
+                        let quota_state = can_refresh
+                            .then(|| quotas.get(&row.connection_id).cloned())
+                            .flatten();
+                        let quota_loading = matches!(quota_state, Some(ConnectionQuotaState::Loading));
+                        let quota_view = match quota_state {
+                            None => ().into_any(),
+                            Some(ConnectionQuotaState::Loading) => view! {
+                                <p class="text-xs text-fg-muted m-0" role="status">{td_string!(locale, common.loading)}</p>
+                            }.into_any(),
+                            Some(ConnectionQuotaState::Failed) => render_inline_notices(vec![(
+                                NoticeTone::Caution,
+                                td_string!(locale, models.gateway_quota_load_failed).to_owned(),
+                            )]),
+                            Some(ConnectionQuotaState::Ready(summary)) => {
+                                render_quota_summary_card(locale, &summary)
+                            }
+                        };
+                        let (dot_tone, state_text) = connection_state_indicator(locale, row_state, row_enabled);
+                        let disconnect_actions = if confirming {
+                            let confirm_target = disconnect_id.clone();
+                            view! {
+                                <button
+                                    type="button"
+                                    class="ob-button"
+                                    data-variant="danger-text"
+                                    data-size="sm"
+                                    disabled=disabled
+                                    on:click=move |_| disconnect_connection.run((confirm_target.clone(), row_revision))
+                                >
+                                    {td_string!(locale, models.gateway_disconnect_confirm)}
+                                </button>
+                                <button
+                                    type="button"
+                                    class="ob-button"
+                                    data-variant="ghost"
+                                    data-size="sm"
+                                    disabled=disabled
+                                    on:click=move |_| confirm_disconnect_id.set(None)
+                                >
+                                    {td_string!(locale, common.close)}
+                                </button>
+                            }
+                            .into_any()
+                        } else {
+                            view! {
+                                <button
+                                    type="button"
+                                    class="ob-button"
+                                    data-variant="danger-text"
+                                    data-size="sm"
+                                    disabled=disabled
+                                    on:click=move |_| confirm_disconnect_id.set(Some(disconnect_id.clone()))
+                                >
+                                    {td_string!(locale, models.gateway_disconnect)}
+                                </button>
+                            }
+                            .into_any()
+                        };
+                        view! {
+                            <div class="ob-model-card-row">
+                                <div class="ob-compact-row-main">
+                                    <div class="flex flex-wrap items-center gap-2 min-w-0">
+                                        <strong class="text-sm font-semibold text-fg truncate">{primary_name}</strong>
+                                        {secondary_summary.map(|sub| view! {
+                                            <span class="text-xs text-fg-muted truncate">{sub}</span>
+                                        })}
+                                        <span class="inline-flex items-center gap-1 text-xs text-fg-secondary">
+                                            <span class="ob-status-dot" data-tone=dot_tone aria-hidden="true" />
+                                            <span>{state_text}</span>
+                                        </span>
+                                        {row_needs_login.then(|| view! {
+                                            <span class="text-xs text-fg-muted">{td_string!(locale, models.gateway_needs_login)}</span>
+                                        })}
+                                    </div>
+                                    {quota_view}
+                                    {render_connection_tech_details(locale, row_id, row_revision)}
+                                    {confirming.then(|| view! {
+                                        <p class="text-xs text-fg-muted m-0">{td_string!(locale, models.gateway_disconnect_help)}</p>
+                                    })}
+                                </div>
+                                <div class="ob-compact-row-actions">
+                                    {can_refresh.then(|| view! {
+                                        <button
+                                            type="button"
+                                            class="ob-button"
+                                            data-variant="chip"
+                                            data-size="sm"
+                                            disabled=disabled
+                                            on:click=move |_| refresh_catalog.run((refresh_id.clone(), row_revision))
+                                        >
+                                            {td_string!(locale, models.gateway_refresh_catalog)}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class="ob-button"
+                                            data-variant="chip"
+                                            data-size="sm"
+                                            disabled=busy || quota_loading
+                                            on:click=move |_| load_connection_quota.run(quota_btn_id.clone())
+                                        >
+                                            {td_string!(locale, models.gateway_quota_refresh)}
+                                        </button>
+                                    })}
+                                    {show_relogin.then(|| view! {
+                                        <button
+                                            type="button"
+                                            class="ob-button"
+                                            data-variant="primary"
+                                            data-size="sm"
+                                            disabled=disabled
+                                            on:click=move |_| start_login.run((
+                                                relogin_name.clone(),
+                                                Some(ReloginPrior {
+                                                    connection_id: relogin_id.clone(),
+                                                    revision: row_revision,
+                                                }),
+                                            ))
+                                        >
+                                            {td_string!(locale, models.gateway_relogin)}
+                                        </button>
+                                    })}
+                                    {disconnect_actions}
+                                </div>
+                            </div>
+                        }
+                    })
+                    .collect_view()
+                    .into_any()
+            }}
+
+            <div class="ob-model-card-row">
+                <div class="ob-compact-row-main">
+                <details class="ob-advanced-disclosure">
+                    <summary>{move || t!(i18n, models.gateway_advanced_custom_name)}</summary>
+                    <div class="ob-compact-row">
+                        <div class="ob-compact-row-main">
+                            {render_optional_name_field(
+                                "sdk-gateway-name",
+                                |l| td_string!(l, models.gateway_name_label),
+                                |l| td_string!(l, models.gateway_name_invalid),
+                                |l| td_string!(l, models.gateway_name_placeholder),
+                                connect_name,
+                                name_invalid,
+                                controls_disabled,
+                                submit_connect,
+                            )}
+                        </div>
+                        <div class="ob-compact-row-actions">
+                            <button
+                                id="sdk-gateway-connect-custom"
+                                type="button"
+                                class="ob-button"
+                                data-variant="chip"
+                                data-size="sm"
+                                disabled=move || controls_disabled.get()
+                                aria-busy=move || (write_busy.get() && !login_in_progress.get()).to_string()
+                                on:click=move |_| submit_connect.run(())
+                            >
+                                <IconView icon=Icon::Plus size=IconSize::Inline />
+                                {move || t!(i18n, models.gateway_connect)}
+                            </button>
+                        </div>
+                    </div>
+                </details>
+                </div>
             </div>
         </div>
 
-        <details class="ob-advanced-disclosure">
-            <summary>{move || t!(i18n, models.gateway_advanced_custom_name)}</summary>
-            <div class="ob-compact-row">
-                <div class="ob-compact-row-main">
-                    <Field
-                        control_id="sdk-gateway-name"
-                        label=move || t_string!(i18n, models.gateway_name_label).to_owned()
-                        error=move || t_string!(i18n, models.gateway_name_invalid).to_owned()
-                        invalid=name_invalid
-                        disabled=controls_disabled
-                    >
-                        <Input
-                            value=connect_name
-                            input_type=InputType::Text
-                            placeholder=move || t_string!(i18n, models.gateway_name_placeholder).to_owned()
-                            on_submit=submit_connect
-                        />
-                    </Field>
-                </div>
-                <div class="ob-compact-row-actions">
-                    <Button
-                        id="sdk-gateway-connect-custom"
-                        variant=ButtonVariant::Chip
-                        size=ButtonSize::Small
-                        disabled=controls_disabled
-                        loading=Signal::derive(move || write_busy.get() && !login_in_progress.get())
-                        on_activate=move |_| submit_connect.run(())
-                    >
-                        <IconView icon=Icon::Plus size=IconSize::Inline />
-                        {move || t!(i18n, models.gateway_connect)}
-                    </Button>
-                </div>
-            </div>
-        </details>
-
-        <Show when=move || connections_truncated.get()>
-            <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
-                {move || t!(i18n, models.gateway_truncated)}
-            </Notice>
-        </Show>
-
-        <Show when=move || reading.get()>
-            <p class="ob-loading" role="status">{move || t!(i18n, common.loading)}</p>
-        </Show>
-        <Show when=move || connections_status.get() == ReadStatus::Failed>
-            <Notice tone=NoticeTone::Error>{move || t!(i18n, models.load_failed)}</Notice>
-        </Show>
-
-        <Show when=move || connections_status.get() == ReadStatus::Ready || !connections.get().is_empty()>
-            <Show when=move || connections.get().is_empty()>
-                <PageEmpty>{move || t!(i18n, models.gateway_empty)}</PageEmpty>
-            </Show>
-            <Show when=move || !connections.get().is_empty()>
-                <PageRows>
-                    <For
-                        each=move || connections.get()
-                        key=|row| (row.connection_id.clone(), row.revision, row.state.as_str(), row.enabled, row.needs_login)
-                        children=move |row| {
-                            let row_id = row.connection_id.clone();
-                            let refresh_id = row.connection_id.clone();
-                            let quota_btn_id = row.connection_id.clone();
-                            let quota_view_id = row.connection_id.clone();
-                            let disconnect_id = row.connection_id.clone();
-                            let confirm_check_id = row.connection_id.clone();
-                            let stored_disconnect_id = StoredValue::new(row.connection_id.clone());
-                            let relogin_name = row.name.clone();
-                            let relogin_id = row.connection_id.clone();
-                            let row_revision = row.revision;
-                            let row_state = row.state;
-                            let row_enabled = row.enabled;
-                            let row_needs_login = row.needs_login;
-                            let can_refresh = row_state == SdkGatewayConnectionState::Ready
-                                && row_enabled
-                                && !row_needs_login;
-                            let show_relogin = row_needs_login || row_state != SdkGatewayConnectionState::Ready;
-                            view! {
-                                <div class="ob-compact-row">
-                                    <div class="ob-compact-row-main">
-                                        <div class="flex flex-wrap items-center gap-2 min-w-0">
-                                            <strong class="text-sm font-semibold text-fg truncate">{row.name}</strong>
-                                            {move || {
-                                                let (tone, text) = connection_state_badge(i18n.get_locale(), row_state);
-                                                view! { <Badge tone=tone>{text}</Badge> }
-                                            }}
-                                            <Badge tone=if row_enabled { BadgeTone::Success } else { BadgeTone::Neutral }>
-                                                {move || if row_enabled {
-                                                    t_string!(i18n, models.enabled).to_owned()
-                                                } else {
-                                                    t_string!(i18n, models.disabled).to_owned()
-                                                }}
-                                            </Badge>
-                                        </div>
-                                        <div class="ob-compact-row-meta">
-                                            <code class="text-xs font-mono text-fg-secondary">{row_id}</code>
-                                            <span>"·"</span>
-                                            <span>{move || t_string!(i18n, bot_work.pending_model_revision, revision = row_revision).to_owned()}</span>
-                                            {row_needs_login.then(|| view! {
-                                                <span>"·"</span>
-                                                <span>{move || t!(i18n, models.gateway_needs_login)}</span>
-                                            })}
-                                        </div>
-                                        {can_refresh.then(|| {
-                                            let quota_id = quota_view_id.clone();
-                                            view! {
-                                                {move || {
-                                                    let state = quota_summaries.with(|map| map.get(&quota_id).cloned());
-                                                    match state {
-                                                        None => ().into_any(),
-                                                        Some(ConnectionQuotaState::Loading) => view! {
-                                                            <p class="text-xs text-fg-muted m-0" role="status">
-                                                                {move || t!(i18n, common.loading)}
-                                                            </p>
-                                                        }.into_any(),
-                                                        Some(ConnectionQuotaState::Failed) => view! {
-                                                            <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
-                                                                {move || t!(i18n, models.gateway_quota_load_failed)}
-                                                            </Notice>
-                                                        }.into_any(),
-                                                        Some(ConnectionQuotaState::Ready(summary)) => {
-                                                            render_quota_summary_card(i18n.get_locale(), &summary)
-                                                        }
-                                                    }
-                                                }}
-                                            }
-                                        })}
-                                        <Show when=move || confirm_disconnect_id.get().as_deref() == Some(confirm_check_id.as_str())>
-                                            <p class="text-xs text-fg-muted m-0">{move || t!(i18n, models.gateway_disconnect_help)}</p>
-                                        </Show>
-                                    </div>
-                                    <div class="ob-compact-row-actions">
-                                        {can_refresh.then(|| view! {
-                                            <Button
-                                                variant=ButtonVariant::Chip
-                                                size=ButtonSize::Small
-                                                disabled=controls_disabled
-                                                on_activate=move |_| refresh_catalog.run((refresh_id.clone(), row_revision))
-                                            >
-                                                <IconView icon=Icon::RefreshCw size=IconSize::Inline />
-                                                {move || t!(i18n, models.gateway_refresh_catalog)}
-                                            </Button>
-                                            <Button
-                                                variant=ButtonVariant::Chip
-                                                size=ButtonSize::Small
-                                                disabled=Signal::derive({
-                                                    let loading_check_id = quota_btn_id.clone();
-                                                    move || {
-                                                        write_busy.get()
-                                                            || quota_summaries.with(|map| {
-                                                                matches!(
-                                                                    map.get(&loading_check_id),
-                                                                    Some(ConnectionQuotaState::Loading)
-                                                                )
-                                                            })
-                                                    }
-                                                })
-                                                on_activate=move |_| load_connection_quota.run(quota_btn_id.clone())
-                                            >
-                                                <IconView icon=Icon::RefreshCw size=IconSize::Inline />
-                                                {move || t!(i18n, models.gateway_quota_refresh)}
-                                            </Button>
-                                        })}
-                                        {show_relogin.then(|| view! {
-                                            <Button
-                                                variant=ButtonVariant::Primary
-                                                size=ButtonSize::Small
-                                                disabled=controls_disabled
-                                                on_activate=move |_| start_login.run((
-                                                    relogin_name.clone(),
-                                                    Some(ReloginPrior {
-                                                        connection_id: relogin_id.clone(),
-                                                        revision: row_revision,
-                                                    }),
-                                                ))
-                                            >
-                                                {move || t!(i18n, models.gateway_relogin)}
-                                            </Button>
-                                        })}
-                                        <Show
-                                            when=move || confirm_disconnect_id.get().as_deref() == Some(disconnect_id.as_str())
-                                            fallback=move || view! {
-                                                <Button
-                                                    variant=ButtonVariant::DangerText
-                                                    size=ButtonSize::Small
-                                                    disabled=controls_disabled
-                                                    on_activate=move |_| confirm_disconnect_id.set(Some(stored_disconnect_id.get_value()))
-                                                >
-                                                    {move || t!(i18n, models.gateway_disconnect)}
-                                                </Button>
-                                            }
-                                        >
-                                            <Button
-                                                variant=ButtonVariant::DangerText
-                                                size=ButtonSize::Small
-                                                disabled=controls_disabled
-                                                on_activate=move |_| disconnect_connection.run((stored_disconnect_id.get_value(), row_revision))
-                                            >
-                                                {move || t!(i18n, models.gateway_disconnect_confirm)}
-                                            </Button>
-                                            <Button
-                                                variant=ButtonVariant::Ghost
-                                                size=ButtonSize::Small
-                                                disabled=controls_disabled
-                                                on_activate=move |_| confirm_disconnect_id.set(None)
-                                            >
-                                                {move || t!(i18n, common.close)}
-                                            </Button>
-                                        </Show>
-                                    </div>
-                                </div>
-                            }
-                        }
-                    />
-                </PageRows>
-            </Show>
-        </Show>
-
-        <Show when=move || catalog_status.get() == ReadStatus::Failed>
-            <Notice tone=NoticeTone::Error>{move || t!(i18n, models.gateway_catalog_load_failed)}</Notice>
-        </Show>
-        <Show when=move || catalog_status.get() == ReadStatus::Ready && (!catalog.get().is_empty() || !connections.get().is_empty())>
-            <p class="text-sm font-semibold text-fg m-0">{move || t!(i18n, models.gateway_catalog_title)}</p>
-            <Show when=move || catalog.get().is_empty()>
-                <PageEmpty>{move || t!(i18n, models.gateway_catalog_empty)}</PageEmpty>
-            </Show>
-            <Show when=move || !catalog.get().is_empty()>
-                <PageRows>
-                    <For
-                        each=move || catalog.get()
-                        key=|entry| (
-                            entry.model_id.clone(),
-                            entry.connection_revision,
-                            entry.catalog_revision,
-                            entry.enabled,
-                            entry.image_input,
-                            entry.free_pool_eligible,
-                        )
-                        children=move |entry| {
-                            let protocol = entry.protocol;
-                            let image_input = entry.image_input;
-                            let free_pool_eligible = entry.free_pool_eligible;
-                            let enabled = entry.enabled;
-                            view! {
-                                <div class="ob-compact-row">
-                                    <div class="ob-compact-row-main">
-                                        <div class="flex flex-wrap items-center gap-2 min-w-0">
-                                            <strong class="text-sm font-semibold text-fg truncate">{entry.name}</strong>
-                                            <code class="text-xs font-mono text-fg-secondary">{entry.model}</code>
-                                            <Badge tone=BadgeTone::Neutral>{move || t!(i18n, models.unpriced_badge)}</Badge>
-                                            {move || free_pool_eligible_label(i18n.get_locale(), free_pool_eligible).map(|label| view! {
-                                                <Badge tone=BadgeTone::Neutral>{label}</Badge>
-                                            })}
-                                            <Badge tone=if enabled { BadgeTone::Success } else { BadgeTone::Neutral }>
-                                                {move || if enabled {
-                                                    t_string!(i18n, models.enabled).to_owned()
-                                                } else {
-                                                    t_string!(i18n, models.disabled).to_owned()
-                                                }}
-                                            </Badge>
-                                        </div>
-                                        <div class="ob-compact-row-meta">
-                                            <span>{move || protocol_label(i18n.get_locale(), protocol)}</span>
-                                            {move || image_input_label(i18n.get_locale(), image_input).map(|label| view! {
-                                                <span>"·"</span>
-                                                <span>{label}</span>
-                                            })}
-                                        </div>
-                                    </div>
-                                </div>
-                            }
-                        }
-                    />
-                </PageRows>
-            </Show>
-        </Show>
+        {render_model_catalog_disclosure(
+            catalog_status,
+            Signal::derive(move || !catalog.with(Vec::is_empty) || !connections.with(Vec::is_empty)),
+            |l| td_string!(l, models.gateway_catalog_load_failed),
+            |l| td_string!(l, models.gateway_catalog_title),
+            |l| td_string!(l, models.gateway_catalog_empty),
+            catalog_rows,
+        )}
     }
 }
 
@@ -2276,5 +2420,50 @@ mod tests {
         for locale in [Locale::en, Locale::zh_CN, Locale::ja, Locale::ko] {
             assert!(!feedback_text(locale, &feedback).is_empty());
         }
+    }
+
+    #[test]
+    fn quota_used_percent_requires_positive_denominator_and_non_negative_usage() {
+        assert_eq!(quota_used_percent(0, 0), None);
+        assert_eq!(quota_used_percent(100, 0), None);
+        assert_eq!(quota_used_percent(100, -10), None);
+        assert_eq!(quota_used_percent(-1, 100), None);
+        assert_eq!(quota_used_percent(0, 100), Some(0));
+        assert_eq!(quota_used_percent(25_000, 100_000), Some(25));
+        assert_eq!(quota_used_percent(150_000, 100_000), Some(100));
+
+        // Tile builder omits percentages when denominator is 0 and keeps gift ETU bar-free.
+        let zero_denom = SdkGatewayQuotaSummaryResponse {
+            schema_version: 1,
+            connection_id: CONN_A.to_owned(),
+            free_total_etu: 6260,
+            credit_unit: Some("COST_CNY".to_owned()),
+            subscription_pool: Some(SdkGatewaySubscriptionPool {
+                quota: 0,
+                used: 0,
+                remaining: 0,
+                expires_at: None,
+                unit: "MICRO_CREDIT".to_owned(),
+                booster_remaining: None,
+                booster_count: None,
+                booster_next_expires_at: None,
+            }),
+            free_pool: None,
+            window_limits: Some(vec![SdkGatewayWindowLimit {
+                kind: "FIVE_HOUR".to_owned(),
+                limit_credits: 0,
+                used_credits: 0,
+                reset_at: None,
+                overridable: None,
+                five_hour_soft_continuing: None,
+                inflight_held_credits: None,
+            }]),
+            window_five_hour_continue_enabled: None,
+        };
+        let tiles = build_quota_tiles(Locale::en, &zero_denom);
+        assert_eq!(tiles.len(), 3);
+        assert_eq!(tiles[0].percent, None);
+        assert_eq!(tiles[1].percent, None);
+        assert_eq!(tiles[2].percent, None);
     }
 }

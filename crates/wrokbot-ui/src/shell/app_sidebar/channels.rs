@@ -27,8 +27,6 @@ use crate::primitives::{
     MenuTrigger, Notice, NoticePresentation, NoticeTone, SidebarGroup, SidebarGroupLabel,
     SidebarNavList, SidebarRow,
 };
-#[cfg(target_arch = "wasm32")]
-use crate::shell::onboarding::{OnboardingControl, OnboardingHistoryStatus};
 
 #[cfg(any(target_arch = "wasm32", test))]
 const FIRST_RETRY_MS: u32 = 500;
@@ -255,7 +253,7 @@ fn append_page(
     Ok((merged, page.next_cursor))
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(test)]
 fn channels_have_history(channels: &[ChannelSummary], next_cursor: Option<&str>) -> bool {
     next_cursor.is_some()
         || channels.iter().any(|channel| {
@@ -274,7 +272,6 @@ fn install_roster_loader(
 ) {
     #[cfg(target_arch = "wasm32")]
     {
-        let onboarding = use_context::<OnboardingControl>();
         Effect::new(move |_| {
             let generation = reload_generation.get();
             loading.set(true);
@@ -287,31 +284,16 @@ fn install_roster_loader(
                 match outcome {
                     Ok(page) => match append_page(&[], page) {
                         Ok((loaded, cursor)) => {
-                            if let Some(guide) = onboarding {
-                                guide.set_history_status(
-                                    if channels_have_history(&loaded, cursor.as_deref()) {
-                                        OnboardingHistoryStatus::HasHistory
-                                    } else {
-                                        OnboardingHistoryStatus::Empty
-                                    },
-                                );
-                            }
                             channels.set(loaded);
                             next_cursor.set(cursor);
                         }
                         Err(()) => {
-                            if let Some(guide) = onboarding {
-                                guide.set_history_status(OnboardingHistoryStatus::Failed);
-                            }
                             channels.set(Vec::new());
                             next_cursor.set(None);
                             load_error.set(true);
                         }
                     },
                     Err(_) => {
-                        if let Some(guide) = onboarding {
-                            guide.set_history_status(OnboardingHistoryStatus::Failed);
-                        }
                         channels.set(Vec::new());
                         next_cursor.set(None);
                         load_error.set(true);

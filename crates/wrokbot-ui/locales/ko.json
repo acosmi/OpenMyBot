@@ -1397,7 +1397,17 @@
     "bridge_source_unproven_banner": "계정 브리지 플러그인이 서명 및 핸드셰이크 검증을 통과했으며 이 빌드에서 6개 커넥터 실기기 검증을 기다리고 있습니다. 이 소스의 모델은 '미검증 후보'로 표시됩니다.",
     "bridge_unproven_candidate_badge": "미검증 후보",
     "gateway_quota_stale_updating": "이전 할당량 표시 중·새로고침 중…",
-    "gateway_quota_stale_refresh_failed": "이 세션의 이전 할당량을 표시하고 있습니다. 새로고침에 실패했습니다."
+    "gateway_quota_stale_refresh_failed": "이 세션의 이전 할당량을 표시하고 있습니다. 새로고침에 실패했습니다.",
+    "filter_label": "모델 소스 필터",
+    "filter_all": "전체",
+    "filter_acosmi": "Acosmi 계정",
+    "filter_bridge": "구독 계정 브리지",
+    "filter_custom": "사용자 지정 API",
+    "technical_details": "기술 세부 정보",
+    "catalog_search_placeholder": "모델 검색…",
+    "catalog_search_empty": "일치하는 모델이 없습니다.",
+    "catalog_count": "{{ count }}개 모델",
+    "bridge_advanced_custom_name": "고급: 사용자 지정 연결 이름"
   },
   "artifacts": {
     "save": "아티팩트로 저장",
@@ -1585,6 +1595,15 @@
     "skip": "나중에 설정",
     "back": "이전",
     "next": "다음",
-    "finish": "완료"
+    "finish": "완료",
+    "gate_title": "로그인하여 Wrok Bot 시작",
+    "gate_subtitle": "Acosmi 계정을 연결해 모델과 할당량을 동기화하거나 직접 API 키를 설정하세요.",
+    "gate_primary_relogin": "Acosmi 계정 다시 로그인",
+    "gate_configure_other": "사용자 지정 API / 구독 계정 브리지 설정",
+    "gate_enter_local": "먼저 로컬 워크스페이스로 이동",
+    "gate_loading_slow": "사용 가능한 모델 소스를 확인하는 중…",
+    "gate_check_failed": "현재 모델 소스를 확인할 수 없습니다. 다시 시도하거나 먼저 로컬 워크스페이스로 이동하세요.",
+    "gate_syncing_sdk": "계정이 연결되었습니다. 사용 가능한 모델을 동기화하는 중…",
+    "gate_syncing_bridge": "모델 계정이 연결되었지만 아직 동기화된 모델이 없습니다. 모델 서비스에서 새로 고치세요."
   }
 }

@@ -1397,7 +1397,17 @@
     "bridge_source_unproven_banner": "アカウントブリッジプラグインは署名とハンドシェイク検証を通過し、このビルドで 6 コネクタ実機検証待ちです。このソースのモデルは「未検証候補」として表示されます。",
     "bridge_unproven_candidate_badge": "未検証候補",
     "gateway_quota_stale_updating": "前回のクォータを表示中・更新しています…",
-    "gateway_quota_stale_refresh_failed": "このセッションの前回のクォータを表示しています。更新に失敗しました。"
+    "gateway_quota_stale_refresh_failed": "このセッションの前回のクォータを表示しています。更新に失敗しました。",
+    "filter_label": "モデルソースを絞り込む",
+    "filter_all": "すべて",
+    "filter_acosmi": "Acosmi アカウント",
+    "filter_bridge": "サブスクリプション連携",
+    "filter_custom": "カスタム API",
+    "technical_details": "技術詳細",
+    "catalog_search_placeholder": "モデルを検索…",
+    "catalog_search_empty": "一致するモデルはありません。",
+    "catalog_count": "{{ count }} 件のモデル",
+    "bridge_advanced_custom_name": "詳細設定：カスタム接続名"
   },
   "artifacts": {
     "save": "アーティファクトとして保存",
@@ -1585,6 +1595,15 @@
     "skip": "今はスキップ",
     "back": "戻る",
     "next": "次へ",
-    "finish": "完了"
+    "finish": "完了",
+    "gate_title": "ログインして Wrok Bot を開始",
+    "gate_subtitle": "Acosmi アカウントを連携してモデルと利用枠を同期するか、独自の API キーを設定してください。",
+    "gate_primary_relogin": "Acosmi アカウントに再ログイン",
+    "gate_configure_other": "カスタム API / サブスクリプション連携を設定",
+    "gate_enter_local": "先にローカルワークスペースへ入る",
+    "gate_loading_slow": "利用可能なモデルソースを確認しています…",
+    "gate_check_failed": "モデルソースを確認できませんでした。再試行するか、先にローカルワークスペースへ入ってください。",
+    "gate_syncing_sdk": "アカウントを連携しました。利用可能なモデルを同期しています…",
+    "gate_syncing_bridge": "モデルアカウントは接続済みですが、利用可能なモデルがまだありません。モデルサービスで更新してください。"
   }
 }
