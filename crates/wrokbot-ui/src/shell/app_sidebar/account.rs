@@ -22,13 +22,14 @@ use crate::api::desktop_transport::is_tauri_host;
 use crate::api::{
     begin_sdk_gateway_login, cancel_sdk_gateway_login, get_sdk_gateway_login,
     get_sdk_gateway_quota_summary, list_sdk_gateway_connections, load_current_user,
-    load_session_status, require_admin_status, sign_out_current_session,
+    load_session_status, require_admin_status, set_sdk_gateway_window_continue_preference,
+    sign_out_current_session,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::features::settings::models::sdk_gateway::{
-    LOGIN_POLL_FAST_MS, LOGIN_POLL_WAITING_MS, LoginPollGate, PollDecision,
-    install_login_resume_wake, poll_step_decision, render_quota_summary_card,
-    trigger_sdk_gateway_prewarm,
+    LOGIN_POLL_FAST_MS, LOGIN_POLL_WAITING_MS, LoginPollGate, PollDecision, format_local_hms,
+    format_short_reset_time, install_login_resume_wake, poll_step_decision,
+    quota_remaining_percent, trigger_sdk_gateway_prewarm,
 };
 use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;
@@ -261,6 +262,149 @@ pub(crate) fn quota_state_on_result(
     }
 }
 
+/// Pure reconciliation check after a failed 5h soft-continue POST (`UI spec v5.3 V53-14`):
+/// clears the unconfirmed warning (`false`) **only** when the same `QuotaCacheScope` returns an
+/// explicit `Some(bool)` for `window_five_hour_continue_enabled`.
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) fn reconcile_toggle_unconfirmed(
+    current_scope: Option<&QuotaCacheScope>,
+    fetch_scope: &QuotaCacheScope,
+    result: &Result<SdkGatewayQuotaSummaryResponse, ()>,
+) -> bool {
+    if current_scope != Some(fetch_scope) {
+        return true;
+    }
+    !matches!(
+        result,
+        Ok(summary) if summary.window_five_hour_continue_enabled.is_some()
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn render_compact_account_quota(
+    i18n: leptos_i18n::I18nContext<crate::i18n::Locale>,
+    summary: &SdkGatewayQuotaSummaryResponse,
+    fetched_at_ms: f64,
+    toggle_busy: RwSignal<bool>,
+    toggle_unconfirmed: RwSignal<bool>,
+    refreshing: bool,
+    on_toggle: UnsyncCallback<bool>,
+    on_refresh: UnsyncCallback<()>,
+) -> AnyView {
+    let locale = i18n.get_locale();
+    let now_ms = js_sys::Date::now();
+    let mut rows = Vec::<(String, Option<u32>, Option<String>)>::new();
+    if let Some(pool) = &summary.subscription_pool {
+        rows.push((
+            crate::i18n::td_string!(locale, models.quota_compact_pool).to_owned(),
+            quota_remaining_percent(pool.used, pool.quota),
+            None,
+        ));
+    }
+    if let Some(pool) = &summary.free_pool {
+        rows.push((
+            crate::i18n::td_string!(locale, models.gateway_quota_free_pool).to_owned(),
+            quota_remaining_percent(pool.used, pool.quota),
+            None,
+        ));
+    }
+    if let Some(limits) = &summary.window_limits {
+        for limit in limits {
+            let label = match limit.kind.as_str() {
+                "FIVE_HOUR" => {
+                    crate::i18n::td_string!(locale, models.quota_compact_five_hour).to_owned()
+                }
+                "WEEKLY" => crate::i18n::td_string!(locale, models.quota_compact_weekly).to_owned(),
+                other => other.to_owned(),
+            };
+            let reset = limit
+                .reset_at
+                .as_deref()
+                .and_then(|ts| format_short_reset_time(locale, ts, now_ms));
+            rows.push((
+                label,
+                quota_remaining_percent(limit.used_credits, limit.limit_credits),
+                reset,
+            ));
+        }
+    }
+    let continue_pref = summary.window_five_hour_continue_enabled;
+    let updated_hms = format_local_hms(fetched_at_ms);
+    let has_rows = !rows.is_empty();
+    let rows_view = rows
+        .into_iter()
+        .map(|(label, remaining, reset)| {
+            let pct_text = remaining.map(|pct| format!("{pct}%"));
+            let meter_val = remaining.unwrap_or(0).to_string();
+            view! {
+                <div class="ob-qr">
+                    <div class="ob-qr-m">
+                        <span>{label}</span>
+                        {pct_text.map(|pct| view! { <span>{pct}</span> })}
+                        {reset.map(|ts| view! { <span>{ts}</span> })}
+                    </div>
+                    {remaining.is_some().then(|| view! {
+                        <progress class="ob-quota-meter" max="100" value=meter_val />
+                    })}
+                </div>
+            }
+        })
+        .collect_view();
+    let toggle_view = continue_pref.map(|enabled| {
+        view! {
+            <div class="ob-qt">
+                <span>
+                    {move || t!(i18n, models.quota_compact_continue_label)}
+                </span>
+                <button
+                    type="button"
+                    role="switch"
+                    class="ob-switch"
+                    aria-checked=if enabled { "true" } else { "false" }
+                    aria-label=move || t_string!(i18n, models.quota_compact_continue_label).to_owned()
+                    data-state=enabled.then_some("checked")
+                    disabled=move || toggle_busy.get()
+                    on:click=move |_| on_toggle.run(!enabled)
+                >
+                    <span class="ob-switch-thumb" aria-hidden="true"></span>
+                </button>
+            </div>
+        }
+    });
+    view! {
+        <div class="ob-quota-compact">
+            <span>{move || t!(i18n, models.quota_compact_title)}</span>
+            {has_rows.then_some(rows_view)}
+            {toggle_view}
+            <Show when=move || toggle_unconfirmed.get()>
+                <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
+                    {move || t!(i18n, models.quota_compact_toggle_unconfirmed)}
+                </Notice>
+            </Show>
+            <div class="ob-qf">
+                <span>{move || t!(i18n, models.quota_compact_data_label)}</span>
+                <span>
+                    {move || format!("{} {updated_hms}", t_string!(i18n, models.quota_compact_updated_at))}
+                </span>
+                <button
+                    type="button"
+                    class="ob-picker-refresh"
+                    aria-label=move || t_string!(i18n, models.gateway_quota_refresh).to_owned()
+                    title=move || t_string!(i18n, models.gateway_quota_refresh).to_owned()
+                    disabled=move || refreshing || toggle_busy.get()
+                    on:click=move |_| on_refresh.run(())
+                >
+                    <IconView icon=Icon::RefreshCw size=IconSize::Inline />
+                </button>
+            </div>
+        </div>
+    }
+    .into_any()
+}
+
 #[cfg(any(target_arch = "wasm32", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CardLoginNotice {
@@ -344,6 +488,12 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
     #[cfg(target_arch = "wasm32")]
     let quota_epoch = RwSignal::new(0_u64);
     #[cfg(target_arch = "wasm32")]
+    let toggle_epoch = RwSignal::new(0_u64);
+    #[cfg(target_arch = "wasm32")]
+    let toggle_busy = RwSignal::new(false);
+    #[cfg(target_arch = "wasm32")]
+    let toggle_unconfirmed = RwSignal::new(false);
+    #[cfg(target_arch = "wasm32")]
     let login_busy = RwSignal::new(false);
     #[cfg(target_arch = "wasm32")]
     let active_login = RwSignal::new(None::<SdkGatewayLogin>);
@@ -374,6 +524,7 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
         poll_epoch.try_update(|epoch| *epoch = epoch.saturating_add(1));
         poll_gate.reset();
         quota_epoch.try_update(|epoch| *epoch = epoch.saturating_add(1));
+        toggle_epoch.try_update(|epoch| *epoch = epoch.saturating_add(1));
     });
 
     #[cfg(target_arch = "wasm32")]
@@ -414,7 +565,10 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
                 gateway_connections.set(Vec::new());
                 quota_scope.set(None);
                 quota_epoch.update(|e| *e = e.saturating_add(1));
+                toggle_epoch.update(|e| *e = e.saturating_add(1));
                 quota_state.set(CardQuotaState::Idle);
+                toggle_busy.set(false);
+                toggle_unconfirmed.set(false);
                 return;
             }
             let epoch = read_epoch.get_untracked().saturating_add(1);
@@ -435,7 +589,10 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
                     if quota_scope.get_untracked() != next_scope {
                         quota_scope.set(next_scope);
                         quota_epoch.update(|e| *e = e.saturating_add(1));
+                        toggle_epoch.update(|e| *e = e.saturating_add(1));
                         quota_state.set(CardQuotaState::Idle);
+                        toggle_busy.set(false);
+                        toggle_unconfirmed.set(false);
                     }
                     if needs_prewarm {
                         trigger_sdk_gateway_prewarm();
@@ -476,7 +633,10 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
         }) else {
             quota_scope.set(None);
             quota_epoch.update(|e| *e = e.saturating_add(1));
+            toggle_epoch.update(|e| *e = e.saturating_add(1));
             quota_state.set(CardQuotaState::Idle);
+            toggle_busy.set(false);
+            toggle_unconfirmed.set(false);
             return;
         };
         let now_ms = js_sys::Date::now();
@@ -493,14 +653,23 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
             if quota_epoch.try_get_untracked() != Some(epoch) {
                 return;
             }
-            if quota_scope.try_get_untracked().flatten().as_ref() != Some(&scope) {
+            let current_scope = quota_scope.try_get_untracked().flatten();
+            if current_scope.as_ref() != Some(&scope) {
                 return;
             }
             let current = quota_state
                 .try_get_untracked()
                 .unwrap_or(CardQuotaState::Idle);
-            let next = quota_state_on_result(current, scope, result, js_sys::Date::now());
+            let next =
+                quota_state_on_result(current, scope.clone(), result.clone(), js_sys::Date::now());
             _ = quota_state.try_set(next);
+            if toggle_unconfirmed.try_get_untracked().unwrap_or(false) {
+                _ = toggle_unconfirmed.try_set(reconcile_toggle_unconfirmed(
+                    current_scope.as_ref(),
+                    &scope,
+                    &result,
+                ));
+            }
         });
     };
 
@@ -509,7 +678,10 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
         // Re-login or new enrollment invalidates any cached quota immediately.
         quota_scope.set(None);
         quota_epoch.update(|e| *e = e.saturating_add(1));
+        toggle_epoch.update(|e| *e = e.saturating_add(1));
         quota_state.set(CardQuotaState::Idle);
+        toggle_busy.set(false);
+        toggle_unconfirmed.set(false);
         leptos::task::spawn_local_scoped_with_cancellation(async move {
             let mut enrolled_rev = None;
             if let Ok(list) = list_sdk_gateway_connections().await {
@@ -799,6 +971,138 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
         });
     });
 
+    #[cfg(target_arch = "wasm32")]
+    let refresh_quota_now = UnsyncCallback::new(move |()| {
+        let Some(scope) = quota_scope.get_untracked() else {
+            return;
+        };
+        let epoch = quota_epoch.get_untracked().saturating_add(1);
+        quota_epoch.set(epoch);
+        let prev = quota_state.get_untracked();
+        quota_state.set(quota_state_on_open(prev, &scope, js_sys::Date::now()));
+        let conn_id = scope.connection_id.clone();
+        leptos::task::spawn_local_scoped_with_cancellation(async move {
+            let result = get_sdk_gateway_quota_summary(&conn_id)
+                .await
+                .map_err(|_| ());
+            if quota_epoch.try_get_untracked() != Some(epoch) {
+                return;
+            }
+            let current_scope = quota_scope.try_get_untracked().flatten();
+            if current_scope.as_ref() != Some(&scope) {
+                return;
+            }
+            let current = quota_state
+                .try_get_untracked()
+                .unwrap_or(CardQuotaState::Idle);
+            let next =
+                quota_state_on_result(current, scope.clone(), result.clone(), js_sys::Date::now());
+            _ = quota_state.try_set(next);
+            if toggle_unconfirmed.try_get_untracked().unwrap_or(false) {
+                _ = toggle_unconfirmed.try_set(reconcile_toggle_unconfirmed(
+                    current_scope.as_ref(),
+                    &scope,
+                    &result,
+                ));
+            }
+        });
+    });
+
+    #[cfg(target_arch = "wasm32")]
+    let toggle_five_hour_continue = UnsyncCallback::new(move |next_enabled: bool| {
+        if toggle_busy.get_untracked() {
+            return;
+        }
+        let Some(scope) = quota_scope.get_untracked() else {
+            return;
+        };
+        toggle_busy.set(true);
+        let conn_id = scope.connection_id.clone();
+        let req_epoch = quota_epoch.get_untracked().saturating_add(1);
+        quota_epoch.set(req_epoch);
+        let my_toggle_epoch = toggle_epoch.get_untracked().saturating_add(1);
+        toggle_epoch.set(my_toggle_epoch);
+        let was_refreshing = matches!(
+            quota_state.get_untracked(),
+            CardQuotaState::Ready {
+                refreshing: true,
+                ..
+            }
+        );
+        leptos::task::spawn_local_scoped_with_cancellation(async move {
+            let post_result =
+                set_sdk_gateway_window_continue_preference(&conn_id, next_enabled).await;
+            if toggle_epoch.try_get_untracked() != Some(my_toggle_epoch) {
+                return;
+            }
+            let current_scope = quota_scope.try_get_untracked().flatten();
+            if current_scope.as_ref() != Some(&scope) {
+                return;
+            }
+            match post_result {
+                Ok(reply) => {
+                    let same_quota_epoch = quota_epoch.try_get_untracked() == Some(req_epoch);
+                    if same_quota_epoch {
+                        _ = quota_state.try_update(|state| {
+                            if let CardQuotaState::Ready {
+                                scope: cached_scope,
+                                summary,
+                                ..
+                            } = state
+                                && cached_scope == &scope
+                            {
+                                summary.window_five_hour_continue_enabled = Some(reply.enabled);
+                            }
+                        });
+                    }
+                    _ = toggle_unconfirmed.try_set(false);
+                    _ = toggle_busy.try_set(false);
+                    if was_refreshing || !same_quota_epoch {
+                        refresh_quota_now.run(());
+                    }
+                }
+                Err(_) => {
+                    // Non-optimistic write: force a fresh GET on ANY failure and only clear
+                    // the unconfirmed notice if the same scope + epochs return an explicit Some(bool).
+                    _ = toggle_unconfirmed.try_set(true);
+                    let reread_epoch = quota_epoch
+                        .try_get_untracked()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    _ = quota_epoch.try_set(reread_epoch);
+                    let reread = get_sdk_gateway_quota_summary(&conn_id)
+                        .await
+                        .map_err(|_| ());
+                    if toggle_epoch.try_get_untracked() != Some(my_toggle_epoch) {
+                        return;
+                    }
+                    let after_scope = quota_scope.try_get_untracked().flatten();
+                    if after_scope.as_ref() != Some(&scope) {
+                        return;
+                    }
+                    if quota_epoch.try_get_untracked() == Some(reread_epoch) {
+                        let current = quota_state
+                            .try_get_untracked()
+                            .unwrap_or(CardQuotaState::Idle);
+                        let next = quota_state_on_result(
+                            current,
+                            scope.clone(),
+                            reread.clone(),
+                            js_sys::Date::now(),
+                        );
+                        _ = quota_state.try_set(next);
+                        _ = toggle_unconfirmed.try_set(reconcile_toggle_unconfirmed(
+                            after_scope.as_ref(),
+                            &scope,
+                            &reread,
+                        ));
+                    }
+                    _ = toggle_busy.try_set(false);
+                }
+            }
+        });
+    });
+
     let render_panel_body = move || {
         view! {
             <div class="ob-account-panel">
@@ -836,12 +1140,22 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
                                     }.into_any(),
                                     CardQuotaState::Ready {
                                         summary,
+                                        fetched_at_ms,
                                         refreshing,
                                         stale,
                                         refresh_failed,
                                         ..
                                     } => view! {
-                                        {render_quota_summary_card(i18n.get_locale(), &summary)}
+                                        {render_compact_account_quota(
+                                            i18n,
+                                            &summary,
+                                            fetched_at_ms,
+                                            toggle_busy,
+                                            toggle_unconfirmed,
+                                            refreshing,
+                                            toggle_five_hour_continue,
+                                            refresh_quota_now,
+                                        )}
                                         {(stale && refreshing).then(|| view! {
                                             <p class="text-xs text-fg-muted m-0" role="status">
                                                 {move || t!(i18n, models.gateway_quota_stale_updating)}
@@ -1165,7 +1479,7 @@ mod tests {
         CardLoginNotice, CardQuotaState, QUOTA_SWR_WINDOW_MS, QuotaCacheScope,
         card_login_error_notice, card_login_refresh_notice, gateway_connection_operable,
         is_section_path, primary_gateway_connection, quota_state_on_open, quota_state_on_result,
-        should_clear_card_login_on_cancel, split_profile_summary,
+        reconcile_toggle_unconfirmed, should_clear_card_login_on_cancel, split_profile_summary,
     };
     use crate::api::ApiError;
     use openmybot_contracts::sdk_gateway_login::{SdkGatewayLogin, SdkGatewayLoginState};
@@ -1366,5 +1680,49 @@ mod tests {
             quota_state_on_open(ready, &scope_same_rev_relogin, 15_000.0),
             CardQuotaState::Loading
         );
+    }
+
+    #[test]
+    fn toggle_unconfirmed_clears_only_on_same_scope_explicit_boolean_reread() {
+        let scope = QuotaCacheScope {
+            principal_id: "user-1".to_owned(),
+            connection_id: "11234567-89ab-4def-8123-456789abcdef".to_owned(),
+            connection_revision: 1,
+            catalog_epoch: 1,
+        };
+        let other = QuotaCacheScope {
+            connection_revision: 2,
+            ..scope.clone()
+        };
+        let make_summary = |pref: Option<bool>| SdkGatewayQuotaSummaryResponse {
+            schema_version: 1,
+            connection_id: "11234567-89ab-4def-8123-456789abcdef".to_owned(),
+            free_total_etu: 0,
+            credit_unit: None,
+            subscription_pool: None,
+            free_pool: None,
+            window_limits: None,
+            window_five_hour_continue_enabled: pref,
+        };
+        // Explicit boolean on same scope clears unconfirmed notice.
+        assert!(!reconcile_toggle_unconfirmed(
+            Some(&scope),
+            &scope,
+            &Ok(make_summary(Some(true)))
+        ));
+        // Missing window field (200 with None) keeps unconfirmed notice.
+        assert!(reconcile_toggle_unconfirmed(
+            Some(&scope),
+            &scope,
+            &Ok(make_summary(None))
+        ));
+        // Reread error keeps unconfirmed notice.
+        assert!(reconcile_toggle_unconfirmed(Some(&scope), &scope, &Err(())));
+        // Scope drift keeps unconfirmed notice.
+        assert!(reconcile_toggle_unconfirmed(
+            Some(&other),
+            &scope,
+            &Ok(make_summary(Some(false)))
+        ));
     }
 }

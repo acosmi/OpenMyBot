@@ -26,8 +26,10 @@ use crate::features::channels::composer::model_preference::{
 use crate::features::channels::composer::models::ModelSelectionStatus;
 use crate::features::channels::composer::status::SlotNotice;
 use crate::i18n::{Locale, t, t_string, td_string, use_i18n};
+use crate::icons::Icon;
 use crate::primitives::{
-    Notice, NoticePresentation, NoticeTone, Select, SelectContent, SelectItem, SelectTrigger,
+    IconSize, IconView, Notice, NoticePresentation, NoticeTone, Select, SelectContent, SelectItem,
+    SelectTrigger,
 };
 use crate::runtime_capabilities::RuntimeCapabilitiesDirectory;
 #[cfg(any(target_arch = "wasm32", test))]
@@ -840,6 +842,7 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
         }
         let next_value = if state.allow_agent_default {
             match state.selection_status() {
+                ModelSelectionStatus::AgentDefault => Some(AGENT_DEFAULT_VALUE.to_owned()),
                 ModelSelectionStatus::Ready => state
                     .selected
                     .get()
@@ -872,8 +875,36 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
         "bot-model"
     };
 
+    let picker_header = view! {
+        <div class="ob-picker-header">
+            <span>{move || t!(i18n, models.picker_heading)}</span>
+            <button
+                type="button"
+                class="ob-picker-refresh"
+                aria-label=move || t_string!(i18n, models.picker_refresh).to_owned()
+                title=move || t_string!(i18n, models.picker_refresh).to_owned()
+                on:click=move |_| state.reload()
+            >
+                <IconView icon=Icon::RefreshCw size=IconSize::Inline />
+            </button>
+        </div>
+    }
+    .into_any();
+    let picker_footer = view! {
+        <a
+            class="ob-picker-footer"
+            href="/settings/models"
+            on:click=move |_| state.open.set(false)
+        >
+            <IconView icon=Icon::Box size=IconSize::Inline />
+            <span>{move || t!(i18n, models.picker_manage_usage)}</span>
+            <IconView icon=Icon::ChevronRight size=IconSize::Inline />
+        </a>
+    }
+    .into_any();
+
     view! {
-        <div class="ob-skill-picker">
+        <div class="ob-skill-picker ob-model-picker">
             <Select
                 id=select_id
                 open=state.open
@@ -944,14 +975,17 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
                         }
                     }
                 />
-                <SelectContent>
+                <SelectContent header=picker_header footer=picker_footer>
                     {state.allow_agent_default.then(|| view! {
                         <SelectItem
                             id="run-model-v2-agent-default"
                             value=AGENT_DEFAULT_VALUE
                             label=move || t_string!(i18n, models.use_agent_default).to_owned()
                         >
-                            {move || t!(i18n, models.use_agent_default)}
+                            <span class="ob-picker-row">
+                                <IconView icon=Icon::Bot size=IconSize::Inline />
+                                <span>{move || t!(i18n, models.use_agent_default)}</span>
+                            </span>
                         </SelectItem>
                     })}
                     <For
@@ -980,9 +1014,26 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
                             let dom_id = option_dom_id(item_prefix, &choice);
                             let entry_disabled = choice.selection.is_none();
                             let supports = state.supports_explicit;
+                            let source_icon = match choice.source {
+                                ModelSelectionIntentSource::Custom => Icon::Key,
+                                ModelSelectionIntentSource::SdkGateway => Icon::Sparkles,
+                                ModelSelectionIntentSource::AccountBridge => Icon::Plug,
+                            };
                             let label = choice.name.clone();
                             let name = choice.name.clone();
                             let summary_choice = StoredValue::new(choice);
+                            let tag_text = move || {
+                                let locale = i18n.get_locale();
+                                summary_choice.with_value(|c| {
+                                    if c.selection.is_none() {
+                                        td_string!(locale, models.disabled).to_owned()
+                                    } else if c.candidate_unproven {
+                                        td_string!(locale, models.bridge_unproven_candidate_badge).to_owned()
+                                    } else {
+                                        source_badge_label(locale, c.source).to_owned()
+                                    }
+                                })
+                            };
                             view! {
                                 <SelectItem
                                     id=dom_id
@@ -994,20 +1045,26 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
                                             || state.status.get() != CatalogStatus::Ready
                                     })
                                 >
-                                    <strong>{name}</strong>
-                                    <small>{move || summary_choice.with_value(|c| choice_summary(i18n.get_locale(), c))}</small>
+                                    <span
+                                        class="ob-picker-row"
+                                        title=move || summary_choice.with_value(|c| choice_summary(i18n.get_locale(), c))
+                                    >
+                                        <IconView icon=source_icon size=IconSize::Inline />
+                                        <span>{name}</span>
+                                        <span class="ob-picker-tag">{tag_text}</span>
+                                    </span>
                                 </SelectItem>
                             }
                         }
                     />
                     <Show when=move || state.status.get()==CatalogStatus::Loading>
-                        <p role="status">{move || t!(i18n, common.loading)}</p>
+                        <p class="ob-picker-empty" role="status">{move || t!(i18n, common.loading)}</p>
                     </Show>
                     <Show when=move || state.status.get()==CatalogStatus::Failed>
                         <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>{move || t!(i18n, models.load_failed)}</Notice>
                     </Show>
                     <Show when=move || state.status.get()==CatalogStatus::Ready && state.choices.get().is_empty()>
-                        <p>{move || t!(i18n, models.none_available)}</p>
+                        <p class="ob-picker-empty">{move || t!(i18n, models.none_available)}</p>
                     </Show>
                 </SelectContent>
             </Select>

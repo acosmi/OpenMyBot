@@ -12,8 +12,10 @@ use crate::api::ApiError;
 use crate::api::model_connections;
 use crate::features::settings::models::ModelActions;
 use crate::i18n::{Locale, t, t_string, use_i18n};
+use crate::icons::Icon;
 use crate::primitives::{
-    Notice, NoticePresentation, NoticeTone, Select, SelectContent, SelectItem, SelectTrigger,
+    IconSize, IconView, Notice, NoticePresentation, NoticeTone, Select, SelectContent, SelectItem,
+    SelectTrigger,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -497,7 +499,7 @@ pub(crate) fn ModelPicker(state: ModelComposer, disabled: Signal<bool>) -> impl 
             return;
         };
         if value == "agent-default" {
-            picker_value.set(None);
+            picker_value.set(Some("agent-default".to_owned()));
             state.clear();
             state.mark_hydrated();
             if let Some(pref_control) = pref_control {
@@ -545,8 +547,35 @@ pub(crate) fn ModelPicker(state: ModelComposer, disabled: Signal<bool>) -> impl 
             ));
         }
     });
+    let picker_header = view! {
+        <div class="ob-picker-header">
+            <span>{move || t!(i18n, models.picker_heading)}</span>
+            <button
+                type="button"
+                class="ob-picker-refresh"
+                aria-label=move || t_string!(i18n, models.picker_refresh).to_owned()
+                title=move || t_string!(i18n, models.picker_refresh).to_owned()
+                on:click=move |_| state.directory_reload()
+            >
+                <IconView icon=Icon::RefreshCw size=IconSize::Inline />
+            </button>
+        </div>
+    }
+    .into_any();
+    let picker_footer = view! {
+        <a
+            class="ob-picker-footer"
+            href="/settings/models"
+            on:click=move |_| state.open.set(false)
+        >
+            <IconView icon=Icon::Box size=IconSize::Inline />
+            <span>{move || t!(i18n, models.picker_manage_usage)}</span>
+            <IconView icon=Icon::ChevronRight size=IconSize::Inline />
+        </a>
+    }
+    .into_any();
     view! {
-        <div class="ob-skill-picker">
+        <div class="ob-skill-picker ob-model-picker">
             <Select
                 id="run-model-picker"
                 open=state.open
@@ -584,13 +613,16 @@ pub(crate) fn ModelPicker(state: ModelComposer, disabled: Signal<bool>) -> impl 
                         }
                     }
                 />
-                <SelectContent>
+                <SelectContent header=picker_header footer=picker_footer>
                     <SelectItem
                         id="run-model-agent-default"
                         value="agent-default"
                         label=move || t_string!(i18n, models.use_agent_default).to_owned()
                     >
-                        {move || t!(i18n, models.use_agent_default)}
+                        <span class="ob-picker-row">
+                            <IconView icon=Icon::Bot size=IconSize::Inline />
+                            <span>{move || t!(i18n, models.use_agent_default)}</span>
+                        </span>
                     </SelectItem>
                     <For each=move || rows.get() key=|row| (row.id.clone(), row.revision) children=move |row| {
                         let selection = RunModelSelection {
@@ -599,14 +631,33 @@ pub(crate) fn ModelPicker(state: ModelComposer, disabled: Signal<bool>) -> impl 
                         };
                         let value = selection_key(Some(&selection)).expect("selection key");
                         let option_id = format!("run-model-{}-{}", row.id, row.revision);
+                        let source_icon = match row.source {
+                            ModelConnectionSource::Custom => Icon::Key,
+                            ModelConnectionSource::SdkGateway => Icon::Sparkles,
+                            ModelConnectionSource::AccountBridge => Icon::Plug,
+                        };
                         let presentation = StoredValue::new((row.source, row.model, row.name.clone()));
                         let enabled = row.enabled;
                         let has_credential = row.has_credential;
-                        let summary = move || presentation.with_value(|(source, model, _)| {
+                        let quiet_tag = move || presentation.with_value(|(source, _, _)| {
+                            if !enabled {
+                                t_string!(i18n, models.disabled).to_owned()
+                            } else if !has_credential {
+                                t_string!(i18n, models.key_missing).to_owned()
+                            } else {
+                                match source {
+                                    ModelConnectionSource::Custom => t_string!(i18n, models.custom_source).to_owned(),
+                                    ModelConnectionSource::SdkGateway => "SDK".to_owned(),
+                                    ModelConnectionSource::AccountBridge => "Bridge".to_owned(),
+                                }
+                            }
+                        });
+                        let label = move || presentation.with_value(|(_, _, name)| name.clone());
+                        let tooltip = move || presentation.with_value(|(source, model, _)| {
                             let source_label = match source {
                                 ModelConnectionSource::Custom => t_string!(i18n, models.custom_source).to_owned(),
                                 ModelConnectionSource::SdkGateway => "SDK".to_owned(),
-                                ModelConnectionSource::AccountBridge => "Account Bridge".to_owned(),
+                                ModelConnectionSource::AccountBridge => "Bridge".to_owned(),
                             };
                             let availability = if !enabled {
                                 t_string!(i18n, models.disabled).to_owned()
@@ -617,7 +668,6 @@ pub(crate) fn ModelPicker(state: ModelComposer, disabled: Signal<bool>) -> impl 
                             };
                             format!("{model} · {source_label} · {availability}")
                         });
-                        let label = move || presentation.with_value(|(_, _, name)| name.clone());
                         view! {
                             <SelectItem
                                 id=option_id
@@ -630,13 +680,17 @@ pub(crate) fn ModelPicker(state: ModelComposer, disabled: Signal<bool>) -> impl 
                                     )
                                 })
                             >
-                                <strong>{row.name}</strong><small>{move || summary()}</small>
+                                <span class="ob-picker-row" title=tooltip>
+                                    <IconView icon=source_icon size=IconSize::Inline />
+                                    <span>{row.name}</span>
+                                    <span class="ob-picker-tag">{quiet_tag}</span>
+                                </span>
                             </SelectItem>
                         }
                     }/>
-                    <Show when=move || state.directory.status.get()==DirectoryStatus::Loading><p role="status">{move || t!(i18n, common.loading)}</p></Show>
+                    <Show when=move || state.directory.status.get()==DirectoryStatus::Loading><p class="ob-picker-empty" role="status">{move || t!(i18n, common.loading)}</p></Show>
                     <Show when=move || state.directory.status.get()==DirectoryStatus::Failed><Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>{move || t!(i18n, models.load_failed)}</Notice></Show>
-                    <Show when=move || state.directory.status.get()==DirectoryStatus::Ready && rows.get().is_empty()><p>{move || t!(i18n, models.none_available)}</p></Show>
+                    <Show when=move || state.directory.status.get()==DirectoryStatus::Ready && rows.get().is_empty()><p class="ob-picker-empty">{move || t!(i18n, models.none_available)}</p></Show>
                 </SelectContent>
             </Select>
         </div>
@@ -652,9 +706,11 @@ fn displayed_selection_key(
     status: ModelSelectionStatus,
     selection: Option<&RunModelSelection>,
 ) -> Option<String> {
-    (status == ModelSelectionStatus::Ready)
-        .then(|| selection_key(selection))
-        .flatten()
+    match status {
+        ModelSelectionStatus::AgentDefault => Some("agent-default".to_owned()),
+        ModelSelectionStatus::Ready => selection_key(selection),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -852,7 +908,10 @@ mod tests {
                 ModelSelectionStatus::AgentDefault
             );
             assert_eq!(composer.selected_agent.get_untracked(), None);
-            assert_eq!(display_value.get_untracked(), None);
+            assert_eq!(
+                display_value.get_untracked(),
+                Some("agent-default".to_owned())
+            );
         });
     }
 

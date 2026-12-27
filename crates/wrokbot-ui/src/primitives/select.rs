@@ -7,8 +7,8 @@ use crate::icons::Icon;
 
 use super::listbox::{
     ListboxKind, ListboxRootOptions, described_by, handle_select_key, listbox_id, listbox_option,
-    listbox_popup, listbox_root, owner_id, owner_state, toggle_current, trigger_ref,
-    use_listbox_context,
+    listbox_popup, listbox_popup_framed, listbox_root, owner_id, owner_state, toggle_current,
+    trigger_ref, use_listbox_context,
 };
 use super::{IconSize, IconView};
 
@@ -107,10 +107,20 @@ pub fn SelectTrigger(
     .into_any()
 }
 
-/// Popup/listbox surface.
+/// Popup/listbox surface. When optional `header` or `footer` chrome is supplied, it is rendered
+/// outside `[role="listbox"]` so keyboard navigation scrolls the option list directly and chrome
+/// controls remain Tab-reachable.
 #[component]
-pub fn SelectContent(children: Children) -> impl IntoView {
-    listbox_popup(children)
+pub fn SelectContent(
+    #[prop(optional)] header: Option<AnyView>,
+    #[prop(optional)] footer: Option<AnyView>,
+    children: Children,
+) -> impl IntoView {
+    if header.is_some() || footer.is_some() {
+        listbox_popup_framed(header, footer, children).into_any()
+    } else {
+        listbox_popup(children).into_any()
+    }
 }
 
 /// Semantic option group.

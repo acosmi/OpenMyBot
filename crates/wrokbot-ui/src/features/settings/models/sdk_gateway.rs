@@ -424,6 +424,122 @@ pub(crate) fn quota_used_percent(used: i64, total: i64) -> Option<u32> {
     Some(pct.clamp(0, 100) as u32)
 }
 
+/// Remaining percentage clamped to `0..=100` (`None` when `total <= 0` or `used < 0`).
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) fn quota_remaining_percent(used: i64, total: i64) -> Option<u32> {
+    quota_used_percent(used, total).map(|pct| 100_u32.saturating_sub(pct))
+}
+
+/// Current epoch milliseconds (`js_sys::Date::now()` on wasm32, `OffsetDateTime::now_utc()` on native).
+#[must_use]
+pub(crate) fn current_epoch_ms() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::now()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as f64
+    }
+}
+
+/// Localized short reset time (`HH:MM` within 24h, localized month/day beyond 24h).
+#[must_use]
+pub(crate) fn format_short_reset_time(
+    locale: Locale,
+    rfc3339: &str,
+    now_ms: f64,
+) -> Option<String> {
+    let trimmed = rfc3339.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed =
+        time::OffsetDateTime::parse(trimmed, &time::format_description::well_known::Rfc3339)
+            .ok()?;
+    let target_ms = (parsed.unix_timestamp_nanos() / 1_000_000) as f64;
+    let within_day = (target_ms - now_ms).abs() < 86_400_000.0;
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsValue;
+        let date = js_sys::Date::new(&JsValue::from_f64(target_ms));
+        if within_day {
+            let hh = date.get_hours();
+            let mm = date.get_minutes();
+            return Some(format!("{hh:02}:{mm:02}"));
+        }
+        let month = date.get_month() + 1;
+        let day = date.get_date();
+        let text = match locale {
+            Locale::en => {
+                let names = [
+                    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
+                    "Dec",
+                ];
+                let m = names
+                    .get(month.saturating_sub(1) as usize)
+                    .copied()
+                    .unwrap_or("?");
+                format!("{m} {day}")
+            }
+            Locale::zh_CN | Locale::ja => format!("{month}月{day}日"),
+            Locale::ko => format!("{month}월 {day}일"),
+        };
+        Some(text)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let utc = parsed.to_offset(time::UtcOffset::UTC);
+        if within_day {
+            return Some(format!("{:02}:{:02}", utc.hour(), utc.minute()));
+        }
+        let month = u8::from(utc.month());
+        let day = utc.day();
+        let text = match locale {
+            Locale::en => {
+                let names = [
+                    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
+                    "Dec",
+                ];
+                let m = names
+                    .get(usize::from(month.saturating_sub(1)))
+                    .copied()
+                    .unwrap_or("?");
+                format!("{m} {day}")
+            }
+            Locale::zh_CN | Locale::ja => format!("{month}月{day}日"),
+            Locale::ko => format!("{month}월 {day}일"),
+        };
+        Some(text)
+    }
+}
+
+/// Format an epoch-millisecond timestamp as local `HH:MM:SS` (UTC on non-wasm32 tests).
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) fn format_local_hms(epoch_ms: f64) -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsValue;
+        let date = js_sys::Date::new(&JsValue::from_f64(epoch_ms));
+        format!(
+            "{:02}:{:02}:{:02}",
+            date.get_hours(),
+            date.get_minutes(),
+            date.get_seconds()
+        )
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let nanos = (epoch_ms * 1_000_000.0) as i128;
+        let utc = time::OffsetDateTime::from_unix_timestamp_nanos(nanos)
+            .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
+            .to_offset(time::UtcOffset::UTC);
+        format!("{:02}:{:02}:{:02}", utc.hour(), utc.minute(), utc.second())
+    }
+}
+
 #[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SubscriptionPoolView {
@@ -566,8 +682,10 @@ fn build_window_limit_view(locale: Locale, limit: &SdkGatewayWindowLimit) -> Win
         .as_deref()
         .filter(|text| !text.trim().is_empty())
         .map(|timestamp| {
+            let short = format_short_reset_time(locale, timestamp, current_epoch_ms())
+                .unwrap_or_else(|| timestamp.trim().to_owned());
             format!(
-                "{} {timestamp}",
+                "{} {short}",
                 td_string!(locale, models.gateway_quota_window_reset_label)
             )
         });
@@ -731,7 +849,9 @@ fn build_quota_tiles(locale: Locale, summary: &SdkGatewayQuotaSummaryResponse) -
                     .as_deref()
                     .filter(|text| !text.trim().is_empty())
                 {
-                    details.push(format!("{reset_label} {ts}"));
+                    let short = format_short_reset_time(locale, ts, current_epoch_ms())
+                        .unwrap_or_else(|| ts.trim().to_owned());
+                    details.push(format!("{reset_label} {short}"));
                 }
                 if let Some(cont) = cont_line.take() {
                     details.push(cont);
@@ -2472,5 +2592,43 @@ mod tests {
         assert_eq!(tiles[0].percent, None);
         assert_eq!(tiles[1].percent, None);
         assert_eq!(tiles[2].percent, None);
+    }
+
+    #[test]
+    fn short_reset_time_hms_and_remaining_percent_work_deterministically() {
+        assert_eq!(quota_remaining_percent(25, 100), Some(75));
+        assert_eq!(quota_remaining_percent(150, 100), Some(0));
+        assert_eq!(quota_remaining_percent(0, 0), None);
+        assert_eq!(quota_remaining_percent(-1, 100), None);
+
+        // 2026-12-27T08:00:00Z = 1798358400000 ms
+        let now_ms = (time::OffsetDateTime::parse(
+            "2026-12-27T08:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
+        .unix_timestamp_nanos()
+            / 1_000_000) as f64;
+        assert_eq!(
+            format_short_reset_time(Locale::zh_CN, "2026-12-27T13:09:00Z", now_ms),
+            Some("13:09".to_owned())
+        );
+        assert_eq!(
+            format_short_reset_time(Locale::zh_CN, "2026-12-30T11:22:27Z", now_ms),
+            Some("12月30日".to_owned())
+        );
+        assert_eq!(
+            format_short_reset_time(Locale::en, "2026-12-30T11:22:27Z", now_ms),
+            Some("Dec 30".to_owned())
+        );
+        assert_eq!(
+            format_short_reset_time(Locale::ko, "2026-12-30T11:22:27Z", now_ms),
+            Some("12월 30일".to_owned())
+        );
+        assert_eq!(
+            format_short_reset_time(Locale::en, "not-a-timestamp", now_ms),
+            None
+        );
+        assert_eq!(format_local_hms(now_ms), "08:00:00");
     }
 }

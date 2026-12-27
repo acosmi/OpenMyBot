@@ -55,11 +55,13 @@ pub(crate) struct ListboxContext {
     input_ref: NodeRef<html::Input>,
     trigger_ref: NodeRef<html::Button>,
     content_ref: NodeRef<html::Div>,
+    framed_ref: NodeRef<html::Div>,
     on_value_change: Option<UnsyncCallback<Option<String>>>,
     query_dirty: StoredValue<bool>,
     pending_initial: StoredValue<InitialActive>,
     typeahead: RwSignal<String>,
     typeahead_generation: RwSignal<u64>,
+    framed: StoredValue<bool>,
 }
 
 pub(crate) struct ListboxRootOptions {
@@ -120,11 +122,13 @@ pub(crate) fn listbox_root(options: ListboxRootOptions, children: Children) -> i
         input_ref: NodeRef::new(),
         trigger_ref: NodeRef::new(),
         content_ref: NodeRef::new(),
+        framed_ref: NodeRef::new(),
         on_value_change,
         query_dirty: StoredValue::new(false),
         pending_initial: StoredValue::new(InitialActive::CommittedOrFirst),
         typeahead: RwSignal::new(String::new()),
         typeahead_generation: RwSignal::new(0),
+        framed: StoredValue::new(false),
     };
     install_lifecycle(context.clone());
     view! {
@@ -155,6 +159,57 @@ pub(crate) fn listbox_popup(children: Children) -> impl IntoView {
             node_ref=context.content_ref
         >
             {children()}
+        </div>
+    }
+    .into_any()
+}
+
+pub(crate) fn listbox_popup_framed(
+    header: Option<AnyView>,
+    footer: Option<AnyView>,
+    children: Children,
+) -> impl IntoView {
+    let context = use_listbox_context();
+    context.framed.set_value(true);
+    let listbox_id = listbox_id(&context);
+    let dismiss_context = context.clone();
+    let key_context = context.clone();
+    view! {
+        <div
+            class="ob-listbox-dismiss"
+            hidden=move || !context.open.get()
+            on:click=move |_| close_cancel(dismiss_context.clone(), true)
+        ></div>
+        <div
+            class="ob-listbox-popup ob-listbox-framed"
+            data-state=move || if context.open.get() { "open" } else { "closed" }
+            hidden=move || !context.open.get()
+            node_ref=context.framed_ref
+            on:keydown=move |event: KeyboardEvent| {
+                if !key_context.open.get_untracked() {
+                    return;
+                }
+                match event.key().as_str() {
+                    "Escape" => {
+                        event.prevent_default();
+                        close_cancel(key_context.clone(), true);
+                    }
+                    "Tab" => schedule_framed_tab_dismiss(key_context.clone()),
+                    _ => {}
+                }
+            }
+        >
+            {header}
+            <div
+                id=listbox_id
+                class="ob-listbox-list"
+                role="listbox"
+                aria-label=move || context.owner_label.get()
+                node_ref=context.content_ref
+            >
+                {children()}
+            </div>
+            {footer}
         </div>
     }
     .into_any()
@@ -400,7 +455,9 @@ pub(crate) fn handle_select_key(event: KeyboardEvent, context: ListboxContext) {
             close_cancel(context, true);
         }
         "Tab" if context.open.get_untracked() => {
-            if !select_active(context.clone(), false) {
+            if context.framed.get_value() {
+                schedule_framed_tab_dismiss(context);
+            } else if !select_active(context.clone(), false) {
                 close_cancel(context, false);
             }
         }
@@ -699,6 +756,37 @@ fn set_active_element(context: &ListboxContext, option: &web_sys::Element) {
             }
         }
     }
+}
+
+fn schedule_framed_tab_dismiss(context: ListboxContext) {
+    #[cfg(target_arch = "wasm32")]
+    schedule_timeout(0, move || {
+        if context.open.try_get_untracked() != Some(true) {
+            return;
+        }
+        let active = web_sys::window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.active_element());
+        let inside_framed = active.as_ref().is_some_and(|el| {
+            context
+                .framed_ref
+                .try_get_untracked()
+                .flatten()
+                .is_some_and(|framed| framed.contains(Some(el)))
+        });
+        let on_trigger = active.as_ref().is_some_and(|el| {
+            context
+                .trigger_ref
+                .try_get_untracked()
+                .flatten()
+                .is_some_and(|trigger| trigger.contains(Some(el)))
+        });
+        if !inside_framed && !on_trigger {
+            close_cancel(context, false);
+        }
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = context;
 }
 
 fn focus_owner_later(context: ListboxContext) {
