@@ -456,6 +456,11 @@ async fn server_exposes_no_sdk_gateway_login_http_routes_and_returns_503_for_all
             &format!("/api/me/sdk-gateway-connections/{id}/quota-summary"),
             String::new(),
         ),
+        (
+            "POST",
+            &format!("/api/me/sdk-gateway-connections/{id}/window-continue-pref"),
+            json!({"enabled": true}).to_string(),
+        ),
     ] {
         let resp = app_router
             .clone()
@@ -513,10 +518,26 @@ async fn server_exposes_no_sdk_gateway_login_http_routes_and_returns_503_for_all
     assert_eq!(
         service
             .execute(
-                auth,
+                auth.clone(),
                 AppCommand::GetSdkGatewayQuotaSummary(
                     openmybot_contracts::sdk_gateway_model_catalog::GetSdkGatewayQuotaSummary {
                         connection_id: id.to_owned(),
+                    },
+                ),
+            )
+            .await,
+        Err(AppError::DependencyUnavailable {
+            dependency: "sdk_gateway_model_catalog"
+        })
+    );
+    assert_eq!(
+        service
+            .execute(
+                auth,
+                AppCommand::SetSdkGatewayWindowContinuePreference(
+                    openmybot_contracts::sdk_gateway_model_catalog::SetSdkGatewayWindowContinuePreferenceRequest {
+                        connection_id: id.to_owned(),
+                        enabled: false,
                     },
                 ),
             )

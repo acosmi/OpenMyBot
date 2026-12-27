@@ -86,7 +86,8 @@ use crate::sdk_gateway_login::{
 use crate::sdk_gateway_model_catalog::{
     GetSdkGatewayQuotaSummary, RefreshSdkGatewayModelCatalog, SdkGatewayModelCatalogPage,
     SdkGatewayModelCatalogPageRequest, SdkGatewayModelCatalogRefresh,
-    SdkGatewayQuotaSummaryResponse,
+    SdkGatewayQuotaSummaryResponse, SdkGatewayWindowContinuePreferenceResponse,
+    SetSdkGatewayWindowContinuePreferenceRequest,
 };
 use crate::tool::{
     PendingToolApprovals, ToolApprovalActivityEvent, ToolApprovalDecision, ToolApprovalResolved,
@@ -260,6 +261,8 @@ pub enum AppCommand {
     ListSdkGatewayModelCatalog(SdkGatewayModelCatalogPageRequest),
     /// Fetch live read-only quota summary for one operable SDK gateway connection (`spec revision R492`).
     GetSdkGatewayQuotaSummary(GetSdkGatewayQuotaSummary),
+    /// Update the 5-hour rolling window soft-continue preference for one operable SDK gateway connection (`spec revision R496`).
+    SetSdkGatewayWindowContinuePreference(SetSdkGatewayWindowContinuePreferenceRequest),
     /// Begin a host-memory Desktop Local SDK gateway login task (`spec revision R490`).
     BeginSdkGatewayLogin(BeginSdkGatewayLogin),
     /// Statelessly warm the Desktop Local SDK gateway connection without creating a login attempt
@@ -1106,6 +1109,8 @@ pub enum AppReply {
     SdkGatewayModelCatalog(SdkGatewayModelCatalogPage),
     /// [`AppCommand::GetSdkGatewayQuotaSummary`] response (`spec revision R492`).
     SdkGatewayQuotaSummary(SdkGatewayQuotaSummaryResponse),
+    /// [`AppCommand::SetSdkGatewayWindowContinuePreference`] response (`spec revision R496`).
+    SdkGatewayWindowContinuePreference(SdkGatewayWindowContinuePreferenceResponse),
     /// [`AppCommand::BeginSdkGatewayLogin`], [`AppCommand::GetSdkGatewayLogin`], or [`AppCommand::CancelSdkGatewayLogin`] response.
     SdkGatewayLogin(SdkGatewayLogin),
     /// [`AppCommand::PrewarmSdkGatewayLogin`] empty acknowledgement (`spec revision R495`).

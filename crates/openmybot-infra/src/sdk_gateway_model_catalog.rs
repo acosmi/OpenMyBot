@@ -27,8 +27,9 @@ use openmybot_contracts::sdk_gateway_model_catalog::{
     SDK_GATEWAY_QUOTA_SUMMARY_SCHEMA_VERSION, SdkGatewayFreePool, SdkGatewayModelCatalogEntry,
     SdkGatewayModelCatalogPage, SdkGatewayModelCatalogPageRequest, SdkGatewayModelCatalogRefresh,
     SdkGatewayModelProtocol, SdkGatewayQuotaSummaryResponse, SdkGatewaySubscriptionPool,
-    SdkGatewayWindowLimit, decode_sdk_gateway_catalog_cursor, encode_sdk_gateway_catalog_cursor,
-    valid_sdk_gateway_model_id_shape,
+    SdkGatewayWindowContinuePreferenceResponse, SdkGatewayWindowLimit,
+    SetSdkGatewayWindowContinuePreferenceRequest, decode_sdk_gateway_catalog_cursor,
+    encode_sdk_gateway_catalog_cursor, valid_sdk_gateway_model_id_shape,
 };
 use time::OffsetDateTime;
 use tokio::sync::Notify;
@@ -49,6 +50,8 @@ use crate::restore_reconfirmation::{
 
 const MAX_GATEWAY_RAW_CATALOG_ITEMS: usize = 1000;
 const MAX_REQUEST_BETAS_BYTES: usize = 1024;
+const MAX_WINDOW_CONTINUE_PREF_RESPONSE_BYTES: usize = 64 * 1024;
+const WINDOW_CONTINUE_PREF_SOURCE: &str = "wrokbot-gui";
 const REFRESH_OPERATION_BUDGET: Duration = Duration::from_secs(60);
 const DB_PHASE_BUDGET: Duration = Duration::from_secs(10);
 
@@ -530,6 +533,134 @@ impl PostgresSdkGatewayModelCatalog {
             .get_quota_summary(Some(cancel))
             .await
             .map_err(|_| (FetchFailure::SdkCall, outcomes))
+    }
+
+    async fn post_window_continue_preference(
+        &self,
+        auth: &AuthContext,
+        connection_id: Uuid,
+        observed_revision: i64,
+        enabled: bool,
+        deadline: Instant,
+    ) -> Result<bool, (FetchFailure, Arc<RefreshOutcomes>)> {
+        let outcomes = Arc::new(RefreshOutcomes::default());
+        let cancel = CancellationToken::new();
+        let tokio_deadline = tokio::time::Instant::from_std(deadline);
+        let operation = self
+            .accounts
+            .operation(
+                auth.clone(),
+                connection_id,
+                observed_revision,
+                cancel.clone(),
+                tokio_deadline,
+                outcomes.clone(),
+            )
+            .await
+            .map_err(|_| (FetchFailure::AuthoritySetup, outcomes.clone()))?;
+        let transport = operation.transport();
+        let client = acosmi::Client::create_with_authority(
+            acosmi::Config {
+                server_url: Some(self.origin.clone()),
+                retry_policy: None,
+                ..Default::default()
+            },
+            transport.clone(),
+            operation.authority(),
+            Some(cancel.clone()),
+        )
+        .await
+        .map_err(|_| (FetchFailure::AuthoritySetup, outcomes.clone()))?;
+
+        let normalized = self.origin.trim_end_matches('/');
+        let api = if normalized.ends_with("/api/v4") {
+            normalized.to_owned()
+        } else {
+            format!("{normalized}/api/v4")
+        };
+        let url = url::Url::parse(&format!("{api}/entitlements/window-continue-pref"))
+            .map_err(|_| (FetchFailure::AuthoritySetup, outcomes.clone()))?;
+        let body = build_window_continue_pref_body(enabled)
+            .map_err(|_| (FetchFailure::AuthoritySetup, outcomes.clone()))?;
+
+        let mut token = zeroize::Zeroizing::new(
+            client
+                .ensure_token(Some(cancel.clone()))
+                .await
+                .map_err(|_| (FetchFailure::AuthoritySetup, outcomes.clone()))?,
+        );
+        let mut refreshed = false;
+        loop {
+            let mut headers = http::HeaderMap::new();
+            let mut bearer =
+                zeroize::Zeroizing::new(Vec::with_capacity("Bearer ".len() + token.len()));
+            bearer.extend_from_slice(b"Bearer ");
+            bearer.extend_from_slice(token.as_bytes());
+            let mut auth_value = http::HeaderValue::from_bytes(bearer.as_slice())
+                .map_err(|_| (FetchFailure::AuthoritySetup, outcomes.clone()))?;
+            auth_value.set_sensitive(true);
+            headers.insert(http::header::AUTHORIZATION, auth_value);
+            headers.insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("application/json"),
+            );
+            headers.insert(
+                http::header::ACCEPT,
+                http::HeaderValue::from_static("application/json"),
+            );
+            let remaining_ms = deadline
+                .checked_duration_since(Instant::now())
+                .map(|left| left.as_millis().min(10_000) as u64)
+                .filter(|ms| *ms > 0)
+                .ok_or_else(|| (FetchFailure::AuthoritySetup, outcomes.clone()))?;
+            let request = acosmi::core::HttpRequest {
+                method: http::Method::POST,
+                url: url.clone(),
+                headers,
+                body: body.clone(),
+                context: acosmi::core::HttpContext::buffered(
+                    acosmi::core::HttpPurpose::Api,
+                    remaining_ms,
+                ),
+            };
+            let mut response = transport
+                .execute(request, cancel.clone())
+                .await
+                .map_err(|_| (FetchFailure::SdkCall, outcomes.clone()))?;
+            if response.status == http::StatusCode::UNAUTHORIZED && !refreshed {
+                drop(response.body);
+                refreshed = true;
+                client
+                    .force_refresh(Some(cancel.clone()))
+                    .await
+                    .map_err(|_| (FetchFailure::AuthoritySetup, outcomes.clone()))?;
+                token = zeroize::Zeroizing::new(
+                    client
+                        .ensure_token(Some(cancel.clone()))
+                        .await
+                        .map_err(|_| (FetchFailure::AuthoritySetup, outcomes.clone()))?,
+                );
+                continue;
+            }
+            use futures_util::StreamExt as _;
+            let mut raw = Vec::new();
+            while let Some(chunk) = response.body.next().await {
+                let bytes = chunk.map_err(|_| (FetchFailure::SdkCall, outcomes.clone()))?;
+                if raw
+                    .len()
+                    .checked_add(bytes.len())
+                    .is_none_or(|n| n > MAX_WINDOW_CONTINUE_PREF_RESPONSE_BYTES)
+                {
+                    return Err((FetchFailure::SdkCall, outcomes));
+                }
+                raw.extend_from_slice(&bytes);
+            }
+            if response.status != http::StatusCode::OK {
+                return Err((FetchFailure::SdkCall, outcomes));
+            }
+            return parse_window_continue_pref_response(&raw)
+                .map_err(|_| (FetchFailure::SdkCall, outcomes));
+        }
     }
 
     async fn fetch_gateway_models(
@@ -1330,6 +1461,136 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
         }
         Ok(response)
     }
+
+    async fn set_window_continue_preference(
+        &self,
+        auth: &AuthContext,
+        input: &SetSdkGatewayWindowContinuePreferenceRequest,
+    ) -> Result<SdkGatewayWindowContinuePreferenceResponse, Error> {
+        let expected_actor_gen = self.check_auth_scope(auth)?;
+        if !input.is_valid() {
+            return Err(Error::InvalidInput {
+                field: "connection_id",
+            });
+        }
+        let connection_id =
+            Uuid::parse_str(&input.connection_id).map_err(|_| Error::InvalidInput {
+                field: "connection_id",
+            })?;
+
+        let started = Instant::now();
+        let preflight_deadline = started + DB_PHASE_BUDGET;
+        let Some(observed_revision) = self
+            .observe_operable_connection_revision(
+                auth,
+                expected_actor_gen,
+                connection_id,
+                preflight_deadline,
+            )
+            .await?
+        else {
+            return Err(Error::NotVisible);
+        };
+
+        let op_deadline = started + REFRESH_OPERATION_BUDGET;
+        let enabled = match self
+            .post_window_continue_preference(
+                auth,
+                connection_id,
+                observed_revision,
+                input.enabled,
+                op_deadline,
+            )
+            .await
+        {
+            Ok(enabled) => enabled,
+            Err((failure, outcomes)) => {
+                let recheck_deadline = Instant::now() + DB_PHASE_BUDGET;
+                let target = RefreshTarget {
+                    auth,
+                    expected_actor_gen,
+                    connection_id,
+                    expected_revision: observed_revision,
+                };
+                return match self
+                    .observe_connection_read_only(target, recheck_deadline)
+                    .await?
+                {
+                    ConnectionCheck::OperableAtExpectedRevision { .. } => {
+                        Err(classify_window_continue_pref_failure(failure, &outcomes))
+                    }
+                    ConnectionCheck::Inoperable | ConnectionCheck::RevisionMismatch => {
+                        Err(Error::Conflict)
+                    }
+                };
+            }
+        };
+
+        let response = SdkGatewayWindowContinuePreferenceResponse {
+            connection_id: connection_id.to_string(),
+            enabled,
+        };
+        if !response.is_valid() {
+            return Err(Error::Unavailable);
+        }
+        Ok(response)
+    }
+}
+
+fn build_window_continue_pref_body(enabled: bool) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec(&serde_json::json!({
+        "enabled": enabled,
+        "source": WINDOW_CONTINUE_PREF_SOURCE,
+    }))
+}
+
+fn parse_window_continue_pref_response(raw: &[u8]) -> Result<bool, ()> {
+    #[derive(serde::Deserialize)]
+    struct PrefData {
+        enabled: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        code: i64,
+        data: PrefData,
+    }
+    let envelope: Envelope = serde_json::from_slice(raw).map_err(|_| ())?;
+    if envelope.code != 0 {
+        return Err(());
+    }
+    Ok(envelope.data.enabled)
+}
+
+fn classify_window_continue_pref_failure(
+    failure: FetchFailure,
+    outcomes: &RefreshOutcomes,
+) -> Error {
+    classify_window_continue_pref_snapshots(failure, &outcomes.snapshots())
+}
+
+fn classify_window_continue_pref_snapshots(
+    failure: FetchFailure,
+    snapshots: &[(Option<GatewayRequestDescriptor>, GatewayAttemptSnapshot)],
+) -> Error {
+    match failure {
+        FetchFailure::AuthoritySetup => Error::Unavailable,
+        FetchFailure::InventoryViolation => Error::VendorFailure,
+        FetchFailure::SdkCall => {
+            // Inspect the final attempt directly so a trailing pre-framing `(None, unsent)`
+            // timeout/rejection never falls back to an earlier 401 POST snapshot.
+            let Some((Some(desc), snap)) = snapshots.last() else {
+                return Error::Unavailable;
+            };
+            if desc.kind() != GatewayRequestKind::WindowContinuePreference
+                || !snap.may_have_sent()
+                || (!snap.permit_released()
+                    && snap.failure() == Some(GatewayFailure::CleanupUnknown))
+            {
+                return Error::Unavailable;
+            }
+            Error::VendorFailure
+        }
+    }
 }
 
 fn project_quota_summary(
@@ -1784,5 +2045,116 @@ mod singleflight_tests {
         assert_eq!(r2.unwrap().unwrap().total, 3);
         assert_eq!(r3.unwrap().unwrap().total, 3);
         assert_eq!(upstream_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn classify_window_continue_pref_checks_only_final_pref_snapshot() {
+        assert_eq!(
+            classify_window_continue_pref_failure(
+                FetchFailure::AuthoritySetup,
+                &RefreshOutcomes::default(),
+            ),
+            Error::Unavailable
+        );
+        assert_eq!(
+            classify_window_continue_pref_failure(
+                FetchFailure::SdkCall,
+                &RefreshOutcomes::default(),
+            ),
+            Error::Unavailable
+        );
+
+        let desc_pref = GatewayRequestDescriptor::new_for_test(
+            GatewayRequestKind::WindowContinuePreference,
+            false,
+        );
+        let desc_meta =
+            GatewayRequestDescriptor::new_for_test(GatewayRequestKind::OAuthDiscovery, false);
+        let desc_token =
+            GatewayRequestDescriptor::new_for_test(GatewayRequestKind::OAuthToken, false);
+
+        // Post-refresh final 401 or 403 after authority succeeded and permit released -> VendorFailure.
+        let snap_for = |status: u16| {
+            crate::gateway_transport::snapshot_for_test(true, Some(status), true, None)
+        };
+        for final_status in [401, 403, 500] {
+            let outcomes = vec![
+                (Some(desc_pref), snap_for(401)),
+                (Some(desc_meta), snap_for(200)),
+                (Some(desc_meta), snap_for(200)),
+                (Some(desc_token), snap_for(200)),
+                (Some(desc_pref), snap_for(final_status)),
+            ];
+            assert_eq!(
+                classify_window_continue_pref_snapshots(FetchFailure::SdkCall, &outcomes),
+                Error::VendorFailure
+            );
+        }
+
+        // Trailing pre-framing `(None, unsent)` after a 401 retry must NOT fall back to the 1st 401 -> Unavailable.
+        let unsent = crate::gateway_transport::snapshot_for_test(false, None, true, None);
+        let outcomes_preframe = vec![
+            (Some(desc_pref), snap_for(401)),
+            (Some(desc_token), snap_for(200)),
+            (None, unsent),
+        ];
+        assert_eq!(
+            classify_window_continue_pref_snapshots(FetchFailure::SdkCall, &outcomes_preframe),
+            Error::Unavailable
+        );
+
+        // Unsent or CleanupUnknown -> Unavailable.
+        assert_eq!(
+            classify_window_continue_pref_snapshots(
+                FetchFailure::SdkCall,
+                &[(Some(desc_pref), unsent)],
+            ),
+            Error::Unavailable
+        );
+        assert_eq!(
+            classify_window_continue_pref_snapshots(
+                FetchFailure::SdkCall,
+                &[(
+                    Some(desc_pref),
+                    crate::gateway_transport::snapshot_for_test(
+                        true,
+                        None,
+                        false,
+                        Some(GatewayFailure::CleanupUnknown),
+                    ),
+                )],
+            ),
+            Error::Unavailable
+        );
+    }
+
+    #[test]
+    fn window_continue_pref_body_and_response_envelope_are_strict() {
+        for enabled in [true, false] {
+            let body: serde_json::Value =
+                serde_json::from_slice(&build_window_continue_pref_body(enabled).unwrap()).unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({ "enabled": enabled, "source": "wrokbot-gui" })
+            );
+        }
+        assert_eq!(
+            parse_window_continue_pref_response(br#"{"code":0,"data":{"enabled":true}}"#),
+            Ok(true)
+        );
+        assert_eq!(
+            parse_window_continue_pref_response(
+                br#"{"code":0,"message":"ok","data":{"enabled":false}}"#
+            ),
+            Ok(false)
+        );
+        for bad in [
+            br#"{"code":1,"data":{"enabled":true}}"#.as_slice(),
+            br#"{"code":0,"data":{}}"#.as_slice(),
+            br#"{"code":0,"data":{"enabled":"true"}}"#.as_slice(),
+            br#"{"data":{"enabled":true}}"#.as_slice(),
+        ] {
+            assert_eq!(parse_window_continue_pref_response(bad), Err(()));
+        }
     }
 }

@@ -215,6 +215,7 @@ pub async fn list(
         | AppReply::SdkGatewayModelCatalogRefresh(_)
         | AppReply::SdkGatewayModelCatalog(_)
         | AppReply::SdkGatewayQuotaSummary(_)
+        | AppReply::SdkGatewayWindowContinuePreference(_)
         | AppReply::SdkGatewayLogin(_)
         | AppReply::SdkGatewayLoginPrewarmed
         | AppReply::SdkGatewayConnections(_)
@@ -352,6 +353,7 @@ pub async fn get(
         | AppReply::SdkGatewayModelCatalogRefresh(_)
         | AppReply::SdkGatewayModelCatalog(_)
         | AppReply::SdkGatewayQuotaSummary(_)
+        | AppReply::SdkGatewayWindowContinuePreference(_)
         | AppReply::SdkGatewayLogin(_)
         | AppReply::SdkGatewayLoginPrewarmed
         | AppReply::SdkGatewayConnections(_)
@@ -495,6 +497,7 @@ pub async fn create(
         | AppReply::SdkGatewayModelCatalogRefresh(_)
         | AppReply::SdkGatewayModelCatalog(_)
         | AppReply::SdkGatewayQuotaSummary(_)
+        | AppReply::SdkGatewayWindowContinuePreference(_)
         | AppReply::SdkGatewayLogin(_)
         | AppReply::SdkGatewayLoginPrewarmed
         | AppReply::SdkGatewayConnections(_)

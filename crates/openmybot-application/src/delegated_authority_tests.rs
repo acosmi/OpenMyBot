@@ -35,7 +35,8 @@ use openmybot_contracts::screen::{
 use openmybot_contracts::sdk_gateway_model_catalog::{
     GetSdkGatewayQuotaSummary, RefreshSdkGatewayModelCatalog, SdkGatewayModelCatalogPage,
     SdkGatewayModelCatalogPageRequest, SdkGatewayModelCatalogRefresh,
-    SdkGatewayQuotaSummaryResponse,
+    SdkGatewayQuotaSummaryResponse, SdkGatewayWindowContinuePreferenceResponse,
+    SetSdkGatewayWindowContinuePreferenceRequest,
 };
 use openmybot_contracts::tool::{ToolApprovalDecision, ToolInvocation};
 use openmybot_contracts::ui::UpdateUiPreferences;
@@ -156,7 +157,7 @@ fn subscriptions() -> [SubscriptionRequest; 4] {
 }
 
 // Fixed independent expected inventory; no wildcard in the typed projection below.
-const EXPECTED_COMMANDS: [&str; 144] = [
+const EXPECTED_COMMANDS: [&str; 145] = [
     "GetRuntimeCapabilities",
     "SaveRunMessageTextArtifact",
     "GetArtifactMetadata",
@@ -173,6 +174,7 @@ const EXPECTED_COMMANDS: [&str; 144] = [
     "RefreshSdkGatewayModelCatalog",
     "ListSdkGatewayModelCatalog",
     "GetSdkGatewayQuotaSummary",
+    "SetSdkGatewayWindowContinuePreference",
     "BeginSdkGatewayLogin",
     "PrewarmSdkGatewayLogin",
     "GetSdkGatewayLogin",
@@ -321,6 +323,9 @@ fn variant_name(command: &AppCommand) -> &'static str {
         AppCommand::RefreshSdkGatewayModelCatalog(..) => "RefreshSdkGatewayModelCatalog",
         AppCommand::ListSdkGatewayModelCatalog(..) => "ListSdkGatewayModelCatalog",
         AppCommand::GetSdkGatewayQuotaSummary(..) => "GetSdkGatewayQuotaSummary",
+        AppCommand::SetSdkGatewayWindowContinuePreference(..) => {
+            "SetSdkGatewayWindowContinuePreference"
+        }
         AppCommand::BeginSdkGatewayLogin(..) => "BeginSdkGatewayLogin",
         AppCommand::PrewarmSdkGatewayLogin => "PrewarmSdkGatewayLogin",
         AppCommand::GetSdkGatewayLogin { .. } => "GetSdkGatewayLogin",
@@ -515,6 +520,12 @@ fn commands() -> Vec<AppCommand> {
         AppCommand::GetSdkGatewayQuotaSummary(GetSdkGatewayQuotaSummary {
             connection_id: String::new(),
         }),
+        AppCommand::SetSdkGatewayWindowContinuePreference(
+            SetSdkGatewayWindowContinuePreferenceRequest {
+                connection_id: String::new(),
+                enabled: true,
+            },
+        ),
         AppCommand::BeginSdkGatewayLogin(
             openmybot_contracts::sdk_gateway_login::BeginSdkGatewayLogin {
                 name: String::new(),
@@ -1136,6 +1147,17 @@ impl crate::sdk_gateway_model_catalog::SdkGatewayModelCatalog for Poison {
     > {
         self.touched()
     }
+
+    async fn set_window_continue_preference(
+        &self,
+        _auth: &AuthContext,
+        _input: &SetSdkGatewayWindowContinuePreferenceRequest,
+    ) -> Result<
+        SdkGatewayWindowContinuePreferenceResponse,
+        crate::sdk_gateway_model_catalog::SdkGatewayModelCatalogError,
+    > {
+        self.touched()
+    }
 }
 
 #[async_trait]
@@ -1540,7 +1562,7 @@ fn assert_untouched(app: &Guarded, poison: &Poison) {
 async fn every_command_variant_refuses_unbound_delegation_before_dispatch() {
     let (app, poison) = guarded();
     let inventory = commands();
-    assert_eq!(inventory.len(), 144);
+    assert_eq!(inventory.len(), 145);
     assert_eq!(
         inventory.iter().map(variant_name).collect::<Vec<_>>(),
         EXPECTED_COMMANDS

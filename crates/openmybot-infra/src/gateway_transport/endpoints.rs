@@ -53,6 +53,7 @@ pub struct VerifiedGatewayEndpoints {
     catalogue: Url,
     picker: Url,
     quota_summary: Url,
+    window_continue_pref: Url,
     model: Option<Url>,
     discovery: Option<Url>,
     oauth: Option<GatewayOAuthEndpoints>,
@@ -80,6 +81,7 @@ impl VerifiedGatewayEndpoints {
             return Err(GatewayConfigError);
         }
         let quota_summary = parse_url(&format!("{api}/entitlements/quota-summary"))?;
+        let window_continue_pref = parse_url(&format!("{api}/entitlements/window-continue-pref"))?;
         let model = model
             .map(|(id, wire)| {
                 if id.is_empty() || matches!(id, "." | "..") || id.chars().any(char::is_control) {
@@ -125,7 +127,7 @@ impl VerifiedGatewayEndpoints {
         } else {
             None
         };
-        let urls = [&catalogue, &picker, &quota_summary]
+        let urls = [&catalogue, &picker, &quota_summary, &window_continue_pref]
             .into_iter()
             .chain(model.iter())
             .chain(discovery.iter())
@@ -144,6 +146,7 @@ impl VerifiedGatewayEndpoints {
             catalogue,
             picker,
             quota_summary,
+            window_continue_pref,
             model,
             discovery,
             oauth,
@@ -184,6 +187,9 @@ impl VerifiedGatewayEndpoints {
         }
         if url == &self.quota_summary {
             return Some(GatewayRequestKind::QuotaSummary);
+        }
+        if url == &self.window_continue_pref {
+            return Some(GatewayRequestKind::WindowContinuePreference);
         }
         if self.account_profile.as_ref() == Some(url) {
             return Some(GatewayRequestKind::AccountProfile);

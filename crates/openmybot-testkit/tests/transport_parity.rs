@@ -498,6 +498,7 @@ fn http_route_of(command: &AppCommand) -> Option<String> {
         | AppCommand::RefreshSdkGatewayModelCatalog(_)
         | AppCommand::ListSdkGatewayModelCatalog(_)
         | AppCommand::GetSdkGatewayQuotaSummary(_)
+        | AppCommand::SetSdkGatewayWindowContinuePreference(_)
         | AppCommand::BeginSdkGatewayLogin(_)
         | AppCommand::PrewarmSdkGatewayLogin
         | AppCommand::GetSdkGatewayLogin { .. }

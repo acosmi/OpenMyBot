@@ -30,6 +30,7 @@ pub(super) fn frame(
     let expected_purpose = match kind {
         GatewayRequestKind::Catalogue => HttpPurpose::Api,
         GatewayRequestKind::QuotaSummary => HttpPurpose::Api,
+        GatewayRequestKind::WindowContinuePreference => HttpPurpose::Api,
         GatewayRequestKind::AccountProfile => HttpPurpose::Api,
         GatewayRequestKind::Model => HttpPurpose::Model,
         GatewayRequestKind::OAuthDiscovery => HttpPurpose::OAuthDiscovery,
@@ -54,6 +55,7 @@ pub(super) fn frame(
         kind,
         GatewayRequestKind::Catalogue
             | GatewayRequestKind::QuotaSummary
+            | GatewayRequestKind::WindowContinuePreference
             | GatewayRequestKind::AccountProfile
             | GatewayRequestKind::Model
     );
@@ -89,9 +91,9 @@ pub(super) fn frame(
         | GatewayRequestKind::QuotaSummary
         | GatewayRequestKind::AccountProfile
         | GatewayRequestKind::OAuthDiscovery => GatewayHttpMethod::GetJson,
-        GatewayRequestKind::Model | GatewayRequestKind::OAuthRegistration => {
-            GatewayHttpMethod::PostJson
-        }
+        GatewayRequestKind::Model
+        | GatewayRequestKind::OAuthRegistration
+        | GatewayRequestKind::WindowContinuePreference => GatewayHttpMethod::PostJson,
         GatewayRequestKind::OAuthToken | GatewayRequestKind::OAuthRevocation => {
             GatewayHttpMethod::PostForm
         }
@@ -115,6 +117,7 @@ pub(super) fn frame(
     let (body_limit, response_limit, timeout) = match kind {
         GatewayRequestKind::Catalogue => (0, 4 * 1024 * 1024, Duration::from_secs(30)),
         GatewayRequestKind::QuotaSummary => (0, 64 * 1024, Duration::from_secs(10)),
+        GatewayRequestKind::WindowContinuePreference => (1024, 64 * 1024, Duration::from_secs(10)),
         GatewayRequestKind::AccountProfile => (0, 64 * 1024, Duration::from_secs(10)),
         GatewayRequestKind::Model => (8 * 1024 * 1024, 64 * 1024 * 1024, Duration::from_secs(30)),
         _ => (64 * 1024, 64 * 1024, Duration::from_secs(10)),

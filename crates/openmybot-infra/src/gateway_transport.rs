@@ -30,6 +30,8 @@ pub enum GatewayRequestKind {
     Catalogue,
     /// Protected read-only connection quota summary (`spec revision R492`).
     QuotaSummary,
+    /// Protected 5-hour window soft-continue preference update (`spec revision R496`).
+    WindowContinuePreference,
     /// Current authenticated gateway account profile.
     AccountProfile,
     /// One host-selected model wire endpoint.
@@ -58,7 +60,7 @@ impl GatewayRequestDescriptor {
     pub const fn streaming(self) -> bool {
         self.streaming
     }
-    #[cfg(all(test, feature = "desktop-local", target_os = "macos"))]
+    #[cfg(test)]
     pub(crate) const fn new_for_test(kind: GatewayRequestKind, streaming: bool) -> Self {
         Self { kind, streaming }
     }
@@ -437,6 +439,36 @@ fn map_http(error: SafeHttpError) -> GatewayFailure {
 }
 
 #[cfg(test)]
+pub(crate) fn snapshot_for_test(
+    may_have_sent: bool,
+    response_status: Option<u16>,
+    permit_released: bool,
+    failure: Option<GatewayFailure>,
+) -> GatewayAttemptSnapshot {
+    struct Capture(std::sync::Mutex<Option<GatewayAttempt>>);
+    impl GatewayHttpOutcomes for Capture {
+        fn started(&self, attempt: GatewayAttempt) {
+            *self.0.lock().unwrap() = Some(attempt);
+        }
+    }
+    let capture = Capture(std::sync::Mutex::new(None));
+    let guard = AttemptGuard::new(None, &capture);
+    if may_have_sent {
+        guard.dispatched();
+    }
+    if let Some(status) = response_status {
+        guard.headers(status);
+    }
+    if permit_released {
+        guard.released();
+    }
+    if let Some(failure) = failure {
+        guard.fail(failure);
+    }
+    capture.0.lock().unwrap().as_ref().unwrap().snapshot()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -462,6 +494,7 @@ mod tests {
         for denied in [
             GatewayRequestKind::Model,
             GatewayRequestKind::OAuthRevocation,
+            GatewayRequestKind::WindowContinuePreference,
         ] {
             assert!(!is_keep_alive_eligible(GatewayRequestDescriptor {
                 kind: denied,
@@ -471,6 +504,139 @@ mod tests {
                 kind: denied,
                 streaming: true,
             }));
+        }
+    }
+
+    #[test]
+    fn window_continue_pref_framing_enforces_post_bearer_json_and_1024_byte_cap() {
+        let endpoints = VerifiedGatewayEndpoints::new("https://gw.example.test", None, None)
+            .expect("valid endpoints");
+        let limits = GatewayTransportLimits::new(Duration::from_secs(30), 1024 * 1024)
+            .expect("valid limits");
+        let url =
+            url::Url::parse("https://gw.example.test/api/v4/entitlements/window-continue-pref")
+                .unwrap();
+
+        let make_req = |method: http::Method,
+                        body: Vec<u8>,
+                        with_auth: bool,
+                        with_ct: bool,
+                        accept: Option<&'static str>,
+                        streaming: bool| {
+            let mut headers = HeaderMap::new();
+            if with_auth {
+                headers.insert(
+                    http::header::AUTHORIZATION,
+                    http::HeaderValue::from_static("Bearer test-token"),
+                );
+            }
+            if with_ct {
+                headers.insert(
+                    http::header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/json"),
+                );
+            }
+            if let Some(accept) = accept {
+                headers.insert(http::header::ACCEPT, http::HeaderValue::from_static(accept));
+            }
+            HttpRequest {
+                method,
+                url: url.clone(),
+                headers,
+                body,
+                context: acosmi::core::HttpContext {
+                    purpose: acosmi::core::HttpPurpose::Api,
+                    response_mode: if streaming {
+                        acosmi::core::HttpResponseMode::Streaming
+                    } else {
+                        acosmi::core::HttpResponseMode::Buffered
+                    },
+                    timeout: Duration::from_secs(10),
+                },
+            }
+        };
+
+        // Positive case: Accept omitted and Accept: application/json both frame as WindowContinuePreference.
+        let ok_body = br#"{"enabled":false,"source":"wrokbot-gui"}"#.to_vec();
+        let framed = framing::frame(
+            make_req(http::Method::POST, ok_body.clone(), true, true, None, false),
+            &endpoints,
+            limits,
+            Duration::from_secs(30),
+        )
+        .expect("omitted Accept should succeed");
+        assert_eq!(
+            framed.descriptor.kind(),
+            GatewayRequestKind::WindowContinuePreference
+        );
+        assert!(!framed.descriptor.streaming());
+        assert!(!is_keep_alive_eligible(framed.descriptor));
+
+        assert!(
+            framing::frame(
+                make_req(
+                    http::Method::POST,
+                    ok_body.clone(),
+                    true,
+                    true,
+                    Some("application/json"),
+                    false,
+                ),
+                &endpoints,
+                limits,
+                Duration::from_secs(30),
+            )
+            .is_ok()
+        );
+
+        // Negative cases: GET, missing Bearer, missing Content-Type, streaming, non-object JSON, >1024 B body.
+        for bad in [
+            make_req(http::Method::GET, Vec::new(), true, false, None, false),
+            make_req(
+                http::Method::POST,
+                ok_body.clone(),
+                false,
+                true,
+                None,
+                false,
+            ),
+            make_req(
+                http::Method::POST,
+                ok_body.clone(),
+                true,
+                false,
+                None,
+                false,
+            ),
+            make_req(
+                http::Method::POST,
+                ok_body.clone(),
+                true,
+                true,
+                Some("text/event-stream"),
+                true,
+            ),
+            make_req(
+                http::Method::POST,
+                b"[1,2]".to_vec(),
+                true,
+                true,
+                None,
+                false,
+            ),
+            make_req(
+                http::Method::POST,
+                format!("{{\"pad\":\"{}\"}}", "a".repeat(1024)).into_bytes(),
+                true,
+                true,
+                None,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                framing::frame(bad, &endpoints, limits, Duration::from_secs(30)).err(),
+                Some(TransportError::InvalidRequest)
+            );
         }
     }
 }
