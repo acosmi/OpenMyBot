@@ -1,26 +1,496 @@
-//! Pathless root and four-zone flush authenticated application layouts.
+//! Pathless root and four-zone flush authenticated application layouts (`UI spec v5.3`).
 
 use leptos::prelude::*;
 use leptos_meta::Title;
 use leptos_router::hooks::use_location;
 
+use crate::api::desktop_transport::is_tauri_host;
 use crate::features::bot_threads::{BotWork, use_bot_work};
 use crate::features::computer::workspace::{
     WorkbenchPane, WorkspaceControls, install_workbench_geometry, install_workbench_route_policy,
     is_workbench_route,
 };
 use crate::features::layout::tab_current;
-use crate::i18n::{t, t_string, use_i18n};
+use crate::i18n::{Locale, t, t_string, td_string, use_i18n};
 use crate::icons::Icon;
 use crate::preferences::provide_ui_preferences;
 use crate::primitives::{
-    IconSize, IconView, Sidebar, SidebarProvider, SidebarTrigger, use_sidebar,
+    Button, ButtonSize, ButtonVariant, Dialog, DialogBody, DialogContent, DialogFooter, IconSize,
+    IconView, Sidebar, SidebarProvider, SidebarTrigger, use_sidebar,
 };
 use crate::shell::AppSidebar;
-use crate::shell::app_sidebar::{
-    AccountMenu, ShellAccount, is_capabilities_route, use_shell_account,
-};
+use crate::shell::app_sidebar::{AccountMenu, ShellAccount, use_shell_account};
 use crate::shell::onboarding::{OnboardingControl, OnboardingModal, use_onboarding};
+
+/// Pure UI `localStorage` key storing the ordered closed-enum IDs of pinned Zone 1 tool shortcuts.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) const RAIL_SHORTCUTS_STORAGE_KEY: &str = "wrokbot.rail.shortcuts.v1";
+
+/// Hard upper bound on user-pinned shortcuts below the fixed Workbench `/` anchor (`UI spec v5.3`).
+pub(crate) const MAX_RAIL_SHORTCUTS: usize = 6;
+
+/// Default pinned tool shortcuts (2 items below the fixed `/` Workbench anchor).
+pub(crate) const DEFAULT_RAIL_SHORTCUTS: [RailShortcutId; 2] =
+    [RailShortcutId::Approvals, RailShortcutId::Skills];
+
+/// Closed 8-item whitelist of optional Zone 1 Tool Rail shortcuts (`UI spec v5.3`).
+///
+/// The primary `/` Workbench anchor is fixed at the top and is never part of this enum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RailShortcutId {
+    Approvals,
+    Skills,
+    Agents,
+    ConnectedAccounts,
+    Memory,
+    Models,
+    Computers,
+    Playground,
+}
+
+impl RailShortcutId {
+    /// Complete closed 8-item inventory in canonical order.
+    pub(crate) const ALL: [Self; 8] = [
+        Self::Approvals,
+        Self::Skills,
+        Self::Agents,
+        Self::ConnectedAccounts,
+        Self::Memory,
+        Self::Models,
+        Self::Computers,
+        Self::Playground,
+    ];
+
+    /// Stable closed wire/storage token.
+    #[must_use]
+    pub(crate) const fn id(self) -> &'static str {
+        match self {
+            Self::Approvals => "approvals",
+            Self::Skills => "skills",
+            Self::Agents => "agents",
+            Self::ConnectedAccounts => "connected_accounts",
+            Self::Memory => "memory",
+            Self::Models => "models",
+            Self::Computers => "computers",
+            Self::Playground => "playground",
+        }
+    }
+
+    /// Parse one closed storage token.
+    #[cfg(any(target_arch = "wasm32", test))]
+    #[must_use]
+    pub(crate) fn from_id(raw: &str) -> Option<Self> {
+        match raw {
+            "approvals" => Some(Self::Approvals),
+            "skills" => Some(Self::Skills),
+            "agents" => Some(Self::Agents),
+            "connected_accounts" => Some(Self::ConnectedAccounts),
+            "memory" => Some(Self::Memory),
+            "models" => Some(Self::Models),
+            "computers" => Some(Self::Computers),
+            "playground" => Some(Self::Playground),
+            _ => None,
+        }
+    }
+
+    /// Target route path.
+    #[must_use]
+    pub(crate) const fn href(self) -> &'static str {
+        match self {
+            Self::Approvals => "/approvals",
+            Self::Skills => "/skills",
+            Self::Agents => "/agents",
+            Self::ConnectedAccounts => "/settings/connected-accounts",
+            Self::Memory => "/settings/memory",
+            Self::Models => "/settings/models",
+            Self::Computers => "/admin/computers",
+            Self::Playground => "/admin/playground",
+        }
+    }
+
+    /// Icon for Zone 1 rail, mobile sheet, and customizer rows.
+    #[must_use]
+    pub(crate) const fn icon(self) -> Icon {
+        match self {
+            Self::Approvals => Icon::Inbox,
+            Self::Skills => Icon::WandSparkles,
+            Self::Agents => Icon::Sparkles,
+            Self::ConnectedAccounts => Icon::Plug,
+            Self::Memory => Icon::Brain,
+            Self::Models => Icon::Box,
+            Self::Computers => Icon::Monitor,
+            Self::Playground => Icon::Code,
+        }
+    }
+
+    /// Localized label for tooltips, aria-labels, and editor rows.
+    #[must_use]
+    pub(crate) fn label(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Approvals => td_string!(locale, admin.nav_approvals),
+            Self::Skills => td_string!(locale, shell.nav_skills),
+            Self::Agents => td_string!(locale, shell.nav_agents),
+            Self::ConnectedAccounts => td_string!(locale, settings.nav_connected_accounts),
+            Self::Memory => td_string!(locale, shell.nav_memory),
+            Self::Models => td_string!(locale, models.title),
+            Self::Computers => td_string!(locale, computer.admin_title),
+            Self::Playground => td_string!(locale, admin.playground_title),
+        }
+    }
+
+    /// Whether this shortcut is authorized on the current actor role and host surface.
+    #[must_use]
+    pub(crate) const fn is_authorized(self, admin_visible: bool, is_desktop: bool) -> bool {
+        match self {
+            Self::Approvals
+            | Self::Skills
+            | Self::Agents
+            | Self::ConnectedAccounts
+            | Self::Memory
+            | Self::Models => true,
+            Self::Computers => admin_visible && is_desktop,
+            Self::Playground => admin_visible,
+        }
+    }
+
+    /// Whether `pathname` activates this shortcut.
+    #[must_use]
+    pub(crate) fn is_current(self, pathname: &str) -> bool {
+        tab_current(pathname, self.href(), true)
+    }
+}
+
+/// Parse persisted `wrokbot.rail.shortcuts.v1` JSON strictly:
+/// - Valid empty `[]` is preserved verbatim (never reset to default).
+/// - Valid string arrays are deduplicated against the closed whitelist and capped to 6 items;
+///   a non-empty array with zero recognized tokens is treated as corrupted and falls back.
+/// - Malformed JSON, non-arrays, or non-string items fall back to [`DEFAULT_RAIL_SHORTCUTS`].
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) fn parse_rail_shortcuts(raw: &str) -> Vec<RailShortcutId> {
+    let Ok(ids) = serde_json::from_str::<Vec<String>>(raw) else {
+        return DEFAULT_RAIL_SHORTCUTS.to_vec();
+    };
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(ids.len().min(MAX_RAIL_SHORTCUTS));
+    for token in &ids {
+        if let Some(id) = RailShortcutId::from_id(token)
+            && !out.contains(&id)
+        {
+            out.push(id);
+            if out.len() >= MAX_RAIL_SHORTCUTS {
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        DEFAULT_RAIL_SHORTCUTS.to_vec()
+    } else {
+        out
+    }
+}
+
+/// Serialize pinned shortcuts as a closed JSON string array.
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) fn serialize_rail_shortcuts(items: &[RailShortcutId]) -> String {
+    let tokens: Vec<&'static str> = items
+        .iter()
+        .take(MAX_RAIL_SHORTCUTS)
+        .map(|id| id.id())
+        .collect();
+    serde_json::to_string(&tokens).unwrap_or_else(|_| "[\"approvals\",\"skills\"]".to_owned())
+}
+
+/// Filter stored shortcuts by current actor role and host, deduplicating and capping at 6.
+#[must_use]
+pub(crate) fn visible_rail_shortcuts(
+    stored: &[RailShortcutId],
+    admin_visible: bool,
+    is_desktop: bool,
+) -> Vec<RailShortcutId> {
+    let mut out = Vec::with_capacity(stored.len().min(MAX_RAIL_SHORTCUTS));
+    for &id in stored {
+        if id.is_authorized(admin_visible, is_desktop) && !out.contains(&id) {
+            out.push(id);
+            if out.len() >= MAX_RAIL_SHORTCUTS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// All authorized shortcut candidates ordered with currently pinned items first (preserving their
+/// user order) followed by unpinned authorized items in canonical order.
+#[must_use]
+pub(crate) fn ordered_authorized_shortcuts(
+    stored: &[RailShortcutId],
+    admin_visible: bool,
+    is_desktop: bool,
+) -> Vec<RailShortcutId> {
+    let mut ordered = visible_rail_shortcuts(stored, admin_visible, is_desktop);
+    for id in RailShortcutId::ALL {
+        if id.is_authorized(admin_visible, is_desktop) && !ordered.contains(&id) {
+            ordered.push(id);
+        }
+    }
+    ordered
+}
+
+/// Single `aria-current="page"` guard for the merged Settings / Admin gear (`UI spec v5.3`):
+/// true on `/settings*` or `/admin*` ONLY when no visible pinned shortcut already owns `pathname`.
+#[must_use]
+pub(crate) fn rail_gear_is_current(pathname: &str, visible: &[RailShortcutId]) -> bool {
+    let in_settings_or_admin =
+        tab_current(pathname, "/settings", true) || tab_current(pathname, "/admin", true);
+    in_settings_or_admin && !visible.iter().any(|shortcut| shortcut.is_current(pathname))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_rail_shortcuts_storage() -> Vec<RailShortcutId> {
+    let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) else {
+        return DEFAULT_RAIL_SHORTCUTS.to_vec();
+    };
+    match storage.get_item(RAIL_SHORTCUTS_STORAGE_KEY) {
+        Ok(Some(raw)) => parse_rail_shortcuts(&raw),
+        _ => DEFAULT_RAIL_SHORTCUTS.to_vec(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_rail_shortcuts_storage() -> Vec<RailShortcutId> {
+    DEFAULT_RAIL_SHORTCUTS.to_vec()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn save_rail_shortcuts_storage(items: &[RailShortcutId]) {
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = storage.set_item(RAIL_SHORTCUTS_STORAGE_KEY, &serialize_rail_shortcuts(items));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn save_rail_shortcuts_storage(_items: &[RailShortcutId]) {}
+
+/// Mount-scoped reactive state for the customizable Zone 1 Tool Rail and its editor dialog.
+#[derive(Clone, Copy)]
+pub(crate) struct RailShortcutsControl {
+    pub(crate) shortcuts: RwSignal<Vec<RailShortcutId>>,
+    pub(crate) customize_open: RwSignal<bool>,
+}
+
+impl RailShortcutsControl {
+    pub(crate) fn provide() -> Self {
+        let control = Self {
+            shortcuts: RwSignal::new(load_rail_shortcuts_storage()),
+            customize_open: RwSignal::new(false),
+        };
+        provide_context(control);
+        control
+    }
+
+    pub(crate) fn toggle(self, id: RailShortcutId, admin_visible: bool, is_desktop: bool) {
+        let mut next =
+            visible_rail_shortcuts(&self.shortcuts.get_untracked(), admin_visible, is_desktop);
+        if let Some(pos) = next.iter().position(|existing| *existing == id) {
+            next.remove(pos);
+        } else if id.is_authorized(admin_visible, is_desktop) && next.len() < MAX_RAIL_SHORTCUTS {
+            next.push(id);
+        }
+        save_rail_shortcuts_storage(&next);
+        self.shortcuts.set(next);
+    }
+
+    pub(crate) fn move_up(self, id: RailShortcutId, admin_visible: bool, is_desktop: bool) {
+        let mut next =
+            visible_rail_shortcuts(&self.shortcuts.get_untracked(), admin_visible, is_desktop);
+        let Some(vis_idx) = next.iter().position(|item| *item == id) else {
+            return;
+        };
+        if vis_idx == 0 {
+            return;
+        }
+        next.swap(vis_idx, vis_idx - 1);
+        save_rail_shortcuts_storage(&next);
+        self.shortcuts.set(next);
+    }
+
+    pub(crate) fn move_down(self, id: RailShortcutId, admin_visible: bool, is_desktop: bool) {
+        let mut next =
+            visible_rail_shortcuts(&self.shortcuts.get_untracked(), admin_visible, is_desktop);
+        let Some(vis_idx) = next.iter().position(|item| *item == id) else {
+            return;
+        };
+        if vis_idx + 1 >= next.len() {
+            return;
+        }
+        next.swap(vis_idx, vis_idx + 1);
+        save_rail_shortcuts_storage(&next);
+        self.shortcuts.set(next);
+    }
+
+    pub(crate) fn reset_defaults(self) {
+        let defaults = DEFAULT_RAIL_SHORTCUTS.to_vec();
+        save_rail_shortcuts_storage(&defaults);
+        self.shortcuts.set(defaults);
+    }
+}
+
+pub(crate) fn use_rail_shortcuts() -> RailShortcutsControl {
+    expect_context::<RailShortcutsControl>()
+}
+
+/// Reusable 8-choose-6 shortcut checklist, reorderer, and direct-reachability launcher mounted
+/// in both the rail-tail customize dialog and `/settings` General Settings.
+#[component]
+pub(crate) fn RailShortcutsEditor(#[prop(optional)] close_on_navigate: bool) -> impl IntoView {
+    let i18n = use_i18n();
+    let account = use_shell_account();
+    let control = use_rail_shortcuts();
+    let is_desktop = is_tauri_host();
+
+    let visible_selected = Signal::derive(move || {
+        visible_rail_shortcuts(
+            &control.shortcuts.get(),
+            account.admin_visible.get(),
+            is_desktop,
+        )
+    });
+    let ordered_items = Signal::derive(move || {
+        ordered_authorized_shortcuts(
+            &control.shortcuts.get(),
+            account.admin_visible.get(),
+            is_desktop,
+        )
+    });
+
+    view! {
+        <div class="ob-rail-shortcut-list">
+            <p class="text-xs text-fg-muted m-0" role="status">
+                {move || t!(
+                    i18n,
+                    shell.rail_customize_count,
+                    count = move || visible_selected.get().len()
+                )}
+            </p>
+            <For
+                each=move || ordered_items.get()
+                key=|id| id.id()
+                children=move |id| {
+                    let selected_pos = Signal::derive(move || {
+                        visible_selected.get().iter().position(|item| *item == id)
+                    });
+                    let check_disabled = Signal::derive(move || {
+                        selected_pos.get().is_none()
+                            && visible_selected.get().len() >= MAX_RAIL_SHORTCUTS
+                    });
+                    let can_move_up =
+                        Signal::derive(move || selected_pos.get().is_some_and(|pos| pos > 0));
+                    let can_move_down = Signal::derive(move || {
+                        selected_pos
+                            .get()
+                            .is_some_and(|pos| pos + 1 < visible_selected.get().len())
+                    });
+                    view! {
+                        <div class="ob-rail-shortcut-row">
+                            <label class="ob-rail-shortcut-check">
+                                <input
+                                    type="checkbox"
+                                    prop:checked=move || selected_pos.get().is_some()
+                                    disabled=move || check_disabled.get()
+                                    on:change=move |_| {
+                                        control.toggle(id, account.admin_visible.get_untracked(), is_desktop);
+                                    }
+                                />
+                                <IconView icon=id.icon() size=IconSize::Inline />
+                                <span>{move || id.label(i18n.get_locale())}</span>
+                            </label>
+                            <div class="ob-rail-shortcut-actions">
+                                <Show when=move || selected_pos.get().is_some()>
+                                    <Button
+                                        variant=ButtonVariant::Ghost
+                                        size=ButtonSize::Small
+                                        disabled=Signal::derive(move || !can_move_up.get())
+                                        aria_label=move || t_string!(i18n, shell.rail_move_up).to_owned()
+                                        on_activate=move |_| {
+                                            control.move_up(id, account.admin_visible.get_untracked(), is_desktop);
+                                        }
+                                    >
+                                        <IconView icon=Icon::ArrowUp size=IconSize::Inline />
+                                    </Button>
+                                    <Button
+                                        variant=ButtonVariant::Ghost
+                                        size=ButtonSize::Small
+                                        disabled=Signal::derive(move || !can_move_down.get())
+                                        aria_label=move || t_string!(i18n, shell.rail_move_down).to_owned()
+                                        on_activate=move |_| {
+                                            control.move_down(id, account.admin_visible.get_untracked(), is_desktop);
+                                        }
+                                    >
+                                        <IconView icon=Icon::ArrowDown size=IconSize::Inline />
+                                    </Button>
+                                </Show>
+                                <a
+                                    class="ob-onboarding-link"
+                                    href=id.href()
+                                    on:click=move |_| {
+                                        if close_on_navigate {
+                                            control.customize_open.set(false);
+                                        }
+                                    }
+                                >
+                                    {move || t!(i18n, shell.rail_open_page)}
+                                </a>
+                            </div>
+                        </div>
+                    }
+                }
+            />
+        </div>
+    }
+}
+
+#[component]
+fn RailShortcutsDialog() -> impl IntoView {
+    let i18n = use_i18n();
+    let control = use_rail_shortcuts();
+    view! {
+        <Dialog id="rail-shortcuts-dialog" open=control.customize_open>
+            <DialogContent
+                title=move || t_string!(i18n, shell.rail_customize_title).to_owned()
+                description=move || t_string!(i18n, shell.rail_customize_description).to_owned()
+            >
+                <DialogBody>
+                    <Show when=move || control.customize_open.get()>
+                        <RailShortcutsEditor close_on_navigate=true />
+                    </Show>
+                </DialogBody>
+                <DialogFooter>
+                    <Button
+                        id="rail-shortcuts-reset"
+                        variant=ButtonVariant::Ghost
+                        size=ButtonSize::Small
+                        on_activate=move |_| control.reset_defaults()
+                    >
+                        <IconView icon=Icon::Undo2 size=IconSize::Inline />
+                        <span>{move || t!(i18n, shell.rail_reset_defaults)}</span>
+                    </Button>
+                    <Button
+                        id="rail-shortcuts-close"
+                        variant=ButtonVariant::Primary
+                        size=ButtonSize::Small
+                        on_activate=move |_| control.customize_open.set(false)
+                    >
+                        {move || t!(i18n, common.close)}
+                    </Button>
+                </DialogFooter>
+            </DialogContent>
+        </Dialog>
+    }
+}
 
 /// The mounted page's title for the top bar, as segments read left to right
 /// (for example the assistant, then the conversation).
@@ -54,6 +524,7 @@ pub fn AppLayout(children: Children) -> impl IntoView {
     BotWork::provide();
     crate::features::channels::thread_history_deletion::ThreadHistoryDeletionControl::provide();
     ShellAccount::provide();
+    RailShortcutsControl::provide();
     OnboardingControl::provide();
     provide_context(ShellTitle(RwSignal::new(Vec::new())));
 
@@ -127,26 +598,34 @@ pub fn AppLayout(children: Children) -> impl IntoView {
             </div>
             <crate::features::agents::NewBotModal />
             <crate::features::channels::thread_history_deletion::ThreadHistoryDeletionDialog />
+            <RailShortcutsDialog />
             <OnboardingModal />
             <crate::local_confirmation::LocalConfirmationDialog />
         </SidebarProvider>
     }
 }
 
-/// Zone 1 primary function rail: fixed top-level Wrok Bot workspaces and account popover.
+/// Zone 1 primary function rail: fixed `/` anchor, 8-choose-6 customizable shortcuts,
+/// customize trigger, guide trigger, and merged Settings/Admin gear (`UI spec v5.3`).
 #[component]
 fn IconRail() -> impl IntoView {
     let i18n = use_i18n();
     let location = use_location();
     let sidebar = use_sidebar();
     let account = use_shell_account();
+    let shortcuts = use_rail_shortcuts();
     let onboarding = use_onboarding();
+    let is_desktop = is_tauri_host();
+
+    let visible = Signal::derive(move || {
+        visible_rail_shortcuts(
+            &shortcuts.shortcuts.get(),
+            account.admin_visible.get(),
+            is_desktop,
+        )
+    });
     let loc_chat = location.clone();
-    let loc_approvals = location.clone();
-    let loc_agents = location.clone();
-    let loc_caps = location.clone();
-    let loc_settings = location.clone();
-    let loc_admin = location;
+    let loc_gear = location.clone();
 
     view! {
         <nav
@@ -163,36 +642,36 @@ fn IconRail() -> impl IntoView {
             >
                 <IconView icon=Icon::MessageSquareText size=IconSize::Navigation />
             </a>
-            <a
-                class="ob-rail-control"
-                href="/approvals"
-                aria-label=move || t_string!(i18n, admin.nav_approvals).to_owned()
-                title=move || t_string!(i18n, admin.nav_approvals).to_owned()
-                aria-current=move || tab_current(&loc_approvals.pathname.get(), "/approvals", true).then_some("page")
-            >
-                <IconView icon=Icon::Inbox size=IconSize::Navigation />
-            </a>
-            <a
-                class="ob-rail-control"
-                href="/agents"
-                aria-label=move || t_string!(i18n, shell.nav_agents).to_owned()
-                title=move || t_string!(i18n, shell.nav_agents).to_owned()
-                aria-current=move || tab_current(&loc_agents.pathname.get(), "/agents", true).then_some("page")
-            >
-                <IconView icon=Icon::Sparkles size=IconSize::Navigation />
-            </a>
-            <a
-                class="ob-rail-control"
-                href="/skills"
-                aria-label=move || t_string!(i18n, shell.nav_capabilities).to_owned()
-                title=move || t_string!(i18n, shell.nav_capabilities).to_owned()
-                aria-current=move || {
-                    is_capabilities_route(&loc_caps.pathname.get()).then_some("page")
+            <For
+                each=move || visible.get()
+                key=|id| id.id()
+                children=move |id| {
+                    let loc = location.clone();
+                    view! {
+                        <a
+                            class="ob-rail-control"
+                            href=id.href()
+                            aria-label=move || id.label(i18n.get_locale()).to_owned()
+                            title=move || id.label(i18n.get_locale()).to_owned()
+                            aria-current=move || id.is_current(&loc.pathname.get()).then_some("page")
+                        >
+                            <IconView icon=id.icon() size=IconSize::Navigation />
+                        </a>
+                    }
                 }
-            >
-                <IconView icon=Icon::Blocks size=IconSize::Navigation />
-            </a>
+            />
             <div class="ob-rail-footer">
+                <button
+                    id="rail-customize-trigger"
+                    type="button"
+                    class="ob-rail-control"
+                    aria-label=move || t_string!(i18n, shell.rail_customize).to_owned()
+                    title=move || t_string!(i18n, shell.rail_customize).to_owned()
+                    aria-expanded=move || shortcuts.customize_open.get().to_string()
+                    on:click=move |_| shortcuts.customize_open.set(true)
+                >
+                    <IconView icon=Icon::LayoutGrid size=IconSize::Navigation />
+                </button>
                 <button
                     id="rail-onboarding-trigger"
                     type="button"
@@ -206,27 +685,15 @@ fn IconRail() -> impl IntoView {
                 <a
                     class="ob-rail-control"
                     href="/settings"
-                    aria-label=move || t_string!(i18n, shell.nav_settings).to_owned()
-                    title=move || t_string!(i18n, shell.nav_settings).to_owned()
+                    aria-label=move || t_string!(i18n, shell.nav_settings_admin).to_owned()
+                    title=move || t_string!(i18n, shell.nav_settings_admin).to_owned()
                     aria-current=move || {
-                        let path = loc_settings.pathname.get();
-                        (tab_current(&path, "/settings", true) && !is_capabilities_route(&path))
+                        rail_gear_is_current(&loc_gear.pathname.get(), &visible.get())
                             .then_some("page")
                     }
                 >
                     <IconView icon=Icon::Settings size=IconSize::Navigation />
                 </a>
-                <Show when=move || account.admin_visible.get()>
-                    <a
-                        class="ob-rail-control"
-                        href="/admin"
-                        aria-label=move || t_string!(i18n, shell.nav_admin).to_owned()
-                        title=move || t_string!(i18n, shell.nav_admin).to_owned()
-                        aria-current=move || tab_current(&loc_admin.pathname.get(), "/admin", true).then_some("page")
-                    >
-                        <IconView icon=Icon::ShieldCheck size=IconSize::Navigation />
-                    </a>
-                </Show>
                 <Show when=move || sidebar.state() == "rail">
                     <AccountMenu compact_rail=true />
                 </Show>
@@ -251,5 +718,159 @@ fn ShellContext() -> impl IntoView {
         <div class="ob-shell-identity">
             <span class="ob-shell-breadcrumb">{move || title.get().join(" / ")}</span>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rail_shortcuts_parser_preserves_valid_empty_dedups_caps_at_six_and_recovers_corrupt() {
+        assert_eq!(RAIL_SHORTCUTS_STORAGE_KEY, "wrokbot.rail.shortcuts.v1");
+        assert_eq!(parse_rail_shortcuts("[]"), Vec::<RailShortcutId>::new());
+        assert_eq!(
+            parse_rail_shortcuts("not-json"),
+            DEFAULT_RAIL_SHORTCUTS.to_vec()
+        );
+        assert_eq!(parse_rail_shortcuts("{}"), DEFAULT_RAIL_SHORTCUTS.to_vec());
+        assert_eq!(
+            parse_rail_shortcuts(r#"["unknown_only"]"#),
+            DEFAULT_RAIL_SHORTCUTS.to_vec()
+        );
+        assert_eq!(
+            parse_rail_shortcuts(
+                r#"["skills","approvals","skills","agents","models","memory","connected_accounts","computers","playground"]"#
+            ),
+            vec![
+                RailShortcutId::Skills,
+                RailShortcutId::Approvals,
+                RailShortcutId::Agents,
+                RailShortcutId::Models,
+                RailShortcutId::Memory,
+                RailShortcutId::ConnectedAccounts,
+            ]
+        );
+    }
+
+    #[test]
+    fn rail_shortcuts_role_and_host_filtering_enforces_computers_and_playground_gates() {
+        let all = RailShortcutId::ALL;
+        let desktop_admin = visible_rail_shortcuts(&all, true, true);
+        assert_eq!(desktop_admin.len(), MAX_RAIL_SHORTCUTS);
+        let admin_pair = [RailShortcutId::Computers, RailShortcutId::Playground];
+        assert_eq!(
+            visible_rail_shortcuts(&admin_pair, true, true),
+            vec![RailShortcutId::Computers, RailShortcutId::Playground]
+        );
+        assert_eq!(
+            visible_rail_shortcuts(&admin_pair, true, false),
+            vec![RailShortcutId::Playground]
+        );
+        assert!(visible_rail_shortcuts(&admin_pair, false, true).is_empty());
+    }
+
+    #[test]
+    fn rail_gear_never_duplicates_aria_current_with_pinned_settings_or_admin_shortcuts() {
+        let with_models_and_computers = vec![
+            RailShortcutId::Approvals,
+            RailShortcutId::Models,
+            RailShortcutId::Computers,
+        ];
+        // Pinned shortcut owns `/settings/models` and `/admin/computers` -> gear must NOT be current!
+        assert!(RailShortcutId::Models.is_current("/settings/models"));
+        assert!(!rail_gear_is_current(
+            "/settings/models",
+            &with_models_and_computers
+        ));
+        assert!(RailShortcutId::Computers.is_current("/admin/computers"));
+        assert!(!rail_gear_is_current(
+            "/admin/computers",
+            &with_models_and_computers
+        ));
+        // Unpinned settings/admin routes activate the single merged gear.
+        assert!(rail_gear_is_current(
+            "/settings",
+            &with_models_and_computers
+        ));
+        assert!(rail_gear_is_current(
+            "/settings/memory",
+            &with_models_and_computers
+        ));
+        assert!(rail_gear_is_current(
+            "/admin/boundaries",
+            &with_models_and_computers
+        ));
+        // Even with valid empty shortcuts `[]`, gear owns all `/settings*` and `/admin*` routes.
+        assert!(rail_gear_is_current("/settings/models", &[]));
+        assert!(rail_gear_is_current("/admin", &[]));
+        assert!(!rail_gear_is_current("/approvals", &[]));
+        assert!(!rail_gear_is_current("/", &[]));
+    }
+
+    #[test]
+    fn rail_shortcuts_round_trip_and_control_mutations_work() {
+        Owner::new().with(|| {
+            let control = RailShortcutsControl::provide();
+            assert_eq!(
+                control.shortcuts.get_untracked(),
+                DEFAULT_RAIL_SHORTCUTS.to_vec()
+            );
+            control.move_up(RailShortcutId::Skills, true, true);
+            assert_eq!(
+                control.shortcuts.get_untracked(),
+                vec![RailShortcutId::Skills, RailShortcutId::Approvals]
+            );
+            control.move_down(RailShortcutId::Skills, true, true);
+            assert_eq!(
+                control.shortcuts.get_untracked(),
+                vec![RailShortcutId::Approvals, RailShortcutId::Skills]
+            );
+            control.toggle(RailShortcutId::Approvals, true, true);
+            control.toggle(RailShortcutId::Skills, true, true);
+            assert!(control.shortcuts.get_untracked().is_empty());
+            assert_eq!(
+                serialize_rail_shortcuts(&control.shortcuts.get_untracked()),
+                "[]"
+            );
+
+            // Hidden unauthorized shortcuts in storage must not deadlock the 6-slot cap.
+            control.shortcuts.set(vec![
+                RailShortcutId::Approvals,
+                RailShortcutId::Skills,
+                RailShortcutId::Agents,
+                RailShortcutId::Models,
+                RailShortcutId::Computers,
+                RailShortcutId::Playground,
+            ]);
+            control.toggle(RailShortcutId::Memory, false, true);
+            control.toggle(RailShortcutId::ConnectedAccounts, false, true);
+            assert_eq!(
+                control.shortcuts.get_untracked(),
+                vec![
+                    RailShortcutId::Approvals,
+                    RailShortcutId::Skills,
+                    RailShortcutId::Agents,
+                    RailShortcutId::Models,
+                    RailShortcutId::Memory,
+                    RailShortcutId::ConnectedAccounts,
+                ]
+            );
+            // Unauthorized item cannot be pinned while non-admin.
+            control.toggle(RailShortcutId::Approvals, false, true);
+            control.toggle(RailShortcutId::Computers, false, true);
+            assert!(
+                !control
+                    .shortcuts
+                    .get_untracked()
+                    .contains(&RailShortcutId::Computers)
+            );
+
+            control.reset_defaults();
+            assert_eq!(
+                control.shortcuts.get_untracked(),
+                DEFAULT_RAIL_SHORTCUTS.to_vec()
+            );
+        });
     }
 }

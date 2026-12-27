@@ -147,6 +147,8 @@ pub(crate) enum BridgeFeedback {
     LoginCompletedNeedsRefreshConfirmation,
     /// `202 ReconciliationRequired`: authority changed mid-write; reload without replay.
     WriteReconcileRequired,
+    /// `401 LocalConfirmationRequired` on Desktop: gentle non-error guidance (zero auto-replay).
+    LocalConfirmationNeeded,
     /// `403 Forbidden` or `401 Unauthorized`: fresh window session required; reload without replay.
     WriteFreshAuthRequired,
     /// `409 Conflict` or `404 NotFound`: connection revision/state drifted; reload without replay.
@@ -161,9 +163,8 @@ pub(crate) enum BridgeFeedback {
 pub(crate) const fn write_error_feedback(error: ApiError) -> BridgeFeedback {
     match error {
         ApiError::ReconciliationRequired => BridgeFeedback::WriteReconcileRequired,
-        ApiError::Forbidden | ApiError::Unauthorized | ApiError::LocalConfirmationRequired => {
-            BridgeFeedback::WriteFreshAuthRequired
-        }
+        ApiError::LocalConfirmationRequired => BridgeFeedback::LocalConfirmationNeeded,
+        ApiError::Forbidden | ApiError::Unauthorized => BridgeFeedback::WriteFreshAuthRequired,
         ApiError::Conflict | ApiError::NotFound => BridgeFeedback::WriteConflict,
         ApiError::NotSubmitted
         | ApiError::Network
@@ -240,7 +241,8 @@ fn feedback_tone(feedback: &BridgeFeedback) -> NoticeTone {
             | AccountBridgeRemoteRevocation::NotAttempted,
         )
         | BridgeFeedback::CatalogRefreshed(_)
-        | BridgeFeedback::LoginCompletedNeedsRefreshConfirmation => NoticeTone::Status,
+        | BridgeFeedback::LoginCompletedNeedsRefreshConfirmation
+        | BridgeFeedback::LocalConfirmationNeeded => NoticeTone::Status,
         BridgeFeedback::LoginState(AccountBridgeLoginAttemptState::Expired)
         | BridgeFeedback::Disconnected(AccountBridgeRemoteRevocation::Failed) => {
             NoticeTone::Caution
@@ -300,6 +302,9 @@ fn feedback_text(locale: Locale, feedback: &BridgeFeedback) -> String {
         }
         BridgeFeedback::WriteReconcileRequired => {
             td_string!(locale, models.bridge_write_reconcile).to_owned()
+        }
+        BridgeFeedback::LocalConfirmationNeeded => {
+            td_string!(locale, local_confirmation.required_action_hint).to_owned()
         }
         BridgeFeedback::WriteFreshAuthRequired => {
             td_string!(locale, models.bridge_write_forbidden).to_owned()
@@ -381,6 +386,21 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
     let feedback = RwSignal::new(None::<BridgeFeedback>);
     let confirm_disconnect_id = RwSignal::new(None::<String>);
     let poll_epoch = RwSignal::new(0_u64);
+
+    // Clear stale "local confirmation needed" prompt once OS confirmation succeeds (zero auto-replay).
+    #[cfg(target_arch = "wasm32")]
+    if let Some(control) = local_confirmation {
+        Effect::new(move |previous: Option<u64>| {
+            let current = control.confirmed_epoch().get();
+            if previous.is_some()
+                && previous != Some(current)
+                && feedback.get_untracked() == Some(BridgeFeedback::LocalConfirmationNeeded)
+            {
+                feedback.set(None);
+            }
+            current
+        });
+    }
 
     // Leaving `/settings/models` or unmounting immediately cancels any scheduled poll timer.
     on_cleanup(move || {
@@ -1407,7 +1427,11 @@ mod tests {
         );
         assert_eq!(
             write_error_feedback(ApiError::LocalConfirmationRequired),
-            BridgeFeedback::WriteFreshAuthRequired
+            BridgeFeedback::LocalConfirmationNeeded
+        );
+        assert_eq!(
+            feedback_tone(&BridgeFeedback::LocalConfirmationNeeded),
+            NoticeTone::Status
         );
         assert_eq!(
             post_login_refresh_feedback(Err(ApiError::LocalConfirmationRequired)),

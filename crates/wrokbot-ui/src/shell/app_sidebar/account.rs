@@ -13,7 +13,7 @@ use openmybot_contracts::runtime_capabilities::RuntimeCapabilityId;
 use openmybot_contracts::sdk_gateway_login::{
     SdkGatewayConnectionState, SdkGatewayConnectionSummary, SdkGatewayLogin, SdkGatewayLoginState,
 };
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 use openmybot_contracts::sdk_gateway_model_catalog::SdkGatewayQuotaSummaryResponse;
 
 #[cfg(target_arch = "wasm32")]
@@ -153,13 +153,105 @@ pub(crate) fn primary_gateway_connection(
         .or_else(|| connections.first())
 }
 
-#[cfg(target_arch = "wasm32")]
+/// Same-session SWR window for on-demand Account Card quota display (`UI spec v5.3`, 30–60s).
+/// Zero background polling: only checked when the user explicitly opens the popover.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) const QUOTA_SWR_WINDOW_MS: f64 = 45_000.0;
+
+/// Strict identity scope for same-session quota SWR: any change in session principal,
+/// connection ID, or connection revision invalidates cached quota immediately.
+#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum CardQuotaState {
+pub(crate) struct QuotaCacheScope {
+    pub(crate) principal_id: String,
+    pub(crate) connection_id: String,
+    pub(crate) connection_revision: i64,
+    pub(crate) catalog_epoch: u64,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CardQuotaState {
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     Idle,
     Loading,
-    Ready(Box<SdkGatewayQuotaSummaryResponse>),
+    Ready {
+        scope: QuotaCacheScope,
+        summary: Box<SdkGatewayQuotaSummaryResponse>,
+        fetched_at_ms: f64,
+        refreshing: bool,
+        stale: bool,
+        refresh_failed: bool,
+    },
     Failed,
+}
+
+/// Pure transition when the user opens the Account Card popover (`UI spec v5.3` SWR policy).
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) fn quota_state_on_open(
+    current: CardQuotaState,
+    scope: &QuotaCacheScope,
+    now_ms: f64,
+) -> CardQuotaState {
+    match current {
+        CardQuotaState::Ready {
+            scope: cached_scope,
+            summary,
+            fetched_at_ms,
+            ..
+        } if &cached_scope == scope
+            && now_ms >= fetched_at_ms
+            && (now_ms - fetched_at_ms) <= QUOTA_SWR_WINDOW_MS =>
+        {
+            CardQuotaState::Ready {
+                scope: cached_scope,
+                summary,
+                fetched_at_ms,
+                refreshing: true,
+                stale: true,
+                refresh_failed: false,
+            }
+        }
+        _ => CardQuotaState::Loading,
+    }
+}
+
+/// Pure transition when an on-demand quota fetch resolves.
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) fn quota_state_on_result(
+    current: CardQuotaState,
+    scope: QuotaCacheScope,
+    result: Result<SdkGatewayQuotaSummaryResponse, ()>,
+    now_ms: f64,
+) -> CardQuotaState {
+    match result {
+        Ok(summary) => CardQuotaState::Ready {
+            scope,
+            summary: Box::new(summary),
+            fetched_at_ms: now_ms,
+            refreshing: false,
+            stale: false,
+            refresh_failed: false,
+        },
+        Err(()) => match current {
+            CardQuotaState::Ready {
+                scope: cached_scope,
+                summary,
+                fetched_at_ms,
+                ..
+            } if cached_scope == scope => CardQuotaState::Ready {
+                scope: cached_scope,
+                summary,
+                fetched_at_ms,
+                refreshing: false,
+                stale: true,
+                refresh_failed: true,
+            },
+            _ => CardQuotaState::Failed,
+        },
+    }
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -168,6 +260,7 @@ pub(crate) enum CardLoginNotice {
     State(SdkGatewayLoginState),
     #[cfg_attr(not(test), allow(dead_code))]
     ConfirmRefresh,
+    LocalConfirmationNeeded,
     FreshAuthRequired,
     Failed,
 }
@@ -176,9 +269,10 @@ pub(crate) enum CardLoginNotice {
 #[must_use]
 pub(crate) const fn card_login_error_notice(error: crate::api::ApiError) -> CardLoginNotice {
     match error {
-        crate::api::ApiError::LocalConfirmationRequired
-        | crate::api::ApiError::Forbidden
-        | crate::api::ApiError::Unauthorized => CardLoginNotice::FreshAuthRequired,
+        crate::api::ApiError::LocalConfirmationRequired => CardLoginNotice::LocalConfirmationNeeded,
+        crate::api::ApiError::Forbidden | crate::api::ApiError::Unauthorized => {
+            CardLoginNotice::FreshAuthRequired
+        }
         _ => CardLoginNotice::Failed,
     }
 }
@@ -239,7 +333,7 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
     #[cfg(target_arch = "wasm32")]
     let quota_state = RwSignal::new(CardQuotaState::Idle);
     #[cfg(target_arch = "wasm32")]
-    let quota_connection_id = RwSignal::new(None::<String>);
+    let quota_scope = RwSignal::new(None::<QuotaCacheScope>);
     #[cfg(target_arch = "wasm32")]
     let quota_epoch = RwSignal::new(0_u64);
     #[cfg(target_arch = "wasm32")]
@@ -253,12 +347,36 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
     #[cfg(target_arch = "wasm32")]
     let poll_gate = LoginPollGate::new();
 
+    // Clear stale "local confirmation needed" notice once OS confirmation succeeds (zero auto-replay).
+    #[cfg(target_arch = "wasm32")]
+    if let Some(control) = local_confirmation {
+        Effect::new(move |previous: Option<u64>| {
+            let current = control.confirmed_epoch().get();
+            if previous.is_some()
+                && previous != Some(current)
+                && login_notice.get_untracked() == Some(CardLoginNotice::LocalConfirmationNeeded)
+            {
+                login_notice.set(None);
+            }
+            current
+        });
+    }
+
     #[cfg(target_arch = "wasm32")]
     on_cleanup(move || {
         poll_epoch.try_update(|epoch| *epoch = epoch.saturating_add(1));
         poll_gate.reset();
         quota_epoch.try_update(|epoch| *epoch = epoch.saturating_add(1));
     });
+
+    #[cfg(target_arch = "wasm32")]
+    let current_principal_scope = move || {
+        account
+            .current_user
+            .get_untracked()
+            .map(|u| u.id.as_str().to_owned())
+            .unwrap_or_default()
+    };
 
     #[cfg(target_arch = "wasm32")]
     let sdk_interactive = Signal::derive(move || {
@@ -279,10 +397,15 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
         let read_epoch = RwSignal::new(0_u64);
         Effect::new(move |_| {
             let interactive = sdk_interactive.get();
-            let _catalog_epoch = caps.map(|dir| dir.v2_catalog_epoch.get());
+            let principal = account
+                .current_user
+                .get()
+                .map(|u| u.id.as_str().to_owned())
+                .unwrap_or_default();
+            let catalog_epoch = caps.map_or(0, |dir| dir.v2_catalog_epoch.get());
             if !interactive {
                 gateway_connections.set(Vec::new());
-                quota_connection_id.set(None);
+                quota_scope.set(None);
                 quota_epoch.update(|e| *e = e.saturating_add(1));
                 quota_state.set(CardQuotaState::Idle);
                 return;
@@ -293,12 +416,17 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
                 if let Ok(list) = list_sdk_gateway_connections().await
                     && read_epoch.try_get_untracked() == Some(epoch)
                 {
-                    let next_operable_id = primary_gateway_connection(&list.connections)
+                    let next_scope = primary_gateway_connection(&list.connections)
                         .filter(|row| gateway_connection_operable(row))
-                        .map(|row| row.connection_id.clone());
-                    let needs_prewarm = next_operable_id.is_none();
-                    if quota_connection_id.get_untracked() != next_operable_id {
-                        quota_connection_id.set(next_operable_id);
+                        .map(|row| QuotaCacheScope {
+                            principal_id: principal.clone(),
+                            connection_id: row.connection_id.clone(),
+                            connection_revision: row.revision,
+                            catalog_epoch,
+                        });
+                    let needs_prewarm = next_scope.is_none();
+                    if quota_scope.get_untracked() != next_scope {
+                        quota_scope.set(next_scope);
                         quota_epoch.update(|e| *e = e.saturating_add(1));
                         quota_state.set(CardQuotaState::Idle);
                     }
@@ -327,33 +455,54 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
         if login_notice.get_untracked() == Some(CardLoginNotice::ConfirmRefresh) {
             login_notice.set(None);
         }
-        let Some(conn_id) = gateway_connections.with_untracked(|rows| {
+        let principal_id = current_principal_scope();
+        let catalog_epoch = caps.map_or(0, |dir| dir.v2_catalog_epoch.get_untracked());
+        let Some(scope) = gateway_connections.with_untracked(|rows| {
             primary_gateway_connection(rows)
                 .filter(|row| gateway_connection_operable(row))
-                .map(|row| row.connection_id.clone())
+                .map(|row| QuotaCacheScope {
+                    principal_id,
+                    connection_id: row.connection_id.clone(),
+                    connection_revision: row.revision,
+                    catalog_epoch,
+                })
         }) else {
-            quota_connection_id.set(None);
+            quota_scope.set(None);
+            quota_epoch.update(|e| *e = e.saturating_add(1));
             quota_state.set(CardQuotaState::Idle);
             return;
         };
-        quota_connection_id.set(Some(conn_id.clone()));
+        let now_ms = js_sys::Date::now();
+        quota_scope.set(Some(scope.clone()));
         let epoch = quota_epoch.get_untracked().saturating_add(1);
         quota_epoch.set(epoch);
-        quota_state.set(CardQuotaState::Loading);
+        let prev = quota_state.get_untracked();
+        quota_state.set(quota_state_on_open(prev, &scope, now_ms));
+        let conn_id = scope.connection_id.clone();
         leptos::task::spawn_local_scoped_with_cancellation(async move {
-            let result = get_sdk_gateway_quota_summary(&conn_id).await;
+            let result = get_sdk_gateway_quota_summary(&conn_id)
+                .await
+                .map_err(|_| ());
             if quota_epoch.try_get_untracked() != Some(epoch) {
                 return;
             }
-            match result {
-                Ok(summary) => _ = quota_state.try_set(CardQuotaState::Ready(Box::new(summary))),
-                Err(_) => _ = quota_state.try_set(CardQuotaState::Failed),
+            if quota_scope.try_get_untracked().flatten().as_ref() != Some(&scope) {
+                return;
             }
+            let current = quota_state
+                .try_get_untracked()
+                .unwrap_or(CardQuotaState::Idle);
+            let next = quota_state_on_result(current, scope, result, js_sys::Date::now());
+            _ = quota_state.try_set(next);
         });
     };
 
     #[cfg(target_arch = "wasm32")]
     let finalize_card_enrolled = UnsyncCallback::new(move |enrolled_id: String| {
+        // Re-login or new enrollment invalidates any cached quota immediately.
+        quota_scope.set(None);
+        quota_epoch.update(|e| *e = e.saturating_add(1));
+        quota_state.set(CardQuotaState::Idle);
         leptos::task::spawn_local_scoped_with_cancellation(async move {
             let mut enrolled_rev = None;
             if let Ok(list) = list_sdk_gateway_connections().await {
@@ -678,9 +827,26 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
                                             {move || t!(i18n, models.gateway_quota_load_failed)}
                                         </Notice>
                                     }.into_any(),
-                                    CardQuotaState::Ready(summary) => {
-                                        render_quota_summary_card(i18n.get_locale(), &summary)
+                                    CardQuotaState::Ready {
+                                        summary,
+                                        refreshing,
+                                        stale,
+                                        refresh_failed,
+                                        ..
+                                    } => view! {
+                                        {render_quota_summary_card(i18n.get_locale(), &summary)}
+                                        {(stale && refreshing).then(|| view! {
+                                            <p class="text-xs text-fg-muted m-0" role="status">
+                                                {move || t!(i18n, models.gateway_quota_stale_updating)}
+                                            </p>
+                                        })}
+                                        {(stale && refresh_failed).then(|| view! {
+                                            <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
+                                                {move || t!(i18n, models.gateway_quota_stale_refresh_failed)}
+                                            </Notice>
+                                        })}
                                     }
+                                    .into_any(),
                                 }}
                             </div>
                         }
@@ -753,6 +919,10 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
             CardLoginNotice::ConfirmRefresh => (
                 NoticeTone::Status,
                 t_string!(i18n, models.gateway_login_enrolled_confirm_refresh),
+            ),
+            CardLoginNotice::LocalConfirmationNeeded => (
+                NoticeTone::Status,
+                t_string!(i18n, local_confirmation.required_action_hint),
             ),
             CardLoginNotice::FreshAuthRequired => (
                 NoticeTone::Error,
@@ -985,12 +1155,17 @@ mod tests {
     };
 
     use super::{
-        CardLoginNotice, card_login_error_notice, card_login_refresh_notice,
-        gateway_connection_operable, is_section_path, primary_gateway_connection,
+        CardLoginNotice, CardQuotaState, QUOTA_SWR_WINDOW_MS, QuotaCacheScope,
+        card_login_error_notice, card_login_refresh_notice, gateway_connection_operable,
+        is_section_path, primary_gateway_connection, quota_state_on_open, quota_state_on_result,
         should_clear_card_login_on_cancel, split_profile_summary,
     };
     use crate::api::ApiError;
     use openmybot_contracts::sdk_gateway_login::{SdkGatewayLogin, SdkGatewayLoginState};
+    use openmybot_contracts::sdk_gateway_model_catalog::{
+        SDK_GATEWAY_QUOTA_SUMMARY_SCHEMA_VERSION, SdkGatewayQuotaSummaryResponse,
+        SdkGatewaySubscriptionPool,
+    };
     use time::OffsetDateTime;
 
     #[test]
@@ -1053,7 +1228,7 @@ mod tests {
     fn card_login_error_and_cancel_helpers_preserve_focus_loss_confirmation_flow() {
         assert_eq!(
             card_login_error_notice(ApiError::LocalConfirmationRequired),
-            CardLoginNotice::FreshAuthRequired
+            CardLoginNotice::LocalConfirmationNeeded
         );
         assert_eq!(
             card_login_error_notice(ApiError::Forbidden),
@@ -1088,6 +1263,101 @@ mod tests {
         assert_eq!(
             CardLoginNotice::State(SdkGatewayLoginState::Expired),
             CardLoginNotice::State(SdkGatewayLoginState::Expired)
+        );
+    }
+
+    #[test]
+    fn quota_swr_serves_same_session_stale_within_window_and_invalidates_on_scope_or_expiry() {
+        let sample = || SdkGatewayQuotaSummaryResponse {
+            schema_version: SDK_GATEWAY_QUOTA_SUMMARY_SCHEMA_VERSION,
+            connection_id: "11234567-89ab-4def-8123-456789abcdef".to_owned(),
+            free_total_etu: 100,
+            credit_unit: Some("COST_CNY".to_owned()),
+            subscription_pool: Some(SdkGatewaySubscriptionPool {
+                quota: 60_000,
+                used: 10_000,
+                remaining: 50_000,
+                expires_at: None,
+                unit: "micro_credit".to_owned(),
+                booster_remaining: None,
+                booster_count: None,
+                booster_next_expires_at: None,
+            }),
+            free_pool: None,
+            window_limits: None,
+            window_five_hour_continue_enabled: Some(false),
+        };
+        let scope_a = QuotaCacheScope {
+            principal_id: "user-1".to_owned(),
+            connection_id: "11234567-89ab-4def-8123-456789abcdef".to_owned(),
+            connection_revision: 1,
+            catalog_epoch: 1,
+        };
+        assert_eq!(
+            quota_state_on_open(CardQuotaState::Idle, &scope_a, 10_000.0),
+            CardQuotaState::Loading
+        );
+        let ready = quota_state_on_result(
+            CardQuotaState::Loading,
+            scope_a.clone(),
+            Ok(sample()),
+            10_000.0,
+        );
+        // Re-opening within 45s serves stale immediately while refreshing.
+        let reopening = quota_state_on_open(ready.clone(), &scope_a, 10_000.0 + 30_000.0);
+        assert!(matches!(
+            reopening,
+            CardQuotaState::Ready {
+                refreshing: true,
+                stale: true,
+                refresh_failed: false,
+                ..
+            }
+        ));
+        // Refresh failure keeps stale summary visible and flags failure explicitly.
+        let failed = quota_state_on_result(reopening, scope_a.clone(), Err(()), 41_000.0);
+        assert!(matches!(
+            failed,
+            CardQuotaState::Ready {
+                refreshing: false,
+                stale: true,
+                refresh_failed: true,
+                ..
+            }
+        ));
+        // Past 45s window clears stale cache and enters Loading.
+        assert_eq!(
+            quota_state_on_open(
+                ready.clone(),
+                &scope_a,
+                10_000.0 + QUOTA_SWR_WINDOW_MS + 1.0
+            ),
+            CardQuotaState::Loading
+        );
+        // Changing principal, connection ID, or revision (re-login) invalidates cache immediately.
+        let scope_other_user = QuotaCacheScope {
+            principal_id: "user-2".to_owned(),
+            ..scope_a.clone()
+        };
+        let scope_relogin = QuotaCacheScope {
+            connection_revision: 2,
+            ..scope_a.clone()
+        };
+        let scope_same_rev_relogin = QuotaCacheScope {
+            catalog_epoch: 2,
+            ..scope_a.clone()
+        };
+        assert_eq!(
+            quota_state_on_open(ready.clone(), &scope_other_user, 15_000.0),
+            CardQuotaState::Loading
+        );
+        assert_eq!(
+            quota_state_on_open(ready.clone(), &scope_relogin, 15_000.0),
+            CardQuotaState::Loading
+        );
+        assert_eq!(
+            quota_state_on_open(ready, &scope_same_rev_relogin, 15_000.0),
+            CardQuotaState::Loading
         );
     }
 }

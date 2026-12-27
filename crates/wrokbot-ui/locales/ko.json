@@ -96,7 +96,18 @@
     "manage_models": "모델 서비스",
     "account_signin_acosmi": "Acosmi 로그인",
     "account_connected": "연결됨",
-    "account_relogin_needed": "다시 로그인 필요"
+    "account_relogin_needed": "다시 로그인 필요",
+    "nav_settings_admin": "설정 / 관리",
+    "rail_customize": "바로가기 사용자 지정",
+    "rail_customize_title": "도구 바 사용자 지정",
+    "rail_customize_description": "고정된 워크벤치 아래에 최대 6개까지 고정할 수 있습니다. 숨긴 항목도 여기와 일반 설정에서 바로 열 수 있습니다.",
+    "rail_customize_count": "고정됨: {{count}} / 6",
+    "rail_move_up": "위로 이동",
+    "rail_move_down": "아래로 이동",
+    "rail_open_page": "열기",
+    "rail_reset_defaults": "기본값 복원",
+    "rail_settings_row_title": "도구 바 바로가기",
+    "rail_settings_row_help": "왼쪽 도구 바에 표시할 바로가기를 최대 6개까지 선택·정렬하거나 모든 도구 페이지를 바로 열 수 있습니다."
   },
   "auth": {
     "sign_in_title": "Wrok Bot에 로그인",
@@ -1384,7 +1395,9 @@
     "gateway_advanced_custom_name": "고급: 사용자 지정 연결 이름",
     "gateway_login_enrolled_confirm_refresh": "Acosmi 계정이 연결되었습니다. 로컬 확인을 완료한 뒤 '모델 새로 고침'을 클릭하세요.",
     "bridge_source_unproven_banner": "계정 브리지 플러그인이 서명 및 핸드셰이크 검증을 통과했으며 이 빌드에서 6개 커넥터 실기기 검증을 기다리고 있습니다. 이 소스의 모델은 '미검증 후보'로 표시됩니다.",
-    "bridge_unproven_candidate_badge": "미검증 후보"
+    "bridge_unproven_candidate_badge": "미검증 후보",
+    "gateway_quota_stale_updating": "이전 할당량 표시 중·새로고침 중…",
+    "gateway_quota_stale_refresh_failed": "이 세션의 이전 할당량을 표시하고 있습니다. 새로고침에 실패했습니다."
   },
   "artifacts": {
     "save": "아티팩트로 저장",
@@ -1516,7 +1529,8 @@
     "unavailable": "로컬 확인을 사용할 수 없거나 이 창에 포커스가 없습니다. 창을 클릭해 포커스를 맞춘 뒤 다시 시도하세요.",
     "failed": "로컬 확인을 완료하지 못했습니다. 다시 시도하세요.",
     "no_auto_replay_note": "실패한 쓰기는 자동으로 재실행되지 않습니다. 시크릿 입력값이 지워졌으므로 확인 후 다시 입력하고 제출하세요.",
-    "required_retry_hint": "로컬 확인이 필요합니다. 시크릿 입력값이 지워졌으므로 확인한 뒤 다시 저장하세요."
+    "required_retry_hint": "로컬 확인이 필요합니다. 시크릿 입력값이 지워졌으므로 확인한 뒤 다시 저장하세요.",
+    "required_action_hint": "먼저 로컬 시스템 확인을 완료한 뒤 다시 클릭해 계속하세요."
   },
   "thread_deletion": {
     "bot_action": "기록 삭제",

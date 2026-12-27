@@ -7,11 +7,13 @@ use openmybot_contracts::budget::{RunCostBudgetPreference, RunCostCapInput};
 use crate::api::{load_run_cost_budget, replace_run_cost_budget};
 use crate::features::layout::{PageHeader, PageSection, PageShell, PageWidth};
 use crate::i18n::{t, t_string, use_i18n};
+use crate::icons::Icon;
 use crate::preferences::PreferenceSaveStatus;
 use crate::primitives::{
-    Button, ButtonSize, ButtonVariant, Field, Input, LocaleSwitch, Notice, NoticePresentation,
-    NoticeTone, Switch, ThemeToggle,
+    Button, ButtonSize, ButtonVariant, Field, IconSize, IconView, Input, LocaleSwitch, Notice,
+    NoticePresentation, NoticeTone, Switch, ThemeToggle,
 };
+use crate::shell::layout::{RailShortcutsControl, RailShortcutsEditor};
 use crate::shell::onboarding::OnboardingControl;
 
 const MICRO_UNITS_PER_UNIT: u128 = 1_000_000;
@@ -37,6 +39,7 @@ enum AmountInputError {
 pub fn SettingsPage() -> impl IntoView {
     let i18n = use_i18n();
     let onboarding = use_context::<OnboardingControl>();
+    let rail_shortcuts = use_context::<RailShortcutsControl>();
     let cap_enabled = RwSignal::new(false);
     let currency = RwSignal::new("USD".to_owned());
     let amount = RwSignal::new(String::new());
@@ -265,6 +268,26 @@ pub fn SettingsPage() -> impl IntoView {
                             </Show>
                         </div>
                     </div>
+                    {rail_shortcuts.map(|shortcuts| view! {
+                        <div class="ob-settings-preference-row">
+                            <div class="ob-settings-preference-copy">
+                                <h3>{move || t!(i18n, shell.rail_settings_row_title)}</h3>
+                                <p>{move || t!(i18n, shell.rail_settings_row_help)}</p>
+                            </div>
+                            <div class="ob-settings-preference-actions">
+                                <RailShortcutsEditor close_on_navigate=false />
+                                <Button
+                                    id="settings-rail-shortcuts-reset"
+                                    variant=ButtonVariant::Ghost
+                                    size=ButtonSize::Small
+                                    on_activate=move |_| shortcuts.reset_defaults()
+                                >
+                                    <IconView icon=Icon::Undo2 size=IconSize::Inline />
+                                    <span>{move || t!(i18n, shell.rail_reset_defaults)}</span>
+                                </Button>
+                            </div>
+                        </div>
+                    })}
                     {onboarding.map(|guide| view! {
                         <div class="ob-settings-preference-row">
                             <div class="ob-settings-preference-copy">

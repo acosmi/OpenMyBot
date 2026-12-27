@@ -96,7 +96,18 @@
     "manage_models": "Model services",
     "account_signin_acosmi": "Sign in to Acosmi",
     "account_connected": "Connected",
-    "account_relogin_needed": "Sign in required"
+    "account_relogin_needed": "Sign in required",
+    "nav_settings_admin": "Settings & Admin",
+    "rail_customize": "Customize shortcuts",
+    "rail_customize_title": "Customize Tool Rail",
+    "rail_customize_description": "Pin up to 6 shortcuts below the fixed Workbench anchor. Hidden items remain directly reachable here and in General Settings.",
+    "rail_customize_count": "Pinned: {{count}} / 6",
+    "rail_move_up": "Move up",
+    "rail_move_down": "Move down",
+    "rail_open_page": "Open",
+    "rail_reset_defaults": "Reset defaults",
+    "rail_settings_row_title": "Tool Rail shortcuts",
+    "rail_settings_row_help": "Choose up to 6 shortcuts for the left tool rail, reorder them, or open any tool page directly."
   },
   "auth": {
     "sign_in_title": "Sign in to Wrok Bot",
@@ -1384,7 +1395,9 @@
     "gateway_advanced_custom_name": "Advanced: custom connection name",
     "gateway_login_enrolled_confirm_refresh": "Acosmi account connected. Complete local confirmation, then click Refresh models.",
     "bridge_source_unproven_banner": "Account bridge plugin passed signature and handshake checks and is awaiting real-machine 6-connector verification on this build. Models from this source are marked as unproven candidates.",
-    "bridge_unproven_candidate_badge": "Unproven candidate"
+    "bridge_unproven_candidate_badge": "Unproven candidate",
+    "gateway_quota_stale_updating": "Showing cached quota; updating…",
+    "gateway_quota_stale_refresh_failed": "Showing cached quota from earlier in this session; refresh failed."
   },
   "artifacts": {
     "save": "Save as artifact",
@@ -1516,7 +1529,8 @@
     "unavailable": "Local confirmation is unavailable or this window is not focused. Click the window to focus it and retry.",
     "failed": "Could not complete local system confirmation. Try again.",
     "no_auto_replay_note": "Failed writes are not replayed automatically. Any secret inputs were cleared; re-enter them and submit again after confirming.",
-    "required_retry_hint": "Local system confirmation is required. Secret inputs were cleared; confirm and save again."
+    "required_retry_hint": "Local system confirmation is required. Secret inputs were cleared; confirm and save again.",
+    "required_action_hint": "Complete local system confirmation first, then click again to continue."
   },
   "thread_deletion": {
     "bot_action": "Delete history",
