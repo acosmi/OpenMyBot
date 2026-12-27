@@ -107,7 +107,9 @@
     "rail_open_page": "열기",
     "rail_reset_defaults": "기본값 복원",
     "rail_settings_row_title": "도구 바 바로가기",
-    "rail_settings_row_help": "왼쪽 도구 바에 표시할 바로가기를 최대 6개까지 선택·정렬하거나 모든 도구 페이지를 바로 열 수 있습니다."
+    "rail_settings_row_help": "왼쪽 도구 바에 표시할 바로가기를 최대 6개까지 선택·정렬하거나 모든 도구 페이지를 바로 열 수 있습니다.",
+    "resize_sidebar": "사이드바 너비 조정",
+    "resize_workspace_pane": "작업 영역 패널 너비 조정"
   },
   "auth": {
     "sign_in_title": "Wrok Bot에 로그인",

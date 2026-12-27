@@ -107,7 +107,9 @@
     "rail_open_page": "開く",
     "rail_reset_defaults": "デフォルトに戻す",
     "rail_settings_row_title": "ツールレールショートカット",
-    "rail_settings_row_help": "左側のツールレールに表示するショートカットを最大 6 件まで選択・並び替え、または直接開けます。"
+    "rail_settings_row_help": "左側のツールレールに表示するショートカットを最大 6 件まで選択・並び替え、または直接開けます。",
+    "resize_sidebar": "サイドバーの幅を調整",
+    "resize_workspace_pane": "ワークスペースパネルの幅を調整"
   },
   "auth": {
     "sign_in_title": "Wrok Bot にサインイン",

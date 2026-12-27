@@ -150,6 +150,7 @@ pub(crate) fn ComputerWorkspace(
 pub(crate) fn WorkbenchPane(is_workbench_route: Signal<bool>) -> impl IntoView {
     let i18n = use_i18n();
     let controls = expect_context::<WorkspaceControls>();
+    let layout_widths = use_context::<crate::shell::layout_widths::LayoutWidthsControl>();
     let inline = Signal::derive(move || {
         is_workbench_route.get() && controls.wide.get() && controls.open.get()
     });
@@ -169,6 +170,12 @@ pub(crate) fn WorkbenchPane(is_workbench_route: Signal<bool>) -> impl IntoView {
             class="ob-pane ob-third-pane"
             data-expanded=move || (controls.wide.get() && controls.expanded_wide.get()).then_some("true")
         >
+            <Show when=move || is_workbench_route.get() && controls.wide.get() && controls.open.get()>
+                <crate::shell::layout_widths::PaneResizeHandle
+                    side=crate::shell::layout_widths::ResizeSide::ThirdPane
+                    aria_label=move || t_string!(i18n, shell.resize_workspace_pane).to_owned()
+                />
+            </Show>
             <ResponsiveSheet
                 id="run-workspace"
                 open=controls.open
@@ -251,7 +258,14 @@ pub(crate) fn WorkbenchPane(is_workbench_route: Signal<bool>) -> impl IntoView {
                                         }
                                     }
                                     aria-pressed=move || controls.expanded_wide.get().to_string()
-                                    on:click=move |_| controls.expanded_wide.update(|wide| *wide = !*wide)
+                                    on:click=move |_| {
+                                        controls.expanded_wide.update(|wide| *wide = !*wide);
+                                        if let Some(widths) = layout_widths {
+                                            widths.reset_side(
+                                                crate::shell::layout_widths::ResizeSide::ThirdPane,
+                                            );
+                                        }
+                                    }
                                 >
                                     <Show
                                         when=move || controls.expanded_wide.get()
@@ -378,7 +392,7 @@ fn CurrentRunResult(
     });
     let text = Signal::derive(move || current.get().map_or_else(String::new, |row| row.text));
     view! {
-        <code data-result-run=run.as_str().to_owned()>{run.as_str().to_owned()}</code>
+        <code class="ob-result-run-id" data-result-run=run.as_str().to_owned()>{run.as_str().to_owned()}</code>
         <p class="ob-page-intro" data-run-phase=move || format!("{:?}", phase.get())>{move || phase_label(phase.get())}</p>
         <Show
             when=move || !text.get().trim().is_empty()
@@ -455,11 +469,8 @@ pub(crate) fn install_workbench_geometry(root: NodeRef<html::Div>, controls: Wor
                     .and_then(|window| window.inner_width().ok())
                     .and_then(|value| value.as_f64())
                     .unwrap_or(0.0);
-                if let Some(element) = root.try_get().flatten() {
-                    controls.wide.set(fits_inline(
-                        viewport,
-                        element.get_bounding_client_rect().width(),
-                    ));
+                if root.try_get().flatten().is_some() {
+                    controls.wide.set(fits_inline(viewport));
                 }
             };
             update();
@@ -530,8 +541,8 @@ fn phase_label(phase: OutputPhase) -> String {
     }
 }
 
-fn fits_inline(viewport: f64, available: f64) -> bool {
-    viewport > 1100.0 && available - (viewport * 0.34).clamp(360.0, 560.0) >= 540.0
+fn fits_inline(viewport: f64) -> bool {
+    viewport > 1100.0
 }
 
 #[cfg(test)]
@@ -540,18 +551,13 @@ mod tests {
 
     #[test]
     fn side_panel_requires_frozen_breakpoint_and_real_main_width() {
-        assert!(!fits_inline(1100.0, 1100.0));
-        assert!(!fits_inline(1101.0, 815.0));
-        assert!(fits_inline(1280.0, 994.0));
-        // V53-12 Plan alpha (52px rail + 248px sidebar + 4px outer right bezel):
-        // 1280 - 52 - 248 - 4 = 976px available; 976 - 435.2 = 540.8 >= 540px.
-        assert!(fits_inline(1280.0, 976.0));
-        assert!(!fits_inline(1280.0, 975.0));
-        assert!(fits_inline(1440.0, 1154.0));
-        assert!(fits_inline(1440.0, 1136.0));
-        assert!(fits_inline(1440.0, 1030.0));
-        assert!(!fits_inline(1440.0, 1029.0));
-        assert!(fits_inline(1800.0, 1514.0));
+        assert!(!fits_inline(700.0));
+        assert!(!fits_inline(960.0));
+        assert!(!fits_inline(1100.0));
+        assert!(fits_inline(1101.0));
+        assert!(fits_inline(1280.0));
+        assert!(fits_inline(1440.0));
+        assert!(fits_inline(1800.0));
     }
 
     #[test]
