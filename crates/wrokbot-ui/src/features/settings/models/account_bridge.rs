@@ -795,6 +795,10 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
             if write_busy.get_untracked() || active_attempt.get_untracked().is_some() {
                 return;
             }
+            #[cfg(target_arch = "wasm32")]
+            let model_pref = use_context::<
+                crate::features::channels::composer::model_preference::ModelPreferenceControl,
+            >();
             write_busy.set(true);
             confirm_disconnect_id.set(None);
             feedback.set(None);
@@ -802,6 +806,9 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
             leptos::task::spawn_local(async move {
                 let result = disconnect_account_bridge_connection(&connection_id, revision).await;
                 if result.is_ok() {
+                    if let Some(pref) = model_pref {
+                        pref.clear_if_connection_matches(&connection_id);
+                    }
                     caps.bump_v2_catalog();
                 }
                 caps.reload();

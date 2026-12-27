@@ -227,7 +227,10 @@
     "tool_unrecognized": "Unrecognized tool record",
     "tool_record_error": "Record needs review",
     "tool_result_recorded": "Result recorded",
-    "tool_waiting_result": "No result recorded yet"
+    "tool_waiting_result": "No result recorded yet",
+    "unobserved_empty_output": "This run ended before output was observed. Select a model or check model services before retrying.",
+    "default_model_missing": "No default model is configured for this desktop runtime. Choose a model before sending.",
+    "auto_route_remote_conflict": "Automatic routing selected a remote assistant, which does not accept an explicit model. Clear the model selection or choose a built-in assistant."
   },
   "agents": {
     "title": "Assistants",

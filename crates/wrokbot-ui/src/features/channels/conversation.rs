@@ -681,6 +681,25 @@ fn remote_projection_is_quarantined(payload: &serde_json::Value) -> bool {
             })
 }
 
+fn has_non_empty_assistant_message_for_run(messages: &[TranscriptLine], run: &RunId) -> bool {
+    let expected_id = format!("{}:assistant", run.as_str());
+    messages.iter().any(|line| {
+        line.kind == TranscriptKind::Assistant
+            && line.id == expected_id
+            && !line.content.trim().is_empty()
+    })
+}
+
+fn should_show_unobserved_empty_output_notice(state: &ConversationState) -> bool {
+    state.terminal_notice.is_none()
+        && state.active_run_id.is_none()
+        && state.observed_run.as_ref().is_some_and(|run| {
+            run.phase == OutputPhase::UnobservedTerminal
+                && run.text.trim().is_empty()
+                && !has_non_empty_assistant_message_for_run(&state.messages, &run.run)
+        })
+}
+
 fn project_history(messages: &[ThreadHistoryMessage]) -> Vec<TranscriptLine> {
     let mut projected = Vec::<TranscriptLine>::new();
     let mut pending = BTreeMap::<String, usize>::new();
@@ -1081,6 +1100,10 @@ fn ConversationSurface(
         Signal::derive(move || agent_id.get_value()),
     );
     let caps = use_context::<RuntimeCapabilitiesDirectory>();
+    let model_pref = use_context::<
+        crate::features::channels::composer::model_preference::ModelPreferenceControl,
+    >();
+    let handoff_used_v2 = RwSignal::new(false);
     // The direct assistant submits through `SubmitThreadInput`, which accepts a v2 body
     // carrying the frozen catalog selection from any enabled v2 model source.
     let direct_model = ModelComposerV2::new(Signal::derive(move || {
@@ -1133,8 +1156,52 @@ fn ConversationSurface(
         if let Some(attempt) = resumable.get() {
             return attempt.model_selection_v2.is_some();
         }
+        if handoff_used_v2.get() {
+            return true;
+        }
         caps.is_some_and(RuntimeCapabilitiesDirectory::picker_v2_enabled)
     });
+    // Consume a matching first-turn channel handoff before preference hydration runs, while
+    // keeping unknown-write recovery barriers highest priority.
+    if !direct
+        && let ThreadRunAnchor::Channel { channel_id } = run_anchor.get_value()
+        && let Some(pref) = model_pref
+        && submissions
+            .run_unknown_for_scope(
+                thread_id.get_untracked().as_ref(),
+                &run_anchor.get_value(),
+                agent_id.get_value().as_ref(),
+            )
+            .is_none()
+        && let Some(handoff) = pref.take_channel_handoff_for(channel_id.as_str())
+    {
+        if let Some(v2) = handoff.model_selection_v2.clone() {
+            handoff_used_v2.set(true);
+            model_composer.mark_hydrated();
+            channel_model_v2.restore_selection(Some(v2), Some(handoff.agent_id.clone()));
+        } else {
+            channel_model_v2.mark_hydrated();
+            model_composer.restore_selection(
+                handoff.model_selection.clone(),
+                Some(handoff.agent_id.clone()),
+            );
+        }
+        state.update(|state| {
+            if state.observed_run.is_none() {
+                state.observed_run = Some(RunObservation::running(
+                    handoff.run_id.clone(),
+                    String::new(),
+                ));
+            }
+        });
+        if let Some(tid) = handoff
+            .thread_id
+            .clone()
+            .or_else(|| thread_id.get_untracked())
+        {
+            observed_runs.record(tid, RunObservation::running(handoff.run_id, String::new()));
+        }
+    }
     // Direct input recovery uses the same app-owned barrier as the other send entries.
     let direct_retry = Signal::derive(move || if direct { resumable.get() } else { None });
     Effect::new(move |_| {
@@ -1165,12 +1232,14 @@ fn ConversationSurface(
             direct_local_item.set(Some(intent.clone()));
         } else if intent.model_selection_v2.is_some() {
             model_composer.clear();
+            model_composer.mark_hydrated();
             channel_model_v2.restore_selection(
                 intent.model_selection_v2.clone(),
                 Some(intent.agent_id.clone()),
             );
         } else {
             channel_model_v2.clear();
+            channel_model_v2.mark_hydrated();
             model_composer.restore_selection(
                 intent.model_selection.clone(),
                 Some(intent.agent_id.clone()),
@@ -1516,8 +1585,6 @@ fn ConversationSurface(
                                 == attempt.model_selection_v2
                         {
                             skill_composer.clear();
-                            model_composer.clear();
-                            channel_model_v2.clear();
                         }
                         if current.active_run_id.is_none()
                             && action_read.same_observed_foreground(&current)
@@ -1559,8 +1626,6 @@ fn ConversationSurface(
                         && channel_model_v2.selected.get_untracked() == attempt.model_selection_v2
                     {
                         skill_composer.clear();
-                        model_composer.clear();
-                        channel_model_v2.clear();
                     }
                     resumable.set(None);
                     resumable_recovery.set(None);
@@ -1612,21 +1677,6 @@ fn ConversationSurface(
             || !channel_active
             || snapshot_error.get()
             || loading.get()
-    });
-    let ask_from_component = UnsyncCallback::new(move |(agent_id, message): (BotId, String)| {
-        if component_ask_disabled.get_untracked() || trim_ecmascript(&message).is_empty() {
-            return;
-        }
-        send_now.run(RunIntent {
-            thread_id: thread_id.get_untracked(),
-            run_id: mint_run_id(),
-            agent_id,
-            anchor: run_anchor.get_value(),
-            message,
-            selected_skill_slugs: Vec::new(),
-            model_selection: None,
-            model_selection_v2: None,
-        });
     });
     // The direct assistant accepts its input through `SubmitThreadInput`, not `BeginThreadRun`.
     // The receipt decides what the user sees: `started` enters the subscription, `queued` is
@@ -1738,6 +1788,86 @@ fn ConversationSurface(
         };
         direct_submit.run((attempt, true));
     });
+    let freeze_channel_model_for_send = move || -> Option<(Option<openmybot_contracts::model_connections::RunModelSelection>, Option<openmybot_contracts::versioned_model_selection::RunModelSelectionV2>)> {
+        let (model_selection, model_selection_v2) = if use_channel_v2.get_untracked() {
+            if let Some(model_notice) = model_notice(channel_model_v2.selection_status()) {
+                send_notice.set(Some(model_notice));
+                return None;
+            }
+            match channel_model_v2.freeze_channel() {
+                Ok(selection_v2) => (None, selection_v2),
+                Err(_) => {
+                    send_notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
+                    return None;
+                }
+            }
+        } else {
+            if let Some(model_notice) = model_notice(model_composer.selection_status()) {
+                send_notice.set(Some(model_notice));
+                return None;
+            }
+            match model_composer.freeze() {
+                Ok(selection) => (selection, None),
+                Err(_) => {
+                    send_notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
+                    return None;
+                }
+            }
+        };
+        #[cfg(target_arch = "wasm32")]
+        if let Some(caps) = caps
+            && crate::features::channels::composer::model_preference::requires_explicit_model_because_default_missing(
+                is_tauri_host(),
+                caps.status.get_untracked(),
+                caps.entry_untracked(
+                    openmybot_contracts::runtime_capabilities::RuntimeCapabilityId::AgentTools,
+                ),
+                model_support.get_untracked() == Some(true),
+                model_selection.is_some() || model_selection_v2.is_some(),
+            )
+        {
+            send_notice.set(Some(SubmissionNotice::DefaultModelMissing));
+            return None;
+        }
+        Some((model_selection, model_selection_v2))
+    };
+    let ask_from_component = UnsyncCallback::new(move |(agent_id, message): (BotId, String)| {
+        if component_ask_disabled.get_untracked() || trim_ecmascript(&message).is_empty() {
+            return;
+        }
+        if direct {
+            let Some(selection) = direct_model.freeze() else {
+                direct_notice.set(Some(DirectNotice::ModelRequired));
+                return;
+            };
+            let intent = RunIntent {
+                thread_id: thread_id.get_untracked(),
+                run_id: mint_run_id(),
+                agent_id,
+                anchor: run_anchor.get_value(),
+                message,
+                selected_skill_slugs: Vec::new(),
+                model_selection: None,
+                model_selection_v2: Some(selection),
+            };
+            direct_local_item.set(Some(intent.clone()));
+            direct_submit.run((intent, false));
+            return;
+        }
+        let Some((model_selection, model_selection_v2)) = freeze_channel_model_for_send() else {
+            return;
+        };
+        send_now.run(RunIntent {
+            thread_id: thread_id.get_untracked(),
+            run_id: mint_run_id(),
+            agent_id,
+            anchor: run_anchor.get_value(),
+            message,
+            selected_skill_slugs: Vec::new(),
+            model_selection,
+            model_selection_v2,
+        });
+    });
     let submit = UnsyncCallback::new(move |_| {
         if send_disabled.get_untracked() {
             return;
@@ -1778,30 +1908,8 @@ fn ConversationSurface(
             direct_submit.run((intent, false));
             return;
         }
-        let (model_selection, model_selection_v2) = if use_channel_v2.get_untracked() {
-            if let Some(model_notice) = model_notice(channel_model_v2.selection_status()) {
-                send_notice.set(Some(model_notice));
-                return;
-            }
-            match channel_model_v2.freeze_channel() {
-                Ok(selection_v2) => (None, selection_v2),
-                Err(_) => {
-                    send_notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
-                    return;
-                }
-            }
-        } else {
-            if let Some(model_notice) = model_notice(model_composer.selection_status()) {
-                send_notice.set(Some(model_notice));
-                return;
-            }
-            match model_composer.freeze() {
-                Ok(selection) => (selection, None),
-                Err(_) => {
-                    send_notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
-                    return;
-                }
-            }
+        let Some((model_selection, model_selection_v2)) = freeze_channel_model_for_send() else {
+            return;
         };
         let intent = RunIntent {
             thread_id: thread_id.get_untracked(),
@@ -1827,8 +1935,6 @@ fn ConversationSurface(
         queued.set(next_queue);
         if submitted_queued {
             skill_composer.clear();
-            model_composer.clear();
-            channel_model_v2.clear();
         }
         if let Some(run) = run {
             send_now.run(run);
@@ -2350,6 +2456,9 @@ fn ConversationSurface(
                         </Show>
                         <Show when=move || state.get().terminal_notice.is_some()>
                             <Notice tone=NoticeTone::Status>{move || state.get().terminal_notice.map(|notice| terminal_text(i18n.get_locale(), notice, direct))}</Notice>
+                        </Show>
+                        <Show when=move || should_show_unobserved_empty_output_notice(&state.get())>
+                            <Notice tone=NoticeTone::Caution>{move || t!(i18n, channels.unobserved_empty_output)}</Notice>
                         </Show>
                         <Show when=move || !queued.get().is_empty()><h2 class="ob-queue-heading">{move || t!(i18n, channels.queued_status)}</h2></Show>
                         <For
@@ -3347,6 +3456,47 @@ mod tests {
             mismatch[0].tool.as_ref().unwrap().error_code.as_deref(),
             Some("tool_result_mismatch")
         );
+    }
+
+    #[test]
+    fn unobserved_empty_output_notice_suppresses_non_empty_assistant_history() {
+        let run = RunId::new("run-fast");
+        let mut state = ConversationState {
+            observed_run: Some(RunObservation {
+                run: run.clone(),
+                phase: OutputPhase::UnobservedTerminal,
+                terminal_sequence: None,
+                text: String::new(),
+            }),
+            ..Default::default()
+        };
+        assert!(should_show_unobserved_empty_output_notice(&state));
+
+        // Active run or explicit terminal notice suppresses the fallback notice.
+        state.active_run_id = Some(run.clone());
+        assert!(!should_show_unobserved_empty_output_notice(&state));
+        state.active_run_id = None;
+        state.terminal_notice = Some(TerminalNotice::Failed);
+        assert!(!should_show_unobserved_empty_output_notice(&state));
+        state.terminal_notice = None;
+
+        // Exact `<run_id>:assistant` with non-empty text suppresses false empty-output warning.
+        state.messages = project_history(&[ThreadHistoryMessage {
+            id: "run-fast:assistant".into(),
+            role: ThreadHistoryRole::Assistant,
+            content: "Completed quickly.".into(),
+            selected_skill_slugs: Vec::new(),
+            agent_id: Some(BotId::new("bot-1")),
+            tool_call_id: None,
+            tool_name: None,
+            tool_error_code: None,
+            tool_calls: None,
+        }]);
+        assert!(!should_show_unobserved_empty_output_notice(&state));
+
+        // Empty `<run_id>:assistant` does NOT suppress the warning.
+        state.messages[0].content = "   ".into();
+        assert!(should_show_unobserved_empty_output_notice(&state));
     }
 
     #[test]

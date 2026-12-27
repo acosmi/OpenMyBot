@@ -527,6 +527,7 @@ pub fn AppLayout(children: Children) -> impl IntoView {
     BotWork::provide();
     crate::features::channels::thread_history_deletion::ThreadHistoryDeletionControl::provide();
     ShellAccount::provide();
+    crate::features::channels::composer::model_preference::ModelPreferenceControl::provide();
     RailShortcutsControl::provide();
     OnboardingControl::provide();
     let login_gate = WorkspaceLoginGateControl::provide();

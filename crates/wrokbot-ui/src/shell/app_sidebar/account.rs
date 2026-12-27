@@ -92,10 +92,16 @@ impl ShellAccount {
         }
         self.sign_out_pending.set(true);
         self.sign_out_error.set(false);
+        let model_pref = use_context::<
+            crate::features::channels::composer::model_preference::ModelPreferenceControl,
+        >();
         #[cfg(target_arch = "wasm32")]
         leptos::task::spawn_local_scoped_with_cancellation(async move {
             match sign_out_current_session().await {
                 Ok(()) => {
+                    if let Some(pref) = model_pref {
+                        pref.clear_stored();
+                    }
                     if let Some(window) = web_sys::window() {
                         _ = window.location().set_href("/sign");
                     }
@@ -108,6 +114,7 @@ impl ShellAccount {
         });
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let _ = model_pref;
             self.sign_out_pending.set(false);
             self.sign_out_error.set(true);
         }

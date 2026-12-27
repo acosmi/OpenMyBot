@@ -3,6 +3,7 @@
 pub(crate) mod controls;
 pub(crate) mod draft;
 pub(crate) mod model_intents;
+pub(crate) mod model_preference;
 pub(crate) mod models;
 pub(crate) mod presentation;
 pub(crate) mod queue;

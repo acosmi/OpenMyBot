@@ -227,7 +227,10 @@
     "tool_unrecognized": "无法识别的工具记录",
     "tool_record_error": "记录需要复核",
     "tool_result_recorded": "结果已记录",
-    "tool_waiting_result": "尚无已记录结果"
+    "tool_waiting_result": "尚无已记录结果",
+    "unobserved_empty_output": "本轮运行在观察到输出前已结束。请先确认所选模型或模型服务状态后再重试。",
+    "default_model_missing": "当前桌面环境未配置默认模型，请先选择一个模型后再发送。",
+    "auto_route_remote_conflict": "自动路由命中了远程助手，该助手不支持显式指定模型。请切回由助手配置决定，或改选内置助手。"
   },
   "agents": {
     "title": "助手",

@@ -53,6 +53,10 @@ pub(crate) struct StartAttempt {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SubmissionNotice {
     ModelAgentConflict,
+    #[cfg(any(target_arch = "wasm32", test))]
+    AutoRouteRemoteConflict,
+    #[cfg(any(target_arch = "wasm32", test))]
+    DefaultModelMissing,
     ModelSelectionUnavailable,
     #[cfg(any(target_arch = "wasm32", test))]
     Conflict,
@@ -75,27 +79,46 @@ pub(crate) const fn model_notice(status: ModelSelectionStatus) -> Option<Submiss
     }
 }
 
+fn resolve_submission_notice_kind(
+    notice: SubmissionNotice,
+    model_status: ModelSelectionStatus,
+) -> Option<SubmissionNotice> {
+    match notice {
+        SubmissionNotice::ModelAgentConflict
+            if model_notice(model_status) != Some(SubmissionNotice::ModelAgentConflict) =>
+        {
+            None
+        }
+        SubmissionNotice::ModelSelectionUnavailable
+            if model_notice(model_status) != Some(SubmissionNotice::ModelSelectionUnavailable) =>
+        {
+            None
+        }
+        other => Some(other),
+    }
+}
+
 /// The status-slot notice of the last refused submission. A model refusal shows only while the
-/// model choice still has that problem.
+/// model choice still has that problem, while auto-route remote conflict and missing default
+/// model notices remain unconditionally visible.
 pub(crate) fn submission_slot_notice(
     i18n: leptos_i18n::I18nContext<crate::i18n::Locale>,
     notice: Option<SubmissionNotice>,
     model_status: ModelSelectionStatus,
     _show_channels: UnsyncCallback<()>,
 ) -> Option<SlotNotice> {
-    let text = match notice? {
-        SubmissionNotice::ModelAgentConflict
-            if model_notice(model_status) == Some(SubmissionNotice::ModelAgentConflict) =>
-        {
-            t_string!(i18n, channels.model_agent_conflict)
-        }
-        SubmissionNotice::ModelSelectionUnavailable
-            if model_notice(model_status) == Some(SubmissionNotice::ModelSelectionUnavailable) =>
-        {
+    let text = match resolve_submission_notice_kind(notice?, model_status)? {
+        SubmissionNotice::ModelAgentConflict => t_string!(i18n, channels.model_agent_conflict),
+        SubmissionNotice::ModelSelectionUnavailable => {
             t_string!(i18n, channels.model_selection_unavailable)
         }
-        SubmissionNotice::ModelAgentConflict | SubmissionNotice::ModelSelectionUnavailable => {
-            return None;
+        #[cfg(any(target_arch = "wasm32", test))]
+        SubmissionNotice::AutoRouteRemoteConflict => {
+            t_string!(i18n, channels.auto_route_remote_conflict)
+        }
+        #[cfg(any(target_arch = "wasm32", test))]
+        SubmissionNotice::DefaultModelMissing => {
+            t_string!(i18n, channels.default_model_missing)
         }
         #[cfg(any(target_arch = "wasm32", test))]
         SubmissionNotice::Conflict => t_string!(i18n, channels.submit_conflict),
@@ -466,10 +489,12 @@ pub fn ChannelNewPage() -> impl IntoView {
             skill_composer.selected.set(intent.selected_skill_slugs);
             if intent.model_selection_v2.is_some() {
                 model_composer.clear();
+                model_composer.mark_hydrated();
                 model_composer_v2
                     .restore_selection(intent.model_selection_v2, Some(intent.agent_id));
             } else {
                 model_composer_v2.clear();
+                model_composer_v2.mark_hydrated();
                 model_composer.restore_selection(intent.model_selection, Some(intent.agent_id));
             }
         }
@@ -485,12 +510,14 @@ pub fn ChannelNewPage() -> impl IntoView {
                 .set(intent.selected_skill_slugs.clone());
             if intent.model_selection_v2.is_some() {
                 model_composer.clear();
+                model_composer.mark_hydrated();
                 model_composer_v2.restore_selection(
                     intent.model_selection_v2.clone(),
                     Some(intent.agent_id.clone()),
                 );
             } else {
                 model_composer_v2.clear();
+                model_composer_v2.mark_hydrated();
                 model_composer.restore_selection(
                     intent.model_selection.clone(),
                     Some(intent.agent_id.clone()),
@@ -562,6 +589,16 @@ pub fn ChannelNewPage() -> impl IntoView {
         let Some(agent_id) = agent_id else {
             return;
         };
+        let builtin_target = directory.agents.with_untracked(|agents| {
+            agents
+                .iter()
+                .find(|profile| profile.id.as_str() == agent_id && profile.endpoint.is_none())
+                .map(|profile| profile.id.clone())
+        });
+        if let Some(target_id) = builtin_target {
+            model_composer.rebind_local_agent(Some(target_id.clone()));
+            model_composer_v2.rebind_local_agent(Some(target_id));
+        }
         if let Ok(href) = channel_new_href(&agent_id) {
             select_navigate(&href, Default::default());
         }
@@ -583,6 +620,10 @@ pub fn ChannelNewPage() -> impl IntoView {
     });
     #[cfg(target_arch = "wasm32")]
     let send_navigate = navigate;
+    #[cfg(target_arch = "wasm32")]
+    let model_pref = use_context::<super::composer::model_preference::ModelPreferenceControl>();
+    #[cfg(target_arch = "wasm32")]
+    let observed_runs = use_context::<super::run_observation::ObservedRunDirectory>();
     #[cfg(not(target_arch = "wasm32"))]
     let _ = navigate;
     let send = UnsyncCallback::new(move |()| {
@@ -626,6 +667,21 @@ pub fn ChannelNewPage() -> impl IntoView {
                     }
                 }
             };
+            #[cfg(target_arch = "wasm32")]
+            if let Some(caps) = caps
+                && super::composer::model_preference::requires_explicit_model_because_default_missing(
+                    crate::api::desktop_transport::is_tauri_host(),
+                    caps.status.get_untracked(),
+                    caps.entry_untracked(
+                        openmybot_contracts::runtime_capabilities::RuntimeCapabilityId::AgentTools,
+                    ),
+                    profile.endpoint.is_none(),
+                    model_selection.is_some() || model_selection_v2.is_some(),
+                )
+            {
+                notice.set(Some(SubmissionNotice::DefaultModelMissing));
+                return;
+            }
             Some((
                 profile,
                 message,
@@ -661,9 +717,35 @@ pub fn ChannelNewPage() -> impl IntoView {
             });
             match execute_start_attempt(attempt, retry_unknown).await {
                 Ok(started) => {
-                    resumable.set(Some(started.attempt));
+                    resumable.set(Some(started.attempt.clone()));
                     match channel_route_href(started.channel.id.as_str()) {
                         Ok(href) => {
+                            if let Some(pref) = model_pref {
+                                pref.set_channel_handoff(
+                                    super::composer::model_preference::ChannelStartHandoff {
+                                        channel_id: started.channel.id.as_str().to_owned(),
+                                        thread_id: started.channel.thread_id.clone(),
+                                        run_id: started.attempt.run_id.clone(),
+                                        agent_id: started.attempt.agent_id.clone(),
+                                        model_selection: started.attempt.model_selection.clone(),
+                                        model_selection_v2: started
+                                            .attempt
+                                            .model_selection_v2
+                                            .clone(),
+                                    },
+                                );
+                            }
+                            if let (Some(runs), Some(tid)) =
+                                (observed_runs, started.channel.thread_id.clone())
+                            {
+                                runs.record(
+                                    tid,
+                                    super::run_observation::RunObservation::running(
+                                        started.attempt.run_id.clone(),
+                                        String::new(),
+                                    ),
+                                );
+                            }
                             if let (Some(token), Some(_ack)) =
                                 (started.handoff, started.ack.as_ref())
                             {
@@ -1038,5 +1120,44 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn submission_slot_notice_keeps_auto_route_conflict_and_default_missing_unfiltered() {
+        assert_eq!(
+            resolve_submission_notice_kind(
+                SubmissionNotice::ModelAgentConflict,
+                ModelSelectionStatus::Ready
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_submission_notice_kind(
+                SubmissionNotice::ModelAgentConflict,
+                ModelSelectionStatus::AgentConflict
+            ),
+            Some(SubmissionNotice::ModelAgentConflict)
+        );
+        assert_eq!(
+            resolve_submission_notice_kind(
+                SubmissionNotice::ModelSelectionUnavailable,
+                ModelSelectionStatus::AgentDefault
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_submission_notice_kind(
+                SubmissionNotice::AutoRouteRemoteConflict,
+                ModelSelectionStatus::Ready
+            ),
+            Some(SubmissionNotice::AutoRouteRemoteConflict)
+        );
+        assert_eq!(
+            resolve_submission_notice_kind(
+                SubmissionNotice::DefaultModelMissing,
+                ModelSelectionStatus::AgentDefault
+            ),
+            Some(SubmissionNotice::DefaultModelMissing)
+        );
     }
 }

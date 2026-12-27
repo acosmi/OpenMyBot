@@ -227,7 +227,10 @@
     "tool_unrecognized": "未認識のツール記録",
     "tool_record_error": "記録の確認が必要",
     "tool_result_recorded": "結果を記録済み",
-    "tool_waiting_result": "結果はまだ記録されていません"
+    "tool_waiting_result": "結果はまだ記録されていません",
+    "unobserved_empty_output": "出力を確認する前にこの実行は終了しました。再試行する前にモデルまたはモデルサービスの状態を確認してください。",
+    "default_model_missing": "このデスクトップ環境には既定モデルが設定されていません。送信する前にモデルを選択してください。",
+    "auto_route_remote_conflict": "自動ルーティングでリモートアシスタントが選択されたため、明示的なモデル指定はできません。モデル指定を解除するか、内蔵アシスタントを選択してください。"
   },
   "agents": {
     "title": "アシスタント",
