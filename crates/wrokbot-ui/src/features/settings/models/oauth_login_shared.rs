@@ -8,8 +8,10 @@
 
 use leptos::prelude::*;
 
-use crate::i18n::{t, use_i18n};
-use crate::primitives::{Button, ButtonSize, ButtonVariant};
+use crate::i18n::{Locale, t, t_string, td_string, use_i18n};
+use crate::primitives::{
+    Button, ButtonSize, ButtonVariant, Notice, NoticePresentation, NoticeTone,
+};
 use crate::runtime_capabilities::{
     RuntimeCapabilitiesDirectory, SourceSurfacePolicy, capability_reason_text,
 };
@@ -251,6 +253,201 @@ pub(crate) fn relogin_needs_repick(
     refreshed_revision.is_none_or(|revision| revision != prior.revision)
 }
 
+/// Split a sanitized `"Display · email@example.com"` summary into primary and secondary labels
+/// without assuming any undocumented separate email DTO field (`UI spec v5.3` §8.1).
+#[inline(never)]
+#[must_use]
+pub(crate) fn split_connection_summary(raw: &str) -> (&str, Option<&str>) {
+    if let Some((left, right)) = raw.split_once(" · ") {
+        let primary = left.trim();
+        let secondary = right.trim();
+        if !primary.is_empty() && !secondary.is_empty() {
+            return (primary, Some(secondary));
+        }
+    }
+    (raw.trim(), None)
+}
+
+/// True iff `value` is a canonical 36-byte UUID (`8-4-4-4-12` ASCII hex), used to tuck internal
+/// UUID model/connection identifiers into technical disclosures instead of primary headings.
+#[inline(never)]
+#[must_use]
+pub(crate) fn looks_like_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(idx, &b)| match idx {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
+}
+
+/// Case-insensitive substring matcher for model catalog search inputs.
+#[inline(never)]
+#[must_use]
+pub(crate) fn catalog_query_matches(query: &str, name: &str, model: &str, meta: &str) -> bool {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    name.to_lowercase().contains(&needle)
+        || model.to_lowercase().contains(&needle)
+        || meta.to_lowercase().contains(&needle)
+}
+
+/// Flat, source-agnostic model row rendered by [`ModelCatalogDisclosure`] to share a single
+/// collapsible/searchable catalog view across SDK Gateway and Account Bridge without duplicating
+/// generic Leptos view trees.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CatalogRowView {
+    pub(super) title: String,
+    pub(super) raw_model: String,
+    pub(super) tag: Option<&'static str>,
+    pub(super) meta: String,
+    pub(super) dot_tone: &'static str,
+    pub(super) status_label: &'static str,
+}
+
+/// Shared non-generic collapsed technical details disclosure (`UI spec v5.3` §8.1).
+#[inline(never)]
+pub(super) fn render_connection_tech_details(
+    locale: Locale,
+    connection_id: String,
+    revision: i64,
+) -> AnyView {
+    let summary = td_string!(locale, models.technical_details);
+    let rev_text = td_string!(locale, bot_work.pending_model_revision, revision = revision);
+    view! {
+        <details class="ob-advanced-disclosure">
+            <summary>{summary}</summary>
+            <div class="ob-compact-row-meta">
+                <code class="text-xs font-mono text-fg-secondary">{connection_id}</code>
+                <span>"·"</span>
+                <span>{rev_text}</span>
+            </div>
+        </details>
+    }
+    .into_any()
+}
+
+#[inline(never)]
+fn render_catalog_rows(
+    rows: &[CatalogRowView],
+    query: &str,
+    empty_text: &'static str,
+    no_match_text: &'static str,
+) -> AnyView {
+    if rows.is_empty() {
+        return view! {
+            <div class="ob-model-card-row">
+                <p class="text-xs text-fg-muted m-0">{empty_text}</p>
+            </div>
+        }
+        .into_any();
+    }
+    let matched: Vec<CatalogRowView> = rows
+        .iter()
+        .filter(|row| catalog_query_matches(query, &row.title, &row.raw_model, &row.meta))
+        .cloned()
+        .collect();
+    if matched.is_empty() {
+        return view! {
+            <div class="ob-model-card-row">
+                <p class="text-xs text-fg-muted m-0">{no_match_text}</p>
+            </div>
+        }
+        .into_any();
+    }
+    view! {
+        <div class="ob-model-catalog-list">
+            {matched
+                .into_iter()
+                .map(|row| {
+                    let title_attr = row.raw_model.clone();
+                    let slug = (!looks_like_uuid(&row.raw_model) && row.raw_model != row.title)
+                        .then_some(row.raw_model);
+                    view! {
+                        <div class="ob-model-card-row" title=title_attr>
+                            <div class="ob-compact-row-main">
+                                <div class="flex flex-wrap items-center gap-2 min-w-0">
+                                    <strong class="text-sm font-semibold text-fg truncate">{row.title}</strong>
+                                    {slug.map(|s| view! { <code class="text-xs font-mono text-fg-muted">{s}</code> })}
+                                    {row.tag.map(|label| view! { <span class="text-xs text-fg-secondary">{label}</span> })}
+                                </div>
+                                <div class="ob-compact-row-meta">{row.meta}</div>
+                            </div>
+                            <span class="inline-flex items-center gap-1 text-xs text-fg-secondary">
+                                <span class="ob-status-dot" data-tone=row.dot_tone aria-hidden="true" />
+                                <span>{row.status_label}</span>
+                            </span>
+                        </div>
+                    }
+                })
+                .collect_view()}
+        </div>
+    }
+    .into_any()
+}
+
+/// Shared non-generic stack of inline notices (replaces 5+ `<Show><Notice>` monomorphizations).
+#[inline(never)]
+pub(super) fn render_inline_notices(items: Vec<(NoticeTone, String)>) -> AnyView {
+    if items.is_empty() {
+        return ().into_any();
+    }
+    view! {
+        {items
+            .into_iter()
+            .map(|(tone, text)| {
+                view! {
+                    <Notice tone=tone presentation=NoticePresentation::Inline>{text}</Notice>
+                }
+            })
+            .collect_view()}
+    }
+    .into_any()
+}
+
+/// Shared non-generic collapsible and searchable model catalog card (`UI spec v5.3` §8.1).
+#[inline(never)]
+pub(super) fn render_model_catalog_disclosure(
+    title: Signal<&'static str>,
+    empty_text: Signal<&'static str>,
+    rows: Signal<Vec<CatalogRowView>>,
+) -> AnyView {
+    let i18n = use_i18n();
+    let query = RwSignal::new(String::new());
+
+    view! {
+        <details class="ob-model-card">
+            <summary class="ob-model-catalog-summary">
+                <span>{move || title.get()}</span>
+                <span class="text-xs text-fg-muted">
+                    {move || td_string!(i18n.get_locale(), models.catalog_count, count = rows.with(Vec::len))}
+                </span>
+            </summary>
+            <div class="ob-model-card-head" hidden=move || rows.with(Vec::is_empty)>
+                <input
+                    type="search"
+                    class="ob-input"
+                    prop:value=move || query.get()
+                    aria-label=move || t_string!(i18n, models.catalog_search_placeholder).to_owned()
+                    placeholder=move || t_string!(i18n, models.catalog_search_placeholder).to_owned()
+                    on:input=move |ev| query.set(event_target_value(&ev))
+                />
+            </div>
+            {move || {
+                let q = query.get();
+                let empty = empty_text.get();
+                let no_match = t_string!(i18n, models.catalog_search_empty);
+                rows.with(|list| render_catalog_rows(list, &q, empty, no_match))
+            }}
+        </details>
+    }
+    .into_any()
+}
+
 /// Render the non-interactive capability states shared by SDK gateway and Account Bridge sections.
 ///
 /// Returns `None` when `policy` is `SourceSurfacePolicy::Interactive`, signaling the caller to
@@ -349,5 +546,31 @@ mod tests {
             evaluate_adaptive_poll_timing(expires_nanos, past_grace_ms, true, false),
             PollTiming::StopTimedOut
         );
+    }
+
+    #[test]
+    fn summary_splitter_uuid_detector_and_catalog_search_work() {
+        assert_eq!(
+            split_connection_summary("Alice · alice@example.com"),
+            ("Alice", Some("alice@example.com"))
+        );
+        assert_eq!(split_connection_summary("Personal"), ("Personal", None));
+        assert!(looks_like_uuid("13f7776c-0af9-4083-8958-2d18f584f633"));
+        assert!(!looks_like_uuid("gpt-5"));
+        assert!(!looks_like_uuid("13f7776c-0af9-4083-8958-2d18f584f63z"));
+        assert!(catalog_query_matches("", "GLM-5.2", "uuid", "Anthropic"));
+        assert!(catalog_query_matches("glm", "GLM-5.2", "uuid", "Anthropic"));
+        assert!(catalog_query_matches(
+            "anthropic",
+            "GLM-5.2",
+            "uuid",
+            "Anthropic"
+        ));
+        assert!(!catalog_query_matches(
+            "qwen",
+            "GLM-5.2",
+            "uuid",
+            "Anthropic"
+        ));
     }
 }

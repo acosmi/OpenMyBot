@@ -20,7 +20,10 @@ use crate::primitives::{
 };
 use crate::shell::AppSidebar;
 use crate::shell::app_sidebar::{AccountMenu, ShellAccount, use_shell_account};
-use crate::shell::onboarding::{OnboardingControl, OnboardingModal, use_onboarding};
+use crate::shell::onboarding::{
+    OnboardingControl, OnboardingModal, WorkspaceLoginGate, WorkspaceLoginGateControl,
+    WorkspaceSyncBanner, use_onboarding,
+};
 
 /// Pure UI `localStorage` key storing the ordered closed-enum IDs of pinned Zone 1 tool shortcuts.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -526,6 +529,7 @@ pub fn AppLayout(children: Children) -> impl IntoView {
     ShellAccount::provide();
     RailShortcutsControl::provide();
     OnboardingControl::provide();
+    WorkspaceLoginGateControl::provide();
     provide_context(ShellTitle(RwSignal::new(Vec::new())));
 
     let controls = WorkspaceControls::new();
@@ -590,6 +594,7 @@ pub fn AppLayout(children: Children) -> impl IntoView {
                             </Show>
                         </header>
                         <main id="main-content" class="ob-main" tabindex="-1">
+                            <WorkspaceSyncBanner />
                             {children()}
                         </main>
                     </div>
@@ -599,6 +604,7 @@ pub fn AppLayout(children: Children) -> impl IntoView {
             <crate::features::agents::NewBotModal />
             <crate::features::channels::thread_history_deletion::ThreadHistoryDeletionDialog />
             <RailShortcutsDialog />
+            <WorkspaceLoginGate />
             <OnboardingModal />
             <crate::local_confirmation::LocalConfirmationDialog />
         </SidebarProvider>

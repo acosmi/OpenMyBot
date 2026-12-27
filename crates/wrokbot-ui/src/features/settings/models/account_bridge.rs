@@ -24,9 +24,12 @@ use super::oauth_login_shared::LOGIN_EXPIRY_GRACE_MS;
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) use super::oauth_login_shared::LOGIN_POLL_INTERVAL_MS;
 pub(crate) use super::oauth_login_shared::ReloginPrior;
+use super::oauth_login_shared::{
+    CatalogRowView, ReadStatus, render_connection_tech_details, render_inline_notices,
+    render_model_catalog_disclosure, render_non_interactive_capability_gate,
+};
 #[cfg(any(target_arch = "wasm32", test))]
 use super::oauth_login_shared::{PollTiming, evaluate_poll_timing, relogin_needs_repick};
-use super::oauth_login_shared::{ReadStatus, render_non_interactive_capability_gate};
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::api::ApiError;
 #[cfg(target_arch = "wasm32")]
@@ -36,15 +39,14 @@ use crate::api::{
     list_all_account_bridge_model_catalog, refresh_account_bridge_model_catalog,
 };
 use crate::features::bot_threads::model::image_input_label;
-use crate::features::layout::{PageActions, PageEmpty, PageRows};
+use crate::features::layout::PageEmpty;
 use crate::i18n::{Locale, t, t_string, td_string, use_i18n};
 use crate::icons::Icon;
 #[cfg(target_arch = "wasm32")]
 use crate::primitives::timing::schedule_timeout;
 use crate::primitives::{
-    Badge, BadgeTone, Button, ButtonSize, ButtonVariant, CopyButton, Field, IconSize, IconView,
-    Input, InputType, Label, Notice, NoticePresentation, NoticeTone, Select, SelectContent,
-    SelectItem, SelectTrigger,
+    CopyButton, Field, IconSize, IconView, Input, InputType, Label, Notice, NoticeTone, Select,
+    SelectContent, SelectItem, SelectTrigger,
 };
 use crate::runtime_capabilities::{
     RuntimeCapabilitiesDirectory, SourceSurfacePolicy, source_surface_policy,
@@ -314,25 +316,27 @@ fn feedback_text(locale: Locale, feedback: &BridgeFeedback) -> String {
     }
 }
 
-fn connection_state_badge(
+fn connection_state_indicator(
     locale: Locale,
     state: AccountBridgeConnectionState,
-) -> (BadgeTone, &'static str) {
+    enabled: bool,
+) -> (&'static str, &'static str) {
+    if !enabled {
+        return ("muted", td_string!(locale, models.disabled));
+    }
     match state {
-        AccountBridgeConnectionState::Ready => (
-            BadgeTone::Success,
-            td_string!(locale, models.bridge_state_ready),
-        ),
-        AccountBridgeConnectionState::Missing => (
-            BadgeTone::Neutral,
-            td_string!(locale, models.bridge_state_missing),
-        ),
+        AccountBridgeConnectionState::Ready => {
+            ("ready", td_string!(locale, models.bridge_state_ready))
+        }
+        AccountBridgeConnectionState::Missing => {
+            ("muted", td_string!(locale, models.bridge_state_missing))
+        }
         AccountBridgeConnectionState::RotationPending => (
-            BadgeTone::Info,
+            "caution",
             td_string!(locale, models.bridge_state_rotation_pending),
         ),
         AccountBridgeConnectionState::AuthRequired => (
-            BadgeTone::Caution,
+            "caution",
             td_string!(locale, models.bridge_state_auth_required),
         ),
     }
@@ -415,7 +419,7 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
         connections_status.set(ReadStatus::Loading);
         catalog_status.set(ReadStatus::Loading);
         #[cfg(target_arch = "wasm32")]
-        leptos::task::spawn_local_scoped_with_cancellation(async move {
+        leptos::task::spawn_local(async move {
             let conn_result = list_account_bridge_connections().await;
             let cat_result = list_all_account_bridge_model_catalog().await;
             if read_epoch.try_get_untracked() != Some(epoch) {
@@ -460,7 +464,7 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
     let finalize_completed = UnsyncCallback::new(move |completed_id: String| {
         let prior = relogin_prior.get_untracked();
         relogin_prior.set(None);
-        leptos::task::spawn_local_scoped_with_cancellation(async move {
+        leptos::task::spawn_local(async move {
             // Backend `get_login` performs the sole bounded initial catalog sync right after
             // `complete_login_attempt` succeeds (`spec revision R495`). Never auto-POST
             // `/model-catalog/refresh` here because external OAuth focus-loss clears fresh window
@@ -468,11 +472,13 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
             if let Ok(list) = list_account_bridge_connections().await
                 && relogin_requires_repick(prior.as_ref(), &list.connections, &completed_id)
             {
-                repick_notice.set(true);
+                _ = repick_notice.try_set(true);
             }
             caps.bump_v2_catalog();
             caps.reload();
-            reload_all.run(());
+            if read_epoch.try_get_untracked().is_some() {
+                reload_all.run(());
+            }
         });
     });
 
@@ -626,8 +632,11 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
             relogin_prior.set(prior);
             feedback.set(None);
             #[cfg(target_arch = "wasm32")]
-            leptos::task::spawn_local_scoped_with_cancellation(async move {
+            leptos::task::spawn_local(async move {
                 let result = begin_account_bridge_login(input).await;
+                if read_epoch.try_get_untracked().is_none() {
+                    return;
+                }
                 write_busy.set(false);
                 match result {
                     Ok(attempt) => {
@@ -693,8 +702,11 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
         let cancel_epoch = poll_epoch.get_untracked().saturating_add(1);
         poll_epoch.set(cancel_epoch);
         #[cfg(target_arch = "wasm32")]
-        leptos::task::spawn_local_scoped_with_cancellation(async move {
+        leptos::task::spawn_local(async move {
             let result = cancel_account_bridge_login(&current.attempt_id).await;
+            if read_epoch.try_get_untracked().is_none() {
+                return;
+            }
             write_busy.set(false);
             if should_clear_active_attempt_on_cancel(&result) {
                 active_attempt.set(None);
@@ -748,20 +760,25 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
         write_busy.set(true);
         feedback.set(None);
         #[cfg(target_arch = "wasm32")]
-        leptos::task::spawn_local_scoped_with_cancellation(async move {
+        leptos::task::spawn_local(async move {
             let result = refresh_account_bridge_model_catalog(&connection_id, revision).await;
+            if result.is_ok() {
+                caps.bump_v2_catalog();
+            }
+            caps.reload();
+            if read_epoch.try_get_untracked().is_none() {
+                return;
+            }
             write_busy.set(false);
             match result {
                 Ok(receipt) => {
                     feedback.set(Some(BridgeFeedback::CatalogRefreshed(receipt)));
-                    caps.bump_v2_catalog();
                 }
                 Err(error) => {
                     crate::local_confirmation::prompt_if_required(local_confirmation, error);
                     feedback.set(Some(write_error_feedback(error)));
                 }
             }
-            caps.reload();
             reload_all.run(());
         });
         #[cfg(not(target_arch = "wasm32"))]
@@ -781,22 +798,27 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
             confirm_disconnect_id.set(None);
             feedback.set(None);
             #[cfg(target_arch = "wasm32")]
-            leptos::task::spawn_local_scoped_with_cancellation(async move {
+            leptos::task::spawn_local(async move {
                 let result = disconnect_account_bridge_connection(&connection_id, revision).await;
+                if result.is_ok() {
+                    caps.bump_v2_catalog();
+                }
+                caps.reload();
+                if read_epoch.try_get_untracked().is_none() {
+                    return;
+                }
                 write_busy.set(false);
                 match result {
                     Ok(disconnected) => {
                         feedback.set(Some(disconnect_receipt_feedback(
                             disconnected.remote_revocation,
                         )));
-                        caps.bump_v2_catalog();
                     }
                     Err(error) => {
                         crate::local_confirmation::prompt_if_required(local_confirmation, error);
                         feedback.set(Some(write_error_feedback(error)));
                     }
                 }
-                caps.reload();
                 reload_all.run(());
             });
             #[cfg(not(target_arch = "wasm32"))]
@@ -835,384 +857,381 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
             None,
         ));
     });
+    let catalog_rows = Signal::derive(move || {
+        let locale = i18n.get_locale();
+        let unpriced = td_string!(locale, models.unpriced_badge);
+        catalog
+            .get()
+            .into_iter()
+            .map(|entry| {
+                let mut parts = vec![connector_label(locale, entry.connector)];
+                if let Some(img) = image_input_label(locale, entry.image_input) {
+                    parts.push(img);
+                }
+                parts.push(unpriced);
+                let dot_tone = if entry.retired {
+                    "caution"
+                } else if entry.enabled {
+                    "ready"
+                } else {
+                    "muted"
+                };
+                let status_label = if entry.retired {
+                    td_string!(locale, models.bridge_retired)
+                } else if entry.enabled {
+                    td_string!(locale, models.enabled)
+                } else {
+                    td_string!(locale, models.disabled)
+                };
+                CatalogRowView {
+                    title: entry.name,
+                    raw_model: entry.model,
+                    tag: None,
+                    meta: parts.join(" · "),
+                    dot_tone,
+                    status_label,
+                }
+            })
+            .collect::<Vec<_>>()
+    });
 
     view! {
-        <Show when=move || matches!(policy.get(), SourceSurfacePolicy::Interactive { source_unproven: true, .. })>
-            <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
-                {move || t!(i18n, models.bridge_source_unproven_banner)}
-            </Notice>
-        </Show>
-        <PageActions>
-            <p class="text-sm text-fg-muted m-0">{move || t!(i18n, models.bridge_description)}</p>
-            <div class="ob-compact-row-actions">
-                <Button
-                    variant=ButtonVariant::Chip
-                    size=ButtonSize::Small
-                    disabled=Signal::derive(move || reading.get() || write_busy.get())
-                    on_activate=move |_| {
-                        caps.reload();
-                        reload_all.run(());
-                    }
-                >
-                    <IconView icon=Icon::RefreshCw size=IconSize::Inline />
-                    {move || t!(i18n, models.refresh)}
-                </Button>
+        {move || {
+            let locale = i18n.get_locale();
+            let mut items = Vec::new();
+            if matches!(policy.get(), SourceSurfacePolicy::Interactive { source_unproven: true, .. }) {
+                items.push((NoticeTone::Caution, td_string!(locale, models.bridge_source_unproven_banner).to_owned()));
+            }
+            if matches!(policy.get(), SourceSurfacePolicy::Interactive { provider_unproven: true, .. }) {
+                items.push((NoticeTone::Caution, td_string!(locale, models.bridge_provider_unproven_note).to_owned()));
+            }
+            if matches!(policy.get(), SourceSurfacePolicy::Interactive { provider_expired: true, .. }) {
+                items.push((NoticeTone::Caution, td_string!(locale, models.bridge_provider_expired_note).to_owned()));
+            }
+            if repick_notice.get() {
+                items.push((NoticeTone::Caution, td_string!(locale, models.bridge_relogin_repick).to_owned()));
+            }
+            if let Some(item) = feedback.get() {
+                items.push((feedback_tone(&item), feedback_text(locale, &item)));
+            }
+            render_inline_notices(items)
+        }}
+
+        <div class="ob-model-card">
+            <div class="ob-model-card-head">
+                <p class="text-xs text-fg-muted m-0">{move || t!(i18n, models.bridge_description)}</p>
+                <div class="ob-compact-row-actions">
+                    <button
+                        type="button"
+                        class="ob-button"
+                        data-variant="chip"
+                        data-size="sm"
+                        disabled=move || reading.get() || write_busy.get()
+                        on:click=move |_| {
+                            caps.reload();
+                            reload_all.run(());
+                        }
+                    >
+                        <IconView icon=Icon::RefreshCw size=IconSize::Inline />
+                        {move || t!(i18n, models.refresh)}
+                    </button>
+                </div>
             </div>
-        </PageActions>
 
-        <Show when=move || matches!(policy.get(), SourceSurfacePolicy::Interactive { provider_unproven: true, .. })>
-            <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
-                {move || t!(i18n, models.bridge_provider_unproven_note)}
-            </Notice>
-        </Show>
-        <Show when=move || matches!(policy.get(), SourceSurfacePolicy::Interactive { provider_expired: true, .. })>
-            <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
-                {move || t!(i18n, models.bridge_provider_expired_note)}
-            </Notice>
-        </Show>
-        <Show when=move || repick_notice.get()>
-            <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
-                {move || t!(i18n, models.bridge_relogin_repick)}
-            </Notice>
-        </Show>
-        <Show when=move || feedback.get().is_some()>
-            {move || feedback.get().map(|item| {
-                let tone = feedback_tone(&item);
-                view! {
-                    <Notice tone=tone presentation=NoticePresentation::Inline>
-                        {move || feedback_text(i18n.get_locale(), &item)}
-                    </Notice>
-                }
-            })}
-        </Show>
-
-        <Show when=move || login_in_progress.get()>
             {move || active_attempt.get().map(|attempt| {
                 let connector = attempt.connector;
                 let challenge = attempt.challenge;
+                let locale = i18n.get_locale();
                 view! {
-                    <div class="ob-compact-row" role="status">
+                    <div class="ob-model-card-row" role="status">
                         <div class="ob-compact-row-main">
                             <div class="flex flex-wrap items-center gap-2 min-w-0">
-                                <Badge tone=BadgeTone::Info>
-                                    {move || connector_label(i18n.get_locale(), connector)}
-                                </Badge>
-                                <span class="text-sm text-fg">
-                                    {move || t!(i18n, models.bridge_login_pending)}
+                                <span class="inline-flex items-center gap-1 text-xs text-fg-secondary">
+                                    <span class="ob-status-dot" data-tone="caution" aria-hidden="true" />
+                                    <strong class="text-fg">{connector_label(locale, connector)}</strong>
                                 </span>
+                                <span class="text-sm text-fg">{td_string!(locale, models.bridge_login_pending)}</span>
                             </div>
                             {match challenge {
                                 Some(AccountBridgeLoginChallenge::Browser) => view! {
-                                    <p class="text-xs text-fg-muted m-0">
-                                        {move || t!(i18n, models.bridge_challenge_browser)}
-                                    </p>
+                                    <p class="text-xs text-fg-muted m-0">{td_string!(locale, models.bridge_challenge_browser)}</p>
                                 }.into_any(),
                                 Some(AccountBridgeLoginChallenge::DeviceCode { verification_url, user_code }) => {
                                     let copy_url = verification_url.clone();
                                     let copy_code = user_code.clone();
                                     view! {
-                                        <p class="text-xs text-fg-muted m-0">
-                                            {move || t!(i18n, models.bridge_challenge_device_code)}
-                                        </p>
+                                        <p class="text-xs text-fg-muted m-0">{td_string!(locale, models.bridge_challenge_device_code)}</p>
                                         <div class="ob-compact-row-meta">
-                                            <span>{move || t!(i18n, models.bridge_challenge_url_label)}</span>
+                                            <span>{td_string!(locale, models.bridge_challenge_url_label)}</span>
                                             <code class="text-xs font-mono text-fg-secondary">{verification_url}</code>
                                             <CopyButton text=copy_url />
                                         </div>
                                         <div class="ob-compact-row-meta">
-                                            <span>{move || t!(i18n, models.bridge_challenge_code_label)}</span>
+                                            <span>{td_string!(locale, models.bridge_challenge_code_label)}</span>
                                             <code class="text-sm font-mono font-semibold text-fg">{user_code}</code>
                                             <CopyButton text=copy_code />
                                         </div>
                                     }.into_any()
                                 }
-                                None => view! {
-                                    <span />
-                                }.into_any(),
+                                None => ().into_any(),
                             }}
                         </div>
                         <div class="ob-compact-row-actions">
-                            <Button
-                                variant=ButtonVariant::DangerText
-                                size=ButtonSize::Small
-                                disabled=Signal::derive(move || write_busy.get())
-                                on_activate=move |_| cancel_login.run(())
+                            <button
+                                type="button"
+                                class="ob-button"
+                                data-variant="danger-text"
+                                data-size="sm"
+                                disabled=move || write_busy.get()
+                                on:click=move |_| cancel_login.run(())
                             >
-                                {move || t!(i18n, models.bridge_login_cancel)}
-                            </Button>
+                                {td_string!(locale, models.bridge_login_cancel)}
+                            </button>
                         </div>
                     </div>
                 }
             })}
-        </Show>
 
-        <div class="ob-compact-row">
-            <div class="ob-compact-row-main">
-                <div class="ob-field">
-                    <Label for_id="account-bridge-connector">
-                        {move || t!(i18n, models.bridge_connector_label)}
-                    </Label>
-                    <Select
-                        id="account-bridge-connector"
-                        value=selected_connector
-                        open=connector_open
-                        disabled=controls_disabled
-                    >
-                        <SelectTrigger
-                            aria_label=move || t_string!(i18n, models.bridge_connector_label).to_owned()
-                            placeholder=move || t_string!(i18n, models.bridge_connector_label).to_owned()
-                        />
-                        <SelectContent>
-                            {AccountBridgeConnector::ALL.into_iter().map(|connector| {
-                                let item_id = format!("account-bridge-connector-{}", connector.as_str());
-                                let value = connector.as_str();
-                                view! {
-                                    <SelectItem
-                                        id=item_id
-                                        value=value
-                                        label=move || connector_label(i18n.get_locale(), connector).to_owned()
-                                    >
-                                        {move || connector_label(i18n.get_locale(), connector)}
-                                    </SelectItem>
-                                }
-                            }).collect_view()}
-                        </SelectContent>
-                    </Select>
+            <div class="ob-model-card-row">
+                <div class="ob-compact-row-main">
+                    <div class="ob-field">
+                        <Label for_id="account-bridge-connector">
+                            {move || t!(i18n, models.bridge_connector_label)}
+                        </Label>
+                        <Select
+                            id="account-bridge-connector"
+                            value=selected_connector
+                            open=connector_open
+                            disabled=controls_disabled
+                        >
+                            <SelectTrigger
+                                aria_label=move || t_string!(i18n, models.bridge_connector_label).to_owned()
+                                placeholder=move || t_string!(i18n, models.bridge_connector_label).to_owned()
+                            />
+                            <SelectContent>
+                                {AccountBridgeConnector::ALL.into_iter().map(|connector| {
+                                    let item_id = format!("account-bridge-connector-{}", connector.as_str());
+                                    let value = connector.as_str();
+                                    view! {
+                                        <SelectItem
+                                            id=item_id
+                                            value=value
+                                            label=move || connector_label(i18n.get_locale(), connector).to_owned()
+                                        >
+                                            {move || connector_label(i18n.get_locale(), connector)}
+                                        </SelectItem>
+                                    }
+                                }).collect_view()}
+                            </SelectContent>
+                        </Select>
+                    </div>
+                    <details class="ob-advanced-disclosure">
+                        <summary>{move || t!(i18n, models.bridge_advanced_custom_name)}</summary>
+                        <Field
+                            control_id="account-bridge-name"
+                            label=move || t_string!(i18n, models.bridge_name_label).to_owned()
+                            error=move || t_string!(i18n, models.bridge_name_invalid).to_owned()
+                            invalid=name_invalid
+                            disabled=controls_disabled
+                        >
+                            <Input
+                                value=connect_name
+                                input_type=InputType::Text
+                                placeholder=move || t_string!(i18n, models.bridge_name_placeholder).to_owned()
+                                on_submit=submit_connect
+                            />
+                        </Field>
+                    </details>
                 </div>
-                <Field
-                    control_id="account-bridge-name"
-                    label=move || t_string!(i18n, models.bridge_name_label).to_owned()
-                    error=move || t_string!(i18n, models.bridge_name_invalid).to_owned()
-                    invalid=name_invalid
-                    disabled=controls_disabled
-                >
-                    <Input
-                        value=connect_name
-                        input_type=InputType::Text
-                        placeholder=move || t_string!(i18n, models.bridge_name_placeholder).to_owned()
-                        on_submit=submit_connect
-                    />
-                </Field>
+                <div class="ob-compact-row-actions">
+                    <button
+                        id="account-bridge-connect"
+                        type="button"
+                        class="ob-button"
+                        data-variant="primary"
+                        data-size="sm"
+                        disabled=move || controls_disabled.get()
+                        aria-busy=move || (write_busy.get() && !login_in_progress.get()).to_string()
+                        on:click=move |_| submit_connect.run(())
+                    >
+                        <IconView icon=Icon::Plus size=IconSize::Inline />
+                        {move || t!(i18n, models.bridge_connect)}
+                    </button>
+                </div>
             </div>
-            <div class="ob-compact-row-actions">
-                <Button
-                    id="account-bridge-connect"
-                    variant=ButtonVariant::Primary
-                    size=ButtonSize::Small
-                    disabled=controls_disabled
-                    loading=Signal::derive(move || write_busy.get() && !login_in_progress.get())
-                    on_activate=move |_| submit_connect.run(())
-                >
-                    <IconView icon=Icon::Plus size=IconSize::Inline />
-                    {move || t!(i18n, models.bridge_connect)}
-                </Button>
-            </div>
+
+            {move || {
+                let locale = i18n.get_locale();
+                if reading.get() {
+                    return view! {
+                        <div class="ob-model-card-row">
+                            <p class="ob-loading m-0" role="status">{td_string!(locale, common.loading)}</p>
+                        </div>
+                    }.into_any();
+                }
+                if connections_status.get() == ReadStatus::Failed {
+                    return view! {
+                        <div class="ob-model-card-row">
+                            <Notice tone=NoticeTone::Error>{td_string!(locale, models.load_failed)}</Notice>
+                        </div>
+                    }.into_any();
+                }
+                let list = connections.get();
+                if list.is_empty() {
+                    if connections_status.get() != ReadStatus::Ready {
+                        return ().into_any();
+                    }
+                    return view! {
+                        <div class="ob-model-card-row">
+                            <PageEmpty>{td_string!(locale, models.bridge_empty)}</PageEmpty>
+                        </div>
+                    }.into_any();
+                }
+                let disabled = controls_disabled.get();
+                let confirm_id = confirm_disconnect_id.get();
+                list.into_iter()
+                    .map(|row| {
+                        let row_id = row.id.clone();
+                        let refresh_id = row.id.clone();
+                        let disconnect_id = row.id.clone();
+                        let relogin_id = row.id.clone();
+                        let row_connector = row.connector;
+                        let row_revision = row.revision;
+                        let row_state = row.state;
+                        let row_enabled = row.enabled;
+                        let row_needs_login = row.needs_login;
+                        let can_refresh = row_state == AccountBridgeConnectionState::Ready
+                            && row_enabled
+                            && !row_needs_login;
+                        let show_relogin = row_needs_login || row_state != AccountBridgeConnectionState::Ready;
+                        let confirming = confirm_id.as_deref() == Some(row.id.as_str());
+                        let (dot_tone, state_text) = connection_state_indicator(locale, row_state, row_enabled);
+                        let disconnect_actions = if confirming {
+                            let confirm_target = disconnect_id.clone();
+                            view! {
+                                <button
+                                    type="button"
+                                    class="ob-button"
+                                    data-variant="danger-text"
+                                    data-size="sm"
+                                    disabled=disabled
+                                    on:click=move |_| disconnect_connection.run((confirm_target.clone(), row_revision))
+                                >
+                                    {td_string!(locale, models.bridge_disconnect_confirm)}
+                                </button>
+                                <button
+                                    type="button"
+                                    class="ob-button"
+                                    data-variant="ghost"
+                                    data-size="sm"
+                                    disabled=disabled
+                                    on:click=move |_| confirm_disconnect_id.set(None)
+                                >
+                                    {td_string!(locale, common.close)}
+                                </button>
+                            }
+                            .into_any()
+                        } else {
+                            view! {
+                                <button
+                                    type="button"
+                                    class="ob-button"
+                                    data-variant="danger-text"
+                                    data-size="sm"
+                                    disabled=disabled
+                                    on:click=move |_| confirm_disconnect_id.set(Some(disconnect_id.clone()))
+                                >
+                                    {td_string!(locale, models.bridge_disconnect)}
+                                </button>
+                            }
+                            .into_any()
+                        };
+                        view! {
+                            <div class="ob-model-card-row">
+                                <div class="ob-compact-row-main">
+                                    <div class="flex flex-wrap items-center gap-2 min-w-0">
+                                        <strong class="text-sm font-semibold text-fg truncate">{row.name}</strong>
+                                        <span class="text-xs text-fg-muted">{connector_label(locale, row_connector)}</span>
+                                        <span class="inline-flex items-center gap-1 text-xs text-fg-secondary">
+                                            <span class="ob-status-dot" data-tone=dot_tone aria-hidden="true" />
+                                            <span>{state_text}</span>
+                                        </span>
+                                    </div>
+                                    <div class="ob-compact-row-meta">
+                                        <span class="truncate">{row.account_id}</span>
+                                        {row_needs_login.then(|| view! {
+                                            <span>"·"</span>
+                                            <span>{td_string!(locale, models.bridge_needs_login)}</span>
+                                        })}
+                                    </div>
+                                    {render_connection_tech_details(locale, row_id, row_revision)}
+                                    {confirming.then(|| view! {
+                                        <p class="text-xs text-fg-muted m-0">{td_string!(locale, models.bridge_disconnect_help)}</p>
+                                    })}
+                                </div>
+                                <div class="ob-compact-row-actions">
+                                    {can_refresh.then(|| view! {
+                                        <button
+                                            type="button"
+                                            class="ob-button"
+                                            data-variant="chip"
+                                            data-size="sm"
+                                            disabled=disabled
+                                            on:click=move |_| refresh_catalog.run((refresh_id.clone(), row_revision))
+                                        >
+                                            {td_string!(locale, models.bridge_refresh_catalog)}
+                                        </button>
+                                    })}
+                                    {show_relogin.then(|| view! {
+                                        <button
+                                            type="button"
+                                            class="ob-button"
+                                            data-variant="primary"
+                                            data-size="sm"
+                                            disabled=disabled
+                                            on:click=move |_| start_login.run((
+                                                BeginAccountBridgeLogin {
+                                                    connector: row_connector,
+                                                    connection_id: Some(relogin_id.clone()),
+                                                    name: None,
+                                                },
+                                                Some(ReloginPrior {
+                                                    connection_id: relogin_id.clone(),
+                                                    revision: row_revision,
+                                                }),
+                                            ))
+                                        >
+                                            {td_string!(locale, models.bridge_relogin)}
+                                        </button>
+                                    })}
+                                    {disconnect_actions}
+                                </div>
+                            </div>
+                        }
+                    })
+                    .collect_view()
+                    .into_any()
+            }}
         </div>
 
-        <Show when=move || reading.get()>
-            <p class="ob-loading" role="status">{move || t!(i18n, common.loading)}</p>
-        </Show>
-        <Show when=move || connections_status.get() == ReadStatus::Failed>
-            <Notice tone=NoticeTone::Error>{move || t!(i18n, models.load_failed)}</Notice>
-        </Show>
-
-        <Show when=move || connections_status.get() == ReadStatus::Ready || !connections.get().is_empty()>
-            <Show when=move || connections.get().is_empty()>
-                <PageEmpty>{move || t!(i18n, models.bridge_empty)}</PageEmpty>
-            </Show>
-            <Show when=move || !connections.get().is_empty()>
-                <PageRows>
-                    <For
-                        each=move || connections.get()
-                        key=|row| (
-                            row.id.clone(),
-                            row.revision,
-                            row.state.as_str(),
-                            row.enabled,
-                            row.needs_login,
-                        )
-                        children=move |row| {
-                            let row_id = row.id.clone();
-                            let refresh_id = row.id.clone();
-                            let disconnect_id = row.id.clone();
-                            let confirm_check_id = row.id.clone();
-                            let stored_disconnect_id = StoredValue::new(row.id.clone());
-                            let relogin_id = row.id.clone();
-                            let row_connector = row.connector;
-                            let row_revision = row.revision;
-                            let row_state = row.state;
-                            let row_enabled = row.enabled;
-                            let row_needs_login = row.needs_login;
-                            let can_refresh = row_state == AccountBridgeConnectionState::Ready
-                                && row_enabled
-                                && !row_needs_login;
-                            let show_relogin = row_needs_login || row_state != AccountBridgeConnectionState::Ready;
-                            view! {
-                                <div class="ob-compact-row">
-                                    <div class="ob-compact-row-main">
-                                        <div class="flex flex-wrap items-center gap-2 min-w-0">
-                                            <strong class="text-sm font-semibold text-fg truncate">{row.name}</strong>
-                                            <Badge tone=BadgeTone::Neutral>
-                                                {move || connector_label(i18n.get_locale(), row_connector)}
-                                            </Badge>
-                                            {move || {
-                                                let (tone, text) = connection_state_badge(i18n.get_locale(), row_state);
-                                                view! { <Badge tone=tone>{text}</Badge> }
-                                            }}
-                                            <Badge tone=if row_enabled { BadgeTone::Success } else { BadgeTone::Neutral }>
-                                                {move || if row_enabled {
-                                                    t_string!(i18n, models.enabled).to_owned()
-                                                } else {
-                                                    t_string!(i18n, models.disabled).to_owned()
-                                                }}
-                                            </Badge>
-                                        </div>
-                                        <div class="ob-compact-row-meta">
-                                            <span class="truncate">{row.account_id}</span>
-                                            <span>"·"</span>
-                                            <code class="text-xs font-mono text-fg-secondary">{row_id}</code>
-                                            <span>"·"</span>
-                                            <span>{move || t_string!(i18n, bot_work.pending_model_revision, revision = row_revision).to_owned()}</span>
-                                            {row_needs_login.then(|| view! {
-                                                <span>"·"</span>
-                                                <span>{move || t!(i18n, models.bridge_needs_login)}</span>
-                                            })}
-                                        </div>
-                                        <Show when=move || confirm_disconnect_id.get().as_deref() == Some(confirm_check_id.as_str())>
-                                            <p class="text-xs text-fg-muted m-0">{move || t!(i18n, models.bridge_disconnect_help)}</p>
-                                        </Show>
-                                    </div>
-                                    <div class="ob-compact-row-actions">
-                                        {can_refresh.then(|| view! {
-                                            <Button
-                                                variant=ButtonVariant::Chip
-                                                size=ButtonSize::Small
-                                                disabled=controls_disabled
-                                                on_activate=move |_| refresh_catalog.run((refresh_id.clone(), row_revision))
-                                            >
-                                                <IconView icon=Icon::RefreshCw size=IconSize::Inline />
-                                                {move || t!(i18n, models.bridge_refresh_catalog)}
-                                            </Button>
-                                        })}
-                                        {show_relogin.then(|| view! {
-                                            <Button
-                                                variant=ButtonVariant::Primary
-                                                size=ButtonSize::Small
-                                                disabled=controls_disabled
-                                                on_activate=move |_| start_login.run((
-                                                    BeginAccountBridgeLogin {
-                                                        connector: row_connector,
-                                                        connection_id: Some(relogin_id.clone()),
-                                                        name: None,
-                                                    },
-                                                    Some(ReloginPrior {
-                                                        connection_id: relogin_id.clone(),
-                                                        revision: row_revision,
-                                                    }),
-                                                ))
-                                            >
-                                                {move || t!(i18n, models.bridge_relogin)}
-                                            </Button>
-                                        })}
-                                        <Show
-                                            when=move || confirm_disconnect_id.get().as_deref() == Some(disconnect_id.as_str())
-                                            fallback=move || view! {
-                                                <Button
-                                                    variant=ButtonVariant::DangerText
-                                                    size=ButtonSize::Small
-                                                    disabled=controls_disabled
-                                                    on_activate=move |_| confirm_disconnect_id.set(Some(stored_disconnect_id.get_value()))
-                                                >
-                                                    {move || t!(i18n, models.bridge_disconnect)}
-                                                </Button>
-                                            }
-                                        >
-                                            <Button
-                                                variant=ButtonVariant::DangerText
-                                                size=ButtonSize::Small
-                                                disabled=controls_disabled
-                                                on_activate=move |_| disconnect_connection.run((stored_disconnect_id.get_value(), row_revision))
-                                            >
-                                                {move || t!(i18n, models.bridge_disconnect_confirm)}
-                                            </Button>
-                                            <Button
-                                                variant=ButtonVariant::Ghost
-                                                size=ButtonSize::Small
-                                                disabled=controls_disabled
-                                                on_activate=move |_| confirm_disconnect_id.set(None)
-                                            >
-                                                {move || t!(i18n, common.close)}
-                                            </Button>
-                                        </Show>
-                                    </div>
-                                </div>
-                            }
-                        }
-                    />
-                </PageRows>
-            </Show>
-        </Show>
-
-        <Show when=move || catalog_status.get() == ReadStatus::Failed>
-            <Notice tone=NoticeTone::Error>{move || t!(i18n, models.bridge_catalog_load_failed)}</Notice>
-        </Show>
-        <Show when=move || catalog_status.get() == ReadStatus::Ready && (!catalog.get().is_empty() || !connections.get().is_empty())>
-            <p class="text-sm font-semibold text-fg m-0">{move || t!(i18n, models.bridge_catalog_title)}</p>
-            <Show when=move || catalog.get().is_empty()>
-                <PageEmpty>{move || t!(i18n, models.bridge_catalog_empty)}</PageEmpty>
-            </Show>
-            <Show when=move || !catalog.get().is_empty()>
-                <PageRows>
-                    <For
-                        each=move || catalog.get()
-                        key=|entry| (
-                            entry.model_id.clone(),
-                            entry.connection_revision,
-                            entry.catalog_revision,
-                            entry.enabled,
-                            entry.retired,
-                            entry.image_input,
-                        )
-                        children=move |entry| {
-                            let connector = entry.connector;
-                            let image_input = entry.image_input;
-                            let enabled = entry.enabled;
-                            let retired = entry.retired;
-                            view! {
-                                <div class="ob-compact-row">
-                                    <div class="ob-compact-row-main">
-                                        <div class="flex flex-wrap items-center gap-2 min-w-0">
-                                            <strong class="text-sm font-semibold text-fg truncate">{entry.name}</strong>
-                                            <code class="text-xs font-mono text-fg-secondary">{entry.model}</code>
-                                            <Badge tone=BadgeTone::Neutral>
-                                                {move || connector_label(i18n.get_locale(), connector)}
-                                            </Badge>
-                                            <Badge tone=BadgeTone::Neutral>{move || t!(i18n, models.unpriced_badge)}</Badge>
-                                            <Badge tone=if enabled { BadgeTone::Success } else { BadgeTone::Neutral }>
-                                                {move || if retired {
-                                                    t_string!(i18n, models.bridge_retired).to_owned()
-                                                } else if enabled {
-                                                    t_string!(i18n, models.enabled).to_owned()
-                                                } else {
-                                                    t_string!(i18n, models.disabled).to_owned()
-                                                }}
-                                            </Badge>
-                                        </div>
-                                        <div class="ob-compact-row-meta">
-                                            <span>{move || connector_label(i18n.get_locale(), connector)}</span>
-                                            {move || image_input_label(i18n.get_locale(), image_input).map(|label| view! {
-                                                <span>"·"</span>
-                                                <span>{label}</span>
-                                            })}
-                                        </div>
-                                    </div>
-                                </div>
-                            }
-                        }
-                    />
-                </PageRows>
-            </Show>
-        </Show>
+        {move || {
+            if catalog_status.get() == ReadStatus::Failed {
+                return render_inline_notices(vec![(
+                    NoticeTone::Error,
+                    t_string!(i18n, models.bridge_catalog_load_failed).to_owned(),
+                )]);
+            }
+            if catalog_status.get() == ReadStatus::Ready
+                && (!catalog.with(Vec::is_empty) || !connections.with(Vec::is_empty))
+            {
+                return render_model_catalog_disclosure(
+                    Signal::derive(move || t_string!(i18n, models.bridge_catalog_title)),
+                    Signal::derive(move || t_string!(i18n, models.bridge_catalog_empty)),
+                    catalog_rows,
+                );
+            }
+            ().into_any()
+        }}
     }
 }
 

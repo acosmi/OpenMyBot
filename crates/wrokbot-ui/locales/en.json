@@ -1397,7 +1397,17 @@
     "bridge_source_unproven_banner": "Account bridge plugin passed signature and handshake checks and is awaiting real-machine 6-connector verification on this build. Models from this source are marked as unproven candidates.",
     "bridge_unproven_candidate_badge": "Unproven candidate",
     "gateway_quota_stale_updating": "Showing cached quota; updating…",
-    "gateway_quota_stale_refresh_failed": "Showing cached quota from earlier in this session; refresh failed."
+    "gateway_quota_stale_refresh_failed": "Showing cached quota from earlier in this session; refresh failed.",
+    "filter_label": "Filter model sources",
+    "filter_all": "All",
+    "filter_acosmi": "Acosmi account",
+    "filter_bridge": "Account bridge",
+    "filter_custom": "Custom API",
+    "technical_details": "Technical details",
+    "catalog_search_placeholder": "Search models…",
+    "catalog_search_empty": "No models match your search.",
+    "catalog_count": "{{ count }} models",
+    "bridge_advanced_custom_name": "Advanced: custom connection name"
   },
   "artifacts": {
     "save": "Save as artifact",
@@ -1585,6 +1595,15 @@
     "skip": "Skip for now",
     "back": "Back",
     "next": "Next",
-    "finish": "Done"
+    "finish": "Done",
+    "gate_title": "Sign in to start using Wrok Bot",
+    "gate_subtitle": "Connect your Acosmi account to sync models and quota, or configure your own API key.",
+    "gate_primary_relogin": "Sign in to Acosmi again",
+    "gate_configure_other": "Configure Custom API / Account bridge",
+    "gate_enter_local": "Enter local workspace first",
+    "gate_loading_slow": "Checking available model sources…",
+    "gate_check_failed": "Could not verify model sources right now. Retry or enter the local workspace first.",
+    "gate_syncing_sdk": "Account connected — syncing available models…",
+    "gate_syncing_bridge": "Model account connected, but no active models are cached yet. Open Model services to refresh."
   }
 }

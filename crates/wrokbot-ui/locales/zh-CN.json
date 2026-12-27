@@ -1397,7 +1397,17 @@
     "bridge_source_unproven_banner": "账户桥插件已通过签名与握手校验，当前构建正处于 6 连接器真机实测待验阶段。来自此来源的模型将在选择器中标注为“待验候选”。",
     "bridge_unproven_candidate_badge": "待验候选",
     "gateway_quota_stale_updating": "先显示上次额度，正在刷新…",
-    "gateway_quota_stale_refresh_failed": "当前显示本会话上次额度；本次刷新失败。"
+    "gateway_quota_stale_refresh_failed": "当前显示本会话上次额度；本次刷新失败。",
+    "filter_label": "筛选模型来源",
+    "filter_all": "全部",
+    "filter_acosmi": "Acosmi 账号",
+    "filter_bridge": "订阅账号桥接",
+    "filter_custom": "自定义 API",
+    "technical_details": "技术详情",
+    "catalog_search_placeholder": "搜索模型…",
+    "catalog_search_empty": "没有匹配的模型。",
+    "catalog_count": "{{ count }} 个模型",
+    "bridge_advanced_custom_name": "高级：自定义连接名称"
   },
   "artifacts": {
     "save": "保存为成果",
@@ -1585,6 +1595,15 @@
     "skip": "跳过，稍后配置",
     "back": "上一步",
     "next": "下一步",
-    "finish": "完成并开始使用"
+    "finish": "完成并开始使用",
+    "gate_title": "登录以开始使用 Wrok Bot",
+    "gate_subtitle": "连接 Acosmi 账号即可同步可用模型与订阅额度，或前往配置自定义 API 与订阅账号桥接。",
+    "gate_primary_relogin": "重新登录 Acosmi 账号",
+    "gate_configure_other": "配置自定义 API / 订阅账号桥接",
+    "gate_enter_local": "先进入本地工作区",
+    "gate_loading_slow": "正在检查可用模型来源…",
+    "gate_check_failed": "暂时无法核对可用模型来源。你可以重试，或先进入本地工作区。",
+    "gate_syncing_sdk": "账号已连接，正在同步可用模型…",
+    "gate_syncing_bridge": "模型账号已连接，暂未同步到可用模型；可前往模型服务手动刷新目录。"
   }
 }

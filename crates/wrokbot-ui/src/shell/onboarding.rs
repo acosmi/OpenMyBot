@@ -1,11 +1,18 @@
-//! First-login 3-step skippable, re-enterable onboarding modal (`UI v5.3 V53-12` §7.1a).
+//! Desktop 5-state solid-background `WorkspaceLoginGate` and manual-entry 3-step setup guide
+//! (`UI spec v5.3` §7.1a).
 //!
-//! Pure UI dismiss state (`wrokbot.onboarding.dismissed.v1`) lives solely in Rust `wasm32`
-//! `localStorage` (zero DB migration, zero `app_data_root` files, zero `openmybot-bootstrap.mjs`
-//! edits, zero secrets or authority truth). macOS Accessibility permission is NEVER requested on
-//! startup — `POST /api/native/os-permission` runs strictly on explicit user button click in Step 3.
+//! Zero DB migrations, zero `app_data_root` files, zero `openmybot-bootstrap.mjs` edits, solid
+//! opaque surface (no translucent glass), and zero automatic OS permission prompts
+//! (`OS_PROMPTS_COUNT = 0`).
+//! `WorkspaceLoginGate` replaces cold-start automatic modal popups on Desktop Local while keeping
+//! Server Web on `/sign` and preserving manual `(i)` / `/settings` re-entry to the 3-step guide.
 
 use leptos::prelude::*;
+use leptos_router::hooks::use_location;
+#[cfg(any(target_arch = "wasm32", test))]
+use openmybot_contracts::account_bridge::{
+    AccountBridgeConnection, AccountBridgeConnectionState, AccountBridgeModelCatalogEntry,
+};
 #[cfg(target_arch = "wasm32")]
 use openmybot_contracts::native_control::NativeAccessibilityPermissionState;
 use openmybot_contracts::runtime_capabilities::{
@@ -13,15 +20,17 @@ use openmybot_contracts::runtime_capabilities::{
     RuntimeCapabilityState,
 };
 #[cfg(any(target_arch = "wasm32", test))]
-use openmybot_contracts::sdk_gateway_login::SdkGatewayConnectionSummary;
+use openmybot_contracts::sdk_gateway_login::{
+    SdkGatewayConnectionList, SdkGatewayConnectionSummary,
+};
 #[cfg(target_arch = "wasm32")]
 use openmybot_contracts::sdk_gateway_login::{SdkGatewayLogin, SdkGatewayLoginState};
 
-#[cfg(target_arch = "wasm32")]
 use crate::api::desktop_transport::is_tauri_host;
 #[cfg(target_arch = "wasm32")]
 use crate::api::{
     begin_sdk_gateway_login, cancel_sdk_gateway_login, get_sdk_gateway_login,
+    list_account_bridge_connections, list_all_account_bridge_model_catalog,
     list_sdk_gateway_connections,
 };
 use crate::features::computer::native::{
@@ -32,15 +41,15 @@ use crate::features::settings::models::sdk_gateway::{
     LOGIN_POLL_FAST_MS, LOGIN_POLL_WAITING_MS, LoginPollGate, PollDecision,
     install_login_resume_wake, poll_step_decision, trigger_sdk_gateway_prewarm,
 };
-use crate::i18n::{t, t_string, use_i18n};
+use crate::i18n::{Locale, t, t_string, td_string, use_i18n};
 use crate::icons::Icon;
 #[cfg(target_arch = "wasm32")]
 use crate::local_confirmation::LocalConfirmationControl;
 #[cfg(target_arch = "wasm32")]
 use crate::primitives::timing::schedule_timeout;
 use crate::primitives::{
-    Badge, BadgeTone, Button, ButtonSize, ButtonVariant, Dialog, DialogBody, DialogContent,
-    DialogFooter, IconSize, IconView, Notice, NoticePresentation, NoticeTone,
+    Badge, BadgeTone, BrandMark, BrandWordmark, Dialog, DialogBody, DialogContent, DialogFooter,
+    IconSize, IconView, Notice, NoticePresentation, NoticeTone,
 };
 use crate::runtime_capabilities::{
     HomeModelReadiness, RuntimeCapabilitiesDirectory, RuntimeCapabilitiesStatus,
@@ -50,16 +59,1225 @@ use crate::runtime_capabilities::{
 use crate::shell::app_sidebar::account::gateway_connection_operable;
 #[cfg(target_arch = "wasm32")]
 use crate::shell::app_sidebar::account::{
-    CardLoginNotice, card_login_error_notice, primary_gateway_connection,
+    CardLoginNotice, ShellAccount, card_login_error_notice, primary_gateway_connection,
     should_clear_card_login_on_cancel, split_profile_summary,
 };
 
-/// Pure UI boolean key stored in browser `localStorage` from Rust `wasm32` only when the user
-/// skips or completes onboarding (`UI v5.3 V53-12` §7.1a). Contains zero secrets or authority.
+/// Anti-flash blank solid surface duration (ms) while Desktop startup checks model sources.
 #[cfg(any(target_arch = "wasm32", test))]
-pub(crate) const ONBOARDING_DISMISSED_STORAGE_KEY: &str = "wrokbot.onboarding.dismissed.v1";
+pub(crate) const WORKSPACE_GATE_ANTI_FLASH_MS: i32 = 400;
 
-/// Closed step set of the onboarding flow.
+/// Route exemption for `WorkspaceLoginGate` (`UI spec v5.3` §7.1a): visiting `/settings/models`
+/// (or its subpaths) always reveals the configuration page without recording a `skipped` mark.
+#[must_use]
+pub(crate) fn is_login_gate_exempt_route(pathname: &str) -> bool {
+    pathname == "/settings/models" || pathname.starts_with("/settings/models/")
+}
+
+/// Observed probe state for SDK Gateway connections when capabilities need disambiguation.
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SdkGateProbe {
+    /// No probe required for the current capability state.
+    NotNeeded,
+    /// Probe request in flight.
+    Loading,
+    /// Fetch failed or returned `truncated == true` with zero operable rows in the first page.
+    IncompleteOrFailed,
+    /// Confirmed at least one operable connection (`Ready && enabled && !needs_login`).
+    HasOperable,
+    /// Confirmed zero operable connections (`has_inoperable` true if expired/disabled rows exist).
+    NoneOperable { has_inoperable: bool },
+}
+
+/// Observed probe state for Account Bridge connections and catalog when capabilities are
+/// `AccountBridgeSourceUnproven` or `ProviderUnproven`.
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BridgeGateProbe {
+    /// No probe required for the current capability state.
+    NotNeeded,
+    /// Probe request in flight.
+    Loading,
+    /// Connection or catalog fetch failed.
+    Failed,
+    /// Confirmed zero operable bridge connections.
+    NoneOperable,
+    /// Confirmed `>= 1` operable bridge connection, but 0 matching `enabled && !retired` models.
+    OperableEmptyCatalog,
+    /// Confirmed `>= 1` operable bridge connection AND `>= 1` matching `enabled && !retired` model.
+    OperableWithModels,
+}
+
+/// Pure input snapshot for classifying the Desktop 5-state `WorkspaceLoginGate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkspaceGateInputs {
+    pub(crate) is_desktop: bool,
+    pub(crate) route_exempt: bool,
+    pub(crate) skipped: bool,
+    pub(crate) enrolled_syncing_hint: bool,
+    pub(crate) caps_status: RuntimeCapabilitiesStatus,
+    pub(crate) custom: Option<RuntimeCapabilityEntry>,
+    pub(crate) sdk_gateway: Option<RuntimeCapabilityEntry>,
+    pub(crate) account_bridge: Option<RuntimeCapabilityEntry>,
+    pub(crate) sdk_probe: SdkGateProbe,
+    pub(crate) bridge_probe: BridgeGateProbe,
+}
+
+/// Closed 5-state classification for Desktop `WorkspaceLoginGate` (`UI spec v5.3` §7.1a).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkspaceLoginGateState {
+    /// State 1a: capability or source probe in flight (first 400ms renders solid anti-flash shell).
+    UnknownLoading,
+    /// State 1b: capability/source read failed or list was truncated without finding an operable source.
+    UnknownError,
+    /// State 2: confirmed zero operable connections, zero usable custom sources, and not skipped.
+    LoginRequired {
+        has_expired_sdk: bool,
+        sdk_interactive: bool,
+    },
+    /// State 3: operable SDK or Account Bridge connection exists with an empty catalog.
+    /// Full-screen login gate unlocks immediately; workspace shows a non-blocking syncing banner.
+    ConnectedCatalogSyncing { sdk_syncing: bool },
+    /// State 4: only `AccountBridgeSourceUnproven` has an operable connection with `>= 1`
+    /// `enabled && !retired` catalog entry; unlocks workspace as unproven-candidate ready.
+    BridgeUnprovenCandidate,
+    /// State 5: at least one source is Ready, OR Web/Server host, OR route-exempt, OR skipped.
+    Ready,
+}
+
+/// True iff `sdk_gateway` capability requires probing `GET /api/me/sdk-gateway-connections`.
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) const fn needs_sdk_probe(entry: Option<RuntimeCapabilityEntry>) -> bool {
+    match entry {
+        Some(cap) => matches!(
+            (cap.state(), cap.reason_code()),
+            (
+                RuntimeCapabilityState::Unavailable,
+                RuntimeCapabilityReasonCode::ProviderUnproven
+                    | RuntimeCapabilityReasonCode::ProviderExpired
+                    | RuntimeCapabilityReasonCode::ProviderDisconnected
+            )
+        ),
+        None => false,
+    }
+}
+
+/// True iff `account_bridge` capability requires probing connections & catalog.
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) const fn needs_bridge_probe(entry: Option<RuntimeCapabilityEntry>) -> bool {
+    match entry {
+        Some(cap) => matches!(
+            (cap.state(), cap.reason_code()),
+            (
+                RuntimeCapabilityState::Unavailable,
+                RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven
+                    | RuntimeCapabilityReasonCode::ProviderUnproven
+            )
+        ),
+        None => false,
+    }
+}
+
+/// Classify a fetched `SdkGatewayConnectionList` without ever misclassifying truncated pages as 0.
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) fn sdk_connection_probe_from_list(list: &SdkGatewayConnectionList) -> SdkGateProbe {
+    if list.connections.iter().any(gateway_connection_operable) {
+        SdkGateProbe::HasOperable
+    } else if list.truncated {
+        SdkGateProbe::IncompleteOrFailed
+    } else {
+        SdkGateProbe::NoneOperable {
+            has_inoperable: !list.connections.is_empty(),
+        }
+    }
+}
+
+/// True iff an Account Bridge connection is currently operable.
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) fn bridge_connection_operable(conn: &AccountBridgeConnection) -> bool {
+    conn.state == AccountBridgeConnectionState::Ready && conn.enabled && !conn.needs_login
+}
+
+/// True iff at least one `enabled && !retired` Account Bridge catalog entry belongs to an
+/// operable bridge connection (`UI spec v5.3` §7.1a State 4).
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) fn bridge_catalog_has_active_model(
+    connections: &[AccountBridgeConnection],
+    entries: &[AccountBridgeModelCatalogEntry],
+) -> bool {
+    let operable_ids: Vec<&str> = connections
+        .iter()
+        .filter(|conn| bridge_connection_operable(conn))
+        .map(|conn| conn.id.as_str())
+        .collect();
+    if operable_ids.is_empty() {
+        return false;
+    }
+    entries.iter().any(|entry| {
+        entry.enabled
+            && !entry.retired
+            && operable_ids
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(&entry.connection_id))
+    })
+}
+
+const fn is_entry_ready(entry: Option<RuntimeCapabilityEntry>) -> bool {
+    match entry {
+        Some(cap) => matches!(cap.state(), RuntimeCapabilityState::Ready),
+        None => false,
+    }
+}
+
+/// True iff at least one source is confirmed Ready or has an operable connection (used to clear
+/// stale `skipped` state when the user establishes their first connection).
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+pub(crate) const fn has_any_operable_or_ready_source(inputs: &WorkspaceGateInputs) -> bool {
+    is_entry_ready(inputs.custom)
+        || is_entry_ready(inputs.sdk_gateway)
+        || is_entry_ready(inputs.account_bridge)
+        || matches!(inputs.sdk_probe, SdkGateProbe::HasOperable)
+        || matches!(
+            inputs.bridge_probe,
+            BridgeGateProbe::OperableEmptyCatalog | BridgeGateProbe::OperableWithModels
+        )
+}
+
+const fn custom_is_confirmed_absent(entry: Option<RuntimeCapabilityEntry>) -> bool {
+    match entry {
+        Some(cap) => matches!(
+            (cap.state(), cap.reason_code()),
+            (
+                RuntimeCapabilityState::Unconfigured,
+                RuntimeCapabilityReasonCode::ModelKeyMissing
+                    | RuntimeCapabilityReasonCode::ConfigurationMissing
+            ) | (RuntimeCapabilityState::Unsupported, _)
+                | (RuntimeCapabilityState::PermissionRequired, _)
+                | (
+                    RuntimeCapabilityState::Unavailable,
+                    RuntimeCapabilityReasonCode::ReleaseDependencyMissing
+                        | RuntimeCapabilityReasonCode::ReleaseDependencyUnproven
+                )
+        ),
+        None => false,
+    }
+}
+
+/// Pure 5-state classifier for Desktop `WorkspaceLoginGate` (`UI spec v5.3` §7.1a).
+#[must_use]
+pub(crate) const fn classify_workspace_login_gate(
+    inputs: &WorkspaceGateInputs,
+) -> WorkspaceLoginGateState {
+    if !inputs.is_desktop {
+        return WorkspaceLoginGateState::Ready;
+    }
+
+    // State 5 fast path: any confirmed Ready source unlocks immediately regardless of probes.
+    if matches!(inputs.caps_status, RuntimeCapabilitiesStatus::Ready)
+        && (is_entry_ready(inputs.custom)
+            || is_entry_ready(inputs.sdk_gateway)
+            || is_entry_ready(inputs.account_bridge))
+    {
+        return WorkspaceLoginGateState::Ready;
+    }
+
+    // Smooth transition right after OAuth enrollment while capabilities reload on localhost.
+    if inputs.enrolled_syncing_hint
+        && matches!(
+            inputs.caps_status,
+            RuntimeCapabilitiesStatus::Idle | RuntimeCapabilitiesStatus::Loading
+        )
+    {
+        return WorkspaceLoginGateState::ConnectedCatalogSyncing { sdk_syncing: true };
+    }
+
+    match inputs.caps_status {
+        RuntimeCapabilitiesStatus::Idle | RuntimeCapabilitiesStatus::Loading => {
+            if inputs.route_exempt || inputs.skipped {
+                return WorkspaceLoginGateState::Ready;
+            }
+            return WorkspaceLoginGateState::UnknownLoading;
+        }
+        RuntimeCapabilitiesStatus::Failed => {
+            if inputs.route_exempt || inputs.skipped {
+                return WorkspaceLoginGateState::Ready;
+            }
+            return WorkspaceLoginGateState::UnknownError;
+        }
+        RuntimeCapabilitiesStatus::Ready => {}
+    }
+
+    let mut any_loading = false;
+    let mut any_error = !custom_is_confirmed_absent(inputs.custom);
+
+    // Evaluate SDK Gateway source.
+    let mut sdk_interactive = false;
+    let mut has_expired_sdk = false;
+    let mut sdk_syncing = false;
+    match inputs.sdk_gateway {
+        None => any_error = true,
+        Some(cap) => match (cap.state(), cap.reason_code()) {
+            (
+                RuntimeCapabilityState::Unconfigured,
+                RuntimeCapabilityReasonCode::ModelKeyMissing,
+            ) => {
+                sdk_interactive = true;
+            }
+            (
+                RuntimeCapabilityState::Unavailable,
+                RuntimeCapabilityReasonCode::ProviderUnproven
+                | RuntimeCapabilityReasonCode::ProviderExpired
+                | RuntimeCapabilityReasonCode::ProviderDisconnected,
+            ) => {
+                sdk_interactive = true;
+                let cap_expired = matches!(
+                    cap.reason_code(),
+                    RuntimeCapabilityReasonCode::ProviderExpired
+                        | RuntimeCapabilityReasonCode::ProviderDisconnected
+                );
+                match inputs.sdk_probe {
+                    SdkGateProbe::NotNeeded | SdkGateProbe::Loading => any_loading = true,
+                    SdkGateProbe::IncompleteOrFailed => any_error = true,
+                    SdkGateProbe::HasOperable => sdk_syncing = true,
+                    SdkGateProbe::NoneOperable { has_inoperable } => {
+                        has_expired_sdk = has_inoperable || cap_expired;
+                    }
+                }
+            }
+            (RuntimeCapabilityState::Unsupported, _)
+            | (RuntimeCapabilityState::PermissionRequired, _)
+            | (
+                RuntimeCapabilityState::Unavailable,
+                RuntimeCapabilityReasonCode::ReleaseDependencyMissing
+                | RuntimeCapabilityReasonCode::ReleaseDependencyUnproven
+                | RuntimeCapabilityReasonCode::AccountBridgeSourceBlocked,
+            ) => {}
+            _ => any_error = true,
+        },
+    }
+
+    // Evaluate Account Bridge source.
+    let mut bridge_unproven_candidate = false;
+    let mut bridge_ready_catalog = false;
+    let mut bridge_syncing = false;
+    match inputs.account_bridge {
+        None => any_error = true,
+        Some(cap) => match (cap.state(), cap.reason_code()) {
+            (
+                RuntimeCapabilityState::Unavailable,
+                RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven,
+            ) => match inputs.bridge_probe {
+                BridgeGateProbe::NotNeeded | BridgeGateProbe::Loading => any_loading = true,
+                BridgeGateProbe::Failed => any_error = true,
+                BridgeGateProbe::OperableWithModels => bridge_unproven_candidate = true,
+                BridgeGateProbe::OperableEmptyCatalog => bridge_syncing = true,
+                BridgeGateProbe::NoneOperable => {}
+            },
+            (
+                RuntimeCapabilityState::Unavailable,
+                RuntimeCapabilityReasonCode::ProviderUnproven,
+            ) => match inputs.bridge_probe {
+                BridgeGateProbe::NotNeeded | BridgeGateProbe::Loading => any_loading = true,
+                BridgeGateProbe::Failed => any_error = true,
+                BridgeGateProbe::OperableWithModels => bridge_ready_catalog = true,
+                BridgeGateProbe::OperableEmptyCatalog => bridge_syncing = true,
+                BridgeGateProbe::NoneOperable => {}
+            },
+            (
+                RuntimeCapabilityState::Unconfigured,
+                RuntimeCapabilityReasonCode::ModelKeyMissing,
+            )
+            | (
+                RuntimeCapabilityState::Unavailable,
+                RuntimeCapabilityReasonCode::ProviderExpired
+                | RuntimeCapabilityReasonCode::ProviderDisconnected
+                | RuntimeCapabilityReasonCode::AccountBridgeSourceBlocked
+                | RuntimeCapabilityReasonCode::ReleaseDependencyMissing
+                | RuntimeCapabilityReasonCode::ReleaseDependencyUnproven,
+            )
+            | (RuntimeCapabilityState::Unsupported, _)
+            | (RuntimeCapabilityState::PermissionRequired, _) => {}
+            _ => any_error = true,
+        },
+    }
+
+    if bridge_ready_catalog {
+        return WorkspaceLoginGateState::Ready;
+    }
+    if bridge_unproven_candidate {
+        return WorkspaceLoginGateState::BridgeUnprovenCandidate;
+    }
+    if sdk_syncing || bridge_syncing {
+        return WorkspaceLoginGateState::ConnectedCatalogSyncing { sdk_syncing };
+    }
+    if inputs.route_exempt || inputs.skipped {
+        return WorkspaceLoginGateState::Ready;
+    }
+    if any_loading {
+        return WorkspaceLoginGateState::UnknownLoading;
+    }
+    if any_error {
+        return WorkspaceLoginGateState::UnknownError;
+    }
+    WorkspaceLoginGateState::LoginRequired {
+        has_expired_sdk,
+        sdk_interactive,
+    }
+}
+
+/// Mount-scoped reactive state for Desktop `WorkspaceLoginGate` and `WorkspaceSyncBanner`.
+#[derive(Clone, Copy)]
+pub(crate) struct WorkspaceLoginGateControl {
+    skipped: RwSignal<bool>,
+    anti_flash_elapsed: RwSignal<bool>,
+    enrolled_syncing_hint: RwSignal<bool>,
+    sdk_probe: RwSignal<SdkGateProbe>,
+    bridge_probe: RwSignal<BridgeGateProbe>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    probe_epoch: RwSignal<u64>,
+    recheck_trigger: RwSignal<u64>,
+}
+
+impl WorkspaceLoginGateControl {
+    /// Provide the mount-scoped login gate controller inside `AppLayout`.
+    pub(crate) fn provide() -> Self {
+        let control = Self {
+            skipped: RwSignal::new(false),
+            anti_flash_elapsed: RwSignal::new(false),
+            enrolled_syncing_hint: RwSignal::new(false),
+            sdk_probe: RwSignal::new(SdkGateProbe::NotNeeded),
+            bridge_probe: RwSignal::new(BridgeGateProbe::NotNeeded),
+            probe_epoch: RwSignal::new(0),
+            recheck_trigger: RwSignal::new(0),
+        };
+        provide_context(control);
+
+        #[cfg(target_arch = "wasm32")]
+        if is_tauri_host() {
+            let caps = use_context::<RuntimeCapabilitiesDirectory>();
+            let account = use_context::<ShellAccount>();
+            let last_principal = RwSignal::new(None::<Option<String>>);
+
+            schedule_timeout(WORKSPACE_GATE_ANTI_FLASH_MS, move || {
+                _ = control.anti_flash_elapsed.try_set(true);
+            });
+
+            // Clear mount-scoped skip state on sign-out or owner principal switch.
+            if let Some(account) = account {
+                Effect::new(move |_| {
+                    let next_principal = account
+                        .current_user
+                        .get()
+                        .map(|user| user.id.as_str().to_owned());
+                    let prev = last_principal.get_untracked();
+                    if let Some(prev_val) = prev
+                        && prev_val != next_principal
+                    {
+                        control.skipped.set(false);
+                        control.enrolled_syncing_hint.set(false);
+                        control.recheck_trigger.update(|n| *n = n.saturating_add(1));
+                    }
+                    last_principal.set(Some(next_principal));
+                });
+            }
+
+            // Probe SDK/Bridge only when capabilities need disambiguation; clear `skipped` once
+            // any source is established so later disconnecting the last source returns cleanly.
+            if let Some(caps) = caps {
+                Effect::new(move |_| {
+                    let status = caps.status.get();
+                    let _catalog_epoch = caps.v2_catalog_epoch.get();
+                    let _recheck = control.recheck_trigger.get();
+                    let custom = caps.entry(RuntimeCapabilityId::ModelCustomV1);
+                    let sdk = caps.entry(RuntimeCapabilityId::ModelSdkGateway);
+                    let bridge = caps.entry(RuntimeCapabilityId::ModelAccountBridge);
+
+                    if !matches!(status, RuntimeCapabilitiesStatus::Ready) {
+                        if matches!(status, RuntimeCapabilitiesStatus::Failed) {
+                            control.enrolled_syncing_hint.set(false);
+                        }
+                        return;
+                    }
+                    control.enrolled_syncing_hint.set(false);
+
+                    if is_entry_ready(custom) || is_entry_ready(sdk) || is_entry_ready(bridge) {
+                        control.probe_epoch.update(|e| *e = e.saturating_add(1));
+                        control.sdk_probe.set(SdkGateProbe::NotNeeded);
+                        control.bridge_probe.set(BridgeGateProbe::NotNeeded);
+                        control.skipped.set(false);
+                        return;
+                    }
+
+                    let epoch = control.probe_epoch.get_untracked().saturating_add(1);
+                    control.probe_epoch.set(epoch);
+
+                    if needs_sdk_probe(sdk) {
+                        control.sdk_probe.set(SdkGateProbe::Loading);
+                        leptos::task::spawn_local(async move {
+                            let next = match list_sdk_gateway_connections().await {
+                                Ok(list) => sdk_connection_probe_from_list(&list),
+                                Err(_) => SdkGateProbe::IncompleteOrFailed,
+                            };
+                            if control.probe_epoch.try_get_untracked() != Some(epoch) {
+                                return;
+                            }
+                            if has_any_operable_or_ready_source(&WorkspaceGateInputs {
+                                is_desktop: true,
+                                route_exempt: false,
+                                skipped: false,
+                                enrolled_syncing_hint: false,
+                                caps_status: RuntimeCapabilitiesStatus::Ready,
+                                custom: None,
+                                sdk_gateway: None,
+                                account_bridge: None,
+                                sdk_probe: next,
+                                bridge_probe: BridgeGateProbe::NotNeeded,
+                            }) {
+                                _ = control.skipped.try_set(false);
+                            }
+                            _ = control.sdk_probe.try_set(next);
+                        });
+                    } else {
+                        control.sdk_probe.set(SdkGateProbe::NotNeeded);
+                    }
+
+                    if needs_bridge_probe(bridge) {
+                        control.bridge_probe.set(BridgeGateProbe::Loading);
+                        leptos::task::spawn_local(async move {
+                            let next = match list_account_bridge_connections().await {
+                                Err(_) => BridgeGateProbe::Failed,
+                                Ok(list) => {
+                                    if !list.connections.iter().any(bridge_connection_operable) {
+                                        BridgeGateProbe::NoneOperable
+                                    } else {
+                                        match list_all_account_bridge_model_catalog().await {
+                                            Err(_) => BridgeGateProbe::Failed,
+                                            Ok(entries) => {
+                                                if bridge_catalog_has_active_model(
+                                                    &list.connections,
+                                                    &entries,
+                                                ) {
+                                                    BridgeGateProbe::OperableWithModels
+                                                } else {
+                                                    BridgeGateProbe::OperableEmptyCatalog
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            };
+                            if control.probe_epoch.try_get_untracked() != Some(epoch) {
+                                return;
+                            }
+                            if matches!(
+                                next,
+                                BridgeGateProbe::OperableEmptyCatalog
+                                    | BridgeGateProbe::OperableWithModels
+                            ) {
+                                _ = control.skipped.try_set(false);
+                            }
+                            _ = control.bridge_probe.try_set(next);
+                        });
+                    } else {
+                        control.bridge_probe.set(BridgeGateProbe::NotNeeded);
+                    }
+                });
+            }
+        }
+
+        control
+    }
+
+    pub(crate) fn skip(self) {
+        self.skipped.try_set(true);
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn mark_enrolled_syncing(self) {
+        self.skipped.try_set(false);
+        self.enrolled_syncing_hint.try_set(true);
+    }
+
+    pub(crate) fn retry(self, caps: Option<RuntimeCapabilitiesDirectory>) {
+        self.recheck_trigger
+            .try_update(|n| *n = n.saturating_add(1));
+        if let Some(dir) = caps {
+            dir.reload();
+        }
+    }
+
+    pub(crate) fn current_state(
+        self,
+        pathname: &str,
+        caps: Option<RuntimeCapabilitiesDirectory>,
+    ) -> WorkspaceLoginGateState {
+        let inputs = WorkspaceGateInputs {
+            is_desktop: is_tauri_host(),
+            route_exempt: is_login_gate_exempt_route(pathname),
+            skipped: self.skipped.get(),
+            enrolled_syncing_hint: self.enrolled_syncing_hint.get(),
+            caps_status: caps.map_or(RuntimeCapabilitiesStatus::Loading, |dir| dir.status.get()),
+            custom: caps.and_then(|dir| dir.entry(RuntimeCapabilityId::ModelCustomV1)),
+            sdk_gateway: caps.and_then(|dir| dir.entry(RuntimeCapabilityId::ModelSdkGateway)),
+            account_bridge: caps.and_then(|dir| dir.entry(RuntimeCapabilityId::ModelAccountBridge)),
+            sdk_probe: self.sdk_probe.get(),
+            bridge_probe: self.bridge_probe.get(),
+        };
+        classify_workspace_login_gate(&inputs)
+    }
+}
+
+pub(crate) fn use_workspace_login_gate() -> Option<WorkspaceLoginGateControl> {
+    use_context::<WorkspaceLoginGateControl>()
+}
+
+/// Shared non-generic SDK login session state used by both `WorkspaceLoginGate` and `OnboardingBody`
+/// to avoid duplicate polling chains and WASM monomorphization bloat.
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy)]
+struct SdkLoginSession {
+    login_busy: RwSignal<bool>,
+    active_login: RwSignal<Option<SdkGatewayLogin>>,
+    login_notice: RwSignal<Option<CardLoginNotice>>,
+    poll_epoch: RwSignal<u64>,
+    poll_gate: LoginPollGate,
+    caps: Option<RuntimeCapabilitiesDirectory>,
+    local_confirmation: Option<LocalConfirmationControl>,
+    on_enrolled_syncing: Option<WorkspaceLoginGateControl>,
+    on_connections_refreshed: Option<RwSignal<Vec<SdkGatewayConnectionSummary>>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl SdkLoginSession {
+    #[inline(never)]
+    fn new(
+        caps: Option<RuntimeCapabilitiesDirectory>,
+        local_confirmation: Option<LocalConfirmationControl>,
+        on_enrolled_syncing: Option<WorkspaceLoginGateControl>,
+        on_connections_refreshed: Option<RwSignal<Vec<SdkGatewayConnectionSummary>>>,
+    ) -> Self {
+        let session = Self {
+            login_busy: RwSignal::new(false),
+            active_login: RwSignal::new(None),
+            login_notice: RwSignal::new(None),
+            poll_epoch: RwSignal::new(0),
+            poll_gate: LoginPollGate::new(),
+            caps,
+            local_confirmation,
+            on_enrolled_syncing,
+            on_connections_refreshed,
+        };
+
+        if let Some(control) = local_confirmation {
+            Effect::new(move |previous: Option<u64>| {
+                let current = control.confirmed_epoch().get();
+                if previous.is_some()
+                    && previous != Some(current)
+                    && session.login_notice.get_untracked()
+                        == Some(CardLoginNotice::LocalConfirmationNeeded)
+                {
+                    _ = session.login_notice.try_set(None);
+                }
+                current
+            });
+        }
+
+        on_cleanup(move || {
+            session.poll_epoch.try_update(|e| *e = e.saturating_add(1));
+            session.poll_gate.reset();
+        });
+
+        install_login_resume_wake(
+            Signal::derive(move || session.active_login.get().is_some()),
+            UnsyncCallback::new(move |()| {
+                let Some(login) = session.active_login.try_get_untracked().flatten() else {
+                    return;
+                };
+                let Some(epoch) = session.poll_epoch.try_get_untracked() else {
+                    return;
+                };
+                session.poll_step(login.login_id, epoch, false);
+            }),
+        );
+
+        session
+    }
+
+    #[inline(never)]
+    fn finalize_enrolled(self, enrolled_id: String) {
+        if let Some(gate) = self.on_enrolled_syncing {
+            gate.mark_enrolled_syncing();
+        }
+        leptos::task::spawn_local(async move {
+            let mut enrolled_rev = None;
+            if let Ok(list) = list_sdk_gateway_connections().await {
+                enrolled_rev = list
+                    .connections
+                    .iter()
+                    .find(|row| {
+                        row.connection_id.eq_ignore_ascii_case(&enrolled_id)
+                            && gateway_connection_operable(row)
+                    })
+                    .map(|row| row.revision);
+                if let Some(conns) = self.on_connections_refreshed {
+                    _ = conns.try_set(list.connections);
+                }
+            }
+            if let Some(dir) = self.caps {
+                dir.record_sdk_gateway_enrolled_syncing(enrolled_id, enrolled_rev);
+            }
+        });
+    }
+
+    #[inline(never)]
+    fn schedule_poll(self, delay_ms: i32, login_id: String, expected_epoch: u64) {
+        let Some(timer_gen) = self.poll_gate.next_timer_generation() else {
+            return;
+        };
+        schedule_timeout(delay_ms, move || {
+            if !self.poll_gate.is_timer_current(timer_gen) {
+                return;
+            }
+            self.poll_step(login_id, expected_epoch, false);
+        });
+    }
+
+    #[inline(never)]
+    fn poll_step(self, login_id: String, expected_epoch: u64, final_poll_done: bool) {
+        if self.poll_epoch.try_get_untracked() != Some(expected_epoch) {
+            return;
+        }
+        let still_active = self
+            .active_login
+            .try_get_untracked()
+            .flatten()
+            .is_some_and(|cur| cur.login_id == login_id && !cur.state.is_terminal());
+        if !still_active || !self.poll_gate.try_begin() {
+            return;
+        }
+        leptos::task::spawn_local(async move {
+            let result = get_sdk_gateway_login(&login_id).await;
+            let wake_again = self.poll_gate.finish_and_take_wake();
+            if self.poll_epoch.try_get_untracked() != Some(expected_epoch) {
+                return;
+            }
+            match result {
+                Ok(snapshot) => {
+                    let now_ms = js_sys::Date::now();
+                    match poll_step_decision(&snapshot, now_ms, final_poll_done) {
+                        PollDecision::ScheduleNext(delay_ms) => {
+                            _ = self.active_login.try_set(Some(snapshot));
+                            if self.poll_epoch.try_get_untracked() == Some(expected_epoch) {
+                                if wake_again {
+                                    self.poll_step(login_id, expected_epoch, false);
+                                } else {
+                                    self.schedule_poll(delay_ms, login_id, expected_epoch);
+                                }
+                            }
+                        }
+                        PollDecision::FinalPoll => {
+                            _ = self.active_login.try_set(Some(snapshot));
+                            self.poll_step(login_id, expected_epoch, true);
+                        }
+                        PollDecision::StopTimedOut => {
+                            self.poll_epoch.try_update(|e| *e = e.saturating_add(1));
+                            self.poll_gate.reset();
+                            _ = self.active_login.try_set(None);
+                            _ = self.login_notice.try_set(Some(CardLoginNotice::State(
+                                SdkGatewayLoginState::Expired,
+                            )));
+                            if let Some(dir) = self.caps {
+                                dir.reload();
+                            }
+                        }
+                        PollDecision::Stop(terminal) => {
+                            self.poll_epoch.try_update(|e| *e = e.saturating_add(1));
+                            self.poll_gate.reset();
+                            _ = self.active_login.try_set(None);
+                            if terminal == SdkGatewayLoginState::Enrolled {
+                                if let Some(conn_id) = snapshot.connection_id {
+                                    self.finalize_enrolled(conn_id);
+                                } else if let Some(dir) = self.caps {
+                                    if let Some(gate) = self.on_enrolled_syncing {
+                                        gate.mark_enrolled_syncing();
+                                    }
+                                    dir.bump_v2_catalog();
+                                    dir.reload();
+                                }
+                            } else {
+                                _ = self
+                                    .login_notice
+                                    .try_set(Some(CardLoginNotice::State(terminal)));
+                                if let Some(dir) = self.caps {
+                                    dir.reload();
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    self.poll_epoch.try_update(|e| *e = e.saturating_add(1));
+                    self.poll_gate.reset();
+                    _ = self.active_login.try_set(None);
+                    _ = self.login_notice.try_set(Some(CardLoginNotice::Failed));
+                }
+            }
+        });
+    }
+
+    #[inline(never)]
+    fn start(self) {
+        if self.login_busy.try_get_untracked().unwrap_or(true)
+            || self
+                .active_login
+                .try_get_untracked()
+                .is_none_or(|opt| opt.is_some())
+        {
+            return;
+        }
+        _ = self.login_busy.try_set(true);
+        _ = self.login_notice.try_set(None);
+        leptos::task::spawn_local(async move {
+            let result = begin_sdk_gateway_login("").await;
+            _ = self.login_busy.try_set(false);
+            match result {
+                Ok(login) => {
+                    self.poll_gate.reset();
+                    let Some(next_epoch) = self
+                        .poll_epoch
+                        .try_get_untracked()
+                        .map(|epoch| epoch.saturating_add(1))
+                    else {
+                        return;
+                    };
+                    _ = self.poll_epoch.try_set(next_epoch);
+                    let login_id = login.login_id.clone();
+                    if login.state.is_terminal() {
+                        _ = self.active_login.try_set(None);
+                        if login.state == SdkGatewayLoginState::Enrolled
+                            && let Some(conn_id) = login.connection_id
+                        {
+                            self.finalize_enrolled(conn_id);
+                        } else {
+                            _ = self
+                                .login_notice
+                                .try_set(Some(CardLoginNotice::State(login.state)));
+                        }
+                    } else {
+                        _ = self.active_login.try_set(Some(login));
+                        if self.poll_epoch.try_get_untracked() == Some(next_epoch) {
+                            self.schedule_poll(LOGIN_POLL_FAST_MS, login_id, next_epoch);
+                        }
+                    }
+                }
+                Err(error) => {
+                    if error == crate::api::ApiError::LocalConfirmationRequired {
+                        trigger_sdk_gateway_prewarm();
+                    }
+                    crate::local_confirmation::prompt_if_required(self.local_confirmation, error);
+                    _ = self
+                        .login_notice
+                        .try_set(Some(card_login_error_notice(error)));
+                }
+            }
+        });
+    }
+
+    #[inline(never)]
+    fn cancel(self) {
+        let Some(current) = self.active_login.try_get_untracked().flatten() else {
+            return;
+        };
+        if self.login_busy.try_get_untracked().unwrap_or(true) {
+            return;
+        }
+        let Some(cancel_epoch) = self
+            .poll_epoch
+            .try_get_untracked()
+            .map(|epoch| epoch.saturating_add(1))
+        else {
+            return;
+        };
+        _ = self.login_busy.try_set(true);
+        _ = self.poll_epoch.try_set(cancel_epoch);
+        leptos::task::spawn_local(async move {
+            let result = cancel_sdk_gateway_login(&current.login_id).await;
+            if self.poll_epoch.try_get_untracked() != Some(cancel_epoch) {
+                if let Ok(login) = &result
+                    && login.state == SdkGatewayLoginState::Enrolled
+                    && let Some(dir) = self.caps
+                {
+                    if let Some(gate) = self.on_enrolled_syncing {
+                        gate.mark_enrolled_syncing();
+                    }
+                    dir.bump_v2_catalog();
+                    dir.reload();
+                }
+                return;
+            }
+            _ = self.login_busy.try_set(false);
+            if should_clear_card_login_on_cancel(&result) {
+                _ = self.active_login.try_set(None);
+            }
+            match result {
+                Ok(login) => {
+                    if login.state == SdkGatewayLoginState::Enrolled
+                        && let Some(conn_id) = login.connection_id
+                    {
+                        self.finalize_enrolled(conn_id);
+                    } else {
+                        _ = self
+                            .login_notice
+                            .try_set(Some(CardLoginNotice::State(login.state)));
+                    }
+                }
+                Err(error) => {
+                    crate::local_confirmation::prompt_if_required(self.local_confirmation, error);
+                    _ = self
+                        .login_notice
+                        .try_set(Some(card_login_error_notice(error)));
+                    if error != crate::api::ApiError::NotFound
+                        && !current.state.is_terminal()
+                        && self.poll_epoch.try_get_untracked() == Some(cancel_epoch)
+                    {
+                        self.poll_gate.reset();
+                        self.schedule_poll(LOGIN_POLL_WAITING_MS, current.login_id, cancel_epoch);
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[inline(never)]
+fn render_inline_notice(tone: NoticeTone, text: String) -> AnyView {
+    view! {
+        <Notice tone=tone presentation=NoticePresentation::Inline>{text}</Notice>
+    }
+    .into_any()
+}
+
+#[inline(never)]
+fn render_badge(tone: BadgeTone, text: &'static str) -> AnyView {
+    view! { <Badge tone=tone>{text}</Badge> }.into_any()
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn render_card_login_notice(locale: Locale, notice: CardLoginNotice) -> AnyView {
+    let (tone, text) = match notice {
+        CardLoginNotice::ConfirmRefresh => (
+            NoticeTone::Status,
+            td_string!(locale, models.gateway_login_enrolled_confirm_refresh),
+        ),
+        CardLoginNotice::LocalConfirmationNeeded => (
+            NoticeTone::Status,
+            td_string!(locale, local_confirmation.required_action_hint),
+        ),
+        CardLoginNotice::FreshAuthRequired => (
+            NoticeTone::Error,
+            td_string!(locale, models.gateway_write_forbidden),
+        ),
+        CardLoginNotice::State(SdkGatewayLoginState::Cancelled) => (
+            NoticeTone::Status,
+            td_string!(locale, models.gateway_login_cancelled),
+        ),
+        CardLoginNotice::State(SdkGatewayLoginState::Expired) => (
+            NoticeTone::Caution,
+            td_string!(locale, models.gateway_login_expired),
+        ),
+        CardLoginNotice::State(SdkGatewayLoginState::Denied) => (
+            NoticeTone::Caution,
+            td_string!(locale, models.gateway_login_denied),
+        ),
+        CardLoginNotice::State(SdkGatewayLoginState::Unknown) => (
+            NoticeTone::Error,
+            td_string!(locale, models.gateway_login_unknown),
+        ),
+        CardLoginNotice::State(_) | CardLoginNotice::Failed => (
+            NoticeTone::Error,
+            td_string!(locale, models.gateway_login_failed),
+        ),
+    };
+    render_inline_notice(tone, text.to_owned())
+}
+
+/// Non-blocking workspace banner shown ONLY on Desktop when an operable connection exists while its
+/// model catalog is still syncing or empty (`UI spec v5.3` §7.1a State 3).
+#[component]
+pub(crate) fn WorkspaceSyncBanner() -> impl IntoView {
+    let i18n = use_i18n();
+    let location = use_location();
+    let caps = use_context::<RuntimeCapabilitiesDirectory>();
+    let Some(gate) = use_workspace_login_gate() else {
+        return ().into_any();
+    };
+    if !is_tauri_host() {
+        return ().into_any();
+    }
+
+    view! {
+        {move || {
+            let pathname = location.pathname.get();
+            if is_login_gate_exempt_route(&pathname) {
+                return ().into_any();
+            }
+            let WorkspaceLoginGateState::ConnectedCatalogSyncing { sdk_syncing } =
+                gate.current_state(&pathname, caps)
+            else {
+                return ().into_any();
+            };
+            let msg = if sdk_syncing {
+                t_string!(i18n, onboarding.gate_syncing_sdk)
+            } else {
+                t_string!(i18n, onboarding.gate_syncing_bridge)
+            };
+            let manage = t_string!(i18n, models.v2_setup_action);
+            let refresh = t_string!(i18n, models.refresh);
+            view! {
+                <div id="workspace-sync-banner" class="ob-model-card-head" role="status">
+                    <span class="inline-flex items-center gap-1 text-xs text-fg-secondary">
+                        <span class="ob-status-dot" data-tone="caution" aria-hidden="true" />
+                        <span>{msg}</span>
+                    </span>
+                    <div class="ob-compact-row-actions">
+                        <a class="ob-onboarding-link" href="/settings/models">{manage}</a>
+                        <button
+                            type="button"
+                            class="ob-button"
+                            data-variant="chip"
+                            data-size="sm"
+                            on:click=move |_| gate.retry(caps)
+                        >
+                            {refresh}
+                        </button>
+                    </div>
+                </div>
+            }
+            .into_any()
+        }}
+    }
+    .into_any()
+}
+
+/// Solid-background 5-state Desktop `WorkspaceLoginGate` mounted in `AppLayout` strictly BEFORE
+/// `OnboardingModal` and `LocalConfirmationDialog` (`UI spec v5.3` §7.1a).
+#[component]
+pub(crate) fn WorkspaceLoginGate() -> impl IntoView {
+    let i18n = use_i18n();
+    let location = use_location();
+    let caps = use_context::<RuntimeCapabilitiesDirectory>();
+    let Some(gate) = use_workspace_login_gate() else {
+        return ().into_any();
+    };
+    if !is_tauri_host() {
+        return ().into_any();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    let session = SdkLoginSession::new(
+        caps,
+        use_context::<LocalConfirmationControl>(),
+        Some(gate),
+        None,
+    );
+
+    let gate_state = Memo::new(move |_| gate.current_state(&location.pathname.get(), caps));
+
+    // Prewarm L2 TLS connection on entering LoginRequired when SDK Gateway sign-in is available.
+    #[cfg(target_arch = "wasm32")]
+    Effect::new(move |prev_login_required: Option<bool>| {
+        let is_login_req = matches!(
+            gate_state.get(),
+            WorkspaceLoginGateState::LoginRequired {
+                sdk_interactive: true,
+                ..
+            }
+        );
+        if is_login_req && prev_login_required != Some(true) {
+            trigger_sdk_gateway_prewarm();
+        }
+        is_login_req
+    });
+
+    view! {
+        {move || {
+            let state = gate_state.get();
+            let state_attr = match state {
+                WorkspaceLoginGateState::UnknownLoading => {
+                    if gate.anti_flash_elapsed.get() { "loading-slow" } else { "loading" }
+                }
+                WorkspaceLoginGateState::UnknownError => "error",
+                WorkspaceLoginGateState::LoginRequired { .. } => "login-required",
+                WorkspaceLoginGateState::Ready
+                | WorkspaceLoginGateState::BridgeUnprovenCandidate
+                | WorkspaceLoginGateState::ConnectedCatalogSyncing { .. } => return ().into_any(),
+            };
+            let title = t_string!(i18n, onboarding.gate_title);
+            if matches!(state, WorkspaceLoginGateState::UnknownLoading) && !gate.anti_flash_elapsed.get() {
+                return view! {
+                    <div id="workspace-login-gate" class="ob-login-gate" data-state="loading" aria-busy="true">
+                        <div on:mousedown=crate::api::desktop_chrome::start_drag />
+                    </div>
+                }
+                .into_any();
+            }
+
+            let body = match state {
+                WorkspaceLoginGateState::UnknownLoading => {
+                    let msg = t_string!(i18n, onboarding.gate_loading_slow);
+                    let retry = t_string!(i18n, common.retry);
+                    let enter = t_string!(i18n, onboarding.gate_enter_local);
+                    view! {
+                        <p class="text-sm text-fg-muted m-0" role="status">{msg}</p>
+                        <div class="ob-sign-actions">
+                            <button id="workspace-gate-retry" type="button" class="ob-button" data-variant="chip" data-size="md" on:click=move |_| gate.retry(caps)>
+                                {retry}
+                            </button>
+                            <button id="workspace-gate-enter-local" type="button" class="ob-button" data-variant="ghost" data-size="md" on:click=move |_| gate.skip()>
+                                {enter}
+                            </button>
+                        </div>
+                    }
+                    .into_any()
+                }
+                WorkspaceLoginGateState::UnknownError => {
+                    let msg = t_string!(i18n, onboarding.gate_check_failed).to_owned();
+                    let retry = t_string!(i18n, common.retry);
+                    let enter = t_string!(i18n, onboarding.gate_enter_local);
+                    view! {
+                        {render_inline_notice(NoticeTone::Caution, msg)}
+                        <div class="ob-sign-actions">
+                            <button id="workspace-gate-retry" type="button" class="ob-button" data-variant="primary" data-size="md" on:click=move |_| gate.retry(caps)>
+                                {retry}
+                            </button>
+                            <button id="workspace-gate-enter-local" type="button" class="ob-button" data-variant="ghost" data-size="md" on:click=move |_| gate.skip()>
+                                {enter}
+                            </button>
+                        </div>
+                    }
+                    .into_any()
+                }
+                WorkspaceLoginGateState::LoginRequired {
+                    has_expired_sdk,
+                    sdk_interactive,
+                } => {
+                    let subtitle = t_string!(i18n, onboarding.gate_subtitle);
+                    let configure = t_string!(i18n, onboarding.gate_configure_other);
+                    let enter = t_string!(i18n, onboarding.gate_enter_local);
+                    #[cfg(target_arch = "wasm32")]
+                    let sdk_controls = if sdk_interactive {
+                        let busy = session.login_busy.get();
+                        let in_flight = session.active_login.get().is_some();
+                        let notice = session.login_notice.get();
+                        let cta = if has_expired_sdk {
+                            t_string!(i18n, onboarding.gate_primary_relogin)
+                        } else {
+                            t_string!(i18n, models.gateway_signin_acosmi)
+                        };
+                        let waiting = t_string!(i18n, models.gateway_login_waiting);
+                        let cancel = t_string!(i18n, models.gateway_login_cancel);
+                        let locale = i18n.get_locale();
+                        view! {
+                            <button
+                                id="workspace-gate-acosmi-login"
+                                type="button"
+                                class="ob-button"
+                                data-variant="primary"
+                                data-size="md"
+                                disabled=busy || in_flight
+                                aria-busy=(busy && !in_flight).to_string()
+                                on:click=move |_| session.start()
+                            >
+                                {cta}
+                            </button>
+                            {in_flight.then(|| view! {
+                                <p class="text-xs text-fg-muted m-0" role="status">{waiting}</p>
+                                <button
+                                    type="button"
+                                    class="ob-button"
+                                    data-variant="danger-text"
+                                    data-size="sm"
+                                    disabled=busy
+                                    on:click=move |_| session.cancel()
+                                >
+                                    {cancel}
+                                </button>
+                            })}
+                            {notice.map(|n| render_card_login_notice(locale, n))}
+                        }
+                        .into_any()
+                    } else {
+                        ().into_any()
+                    };
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let sdk_controls = {
+                        let _ = (has_expired_sdk, sdk_interactive);
+                        ().into_any()
+                    };
+                    view! {
+                        <h2 class="text-base font-semibold text-fg m-0">{title}</h2>
+                        <p class="text-sm text-fg-muted m-0">{subtitle}</p>
+                        <div
+                            class="ob-sign-actions"
+                            on:focusin=move |_| {
+                                #[cfg(target_arch = "wasm32")]
+                                if sdk_interactive {
+                                    trigger_sdk_gateway_prewarm();
+                                }
+                            }
+                        >
+                            {sdk_controls}
+                            <a id="workspace-gate-configure-models" class="ob-onboarding-link" href="/settings/models">
+                                {configure}
+                            </a>
+                            <button id="workspace-gate-enter-local" type="button" class="ob-button" data-variant="ghost" data-size="md" on:click=move |_| gate.skip()>
+                                {enter}
+                            </button>
+                        </div>
+                    }
+                    .into_any()
+                }
+                _ => return ().into_any(),
+            };
+
+            view! {
+                <div
+                    id="workspace-login-gate"
+                    class="ob-login-gate"
+                    data-state=state_attr
+                    aria-busy=matches!(state, WorkspaceLoginGateState::UnknownLoading).to_string()
+                    role="region"
+                    aria-label=title
+                >
+                    <div on:mousedown=crate::api::desktop_chrome::start_drag />
+                    <div class="ob-auth-state">
+                        <div class="ob-sign-card">
+                            <div class="ob-sign-header">
+                                <BrandMark sign_in=true />
+                                <div class="ob-sign-wordmark-heading">
+                                    <BrandWordmark sign_in=true />
+                                </div>
+                            </div>
+                            {body}
+                        </div>
+                    </div>
+                </div>
+            }
+            .into_any()
+        }}
+    }
+    .into_any()
+}
+
+/// Closed step set of the manual 3-step setup guide modal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OnboardingStep {
     /// Step 1: 1-click Acosmi SDK Gateway sign-in (skippable).
@@ -99,10 +1317,9 @@ pub(crate) const fn onboarding_steps_for_host(is_tauri: bool) -> &'static [Onboa
 pub(crate) enum Step1ConnectionState {
     /// No persisted connection yet; show 1-click Acosmi sign-in CTA.
     Disconnected,
-    /// Connection exists but is expired, disabled, or requires re-authentication;
-    /// show Caution badge AND keep 1-click sign-in CTA available.
+    /// Connection exists but is expired, disabled, or requires re-authentication.
     ReauthRequired,
-    /// Connection is `Ready`, enabled, and does not need login; show green Connected badge.
+    /// Connection is `Ready`, enabled, and does not need login.
     Connected,
 }
 
@@ -119,118 +1336,11 @@ pub(crate) fn step1_connection_state(
     }
 }
 
-/// Closed observation of whether the signed-in workspace already has persisted channel history.
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OnboardingHistoryStatus {
-    Loading,
-    Empty,
-    HasHistory,
-    Failed,
-}
-
-const fn entry_has_configured_model(entry: Option<RuntimeCapabilityEntry>) -> bool {
-    match entry {
-        Some(entry) => {
-            matches!(entry.state(), RuntimeCapabilityState::Ready)
-                || matches!(
-                    entry.reason_code(),
-                    RuntimeCapabilityReasonCode::ProviderUnproven
-                        | RuntimeCapabilityReasonCode::ProviderExpired
-                        | RuntimeCapabilityReasonCode::ProviderDisconnected
-                        | RuntimeCapabilityReasonCode::ModelKeyUnproven
-                        | RuntimeCapabilityReasonCode::ConfigurationInvalid
-                )
-        }
-        None => false,
-    }
-}
-
-const fn entry_is_configurable_unconfigured(entry: Option<RuntimeCapabilityEntry>) -> bool {
-    match entry {
-        Some(entry) => matches!(
-            (entry.state(), entry.reason_code()),
-            (
-                RuntimeCapabilityState::Unconfigured,
-                RuntimeCapabilityReasonCode::ModelKeyMissing
-            ) | (
-                RuntimeCapabilityState::Unavailable,
-                RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven
-            )
-        ),
-        None => false,
-    }
-}
-
-/// Two-tier authoritative onboarding trigger predicate (`UI v5.3 V53-12` §7.1a):
-/// auto-opens at most once per mount ONLY when capabilities loaded cleanly, zero model sources are
-/// configured/connected, at least one model source is genuinely configurable (`ModelKeyMissing` or
-/// verified `AccountBridgeSourceUnproven`, never hard-blocked `AccountBridgeSourceBlocked`),
-/// persisted conversation history is confirmed empty, and the user has not dismissed the guide.
-#[must_use]
-pub(crate) const fn should_auto_open_onboarding(
-    already_evaluated: bool,
-    dismissed: bool,
-    caps_status: RuntimeCapabilitiesStatus,
-    history_status: OnboardingHistoryStatus,
-    custom: Option<RuntimeCapabilityEntry>,
-    sdk_gateway: Option<RuntimeCapabilityEntry>,
-    account_bridge: Option<RuntimeCapabilityEntry>,
-) -> bool {
-    if already_evaluated || dismissed {
-        return false;
-    }
-    if !matches!(caps_status, RuntimeCapabilitiesStatus::Ready)
-        || !matches!(history_status, OnboardingHistoryStatus::Empty)
-    {
-        return false;
-    }
-    let any_configured = entry_has_configured_model(custom)
-        || entry_has_configured_model(sdk_gateway)
-        || entry_has_configured_model(account_bridge);
-    let any_configurable = entry_is_configurable_unconfigured(custom)
-        || entry_is_configurable_unconfigured(sdk_gateway)
-        || entry_is_configurable_unconfigured(account_bridge);
-    !any_configured && any_configurable
-}
-
-#[cfg(target_arch = "wasm32")]
-fn is_dismissed_in_storage() -> bool {
-    web_sys::window()
-        .and_then(|window| window.local_storage().ok().flatten())
-        .and_then(|storage| {
-            storage
-                .get_item(ONBOARDING_DISMISSED_STORAGE_KEY)
-                .ok()
-                .flatten()
-        })
-        .is_some_and(|value| value == "1")
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn is_dismissed_in_storage() -> bool {
-    false
-}
-
-#[cfg(target_arch = "wasm32")]
-fn persist_dismissed_in_storage() {
-    if let Some(storage) =
-        web_sys::window().and_then(|window| window.local_storage().ok().flatten())
-    {
-        let _ = storage.set_item(ONBOARDING_DISMISSED_STORAGE_KEY, "1");
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn persist_dismissed_in_storage() {}
-
-/// Mount-scoped handle for opening/dismissing the onboarding guide from Zone 1 or `/settings`.
+/// Mount-scoped handle for opening/dismissing the manual setup guide from Zone 1 `(i)` or `/settings`.
 #[derive(Clone, Copy)]
 pub(crate) struct OnboardingControl {
     pub(crate) open: RwSignal<bool>,
     pub(crate) step: RwSignal<OnboardingStep>,
-    history_status: RwSignal<OnboardingHistoryStatus>,
-    auto_evaluated: RwSignal<bool>,
 }
 
 impl OnboardingControl {
@@ -238,29 +1348,18 @@ impl OnboardingControl {
         provide_context(Self {
             open: RwSignal::new(false),
             step: RwSignal::new(OnboardingStep::Account),
-            history_status: RwSignal::new(OnboardingHistoryStatus::Loading),
-            auto_evaluated: RwSignal::new(false),
         });
     }
 
-    /// Record the authoritative first-page channel history observation without extra RPCs.
-    #[cfg(any(target_arch = "wasm32", test))]
-    pub(crate) fn set_history_status(self, status: OnboardingHistoryStatus) {
-        self.history_status.try_set(status);
-    }
-
-    /// Explicitly open the guide at Step 1 (Zone 1 `?` button or `/settings` re-entry).
+    /// Explicitly open the guide at Step 1 (Zone 1 `(i)` button or `/settings` re-entry).
     pub(crate) fn open_guide(self) {
-        self.auto_evaluated.try_set(true);
         self.step.try_set(OnboardingStep::Account);
         self.open.try_set(true);
     }
 
-    /// Close the guide and remember pure UI dismissal (`wrokbot.onboarding.dismissed.v1 = "1"`).
+    /// Close the manual guide modal.
     pub(crate) fn dismiss(self) {
-        self.auto_evaluated.try_set(true);
         self.open.try_set(false);
-        persist_dismissed_in_storage();
     }
 }
 
@@ -268,43 +1367,13 @@ pub(crate) fn use_onboarding() -> OnboardingControl {
     expect_context::<OnboardingControl>()
 }
 
-/// First-login onboarding modal mounted once inside `AppLayout` (strictly BEFORE
-/// `LocalConfirmationDialog` so stacked confirmation prompts always paint above it).
+/// Manual-entry setup guide modal mounted inside `AppLayout` (never auto-opens on cold start to
+/// prevent dual-overlay focus fighting with `WorkspaceLoginGate`; mounted strictly BEFORE
+/// `LocalConfirmationDialog` so OS confirmation always paints above it).
 #[component]
 pub(crate) fn OnboardingModal() -> impl IntoView {
     let i18n = use_i18n();
     let control = use_onboarding();
-    let caps = use_context::<RuntimeCapabilitiesDirectory>();
-
-    Effect::new(move |_| {
-        if control.auto_evaluated.get() {
-            return;
-        }
-        let Some(caps) = caps else {
-            return;
-        };
-        let caps_status = caps.status.get();
-        let history_status = control.history_status.get();
-        if !matches!(caps_status, RuntimeCapabilitiesStatus::Ready)
-            || matches!(history_status, OnboardingHistoryStatus::Loading)
-        {
-            return;
-        }
-        let should_open = should_auto_open_onboarding(
-            false,
-            is_dismissed_in_storage(),
-            caps_status,
-            history_status,
-            caps.entry(RuntimeCapabilityId::ModelCustomV1),
-            caps.entry(RuntimeCapabilityId::ModelSdkGateway),
-            caps.entry(RuntimeCapabilityId::ModelAccountBridge),
-        );
-        control.auto_evaluated.set(true);
-        if should_open {
-            control.step.set(OnboardingStep::Account);
-            control.open.set(true);
-        }
-    });
 
     view! {
         <Dialog
@@ -330,10 +1399,7 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
     let caps = use_context::<RuntimeCapabilitiesDirectory>();
     #[cfg(target_arch = "wasm32")]
     let local_confirmation = use_context::<LocalConfirmationControl>();
-    #[cfg(target_arch = "wasm32")]
     let desktop = is_tauri_host();
-    #[cfg(not(target_arch = "wasm32"))]
-    let desktop = false;
 
     let steps = onboarding_steps_for_host(desktop);
 
@@ -341,25 +1407,16 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
     #[cfg(target_arch = "wasm32")]
     let gateway_connections = RwSignal::new(Vec::<SdkGatewayConnectionSummary>::new());
     #[cfg(target_arch = "wasm32")]
-    let login_busy = RwSignal::new(false);
-    #[cfg(target_arch = "wasm32")]
-    let active_login = RwSignal::new(None::<SdkGatewayLogin>);
-    #[cfg(target_arch = "wasm32")]
-    let login_notice = RwSignal::new(None::<CardLoginNotice>);
-    #[cfg(target_arch = "wasm32")]
-    let poll_epoch = RwSignal::new(0_u64);
-    #[cfg(target_arch = "wasm32")]
-    let poll_gate = LoginPollGate::new();
+    let session = SdkLoginSession::new(
+        caps,
+        local_confirmation,
+        use_workspace_login_gate(),
+        Some(gateway_connections),
+    );
 
     // Step 3 Desktop on-demand Accessibility request state (NEVER triggered automatically).
     let permission_busy = RwSignal::new(false);
     let permission_feedback = RwSignal::new(None::<(NoticeTone, String)>);
-
-    #[cfg(target_arch = "wasm32")]
-    on_cleanup(move || {
-        poll_epoch.try_update(|epoch| *epoch = epoch.saturating_add(1));
-        poll_gate.reset();
-    });
 
     let sdk_policy = Signal::derive(move || {
         caps.map_or(SourceSurfacePolicy::Loading, |dir| {
@@ -403,333 +1460,6 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
         });
     }
 
-    // Use `spawn_local` (with fallible `try_set` on modal-local signals) so closing the modal
-    // mid-enrollment never panics on disposed signals and delegates catalog suppression & bounded
-    // read-only convergence directly to session-scoped `RuntimeCapabilitiesDirectory` (zero
-    // detached `UnsyncCallback` arena allocations).
-    #[cfg(target_arch = "wasm32")]
-    let finalize_enrolled = UnsyncCallback::new(move |enrolled_id: String| {
-        leptos::task::spawn_local(async move {
-            let mut enrolled_rev = None;
-            if let Ok(list) = list_sdk_gateway_connections().await {
-                enrolled_rev = list
-                    .connections
-                    .iter()
-                    .find(|row| {
-                        row.connection_id.eq_ignore_ascii_case(&enrolled_id)
-                            && gateway_connection_operable(row)
-                    })
-                    .map(|row| row.revision);
-                _ = gateway_connections.try_set(list.connections);
-            }
-            if let Some(dir) = caps {
-                dir.record_sdk_gateway_enrolled_syncing(enrolled_id, enrolled_rev);
-            }
-        });
-    });
-
-    #[cfg(target_arch = "wasm32")]
-    #[allow(clippy::too_many_arguments)]
-    fn schedule_onboarding_poll(
-        delay_ms: i32,
-        login_id: String,
-        expected_epoch: u64,
-        poll_epoch: RwSignal<u64>,
-        poll_gate: LoginPollGate,
-        active_login: RwSignal<Option<SdkGatewayLogin>>,
-        login_notice: RwSignal<Option<CardLoginNotice>>,
-        caps: Option<RuntimeCapabilitiesDirectory>,
-        finalize_enrolled: UnsyncCallback<String>,
-    ) {
-        let Some(timer_gen) = poll_gate.next_timer_generation() else {
-            return;
-        };
-        schedule_timeout(delay_ms, move || {
-            if !poll_gate.is_timer_current(timer_gen) {
-                return;
-            }
-            poll_onboarding_login(
-                login_id,
-                expected_epoch,
-                false,
-                poll_epoch,
-                poll_gate,
-                active_login,
-                login_notice,
-                caps,
-                finalize_enrolled,
-            );
-        });
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    #[allow(clippy::too_many_arguments)]
-    fn poll_onboarding_login(
-        login_id: String,
-        expected_epoch: u64,
-        final_poll_done: bool,
-        poll_epoch: RwSignal<u64>,
-        poll_gate: LoginPollGate,
-        active_login: RwSignal<Option<SdkGatewayLogin>>,
-        login_notice: RwSignal<Option<CardLoginNotice>>,
-        caps: Option<RuntimeCapabilitiesDirectory>,
-        finalize_enrolled: UnsyncCallback<String>,
-    ) {
-        if poll_epoch.try_get_untracked() != Some(expected_epoch) {
-            return;
-        }
-        let still_active = active_login
-            .try_get_untracked()
-            .flatten()
-            .is_some_and(|cur| cur.login_id == login_id && !cur.state.is_terminal());
-        if !still_active || !poll_gate.try_begin() {
-            return;
-        }
-        leptos::task::spawn_local(async move {
-            let result = get_sdk_gateway_login(&login_id).await;
-            let wake_again = poll_gate.finish_and_take_wake();
-            if poll_epoch.try_get_untracked() != Some(expected_epoch) {
-                return;
-            }
-            match result {
-                Ok(snapshot) => {
-                    let now_ms = js_sys::Date::now();
-                    match poll_step_decision(&snapshot, now_ms, final_poll_done) {
-                        PollDecision::ScheduleNext(delay_ms) => {
-                            _ = active_login.try_set(Some(snapshot));
-                            if poll_epoch.try_get_untracked() == Some(expected_epoch) {
-                                if wake_again {
-                                    poll_onboarding_login(
-                                        login_id,
-                                        expected_epoch,
-                                        false,
-                                        poll_epoch,
-                                        poll_gate,
-                                        active_login,
-                                        login_notice,
-                                        caps,
-                                        finalize_enrolled,
-                                    );
-                                } else {
-                                    schedule_onboarding_poll(
-                                        delay_ms,
-                                        login_id,
-                                        expected_epoch,
-                                        poll_epoch,
-                                        poll_gate,
-                                        active_login,
-                                        login_notice,
-                                        caps,
-                                        finalize_enrolled,
-                                    );
-                                }
-                            }
-                        }
-                        PollDecision::FinalPoll => {
-                            _ = active_login.try_set(Some(snapshot));
-                            poll_onboarding_login(
-                                login_id,
-                                expected_epoch,
-                                true,
-                                poll_epoch,
-                                poll_gate,
-                                active_login,
-                                login_notice,
-                                caps,
-                                finalize_enrolled,
-                            );
-                        }
-                        PollDecision::StopTimedOut => {
-                            poll_epoch.try_update(|e| *e = e.saturating_add(1));
-                            poll_gate.reset();
-                            _ = active_login.try_set(None);
-                            _ = login_notice.try_set(Some(CardLoginNotice::State(
-                                SdkGatewayLoginState::Expired,
-                            )));
-                            if let Some(dir) = caps {
-                                dir.reload();
-                            }
-                        }
-                        PollDecision::Stop(terminal) => {
-                            poll_epoch.try_update(|e| *e = e.saturating_add(1));
-                            poll_gate.reset();
-                            _ = active_login.try_set(None);
-                            if terminal == SdkGatewayLoginState::Enrolled {
-                                if let Some(conn_id) = snapshot.connection_id {
-                                    finalize_enrolled.run(conn_id);
-                                } else if let Some(dir) = caps {
-                                    dir.bump_v2_catalog();
-                                    dir.reload();
-                                }
-                            } else {
-                                _ = login_notice.try_set(Some(CardLoginNotice::State(terminal)));
-                                if let Some(dir) = caps {
-                                    dir.reload();
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(_) => {
-                    poll_epoch.try_update(|e| *e = e.saturating_add(1));
-                    poll_gate.reset();
-                    _ = active_login.try_set(None);
-                    _ = login_notice.try_set(Some(CardLoginNotice::Failed));
-                }
-            }
-        });
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    install_login_resume_wake(
-        Signal::derive(move || active_login.get().is_some()),
-        UnsyncCallback::new(move |()| {
-            let Some(login) = active_login.try_get_untracked().flatten() else {
-                return;
-            };
-            let Some(epoch) = poll_epoch.try_get_untracked() else {
-                return;
-            };
-            poll_onboarding_login(
-                login.login_id,
-                epoch,
-                false,
-                poll_epoch,
-                poll_gate,
-                active_login,
-                login_notice,
-                caps,
-                finalize_enrolled,
-            );
-        }),
-    );
-
-    #[cfg(target_arch = "wasm32")]
-    let start_login = UnsyncCallback::new(move |()| {
-        if login_busy.try_get_untracked().unwrap_or(true)
-            || active_login
-                .try_get_untracked()
-                .is_none_or(|opt| opt.is_some())
-        {
-            return;
-        }
-        _ = login_busy.try_set(true);
-        _ = login_notice.try_set(None);
-        leptos::task::spawn_local(async move {
-            let result = begin_sdk_gateway_login("").await;
-            _ = login_busy.try_set(false);
-            match result {
-                Ok(login) => {
-                    poll_gate.reset();
-                    let Some(next_epoch) = poll_epoch
-                        .try_get_untracked()
-                        .map(|epoch| epoch.saturating_add(1))
-                    else {
-                        return;
-                    };
-                    _ = poll_epoch.try_set(next_epoch);
-                    let login_id = login.login_id.clone();
-                    if login.state.is_terminal() {
-                        _ = active_login.try_set(None);
-                        if login.state == SdkGatewayLoginState::Enrolled
-                            && let Some(conn_id) = login.connection_id
-                        {
-                            finalize_enrolled.run(conn_id);
-                        } else {
-                            _ = login_notice.try_set(Some(CardLoginNotice::State(login.state)));
-                        }
-                    } else {
-                        _ = active_login.try_set(Some(login));
-                        if poll_epoch.try_get_untracked() == Some(next_epoch) {
-                            schedule_onboarding_poll(
-                                LOGIN_POLL_FAST_MS,
-                                login_id,
-                                next_epoch,
-                                poll_epoch,
-                                poll_gate,
-                                active_login,
-                                login_notice,
-                                caps,
-                                finalize_enrolled,
-                            );
-                        }
-                    }
-                }
-                Err(error) => {
-                    crate::local_confirmation::prompt_if_required(local_confirmation, error);
-                    _ = login_notice.try_set(Some(card_login_error_notice(error)));
-                }
-            }
-        });
-    });
-
-    #[cfg(target_arch = "wasm32")]
-    let cancel_login = UnsyncCallback::new(move |()| {
-        let Some(current) = active_login.try_get_untracked().flatten() else {
-            return;
-        };
-        if login_busy.try_get_untracked().unwrap_or(true) {
-            return;
-        }
-        let Some(cancel_epoch) = poll_epoch
-            .try_get_untracked()
-            .map(|epoch| epoch.saturating_add(1))
-        else {
-            return;
-        };
-        _ = login_busy.try_set(true);
-        _ = poll_epoch.try_set(cancel_epoch);
-        leptos::task::spawn_local(async move {
-            let result = cancel_sdk_gateway_login(&current.login_id).await;
-            if poll_epoch.try_get_untracked() != Some(cancel_epoch) {
-                if let Ok(login) = &result
-                    && login.state == SdkGatewayLoginState::Enrolled
-                    && let Some(dir) = caps
-                {
-                    dir.bump_v2_catalog();
-                    dir.reload();
-                }
-                return;
-            }
-            _ = login_busy.try_set(false);
-            if should_clear_card_login_on_cancel(&result) {
-                _ = active_login.try_set(None);
-            }
-            match result {
-                Ok(login) => {
-                    if login.state == SdkGatewayLoginState::Enrolled
-                        && let Some(conn_id) = login.connection_id
-                    {
-                        finalize_enrolled.run(conn_id);
-                    } else {
-                        _ = login_notice.try_set(Some(CardLoginNotice::State(login.state)));
-                    }
-                }
-                Err(error) => {
-                    crate::local_confirmation::prompt_if_required(local_confirmation, error);
-                    _ = login_notice.try_set(Some(card_login_error_notice(error)));
-                    if error != crate::api::ApiError::NotFound
-                        && !current.state.is_terminal()
-                        && poll_epoch.try_get_untracked() == Some(cancel_epoch)
-                    {
-                        poll_gate.reset();
-                        schedule_onboarding_poll(
-                            LOGIN_POLL_WAITING_MS,
-                            current.login_id,
-                            cancel_epoch,
-                            poll_epoch,
-                            poll_gate,
-                            active_login,
-                            login_notice,
-                            caps,
-                            finalize_enrolled,
-                        );
-                    }
-                }
-            }
-        });
-    });
-
     let request_accessibility = move |_| {
         if permission_busy.try_get_untracked().unwrap_or(true) {
             return;
@@ -757,12 +1487,18 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                 }
                 Err(error) => {
                     crate::local_confirmation::prompt_if_required(local_confirmation, error);
-                    let text = if error == crate::api::ApiError::LocalConfirmationRequired {
-                        t_string!(i18n, models.gateway_write_forbidden).to_owned()
+                    let (tone, text) = if error == crate::api::ApiError::LocalConfirmationRequired {
+                        (
+                            NoticeTone::Status,
+                            t_string!(i18n, local_confirmation.required_action_hint).to_owned(),
+                        )
                     } else {
-                        t_string!(i18n, onboarding.step3_permission_failed).to_owned()
+                        (
+                            NoticeTone::Error,
+                            t_string!(i18n, onboarding.step3_permission_failed).to_owned(),
+                        )
                     };
-                    _ = permission_feedback.try_set(Some((NoticeTone::Error, text)));
+                    _ = permission_feedback.try_set(Some((tone, text)));
                 }
             }
         });
@@ -833,89 +1569,47 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
         })
     });
 
-    #[cfg(target_arch = "wasm32")]
-    let render_login_notice = move |notice: CardLoginNotice| {
-        let (tone, text) = match notice {
-            CardLoginNotice::ConfirmRefresh => (
-                NoticeTone::Status,
-                t_string!(i18n, models.gateway_login_enrolled_confirm_refresh),
-            ),
-            CardLoginNotice::LocalConfirmationNeeded => (
-                NoticeTone::Status,
-                t_string!(i18n, local_confirmation.required_action_hint),
-            ),
-            CardLoginNotice::FreshAuthRequired => (
-                NoticeTone::Error,
-                t_string!(i18n, models.gateway_write_forbidden),
-            ),
-            CardLoginNotice::State(SdkGatewayLoginState::Cancelled) => (
-                NoticeTone::Status,
-                t_string!(i18n, models.gateway_login_cancelled),
-            ),
-            CardLoginNotice::State(SdkGatewayLoginState::Expired) => (
-                NoticeTone::Caution,
-                t_string!(i18n, models.gateway_login_expired),
-            ),
-            CardLoginNotice::State(SdkGatewayLoginState::Denied) => (
-                NoticeTone::Caution,
-                t_string!(i18n, models.gateway_login_denied),
-            ),
-            CardLoginNotice::State(SdkGatewayLoginState::Unknown) => (
-                NoticeTone::Error,
-                t_string!(i18n, models.gateway_login_unknown),
-            ),
-            CardLoginNotice::State(_) | CardLoginNotice::Failed => (
-                NoticeTone::Error,
-                t_string!(i18n, models.gateway_login_failed),
-            ),
-        };
-        view! {
-            <Notice tone=tone presentation=NoticePresentation::Inline>
-                {text}
-            </Notice>
-        }
-    };
-
-    let source_badge = move |status: RuntimeCapabilitiesStatus,
-                             entry: Option<RuntimeCapabilityEntry>| {
+    let source_badge = |locale: Locale,
+                        status: RuntimeCapabilitiesStatus,
+                        entry: Option<RuntimeCapabilityEntry>|
+     -> (BadgeTone, &'static str) {
         let Some(entry) = entry else {
             return match status {
                 RuntimeCapabilitiesStatus::Failed | RuntimeCapabilitiesStatus::Ready => (
                     BadgeTone::Caution,
-                    t_string!(i18n, onboarding.status_attention).to_owned(),
+                    td_string!(locale, onboarding.status_attention),
                 ),
-                RuntimeCapabilitiesStatus::Idle | RuntimeCapabilitiesStatus::Loading => (
-                    BadgeTone::Neutral,
-                    t_string!(i18n, common.loading).to_owned(),
-                ),
+                RuntimeCapabilitiesStatus::Idle | RuntimeCapabilitiesStatus::Loading => {
+                    (BadgeTone::Neutral, td_string!(locale, common.loading))
+                }
             };
         };
         match (entry.state(), entry.reason_code()) {
             (RuntimeCapabilityState::Ready, _) => (
                 BadgeTone::Success,
-                t_string!(i18n, onboarding.status_ready).to_owned(),
+                td_string!(locale, onboarding.status_ready),
             ),
             (
                 RuntimeCapabilityState::Unavailable,
                 RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven,
             ) => (
                 BadgeTone::Caution,
-                t_string!(i18n, models.bridge_unproven_candidate_badge).to_owned(),
+                td_string!(locale, models.bridge_unproven_candidate_badge),
             ),
             (
                 RuntimeCapabilityState::Unconfigured,
                 RuntimeCapabilityReasonCode::ModelKeyMissing,
             ) => (
                 BadgeTone::Neutral,
-                t_string!(i18n, onboarding.status_unconfigured).to_owned(),
+                td_string!(locale, onboarding.status_unconfigured),
             ),
             (RuntimeCapabilityState::Unsupported, _) => (
                 BadgeTone::Neutral,
-                t_string!(i18n, onboarding.status_unsupported).to_owned(),
+                td_string!(locale, onboarding.status_unsupported),
             ),
             _ => (
                 BadgeTone::Caution,
-                t_string!(i18n, onboarding.status_attention).to_owned(),
+                td_string!(locale, onboarding.status_attention),
             ),
         }
     };
@@ -956,262 +1650,243 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                     .collect_view()}
             </div>
 
-            {move || match control.step.get() {
-                OnboardingStep::Account => view! {
-                    <div
-                        id="onboarding-step-panel"
-                        class="ob-onboarding-panel"
-                        role="tabpanel"
-                        aria-labelledby=OnboardingStep::Account.tab_id()
-                    >
-                        <h3 class="text-base font-semibold text-fg m-0">
-                            {move || t!(i18n, onboarding.step1_title)}
-                        </h3>
-                        <p class="text-sm text-fg-muted m-0">
-                            {move || t!(i18n, onboarding.step1_body)}
-                        </p>
-                        {move || match sdk_policy.get() {
+            {move || {
+                let locale = i18n.get_locale();
+                match control.step.get() {
+                    OnboardingStep::Account => {
+                        let body = match sdk_policy.get() {
                             SourceSurfacePolicy::Loading => view! {
-                                <p class="ob-loading" role="status">{move || t!(i18n, common.loading)}</p>
-                            }.into_any(),
-                            SourceSurfacePolicy::LoadFailed => view! {
-                                <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>
-                                    {move || t!(i18n, models.capability_load_failed)}
-                                </Notice>
-                            }.into_any(),
-                            SourceSurfacePolicy::ReadOnlyBlocked(reason) => view! {
-                                <Notice tone=NoticeTone::Status presentation=NoticePresentation::Inline>
-                                    {move || capability_reason_text(i18n.get_locale(), reason)}
-                                </Notice>
-                            }.into_any(),
+                                <p class="ob-loading" role="status">{td_string!(locale, common.loading)}</p>
+                            }
+                            .into_any(),
+                            SourceSurfacePolicy::LoadFailed => render_inline_notice(
+                                NoticeTone::Error,
+                                td_string!(locale, models.capability_load_failed).to_owned(),
+                            ),
+                            SourceSurfacePolicy::ReadOnlyBlocked(reason) => render_inline_notice(
+                                NoticeTone::Status,
+                                capability_reason_text(locale, reason).to_owned(),
+                            ),
                             SourceSurfacePolicy::Interactive { .. } => {
                                 #[cfg(target_arch = "wasm32")]
                                 {
+                                    let primary = gateway_connections
+                                        .with(|rows| primary_gateway_connection(rows).cloned());
+                                    let state = step1_connection_state(primary.as_ref());
+                                    let busy = session.login_busy.get();
+                                    let in_flight = session.active_login.get().is_some();
+                                    let notice = session.login_notice.get();
+                                    let conn_row = primary.map(|conn| {
+                                        let (primary_name, secondary) = split_profile_summary(&conn.name);
+                                        let primary_name = primary_name.to_owned();
+                                        let secondary = secondary.map(str::to_owned);
+                                        let is_connected = state == Step1ConnectionState::Connected;
+                                        let (tone, badge_text) = if is_connected {
+                                            (BadgeTone::Success, td_string!(locale, shell.account_connected))
+                                        } else {
+                                            (BadgeTone::Caution, td_string!(locale, shell.account_relogin_needed))
+                                        };
+                                        view! {
+                                            <div class="ob-onboarding-row">
+                                                <div class="ob-compact-row-main">
+                                                    <strong class="text-sm font-semibold text-fg">{primary_name}</strong>
+                                                    {secondary.map(|sub| view! {
+                                                        <span class="text-xs text-fg-muted">{sub}</span>
+                                                    })}
+                                                </div>
+                                                {render_badge(tone, badge_text)}
+                                            </div>
+                                        }
+                                    });
+                                    let show_signin_cta = state != Step1ConnectionState::Connected;
                                     view! {
-                                        {move || {
-                                            let primary = gateway_connections
-                                                .with(|rows| primary_gateway_connection(rows).cloned());
-                                            let state = step1_connection_state(primary.as_ref());
-                                            let in_flight = Signal::derive(move || active_login.get().is_some());
-                                            let conn_row = primary.map(|conn| {
-                                                let (primary_name, secondary) = split_profile_summary(&conn.name);
-                                                let primary_name = primary_name.to_owned();
-                                                let secondary = secondary.map(str::to_owned);
-                                                let is_connected = state == Step1ConnectionState::Connected;
-                                                view! {
-                                                    <div class="ob-onboarding-row">
-                                                        <div class="ob-compact-row-main">
-                                                            <strong class="text-sm font-semibold text-fg">{primary_name}</strong>
-                                                            {secondary.map(|sub| view! {
-                                                                <span class="text-xs text-fg-muted">{sub}</span>
-                                                            })}
-                                                        </div>
-                                                        <Badge tone=if is_connected { BadgeTone::Success } else { BadgeTone::Caution }>
-                                                            {move || if is_connected {
-                                                                t_string!(i18n, shell.account_connected).to_owned()
-                                                            } else {
-                                                                t_string!(i18n, shell.account_relogin_needed).to_owned()
-                                                            }}
-                                                        </Badge>
-                                                    </div>
-                                                }
-                                            });
-                                            let show_signin_cta = state != Step1ConnectionState::Connected;
-                                            view! {
-                                                {conn_row}
-                                                {show_signin_cta.then(|| view! {
-                                                    <div class="ob-onboarding-actions">
-                                                        <Button
-                                                            id="onboarding-acosmi-login"
-                                                            variant=ButtonVariant::Primary
-                                                            size=ButtonSize::Medium
-                                                            disabled=Signal::derive(move || login_busy.get() || in_flight.get())
-                                                            loading=Signal::derive(move || login_busy.get() && !in_flight.get())
-                                                            on_activate=move |_| start_login.run(())
-                                                        >
-                                                            <IconView icon=Icon::LogIn size=IconSize::Inline />
-                                                            <span>{move || t!(i18n, models.gateway_signin_acosmi)}</span>
-                                                        </Button>
-                                                        <Show when=move || in_flight.get()>
-                                                            <Button
-                                                                variant=ButtonVariant::DangerText
-                                                                size=ButtonSize::Small
-                                                                disabled=Signal::derive(move || login_busy.get())
-                                                                on_activate=move |_| cancel_login.run(())
-                                                            >
-                                                                {move || t!(i18n, models.gateway_login_cancel)}
-                                                            </Button>
-                                                        </Show>
-                                                    </div>
-                                                    <Show when=move || in_flight.get()>
-                                                        <p class="text-xs text-fg-muted m-0" role="status">
-                                                            {move || t!(i18n, models.gateway_login_waiting)}
-                                                        </p>
-                                                    </Show>
+                                        {conn_row}
+                                        {show_signin_cta.then(|| view! {
+                                            <div class="ob-onboarding-actions">
+                                                <button
+                                                    id="onboarding-acosmi-login"
+                                                    type="button"
+                                                    class="ob-button"
+                                                    data-variant="primary"
+                                                    data-size="md"
+                                                    disabled=busy || in_flight
+                                                    aria-busy=(busy && !in_flight).to_string()
+                                                    on:click=move |_| session.start()
+                                                >
+                                                    <IconView icon=Icon::LogIn size=IconSize::Inline />
+                                                    <span>{td_string!(locale, models.gateway_signin_acosmi)}</span>
+                                                </button>
+                                                {in_flight.then(|| view! {
+                                                    <button
+                                                        type="button"
+                                                        class="ob-button"
+                                                        data-variant="danger-text"
+                                                        data-size="sm"
+                                                        disabled=busy
+                                                        on:click=move |_| session.cancel()
+                                                    >
+                                                        {td_string!(locale, models.gateway_login_cancel)}
+                                                    </button>
                                                 })}
-                                            }.into_any()
-                                        }}
-                                        <Show when=move || login_notice.get().is_some()>
-                                            {move || login_notice.get().map(render_login_notice)}
-                                        </Show>
-                                    }.into_any()
+                                            </div>
+                                            {in_flight.then(|| view! {
+                                                <p class="text-xs text-fg-muted m-0" role="status">
+                                                    {td_string!(locale, models.gateway_login_waiting)}
+                                                </p>
+                                            })}
+                                        })}
+                                        {notice.map(|n| render_card_login_notice(locale, n))}
+                                    }
+                                    .into_any()
                                 }
                                 #[cfg(not(target_arch = "wasm32"))]
                                 {
                                     view! {
                                         <a class="ob-onboarding-link" href="/settings/models">
-                                            {move || t!(i18n, models.gateway_signin_acosmi)}
+                                            {td_string!(locale, models.gateway_signin_acosmi)}
                                         </a>
-                                    }.into_any()
+                                    }
+                                    .into_any()
                                 }
                             }
-                        }}
-                    </div>
-                }.into_any(),
+                        };
+                        view! {
+                            <div
+                                id="onboarding-step-panel"
+                                class="ob-onboarding-panel"
+                                role="tabpanel"
+                                aria-labelledby=OnboardingStep::Account.tab_id()
+                            >
+                                <h3 class="text-base font-semibold text-fg m-0">{td_string!(locale, onboarding.step1_title)}</h3>
+                                <p class="text-sm text-fg-muted m-0">{td_string!(locale, onboarding.step1_body)}</p>
+                                {body}
+                            </div>
+                        }
+                        .into_any()
+                    }
 
-                OnboardingStep::Models => view! {
-                    <div
-                        id="onboarding-step-panel"
-                        class="ob-onboarding-panel"
-                        role="tabpanel"
-                        aria-labelledby=OnboardingStep::Models.tab_id()
-                    >
-                        <h3 class="text-base font-semibold text-fg m-0">
-                            {move || t!(i18n, onboarding.step2_title)}
-                        </h3>
-                        <p class="text-sm text-fg-muted m-0">
-                            {move || t!(i18n, onboarding.step2_body)}
-                        </p>
-                        {move || match caps.map_or(HomeModelReadiness::Hidden, RuntimeCapabilitiesDirectory::home_readiness) {
-                            HomeModelReadiness::Ready => view! {
-                                <Notice tone=NoticeTone::Success presentation=NoticePresentation::Inline>
-                                    {move || t!(i18n, onboarding.step2_ready_note)}
-                                </Notice>
-                            }.into_any(),
-                            HomeModelReadiness::Unconfigured => view! {
-                                <Notice tone=NoticeTone::Status presentation=NoticePresentation::Inline>
-                                    {move || t!(i18n, onboarding.step2_unconfigured_note)}
-                                </Notice>
-                            }.into_any(),
+                    OnboardingStep::Models => {
+                        let status = caps.map_or(RuntimeCapabilitiesStatus::Loading, |dir| dir.status.get());
+                        let readiness = match caps.map_or(HomeModelReadiness::Hidden, RuntimeCapabilitiesDirectory::home_readiness) {
+                            HomeModelReadiness::Ready => render_inline_notice(
+                                NoticeTone::Success,
+                                td_string!(locale, onboarding.step2_ready_note).to_owned(),
+                            ),
+                            HomeModelReadiness::Unconfigured => render_inline_notice(
+                                NoticeTone::Status,
+                                td_string!(locale, onboarding.step2_unconfigured_note).to_owned(),
+                            ),
                             HomeModelReadiness::Hidden => ().into_any(),
-                        }}
-                        <div class="ob-onboarding-row">
-                            <span class="text-sm font-medium text-fg">{move || t!(i18n, models.sdk_gateway_source)}</span>
-                            {move || {
-                                let status = caps.map_or(RuntimeCapabilitiesStatus::Loading, |dir| dir.status.get());
-                                let (tone, text) = source_badge(
-                                    status,
-                                    caps.and_then(|dir| dir.entry(RuntimeCapabilityId::ModelSdkGateway)),
-                                );
-                                view! { <Badge tone=tone>{text}</Badge> }
-                            }}
-                        </div>
-                        <div class="ob-onboarding-row">
-                            <span class="text-sm font-medium text-fg">{move || t!(i18n, models.custom_source)}</span>
-                            {move || {
-                                let status = caps.map_or(RuntimeCapabilitiesStatus::Loading, |dir| dir.status.get());
-                                let (tone, text) = source_badge(
-                                    status,
-                                    caps.and_then(|dir| dir.entry(RuntimeCapabilityId::ModelCustomV1)),
-                                );
-                                view! { <Badge tone=tone>{text}</Badge> }
-                            }}
-                        </div>
-                        <div class="ob-onboarding-row">
-                            <span class="text-sm font-medium text-fg">{move || t!(i18n, models.account_bridge_source)}</span>
-                            {move || {
-                                let status = caps.map_or(RuntimeCapabilitiesStatus::Loading, |dir| dir.status.get());
-                                let (tone, text) = source_badge(
-                                    status,
-                                    caps.and_then(|dir| dir.entry(RuntimeCapabilityId::ModelAccountBridge)),
-                                );
-                                view! { <Badge tone=tone>{text}</Badge> }
-                            }}
-                        </div>
-                        <div class="ob-onboarding-actions">
-                            <a
-                                class="ob-onboarding-link"
-                                href="/settings/models"
-                                on:click=move |_| control.dismiss()
+                        };
+                        let rows = [
+                            (RuntimeCapabilityId::ModelSdkGateway, td_string!(locale, models.sdk_gateway_source)),
+                            (RuntimeCapabilityId::ModelCustomV1, td_string!(locale, models.custom_source)),
+                            (RuntimeCapabilityId::ModelAccountBridge, td_string!(locale, models.account_bridge_source)),
+                        ];
+                        view! {
+                            <div
+                                id="onboarding-step-panel"
+                                class="ob-onboarding-panel"
+                                role="tabpanel"
+                                aria-labelledby=OnboardingStep::Models.tab_id()
                             >
-                                <IconView icon=Icon::Box size=IconSize::Inline />
-                                <span>{move || t!(i18n, onboarding.step2_open_models)}</span>
-                            </a>
-                            <Button
-                                variant=ButtonVariant::Chip
-                                size=ButtonSize::Small
-                                on_activate=move |_| {
-                                    if let Some(dir) = caps {
-                                        dir.reload();
-                                    }
-                                }
-                            >
-                                <IconView icon=Icon::RefreshCw size=IconSize::Inline />
-                                <span>{move || t!(i18n, onboarding.recheck)}</span>
-                            </Button>
-                        </div>
-                    </div>
-                }.into_any(),
+                                <h3 class="text-base font-semibold text-fg m-0">{td_string!(locale, onboarding.step2_title)}</h3>
+                                <p class="text-sm text-fg-muted m-0">{td_string!(locale, onboarding.step2_body)}</p>
+                                {readiness}
+                                {rows
+                                    .into_iter()
+                                    .map(|(cap_id, label)| {
+                                        let (tone, text) = source_badge(
+                                            locale,
+                                            status,
+                                            caps.and_then(|dir| dir.entry(cap_id)),
+                                        );
+                                        view! {
+                                            <div class="ob-onboarding-row">
+                                                <span class="text-sm font-medium text-fg">{label}</span>
+                                                {render_badge(tone, text)}
+                                            </div>
+                                        }
+                                    })
+                                    .collect_view()}
+                                <div class="ob-onboarding-actions">
+                                    <a
+                                        class="ob-onboarding-link"
+                                        href="/settings/models"
+                                        on:click=move |_| control.dismiss()
+                                    >
+                                        <IconView icon=Icon::Box size=IconSize::Inline />
+                                        <span>{td_string!(locale, onboarding.step2_open_models)}</span>
+                                    </a>
+                                    <button
+                                        type="button"
+                                        class="ob-button"
+                                        data-variant="chip"
+                                        data-size="sm"
+                                        on:click=move |_| {
+                                            if let Some(dir) = caps {
+                                                dir.reload();
+                                            }
+                                        }
+                                    >
+                                        <IconView icon=Icon::RefreshCw size=IconSize::Inline />
+                                        <span>{td_string!(locale, onboarding.recheck)}</span>
+                                    </button>
+                                </div>
+                            </div>
+                        }
+                        .into_any()
+                    }
 
-                OnboardingStep::Computer => view! {
-                    <div
-                        id="onboarding-step-panel"
-                        class="ob-onboarding-panel"
-                        role="tabpanel"
-                        aria-labelledby=OnboardingStep::Computer.tab_id()
-                    >
-                        <h3 class="text-base font-semibold text-fg m-0">
-                            {move || t!(i18n, onboarding.step3_title)}
-                        </h3>
-                        <p class="text-sm text-fg-muted m-0">
-                            {move || t!(i18n, onboarding.step3_body)}
-                        </p>
-                        {move || match native_policy.get() {
+                    OnboardingStep::Computer => {
+                        let policy = native_policy.get();
+                        let busy = permission_busy.get();
+                        let feedback = (policy != NativeSurfacePolicy::Interactive)
+                            .then(|| permission_feedback.get())
+                            .flatten();
+                        let native_section = match policy {
                             NativeSurfacePolicy::Hidden => ().into_any(),
                             NativeSurfacePolicy::Loading => view! {
-                                <p class="ob-loading" role="status">{move || t!(i18n, common.loading)}</p>
-                            }.into_any(),
-                            NativeSurfacePolicy::LoadFailed => view! {
-                                <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>
-                                    {move || t!(i18n, models.capability_load_failed)}
-                                </Notice>
-                            }.into_any(),
+                                <p class="ob-loading" role="status">{td_string!(locale, common.loading)}</p>
+                            }
+                            .into_any(),
+                            NativeSurfacePolicy::LoadFailed => render_inline_notice(
+                                NoticeTone::Error,
+                                td_string!(locale, models.capability_load_failed).to_owned(),
+                            ),
                             NativeSurfacePolicy::Interactive => view! {
                                 <div class="ob-onboarding-row">
-                                    <span class="text-sm font-medium text-fg">
-                                        {move || t!(i18n, onboarding.step3_accessibility_label)}
-                                    </span>
-                                    <Badge tone=BadgeTone::Success>
-                                        {move || t!(i18n, onboarding.status_ready)}
-                                    </Badge>
+                                    <span class="text-sm font-medium text-fg">{td_string!(locale, onboarding.step3_accessibility_label)}</span>
+                                    {render_badge(BadgeTone::Success, td_string!(locale, onboarding.status_ready))}
                                 </div>
-                            }.into_any(),
+                            }
+                            .into_any(),
                             NativeSurfacePolicy::RequestAccessibilityPermission => view! {
                                 <div class="ob-onboarding-row">
-                                    <span class="text-sm font-medium text-fg">
-                                        {move || t!(i18n, onboarding.step3_accessibility_label)}
-                                    </span>
-                                    <Badge tone=BadgeTone::Caution>
-                                        {move || t!(i18n, onboarding.step3_permission_needed)}
-                                    </Badge>
+                                    <span class="text-sm font-medium text-fg">{td_string!(locale, onboarding.step3_accessibility_label)}</span>
+                                    {render_badge(BadgeTone::Caution, td_string!(locale, onboarding.step3_permission_needed))}
                                 </div>
                                 <div class="ob-onboarding-actions">
-                                    <Button
+                                    <button
                                         id="onboarding-request-accessibility"
-                                        variant=ButtonVariant::Primary
-                                        size=ButtonSize::Medium
-                                        loading=permission_busy
-                                        disabled=permission_busy
-                                        on_activate=request_accessibility
+                                        type="button"
+                                        class="ob-button"
+                                        data-variant="primary"
+                                        data-size="md"
+                                        disabled=busy
+                                        aria-busy=busy.to_string()
+                                        on:click=move |_| request_accessibility(())
                                     >
                                         <IconView icon=Icon::ShieldCheck size=IconSize::Inline />
-                                        <span>{move || t!(i18n, onboarding.step3_open_accessibility)}</span>
-                                    </Button>
-                                    <Button
-                                        variant=ButtonVariant::Chip
-                                        size=ButtonSize::Small
-                                        disabled=permission_busy
-                                        on_activate=move |_| {
+                                        <span>{td_string!(locale, onboarding.step3_open_accessibility)}</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="ob-button"
+                                        data-variant="chip"
+                                        data-size="sm"
+                                        disabled=busy
+                                        on:click=move |_| {
                                             _ = permission_feedback.try_set(None);
                                             if let Some(dir) = caps {
                                                 dir.reload();
@@ -1219,99 +1894,102 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                                         }
                                     >
                                         <IconView icon=Icon::RefreshCw size=IconSize::Inline />
-                                        <span>{move || t!(i18n, onboarding.recheck)}</span>
-                                    </Button>
+                                        <span>{td_string!(locale, onboarding.recheck)}</span>
+                                    </button>
                                 </div>
-                            }.into_any(),
-                            NativeSurfacePolicy::SourceUnprovenReadOnly => view! {
-                                <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
-                                    {move || t!(i18n, onboarding.step3_source_unproven)}
-                                </Notice>
-                            }.into_any(),
-                            NativeSurfacePolicy::ReadOnlyBlocked(reason) => view! {
-                                <Notice tone=NoticeTone::Status presentation=NoticePresentation::Inline>
-                                    {move || native_capability_reason_text(i18n.get_locale(), reason)}
-                                </Notice>
-                            }.into_any(),
-                        }}
-                        <Show when=move || {
-                            native_policy.get() != NativeSurfacePolicy::Interactive
-                                && permission_feedback.get().is_some()
-                        }>
-                            {move || permission_feedback.get().map(|(tone, text)| view! {
-                                <Notice tone=tone presentation=NoticePresentation::Inline>
-                                    {text}
-                                </Notice>
-                            })}
-                        </Show>
-                        <div class="ob-onboarding-row">
-                            <span class="text-sm font-medium text-fg">
-                                {move || t!(i18n, onboarding.step3_browser_label)}
-                            </span>
-                            {move || {
-                                let ready = caps
-                                    .and_then(|dir| dir.entry(RuntimeCapabilityId::BrowserControl))
-                                    .is_some_and(|e| e.state() == RuntimeCapabilityState::Ready);
-                                if ready {
-                                    view! {
-                                        <Badge tone=BadgeTone::Success>
-                                            {move || t!(i18n, onboarding.status_ready)}
-                                        </Badge>
-                                    }
-                                } else {
-                                    view! {
-                                        <Badge tone=BadgeTone::Neutral>
-                                            {move || t!(i18n, onboarding.step3_browser_not_enabled)}
-                                        </Badge>
-                                    }
-                                }
-                            }}
-                        </div>
-                    </div>
-                }.into_any(),
+                            }
+                            .into_any(),
+                            NativeSurfacePolicy::SourceUnprovenReadOnly => render_inline_notice(
+                                NoticeTone::Caution,
+                                td_string!(locale, onboarding.step3_source_unproven).to_owned(),
+                            ),
+                            NativeSurfacePolicy::ReadOnlyBlocked(reason) => render_inline_notice(
+                                NoticeTone::Status,
+                                native_capability_reason_text(locale, reason).to_owned(),
+                            ),
+                        };
+                        let browser_ready = caps
+                            .and_then(|dir| dir.entry(RuntimeCapabilityId::BrowserControl))
+                            .is_some_and(|e| e.state() == RuntimeCapabilityState::Ready);
+                        let (browser_tone, browser_label) = if browser_ready {
+                            (BadgeTone::Success, td_string!(locale, onboarding.status_ready))
+                        } else {
+                            (BadgeTone::Neutral, td_string!(locale, onboarding.step3_browser_not_enabled))
+                        };
+                        view! {
+                            <div
+                                id="onboarding-step-panel"
+                                class="ob-onboarding-panel"
+                                role="tabpanel"
+                                aria-labelledby=OnboardingStep::Computer.tab_id()
+                            >
+                                <h3 class="text-base font-semibold text-fg m-0">{td_string!(locale, onboarding.step3_title)}</h3>
+                                <p class="text-sm text-fg-muted m-0">{td_string!(locale, onboarding.step3_body)}</p>
+                                {native_section}
+                                {feedback.map(|(tone, text)| render_inline_notice(tone, text))}
+                                <div class="ob-onboarding-row">
+                                    <span class="text-sm font-medium text-fg">{td_string!(locale, onboarding.step3_browser_label)}</span>
+                                    {render_badge(browser_tone, browser_label)}
+                                </div>
+                            </div>
+                        }
+                        .into_any()
+                    }
+                }
             }}
         </DialogBody>
         <DialogFooter>
-            <Button
+            <button
                 id="onboarding-skip"
-                variant=ButtonVariant::Ghost
-                size=ButtonSize::Medium
-                on_activate=move |_| control.dismiss()
+                type="button"
+                class="ob-button"
+                data-variant="ghost"
+                data-size="md"
+                on:click=move |_| control.dismiss()
             >
                 {move || t!(i18n, onboarding.skip)}
-            </Button>
+            </button>
             <div class="ob-onboarding-footer-end">
-                <Show when=move || has_prev.get()>
-                    <Button
-                        variant=ButtonVariant::Chip
-                        size=ButtonSize::Medium
-                        on_activate=go_prev
+                {move || has_prev.get().then(|| view! {
+                    <button
+                        type="button"
+                        class="ob-button"
+                        data-variant="chip"
+                        data-size="md"
+                        on:click=move |_| go_prev(())
                     >
-                        {move || t!(i18n, onboarding.back)}
-                    </Button>
-                </Show>
-                <Show
-                    when=move || has_next.get()
-                    fallback=move || view! {
-                        <Button
-                            id="onboarding-finish"
-                            variant=ButtonVariant::Primary
-                            size=ButtonSize::Medium
-                            on_activate=move |_| control.dismiss()
+                        {t_string!(i18n, onboarding.back)}
+                    </button>
+                })}
+                {move || if has_next.get() {
+                    view! {
+                        <button
+                            id="onboarding-next"
+                            type="button"
+                            class="ob-button"
+                            data-variant="primary"
+                            data-size="md"
+                            on:click=move |_| go_next(())
                         >
-                            {move || t!(i18n, onboarding.finish)}
-                        </Button>
+                            {t_string!(i18n, onboarding.next)}
+                        </button>
                     }
-                >
-                    <Button
-                        id="onboarding-next"
-                        variant=ButtonVariant::Primary
-                        size=ButtonSize::Medium
-                        on_activate=go_next
-                    >
-                        {move || t!(i18n, onboarding.next)}
-                    </Button>
-                </Show>
+                    .into_any()
+                } else {
+                    view! {
+                        <button
+                            id="onboarding-finish"
+                            type="button"
+                            class="ob-button"
+                            data-variant="primary"
+                            data-size="md"
+                            on:click=move |_| control.dismiss()
+                        >
+                            {t_string!(i18n, onboarding.finish)}
+                        </button>
+                    }
+                    .into_any()
+                }}
             </div>
         </DialogFooter>
     }
@@ -1319,12 +1997,76 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
+    use openmybot_contracts::account_bridge::AccountBridgeConnector;
+    use openmybot_contracts::model_connections::ModelConnectionSource;
     use openmybot_contracts::sdk_gateway_login::SdkGatewayConnectionState;
+    use time::OffsetDateTime;
 
     use super::*;
 
     fn cap(id: RuntimeCapabilityId, reason: RuntimeCapabilityReasonCode) -> RuntimeCapabilityEntry {
         RuntimeCapabilityEntry::try_new(id, reason.state(), reason).expect("closed capability")
+    }
+
+    fn base_desktop_inputs() -> WorkspaceGateInputs {
+        WorkspaceGateInputs {
+            is_desktop: true,
+            route_exempt: false,
+            skipped: false,
+            enrolled_syncing_hint: false,
+            caps_status: RuntimeCapabilitiesStatus::Ready,
+            custom: Some(cap(
+                RuntimeCapabilityId::ModelCustomV1,
+                RuntimeCapabilityReasonCode::ModelKeyMissing,
+            )),
+            sdk_gateway: Some(cap(
+                RuntimeCapabilityId::ModelSdkGateway,
+                RuntimeCapabilityReasonCode::ModelKeyMissing,
+            )),
+            account_bridge: Some(cap(
+                RuntimeCapabilityId::ModelAccountBridge,
+                RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven,
+            )),
+            sdk_probe: SdkGateProbe::NotNeeded,
+            bridge_probe: BridgeGateProbe::NoneOperable,
+        }
+    }
+
+    fn bridge_conn(
+        id: &str,
+        state: AccountBridgeConnectionState,
+        enabled: bool,
+    ) -> AccountBridgeConnection {
+        AccountBridgeConnection {
+            id: id.to_owned(),
+            source: ModelConnectionSource::AccountBridge,
+            name: "Personal".to_owned(),
+            connector: AccountBridgeConnector::Openai,
+            account_id: "acct_1".to_owned(),
+            enabled,
+            revision: 1,
+            credential_generation: 1,
+            state,
+            needs_login: state != AccountBridgeConnectionState::Ready,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    fn bridge_model(conn_id: &str, enabled: bool, retired: bool) -> AccountBridgeModelCatalogEntry {
+        AccountBridgeModelCatalogEntry {
+            source: ModelConnectionSource::AccountBridge,
+            connection_id: conn_id.to_owned(),
+            connection_revision: 1,
+            catalog_revision: 1,
+            connector: AccountBridgeConnector::Openai,
+            model_id: format!("account_bridge:{conn_id}:gpt-5"),
+            model: "gpt-5".to_owned(),
+            name: "GPT-5".to_owned(),
+            enabled,
+            retired,
+            image_input: Some(true),
+        }
     }
 
     #[test]
@@ -1382,152 +2124,206 @@ mod tests {
     }
 
     #[test]
-    fn auto_open_triggers_only_on_fresh_empty_unconfigured_workspaces_and_never_after_setup() {
-        let custom_unconf = cap(
-            RuntimeCapabilityId::ModelCustomV1,
-            RuntimeCapabilityReasonCode::ModelKeyMissing,
+    fn workspace_login_gate_enforces_all_five_states_and_never_misclassifies_errors_or_empty_bridge()
+     {
+        assert_eq!(WORKSPACE_GATE_ANTI_FLASH_MS, 400);
+
+        // Web/Server host NEVER activates Desktop WorkspaceLoginGate.
+        let mut server = base_desktop_inputs();
+        server.is_desktop = false;
+        assert_eq!(
+            classify_workspace_login_gate(&server),
+            WorkspaceLoginGateState::Ready
         );
-        let sdk_unconf = cap(
+
+        // State 1a: Loading capabilities or pending required probe -> UnknownLoading.
+        let mut loading_caps = base_desktop_inputs();
+        loading_caps.caps_status = RuntimeCapabilitiesStatus::Loading;
+        assert_eq!(
+            classify_workspace_login_gate(&loading_caps),
+            WorkspaceLoginGateState::UnknownLoading
+        );
+        let mut loading_bridge_probe = base_desktop_inputs();
+        loading_bridge_probe.bridge_probe = BridgeGateProbe::Loading;
+        assert_eq!(
+            classify_workspace_login_gate(&loading_bridge_probe),
+            WorkspaceLoginGateState::UnknownLoading
+        );
+        let mut loading_sdk_probe = base_desktop_inputs();
+        loading_sdk_probe.sdk_gateway = Some(cap(
             RuntimeCapabilityId::ModelSdkGateway,
-            RuntimeCapabilityReasonCode::ModelKeyMissing,
+            RuntimeCapabilityReasonCode::ProviderUnproven,
+        ));
+        loading_sdk_probe.sdk_probe = SdkGateProbe::Loading;
+        assert_eq!(
+            classify_workspace_login_gate(&loading_sdk_probe),
+            WorkspaceLoginGateState::UnknownLoading
         );
-        let bridge_unproven = cap(
-            RuntimeCapabilityId::ModelAccountBridge,
-            RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven,
-        );
-        let bridge_blocked = cap(
+        assert!(needs_sdk_probe(loading_sdk_probe.sdk_gateway));
+        assert!(!needs_sdk_probe(base_desktop_inputs().sdk_gateway));
+        assert!(needs_bridge_probe(base_desktop_inputs().account_bridge));
+        assert!(!needs_bridge_probe(Some(cap(
             RuntimeCapabilityId::ModelAccountBridge,
             RuntimeCapabilityReasonCode::AccountBridgeSourceBlocked,
-        );
-        let sdk_unsupported = cap(
-            RuntimeCapabilityId::ModelSdkGateway,
-            RuntimeCapabilityReasonCode::PlatformUnimplemented,
-        );
-        let bridge_unsupported = cap(
-            RuntimeCapabilityId::ModelAccountBridge,
-            RuntimeCapabilityReasonCode::PlatformUnimplemented,
-        );
+        ))));
 
-        // Fresh Desktop Local (custom+sdk unconfigured, verified unproven bridge, no channels) -> auto-open
-        assert!(should_auto_open_onboarding(
-            false,
-            false,
-            RuntimeCapabilitiesStatus::Ready,
-            OnboardingHistoryStatus::Empty,
-            Some(custom_unconf),
-            Some(sdk_unconf),
-            Some(bridge_unproven),
-        ));
-
-        // Fresh Server (custom unconfigured, sdk/bridge unsupported, no channels) -> auto-open
-        assert!(should_auto_open_onboarding(
-            false,
-            false,
-            RuntimeCapabilitiesStatus::Ready,
-            OnboardingHistoryStatus::Empty,
-            Some(custom_unconf),
-            Some(sdk_unsupported),
-            Some(bridge_unsupported),
-        ));
-
-        // Dismissed or already evaluated -> suppressed
-        assert!(!should_auto_open_onboarding(
-            true,
-            false,
-            RuntimeCapabilitiesStatus::Ready,
-            OnboardingHistoryStatus::Empty,
-            Some(custom_unconf),
-            Some(sdk_unconf),
-            Some(bridge_unproven),
-        ));
-        assert!(!should_auto_open_onboarding(
-            false,
-            true,
-            RuntimeCapabilitiesStatus::Ready,
-            OnboardingHistoryStatus::Empty,
-            Some(custom_unconf),
-            Some(sdk_unconf),
-            Some(bridge_unproven),
-        ));
-
-        // Existing conversation history or failed/loading reads -> suppressed
-        for history in [
-            OnboardingHistoryStatus::Loading,
-            OnboardingHistoryStatus::HasHistory,
-            OnboardingHistoryStatus::Failed,
-        ] {
-            assert!(!should_auto_open_onboarding(
-                false,
-                false,
-                RuntimeCapabilitiesStatus::Ready,
-                history,
-                Some(custom_unconf),
-                Some(sdk_unconf),
-                Some(bridge_unproven),
-            ));
-        }
-
-        // Any configured/connected model source (Ready, Provider*, ModelKeyUnproven, ConfigurationInvalid) -> permanently suppressed
-        for reason in [
-            RuntimeCapabilityReasonCode::CurrentChecksAvailable,
-            RuntimeCapabilityReasonCode::ProviderUnproven,
-            RuntimeCapabilityReasonCode::ProviderExpired,
-            RuntimeCapabilityReasonCode::ProviderDisconnected,
-            RuntimeCapabilityReasonCode::ModelKeyUnproven,
-            RuntimeCapabilityReasonCode::ConfigurationInvalid,
-        ] {
-            let sdk_configured = cap(RuntimeCapabilityId::ModelSdkGateway, reason);
-            assert!(!should_auto_open_onboarding(
-                false,
-                false,
-                RuntimeCapabilitiesStatus::Ready,
-                OnboardingHistoryStatus::Empty,
-                Some(custom_unconf),
-                Some(sdk_configured),
-                Some(bridge_unproven),
-            ));
-        }
-
-        // Host with zero genuinely configurable model sources (even with AccountBridgeSourceBlocked) -> never auto-pops
-        assert!(!should_auto_open_onboarding(
-            false,
-            false,
-            RuntimeCapabilitiesStatus::Ready,
-            OnboardingHistoryStatus::Empty,
-            Some(cap(
-                RuntimeCapabilityId::ModelCustomV1,
-                RuntimeCapabilityReasonCode::PlatformUnimplemented,
-            )),
-            Some(sdk_unsupported),
-            Some(bridge_blocked),
-        ));
-        assert!(!should_auto_open_onboarding(
-            false,
-            false,
-            RuntimeCapabilitiesStatus::Ready,
-            OnboardingHistoryStatus::Empty,
-            Some(cap(
-                RuntimeCapabilityId::ModelCustomV1,
-                RuntimeCapabilityReasonCode::PlatformUnimplemented,
-            )),
-            Some(sdk_unsupported),
-            Some(bridge_unsupported),
-        ));
-
+        // State 1b: Failed capability read or failed/truncated probe -> UnknownError (NEVER LoginRequired!).
+        let mut failed_caps = base_desktop_inputs();
+        failed_caps.caps_status = RuntimeCapabilitiesStatus::Failed;
         assert_eq!(
-            ONBOARDING_DISMISSED_STORAGE_KEY,
-            "wrokbot.onboarding.dismissed.v1"
+            classify_workspace_login_gate(&failed_caps),
+            WorkspaceLoginGateState::UnknownError
         );
+        let mut failed_bridge = base_desktop_inputs();
+        failed_bridge.bridge_probe = BridgeGateProbe::Failed;
+        assert_eq!(
+            classify_workspace_login_gate(&failed_bridge),
+            WorkspaceLoginGateState::UnknownError
+        );
+        let truncated_sdk = SdkGatewayConnectionList {
+            connections: vec![],
+            truncated: true,
+        };
+        assert_eq!(
+            sdk_connection_probe_from_list(&truncated_sdk),
+            SdkGateProbe::IncompleteOrFailed
+        );
+        let mut truncated_inputs = base_desktop_inputs();
+        truncated_inputs.sdk_gateway = Some(cap(
+            RuntimeCapabilityId::ModelSdkGateway,
+            RuntimeCapabilityReasonCode::ProviderExpired,
+        ));
+        truncated_inputs.sdk_probe = SdkGateProbe::IncompleteOrFailed;
+        assert_eq!(
+            classify_workspace_login_gate(&truncated_inputs),
+            WorkspaceLoginGateState::UnknownError
+        );
+
+        // State 2: Confirmed zero operable sources (even with AccountBridgeSourceUnproven) -> LoginRequired.
+        let zero_sources = base_desktop_inputs();
+        assert_eq!(
+            classify_workspace_login_gate(&zero_sources),
+            WorkspaceLoginGateState::LoginRequired {
+                has_expired_sdk: false,
+                sdk_interactive: true,
+            }
+        );
+        // Expired SDK connection adapts CTA label to re-login.
+        let mut expired_sdk = base_desktop_inputs();
+        expired_sdk.sdk_gateway = Some(cap(
+            RuntimeCapabilityId::ModelSdkGateway,
+            RuntimeCapabilityReasonCode::ProviderExpired,
+        ));
+        expired_sdk.sdk_probe = SdkGateProbe::NoneOperable {
+            has_inoperable: true,
+        };
+        assert_eq!(
+            classify_workspace_login_gate(&expired_sdk),
+            WorkspaceLoginGateState::LoginRequired {
+                has_expired_sdk: true,
+                sdk_interactive: true,
+            }
+        );
+
+        // State 3: Operable SDK or Bridge connection with empty catalog unlocks login gate -> ConnectedCatalogSyncing.
+        let mut sdk_syncing = base_desktop_inputs();
+        sdk_syncing.sdk_gateway = Some(cap(
+            RuntimeCapabilityId::ModelSdkGateway,
+            RuntimeCapabilityReasonCode::ProviderUnproven,
+        ));
+        sdk_syncing.sdk_probe = SdkGateProbe::HasOperable;
+        assert_eq!(
+            classify_workspace_login_gate(&sdk_syncing),
+            WorkspaceLoginGateState::ConnectedCatalogSyncing { sdk_syncing: true }
+        );
+        assert!(has_any_operable_or_ready_source(&sdk_syncing));
+
+        let mut bridge_syncing = base_desktop_inputs();
+        bridge_syncing.bridge_probe = BridgeGateProbe::OperableEmptyCatalog;
+        assert_eq!(
+            classify_workspace_login_gate(&bridge_syncing),
+            WorkspaceLoginGateState::ConnectedCatalogSyncing { sdk_syncing: false }
+        );
+        assert!(has_any_operable_or_ready_source(&bridge_syncing));
+
+        // State 4: AccountBridgeSourceUnproven unlocks candidate state ONLY with operable conn + >=1 enabled && !retired model.
+        let conn_a = "11234567-89ab-4def-8123-456789abcdef";
+        let conns = vec![bridge_conn(
+            conn_a,
+            AccountBridgeConnectionState::Ready,
+            true,
+        )];
+        assert!(!bridge_catalog_has_active_model(&conns, &[]));
+        assert!(!bridge_catalog_has_active_model(
+            &conns,
+            &[bridge_model(conn_a, true, true)] // retired
+        ));
+        assert!(!bridge_catalog_has_active_model(
+            &conns,
+            &[bridge_model(conn_a, false, false)] // disabled
+        ));
+        assert!(bridge_catalog_has_active_model(
+            &conns,
+            &[bridge_model(conn_a, true, false)] // enabled && !retired
+        ));
+        let mut bridge_candidate = base_desktop_inputs();
+        bridge_candidate.bridge_probe = BridgeGateProbe::OperableWithModels;
+        assert_eq!(
+            classify_workspace_login_gate(&bridge_candidate),
+            WorkspaceLoginGateState::BridgeUnprovenCandidate
+        );
+
+        // State 5: Custom API Ready unlocks even when SDK & Bridge are unconfigured.
+        let mut custom_ready = base_desktop_inputs();
+        custom_ready.custom = Some(cap(
+            RuntimeCapabilityId::ModelCustomV1,
+            RuntimeCapabilityReasonCode::CurrentChecksAvailable,
+        ));
+        assert_eq!(
+            classify_workspace_login_gate(&custom_ready),
+            WorkspaceLoginGateState::Ready
+        );
+        assert!(has_any_operable_or_ready_source(&custom_ready));
+
+        // Route exemption for `/settings/models` unlocks without needing `skipped = true`.
+        assert!(is_login_gate_exempt_route("/settings/models"));
+        assert!(is_login_gate_exempt_route("/settings/models/edit"));
+        assert!(!is_login_gate_exempt_route("/"));
+        assert!(!is_login_gate_exempt_route("/settings"));
+        let mut exempt = base_desktop_inputs();
+        exempt.route_exempt = true;
+        assert_eq!(
+            classify_workspace_login_gate(&exempt),
+            WorkspaceLoginGateState::Ready
+        );
+
+        // Skip unlocks until cleared (e.g. on disconnect of last source or principal switch).
+        let mut skipped = base_desktop_inputs();
+        skipped.skipped = true;
+        assert_eq!(
+            classify_workspace_login_gate(&skipped),
+            WorkspaceLoginGateState::Ready
+        );
+        Owner::new().with(|| {
+            let gate = WorkspaceLoginGateControl::provide();
+            assert!(!gate.skipped.get_untracked());
+            gate.skip();
+            assert!(gate.skipped.get_untracked());
+            gate.mark_enrolled_syncing();
+            assert!(!gate.skipped.get_untracked());
+            assert!(gate.enrolled_syncing_hint.get_untracked());
+        });
+    }
+
+    #[test]
+    fn manual_onboarding_control_starts_closed_and_opens_only_on_explicit_call() {
         Owner::new().with(|| {
             OnboardingControl::provide();
             let control = use_onboarding();
-            control.set_history_status(OnboardingHistoryStatus::Empty);
-            assert_eq!(
-                control.history_status.get_untracked(),
-                OnboardingHistoryStatus::Empty
-            );
+            assert!(!control.open.get_untracked());
             control.open_guide();
             assert!(control.open.get_untracked());
+            assert_eq!(control.step.get_untracked(), OnboardingStep::Account);
             control.dismiss();
             assert!(!control.open.get_untracked());
         });
