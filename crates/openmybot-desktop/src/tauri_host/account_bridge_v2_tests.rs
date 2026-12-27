@@ -1606,7 +1606,9 @@ async fn prepared_local_account_bridge_capabilities_unconfigured_ready_expiry_cr
         );
         checked!(!pid_file.exists());
 
-        // 2) Complete real login (no catalog refresh yet) -> provider_unproven, v2 unconfigured.
+        // 2) Complete real login -> `get_login` performs bounded initial catalog sync inside the
+        //    sole permit branch (`spec revision R495`), so BOTH `model_account_bridge` and
+        //    `model_selection_v2` are immediately Ready without requiring a follow-up POST!
         let begin_res = protocol
             .handle(
                 "main",
@@ -1636,21 +1638,21 @@ async fn prepared_local_account_bridge_capabilities_unconfigured_ready_expiry_cr
         let conn_id = completed.connection_id.ok_or("missing connection_id")?;
         let conn_uuid = uuid::Uuid::parse_str(&conn_id).map_err(|e| e.to_string())?;
 
-        let caps_no_cat = read_capabilities(protocol).await?;
+        let caps_after_login = read_capabilities(protocol).await?;
         checked_eq!(
-            cap_entry(&caps_no_cat, RuntimeCapabilityId::ModelAccountBridge)?.state(),
-            RuntimeCapabilityState::Unavailable
+            cap_entry(&caps_after_login, RuntimeCapabilityId::ModelAccountBridge)?.state(),
+            RuntimeCapabilityState::Ready
         );
         checked_eq!(
-            cap_entry(&caps_no_cat, RuntimeCapabilityId::ModelAccountBridge)?.reason_code(),
-            RuntimeCapabilityReasonCode::ProviderUnproven
+            cap_entry(&caps_after_login, RuntimeCapabilityId::ModelAccountBridge)?.reason_code(),
+            RuntimeCapabilityReasonCode::CurrentChecksAvailable
         );
         checked_eq!(
-            cap_entry(&caps_no_cat, RuntimeCapabilityId::ModelSelectionV2)?.state(),
-            RuntimeCapabilityState::Unconfigured
+            cap_entry(&caps_after_login, RuntimeCapabilityId::ModelSelectionV2)?.state(),
+            RuntimeCapabilityState::Ready
         );
 
-        // 3) Refresh catalog -> BOTH model_account_bridge and model_selection_v2 become Ready!
+        // 3) Manual catalog refresh remains idempotent and keeps both capabilities Ready.
         let refresh_res = protocol
             .handle(
                 "main",

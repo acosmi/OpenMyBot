@@ -379,7 +379,15 @@ impl AbFixture {
             })
             .collect();
         self.store
-            .refresh_model_catalog(auth, conn.id, conn.revision, &items, &cancel, deadline)
+            .refresh_model_catalog(
+                auth,
+                conn.id,
+                conn.revision,
+                Some(conn.credential_generation),
+                &items,
+                &cancel,
+                deadline,
+            )
             .await
             .unwrap();
         (conn.id, conn.revision)
@@ -1314,6 +1322,7 @@ async fn account_bridge_v2_accept_four_entrypoints_isolation_unpriced_and_contex
                 &actor_auth(7),
                 codex_id,
                 codex_rev,
+                None,
                 &[AccountBridgeCatalogInput {
                     model: "gpt-5-codex".into(),
                     name: "GPT-5 Codex".into(),

@@ -964,11 +964,31 @@ async fn account_bridge_people_admin_cascade_and_persisted_model_catalog_revisio
             .unwrap();
 
         // 1. Model catalog refresh: insert (rev=1) -> display-name-only (rev=1) -> retire (rev=2) -> unretire (rev=3).
+        // Stale credential_generation must be rejected inside FOR SHARE tx without writing.
+        assert_eq!(
+            store
+                .refresh_model_catalog(
+                    &alice7,
+                    conn.id,
+                    1,
+                    Some(conn.credential_generation + 1),
+                    &[AccountBridgeCatalogInput {
+                        model: "qwen3-stale".to_owned(),
+                        name: "Qwen3 Stale".to_owned(),
+                    }],
+                    &cancel,
+                    deadline(),
+                )
+                .await
+                .unwrap_err(),
+            AccountBridgeAuthorityError::Conflict
+        );
         let r1 = store
             .refresh_model_catalog(
                 &alice7,
                 conn.id,
                 1,
+                Some(conn.credential_generation),
                 &[
                     AccountBridgeCatalogInput {
                         model: "qwen3-coder".to_owned(),
@@ -993,6 +1013,7 @@ async fn account_bridge_people_admin_cascade_and_persisted_model_catalog_revisio
                 &alice7,
                 conn.id,
                 1,
+                Some(conn.credential_generation),
                 &[
                     AccountBridgeCatalogInput {
                         model: "qwen3-coder".to_owned(),
@@ -1049,6 +1070,7 @@ async fn account_bridge_people_admin_cascade_and_persisted_model_catalog_revisio
                 &alice7,
                 conn.id,
                 1,
+                Some(conn.credential_generation),
                 &[AccountBridgeCatalogInput {
                     model: "qwen3-coder".to_owned(),
                     name: "Qwen3 Coder Renamed".to_owned(),
@@ -1099,6 +1121,7 @@ async fn account_bridge_people_admin_cascade_and_persisted_model_catalog_revisio
                 &alice7,
                 conn.id,
                 1,
+                Some(conn.credential_generation),
                 &[
                     AccountBridgeCatalogInput {
                         model: "qwen3-coder".to_owned(),
@@ -1371,6 +1394,9 @@ async fn account_bridge_coordinator_pg17_end_to_end_login_refresh_catalog_fold_a
                 expires_at: 4_102_444_800,
             })])),
             models: Mutex::new(VecDeque::from([
+                // 1st call is consumed by `get_login` initial catalog sync (must NOT trigger refresh);
+                // 2nd + 3rd exercise explicit `refresh_model_catalog` strict refresh 1 -> 2.
+                Err(AccountBridgePluginError::CredentialExpired),
                 Err(AccountBridgePluginError::CredentialExpired),
                 Ok(vec![
                     AccountBridgeFetchedModel {

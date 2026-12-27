@@ -9,6 +9,7 @@ use std::any::Any;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use openmybot_contracts::account_bridge::{
@@ -36,6 +37,10 @@ pub use uuid::Uuid;
 
 /// Maximum model entries accepted from one plugin `models` reply.
 pub const MAX_ACCOUNT_BRIDGE_FETCHED_MODELS: usize = 1_000;
+
+/// Bounded timeout for the sole permit-holding initial model catalog sync right after
+/// `complete_login_attempt` succeeds inside `get_login` (`spec revision R495`).
+const INITIAL_CATALOG_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Challenge returned by [`AccountBridgePlugin::login_start`] or [`AccountBridgePlugin::login_poll`].
 ///
@@ -653,11 +658,15 @@ pub trait AccountBridgeAuthority: Send + Sync {
     ) -> Result<AccountBridgeRefreshStart, AccountBridgeAuthorityPortError>;
 
     /// Replace one ready connection's persisted model catalog inventory.
+    ///
+    /// When `expected_credential_generation` is `Some(expected_gen)` (`spec revision R495`),
+    /// the write transaction rejects stale-generation writes with `Conflict`.
     async fn refresh_model_catalog(
         &self,
         auth: &AuthContext,
         connection_id: Uuid,
         expected_revision: i64,
+        expected_credential_generation: Option<i64>,
         items: &[AccountBridgeCatalogItemInput],
     ) -> Result<AccountBridgeCatalogRefreshRecord, AccountBridgeAuthorityPortError>;
 
@@ -1136,6 +1145,8 @@ impl AccountBridgeAdministration for AccountBridgeCoordinator {
                     .await
                 {
                     Ok(conn) => {
+                        self.sync_initial_catalog_best_effort(auth, &conn, &token_set)
+                            .await;
                         let updated = self
                             .authority
                             .get_login_attempt(auth, attempt_id)
@@ -1329,12 +1340,12 @@ impl AccountBridgeAdministration for AccountBridgeCoordinator {
         };
 
         let active_gen_u64 = u64::try_from(active_gen).map_err(|_| unavailable())?;
-        let fetched = match self
+        let (final_gen, fetched) = match self
             .plugin
             .fetch_models(connection_id, connector, active_gen_u64, &active_tokens)
             .await
         {
-            Ok(models) => models,
+            Ok(models) => (active_gen, models),
             Err(AccountBridgePluginError::CredentialExpired) if !refreshed_once => {
                 let (new_gen, new_tokens) = self
                     .perform_strict_refresh(
@@ -1345,35 +1356,17 @@ impl AccountBridgeAdministration for AccountBridgeCoordinator {
                     )
                     .await?;
                 let new_gen_u64 = u64::try_from(new_gen).map_err(|_| unavailable())?;
-                self.plugin
+                let models = self
+                    .plugin
                     .fetch_models(connection_id, connector, new_gen_u64, &new_tokens)
                     .await
-                    .map_err(map_plugin_error)?
+                    .map_err(map_plugin_error)?;
+                (new_gen, models)
             }
             Err(error) => return Err(map_plugin_error(error)),
         };
 
-        if fetched.len() > MAX_ACCOUNT_BRIDGE_FETCHED_MODELS {
-            return Err(vendor_failure());
-        }
-        let mut seen = HashSet::with_capacity(fetched.len());
-        let mut items = Vec::with_capacity(fetched.len());
-        for model in fetched {
-            let trimmed_id = model.id.trim();
-            let trimmed_name = model.display_name.trim();
-            let model_id_len = "account_bridge:".len() + 36 + 1 + trimmed_id.len();
-            if !bounded_text(trimmed_id, MAX_ACCOUNT_BRIDGE_MODEL_BYTES)
-                || !bounded_text(trimmed_name, MAX_ACCOUNT_BRIDGE_MODEL_NAME_BYTES)
-                || model_id_len > MAX_ACCOUNT_BRIDGE_MODEL_ID_BYTES
-                || !seen.insert(trimmed_id.to_owned())
-            {
-                return Err(vendor_failure());
-            }
-            items.push(AccountBridgeCatalogItemInput {
-                model: trimmed_id.to_owned(),
-                name: trimmed_name.to_owned(),
-            });
-        }
+        let items = Self::validate_fetched_models(fetched)?;
 
         let summary = self
             .authority
@@ -1381,6 +1374,7 @@ impl AccountBridgeAdministration for AccountBridgeCoordinator {
                 auth,
                 connection_id,
                 input.expected_connection_revision,
+                Some(final_gen),
                 &items,
             )
             .await
@@ -1472,6 +1466,76 @@ impl AccountBridgeAdministration for AccountBridgeCoordinator {
 }
 
 impl AccountBridgeCoordinator {
+    fn validate_fetched_models(
+        fetched: Vec<AccountBridgeFetchedModel>,
+    ) -> Result<Vec<AccountBridgeCatalogItemInput>, AppError> {
+        if fetched.len() > MAX_ACCOUNT_BRIDGE_FETCHED_MODELS {
+            return Err(vendor_failure());
+        }
+        let mut seen = HashSet::with_capacity(fetched.len());
+        let mut items = Vec::with_capacity(fetched.len());
+        for model in fetched {
+            let trimmed_id = model.id.trim();
+            let trimmed_name = model.display_name.trim();
+            let model_id_len = "account_bridge:".len() + 36 + 1 + trimmed_id.len();
+            if !bounded_text(trimmed_id, MAX_ACCOUNT_BRIDGE_MODEL_BYTES)
+                || !bounded_text(trimmed_name, MAX_ACCOUNT_BRIDGE_MODEL_NAME_BYTES)
+                || model_id_len > MAX_ACCOUNT_BRIDGE_MODEL_ID_BYTES
+                || !seen.insert(trimmed_id.to_owned())
+            {
+                return Err(vendor_failure());
+            }
+            items.push(AccountBridgeCatalogItemInput {
+                model: trimmed_id.to_owned(),
+                name: trimmed_name.to_owned(),
+            });
+        }
+        Ok(items)
+    }
+
+    /// Bounded, non-fatal initial model catalog sync invoked ONLY inside the sole
+    /// permit-holding `complete_login_attempt -> Ok(conn)` branch (`spec revision R495`).
+    ///
+    /// Consumes the freshly minted connection and token set directly without ever invoking
+    /// `perform_strict_refresh` / `plugin.refresh`, and never rolls back the completed login.
+    async fn sync_initial_catalog_best_effort(
+        &self,
+        auth: &AuthContext,
+        conn: &AccountBridgeConnectionRecord,
+        token_set: &SecretBytes,
+    ) {
+        if !conn.enabled || conn.state != AccountBridgeConnectionState::Ready {
+            return;
+        }
+        let Ok(cred_gen_u64) = u64::try_from(conn.credential_generation) else {
+            return;
+        };
+        let sync_fut = async {
+            let fetched = match self
+                .plugin
+                .fetch_models(conn.id, conn.connector, cred_gen_u64, token_set)
+                .await
+            {
+                Ok(models) => models,
+                Err(_) => return,
+            };
+            let Ok(items) = Self::validate_fetched_models(fetched) else {
+                return;
+            };
+            let _ = self
+                .authority
+                .refresh_model_catalog(
+                    auth,
+                    conn.id,
+                    conn.revision,
+                    Some(conn.credential_generation),
+                    &items,
+                )
+                .await;
+        };
+        let _ = tokio::time::timeout(INITIAL_CATALOG_SYNC_TIMEOUT, sync_fut).await;
+    }
+
     async fn build_terminal_attempt_reply(
         &self,
         auth: &AuthContext,
@@ -1719,8 +1783,10 @@ mod tests {
         cancels: Mutex<Vec<Uuid>>,
         refresh_result:
             Mutex<Option<Result<AccountBridgePluginRefreshed, AccountBridgePluginError>>>,
+        refresh_calls: Mutex<usize>,
         models_results:
             Mutex<VecDeque<Result<Vec<AccountBridgeFetchedModel>, AccountBridgePluginError>>>,
+        fetch_models_calls: Mutex<usize>,
         revoke_outcome: AccountBridgeRemoteRevocation,
         revoked_calls: Mutex<usize>,
     }
@@ -1734,7 +1800,9 @@ mod tests {
                 polls: Mutex::new(VecDeque::new()),
                 cancels: Mutex::new(Vec::new()),
                 refresh_result: Mutex::new(None),
+                refresh_calls: Mutex::new(0),
                 models_results: Mutex::new(VecDeque::new()),
+                fetch_models_calls: Mutex::new(0),
                 revoke_outcome: AccountBridgeRemoteRevocation::Failed,
                 revoked_calls: Mutex::new(0),
             }
@@ -1778,6 +1846,7 @@ mod tests {
             _credential_generation: u64,
             _current_token_set: &SecretBytes,
         ) -> Result<AccountBridgePluginRefreshed, AccountBridgePluginError> {
+            *self.refresh_calls.lock().unwrap() += 1;
             self.refresh_result
                 .lock()
                 .unwrap()
@@ -1792,6 +1861,7 @@ mod tests {
             _credential_generation: u64,
             _token_set: &SecretBytes,
         ) -> Result<Vec<AccountBridgeFetchedModel>, AccountBridgePluginError> {
+            *self.fetch_models_calls.lock().unwrap() += 1;
             self.models_results
                 .lock()
                 .unwrap()
@@ -2162,16 +2232,22 @@ mod tests {
             _auth: &AuthContext,
             connection_id: Uuid,
             expected_revision: i64,
+            expected_credential_generation: Option<i64>,
             items: &[AccountBridgeCatalogItemInput],
         ) -> Result<AccountBridgeCatalogRefreshRecord, AccountBridgeAuthorityPortError> {
             let now = OffsetDateTime::now_utc();
             let mut state = self.state.lock().unwrap();
-            let connector = state
+            let stored = state
                 .connections
                 .get(&connection_id)
-                .ok_or(AccountBridgeAuthorityPortError::NotVisible)?
-                .record
-                .connector;
+                .ok_or(AccountBridgeAuthorityPortError::NotVisible)?;
+            if stored.record.revision != expected_revision
+                || expected_credential_generation
+                    .is_some_and(|expected_gen| stored.record.credential_generation != expected_gen)
+            {
+                return Err(AccountBridgeAuthorityPortError::Conflict);
+            }
+            let connector = stored.record.connector;
             state.catalog = items
                 .iter()
                 .map(|item| AccountBridgeCatalogRow {
@@ -2239,6 +2315,13 @@ mod tests {
                 token_set: SecretBytes::new(br#"{"access":"tok1"}"#.to_vec()),
                 expires_at: 4_102_444_800,
             }));
+        // 1st fetch_models is consumed by `get_login` initial catalog sync (non-fatal on error,
+        // never triggers strict refresh); 2nd + 3rd exercise explicit `refresh_model_catalog`.
+        plugin
+            .models_results
+            .lock()
+            .unwrap()
+            .push_back(Err(AccountBridgePluginError::VendorFailure));
         plugin
             .models_results
             .lock()
@@ -2447,5 +2530,203 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(snap.state, AccountBridgeLoginAttemptState::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn r495_get_login_initial_sync_populates_catalog_once_without_refresh_and_guards_generation()
+     {
+        let authority = Arc::new(FakeAuthority::new());
+        let plugin = Arc::new(FakePlugin::new());
+        let browser = Arc::new(FakeBrowser {
+            fail: false,
+            opened: Mutex::new(Vec::new()),
+        });
+        plugin
+            .polls
+            .lock()
+            .unwrap()
+            .push_back(Ok(AccountBridgePluginPoll::Completed {
+                account_id: "acct-sync-1".to_owned(),
+                token_set: SecretBytes::new(br#"{"access":"tok-fresh"}"#.to_vec()),
+                expires_at: 1, // Already past epoch; initial sync MUST NOT call plugin.refresh!
+            }));
+        plugin
+            .models_results
+            .lock()
+            .unwrap()
+            .push_back(Ok(vec![AccountBridgeFetchedModel {
+                id: "gpt-5-sync".to_owned(),
+                display_name: "GPT-5 Sync".to_owned(),
+            }]));
+
+        let coord =
+            AccountBridgeCoordinator::new(authority.clone(), plugin.clone(), browser.clone());
+        let owner = auth("alice", &[Role::User], 7);
+        let started = coord
+            .begin_login(
+                &owner,
+                BeginAccountBridgeLogin {
+                    connector: AccountBridgeConnector::Openai,
+                    connection_id: None,
+                    name: Some("Auto Sync".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+
+        let completed = coord
+            .get_login(&owner, started.attempt_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(completed.state, AccountBridgeLoginAttemptState::Completed);
+        let conn = completed.connection.expect("completed connection");
+        assert_eq!(*plugin.fetch_models_calls.lock().unwrap(), 1);
+        assert_eq!(*plugin.refresh_calls.lock().unwrap(), 0);
+
+        // Catalog is immediately populated without any POST /model-catalog/refresh!
+        let page = coord
+            .list_model_catalog(&owner, AccountBridgeModelCatalogPageRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(page.models.len(), 1);
+        assert_eq!(page.models[0].model, "gpt-5-sync");
+
+        // Second `get_login` on already-completed attempt must NOT re-trigger initial sync.
+        let repeat = coord.get_login(&owner, started.attempt_id).await.unwrap();
+        assert_eq!(repeat.state, AccountBridgeLoginAttemptState::Completed);
+        assert_eq!(*plugin.fetch_models_calls.lock().unwrap(), 1);
+        assert_eq!(*plugin.refresh_calls.lock().unwrap(), 0);
+
+        // Direct stale-generation catalog write must fail with Conflict without clobbering.
+        let conn_uuid = Uuid::parse_str(&conn.id).unwrap();
+        let err = authority
+            .refresh_model_catalog(
+                &owner,
+                conn_uuid,
+                conn.revision,
+                Some(conn.credential_generation + 1),
+                &[AccountBridgeCatalogItemInput {
+                    model: "stale-model".to_owned(),
+                    name: "Stale".to_owned(),
+                }],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, AccountBridgeAuthorityPortError::Conflict);
+        let page_after = coord
+            .list_model_catalog(&owner, AccountBridgeModelCatalogPageRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(page_after.models.len(), 1);
+        assert_eq!(page_after.models[0].model, "gpt-5-sync");
+    }
+
+    #[tokio::test]
+    async fn r495_get_login_initial_sync_credential_expired_never_refreshes_or_rolls_back() {
+        let authority = Arc::new(FakeAuthority::new());
+        let plugin = Arc::new(FakePlugin::new());
+        let browser = Arc::new(FakeBrowser {
+            fail: false,
+            opened: Mutex::new(Vec::new()),
+        });
+        plugin
+            .polls
+            .lock()
+            .unwrap()
+            .push_back(Ok(AccountBridgePluginPoll::Completed {
+                account_id: "acct-sync-exp".to_owned(),
+                token_set: SecretBytes::new(br#"{"access":"tok-exp"}"#.to_vec()),
+                expires_at: 4_102_444_800,
+            }));
+        plugin
+            .models_results
+            .lock()
+            .unwrap()
+            .push_back(Err(AccountBridgePluginError::CredentialExpired));
+
+        let coord =
+            AccountBridgeCoordinator::new(authority.clone(), plugin.clone(), browser.clone());
+        let owner = auth("alice", &[Role::User], 7);
+        let started = coord
+            .begin_login(
+                &owner,
+                BeginAccountBridgeLogin {
+                    connector: AccountBridgeConnector::Anthropic,
+                    connection_id: None,
+                    name: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let completed = coord.get_login(&owner, started.attempt_id).await.unwrap();
+        assert_eq!(completed.state, AccountBridgeLoginAttemptState::Completed);
+        let conn = completed.connection.expect("connection stays Ready");
+        assert_eq!(conn.state, AccountBridgeConnectionState::Ready);
+        assert_eq!(conn.credential_generation, 1);
+        assert_eq!(*plugin.fetch_models_calls.lock().unwrap(), 1);
+        assert_eq!(*plugin.refresh_calls.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn r495_concurrent_get_login_runs_initial_catalog_sync_strictly_once() {
+        let authority = Arc::new(FakeAuthority::new());
+        let plugin = Arc::new(FakePlugin::new());
+        let browser = Arc::new(FakeBrowser {
+            fail: false,
+            opened: Mutex::new(Vec::new()),
+        });
+        plugin
+            .polls
+            .lock()
+            .unwrap()
+            .push_back(Ok(AccountBridgePluginPoll::Completed {
+                account_id: "acct-conc-1".to_owned(),
+                token_set: SecretBytes::new(br#"{"access":"tok-conc"}"#.to_vec()),
+                expires_at: 4_102_444_800,
+            }));
+        plugin
+            .models_results
+            .lock()
+            .unwrap()
+            .push_back(Ok(vec![AccountBridgeFetchedModel {
+                id: "gpt-5-conc".to_owned(),
+                display_name: "GPT-5 Concurrent".to_owned(),
+            }]));
+
+        let coord = Arc::new(AccountBridgeCoordinator::new(
+            authority.clone(),
+            plugin.clone(),
+            browser,
+        ));
+        let owner = auth("alice", &[Role::User], 7);
+        let started = coord
+            .begin_login(
+                &owner,
+                BeginAccountBridgeLogin {
+                    connector: AccountBridgeConnector::Openai,
+                    connection_id: None,
+                    name: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let (r1, r2) = tokio::join!(
+            coord.get_login(&owner, started.attempt_id.clone()),
+            coord.get_login(&owner, started.attempt_id.clone()),
+        );
+        let a1 = r1.unwrap();
+        let a2 = r2.unwrap();
+        assert_eq!(a1.state, AccountBridgeLoginAttemptState::Completed);
+        assert_eq!(a2.state, AccountBridgeLoginAttemptState::Completed);
+        assert_eq!(*plugin.fetch_models_calls.lock().unwrap(), 1);
+        assert_eq!(*plugin.refresh_calls.lock().unwrap(), 0);
+        let page = coord
+            .list_model_catalog(&owner, AccountBridgeModelCatalogPageRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(page.models.len(), 1);
+        assert_eq!(page.models[0].model, "gpt-5-conc");
     }
 }
