@@ -96,7 +96,18 @@
     "manage_models": "模型服务",
     "account_signin_acosmi": "登录 Acosmi 账号",
     "account_connected": "已连接",
-    "account_relogin_needed": "需要重新登录"
+    "account_relogin_needed": "需要重新登录",
+    "nav_settings_admin": "设置 / 管理",
+    "rail_customize": "自定义快捷栏",
+    "rail_customize_title": "自定义工具快捷栏",
+    "rail_customize_description": "在固定对话工作台下方最多固定 6 个快捷入口；未勾选页面仍可在此处与通用设置中直达。",
+    "rail_customize_count": "已固定：{{count}} / 6",
+    "rail_move_up": "上移",
+    "rail_move_down": "下移",
+    "rail_open_page": "打开",
+    "rail_reset_defaults": "恢复默认",
+    "rail_settings_row_title": "工具快捷栏",
+    "rail_settings_row_help": "自由选择并排序左侧工具快捷栏（最多 6 项），或直接打开全部已授权工具页面。"
   },
   "auth": {
     "sign_in_title": "登录 Wrok Bot",
@@ -1384,7 +1395,9 @@
     "gateway_advanced_custom_name": "高级：自定义连接名称",
     "gateway_login_enrolled_confirm_refresh": "Acosmi 账号已连接；请完成本机系统确认后点击“刷新目录”。",
     "bridge_source_unproven_banner": "账户桥插件已通过签名与握手校验，当前构建正处于 6 连接器真机实测待验阶段。来自此来源的模型将在选择器中标注为“待验候选”。",
-    "bridge_unproven_candidate_badge": "待验候选"
+    "bridge_unproven_candidate_badge": "待验候选",
+    "gateway_quota_stale_updating": "先显示上次额度，正在刷新…",
+    "gateway_quota_stale_refresh_failed": "当前显示本会话上次额度；本次刷新失败。"
   },
   "artifacts": {
     "save": "保存为成果",
@@ -1516,7 +1529,8 @@
     "unavailable": "系统确认暂不可用或窗口未处于前台，请点击主窗口使其聚焦后再重试。",
     "failed": "未能完成本地系统确认，请重试。",
     "no_auto_replay_note": "出于安全边界，原操作不会被自动重放；密文输入已清空，确认通过后请重新提交。",
-    "required_retry_hint": "需要本地系统确认；密钥输入已清空，确认通过后请重新填写并保存。"
+    "required_retry_hint": "需要本地系统确认；密钥输入已清空，确认通过后请重新填写并保存。",
+    "required_action_hint": "请先完成本地系统确认，确认后再重新点击即可继续。"
   },
   "thread_deletion": {
     "bot_action": "删除历史",

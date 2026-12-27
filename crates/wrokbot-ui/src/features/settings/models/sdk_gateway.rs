@@ -130,6 +130,8 @@ pub(crate) enum GatewayFeedback {
     EnrolledNeedsRefreshConfirmation,
     /// `202 ReconciliationRequired`: authority changed mid-write; reload without replay.
     WriteReconcileRequired,
+    /// `401 LocalConfirmationRequired` on Desktop: gentle non-error guidance (zero auto-replay).
+    LocalConfirmationNeeded,
     /// `403 Forbidden` or `401 Unauthorized`: fresh window session required; reload without replay.
     WriteFreshAuthRequired,
     /// `409 Conflict` or `404 NotFound`: connection revision/state drifted; reload without replay.
@@ -144,9 +146,8 @@ pub(crate) enum GatewayFeedback {
 pub(crate) const fn write_error_feedback(error: ApiError) -> GatewayFeedback {
     match error {
         ApiError::ReconciliationRequired => GatewayFeedback::WriteReconcileRequired,
-        ApiError::Forbidden | ApiError::Unauthorized | ApiError::LocalConfirmationRequired => {
-            GatewayFeedback::WriteFreshAuthRequired
-        }
+        ApiError::LocalConfirmationRequired => GatewayFeedback::LocalConfirmationNeeded,
+        ApiError::Forbidden | ApiError::Unauthorized => GatewayFeedback::WriteFreshAuthRequired,
         ApiError::Conflict | ApiError::NotFound => GatewayFeedback::WriteConflict,
         ApiError::NotSubmitted
         | ApiError::Network
@@ -206,7 +207,8 @@ fn feedback_tone(feedback: &GatewayFeedback) -> NoticeTone {
         )
         | GatewayFeedback::Disconnected(SdkGatewayVendorRevocation::NotAttempted)
         | GatewayFeedback::CatalogRefreshed(_)
-        | GatewayFeedback::EnrolledNeedsRefreshConfirmation => NoticeTone::Status,
+        | GatewayFeedback::EnrolledNeedsRefreshConfirmation
+        | GatewayFeedback::LocalConfirmationNeeded => NoticeTone::Status,
         GatewayFeedback::LoginState(
             SdkGatewayLoginState::Expired | SdkGatewayLoginState::Denied,
         ) => NoticeTone::Caution,
@@ -251,6 +253,9 @@ fn feedback_text(locale: Locale, feedback: &GatewayFeedback) -> String {
         }
         GatewayFeedback::WriteReconcileRequired => {
             td_string!(locale, models.gateway_write_reconcile).to_owned()
+        }
+        GatewayFeedback::LocalConfirmationNeeded => {
+            td_string!(locale, local_confirmation.required_action_hint).to_owned()
         }
         GatewayFeedback::WriteFreshAuthRequired => {
             td_string!(locale, models.gateway_write_forbidden).to_owned()
@@ -755,6 +760,21 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
     let poll_epoch = RwSignal::new(0_u64);
     #[cfg(target_arch = "wasm32")]
     let poll_gate = LoginPollGate::new();
+
+    // Clear stale "local confirmation needed" prompt once OS confirmation succeeds (zero auto-replay).
+    #[cfg(target_arch = "wasm32")]
+    if let Some(control) = local_confirmation {
+        Effect::new(move |previous: Option<u64>| {
+            let current = control.confirmed_epoch().get();
+            if previous.is_some()
+                && previous != Some(current)
+                && feedback.get_untracked() == Some(GatewayFeedback::LocalConfirmationNeeded)
+            {
+                feedback.set(None);
+            }
+            current
+        });
+    }
 
     // Leaving `/settings/models` or unmounting immediately cancels any in-flight poll timer.
     on_cleanup(move || {
@@ -1867,7 +1887,11 @@ mod tests {
         );
         assert_eq!(
             write_error_feedback(ApiError::LocalConfirmationRequired),
-            GatewayFeedback::WriteFreshAuthRequired
+            GatewayFeedback::LocalConfirmationNeeded
+        );
+        assert_eq!(
+            feedback_tone(&GatewayFeedback::LocalConfirmationNeeded),
+            NoticeTone::Status
         );
         assert!(should_clear_active_login_on_cancel(&Err(
             ApiError::NotFound

@@ -96,7 +96,18 @@
     "manage_models": "モデルサービス",
     "account_signin_acosmi": "Acosmi にサインイン",
     "account_connected": "接続済み",
-    "account_relogin_needed": "再サインインが必要"
+    "account_relogin_needed": "再サインインが必要",
+    "nav_settings_admin": "設定 / 管理",
+    "rail_customize": "ショートカットをカスタマイズ",
+    "rail_customize_title": "ツールレールをカスタマイズ",
+    "rail_customize_description": "固定のワークベンチの下に最大 6 件までピン留めできます。非表示の項目もここや一般設定から直接開けます。",
+    "rail_customize_count": "固定中：{{count}} / 6",
+    "rail_move_up": "上へ移動",
+    "rail_move_down": "下へ移動",
+    "rail_open_page": "開く",
+    "rail_reset_defaults": "デフォルトに戻す",
+    "rail_settings_row_title": "ツールレールショートカット",
+    "rail_settings_row_help": "左側のツールレールに表示するショートカットを最大 6 件まで選択・並び替え、または直接開けます。"
   },
   "auth": {
     "sign_in_title": "Wrok Bot にサインイン",
@@ -1384,7 +1395,9 @@
     "gateway_advanced_custom_name": "詳細設定：カスタム接続名",
     "gateway_login_enrolled_confirm_refresh": "Acosmi アカウントを接続しました。ローカル確認を完了してから「モデルを更新」をクリックしてください。",
     "bridge_source_unproven_banner": "アカウントブリッジプラグインは署名とハンドシェイク検証を通過し、このビルドで 6 コネクタ実機検証待ちです。このソースのモデルは「未検証候補」として表示されます。",
-    "bridge_unproven_candidate_badge": "未検証候補"
+    "bridge_unproven_candidate_badge": "未検証候補",
+    "gateway_quota_stale_updating": "前回のクォータを表示中・更新しています…",
+    "gateway_quota_stale_refresh_failed": "このセッションの前回のクォータを表示しています。更新に失敗しました。"
   },
   "artifacts": {
     "save": "アーティファクトとして保存",
@@ -1516,7 +1529,8 @@
     "unavailable": "ローカル確認が利用できないかウィンドウが非アクティブです。ウィンドウをクリックしてフォーカスしてから再試行してください。",
     "failed": "ローカル確認を完了できませんでした。もう一度お試しください。",
     "no_auto_replay_note": "失敗した書き込みは自動再実行されません。シークレット入力は消去されたため、確認後に再入力して送信してください。",
-    "required_retry_hint": "ローカル確認が必要です。シークレット入力は消去されたため、確認後にもう一度保存してください。"
+    "required_retry_hint": "ローカル確認が必要です。シークレット入力は消去されたため、確認後にもう一度保存してください。",
+    "required_action_hint": "まずローカルシステム確認を完了してから、もう一度クリックしてください。"
   },
   "thread_deletion": {
     "bot_action": "履歴を削除",

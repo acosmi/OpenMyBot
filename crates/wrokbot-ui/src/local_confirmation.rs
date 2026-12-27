@@ -99,12 +99,14 @@ pub(crate) fn account_menu_shows_local_confirmation(
         })
 }
 
-/// Mount-scoped handle for opening the global local confirmation dialog and zeroizing mounted
-/// `SecretInput` controls before re-confirmation.
+/// Mount-scoped handle for opening the global local confirmation dialog, zeroizing mounted
+/// `SecretInput` controls before re-confirmation, and notifying views when confirmation succeeds
+/// (`confirmed_epoch`, never auto-replaying any failed write).
 #[derive(Clone, Copy)]
 pub(crate) struct LocalConfirmationControl {
     open: RwSignal<bool>,
     clear_secrets_epoch: RwSignal<u64>,
+    confirmed_epoch: RwSignal<u64>,
 }
 
 impl LocalConfirmationControl {
@@ -112,11 +114,27 @@ impl LocalConfirmationControl {
         Self {
             open: RwSignal::new(false),
             clear_secrets_epoch: RwSignal::new(0),
+            confirmed_epoch: RwSignal::new(0),
         }
     }
 
     pub(crate) fn is_open(self) -> RwSignal<bool> {
         self.open
+    }
+
+    /// Reactive monotonic epoch incremented only after `POST /api/me/local-confirmation` confirms.
+    /// Consumers use this strictly to clear stale "confirmation required" notices — NEVER to
+    /// auto-replay failed writes (`UI spec v5.3`).
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn confirmed_epoch(self) -> RwSignal<u64> {
+        self.confirmed_epoch
+    }
+
+    /// Record a confirmed local-confirmation receipt without replaying any action.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn mark_confirmed(self) {
+        self.confirmed_epoch
+            .try_update(|epoch| *epoch = epoch.saturating_add(1));
     }
 
     /// Zeroize mounted `SecretInput` buffers and open the local confirmation dialog.
@@ -326,6 +344,7 @@ fn LocalConfirmationBody(control: LocalConfirmationControl) -> impl IntoView {
                         state: LocalConfirmationState::Fresh,
                         remaining_seconds,
                     }));
+                    control.mark_confirmed();
                     if let Some(caps) = caps {
                         caps.reload();
                     }
@@ -553,6 +572,11 @@ mod tests {
             prompt_if_required_for_host(Some(other), ApiError::Conflict, false);
             assert!(!other.is_open().get_untracked());
             assert_eq!(other.clear_secrets_epoch.get_untracked(), 0);
+
+            assert_eq!(desktop.confirmed_epoch().get_untracked(), 0);
+            desktop.mark_confirmed();
+            assert_eq!(desktop.confirmed_epoch().get_untracked(), 1);
+            assert_eq!(desktop.clear_secrets_epoch.get_untracked(), 1);
         });
     }
 }

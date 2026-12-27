@@ -1,6 +1,6 @@
 //! Zone 2 context-aware sidebar: static brand header + single collapse trigger, switching
-//! across 4 route-driven modes (Chat / Capabilities / Settings / Admin), with a mobile Sheet
-//! footer preserving all 28 routes on narrow viewports.
+//! across 2 stable route-driven modes (Chat / unified Settings+Admin), with a mobile Sheet
+//! footer synchronized with the customizable Tool Rail (`UI spec v5.3`).
 
 pub(crate) mod account;
 mod assistants;
@@ -20,6 +20,7 @@ use crate::primitives::{
     SidebarGroup, SidebarGroupLabel, SidebarHeader, SidebarNavList, SidebarRow, SidebarTrigger,
     SidebarViewport, use_sidebar,
 };
+use crate::shell::layout::{rail_gear_is_current, use_rail_shortcuts, visible_rail_shortcuts};
 
 pub(crate) use self::account::{AccountMenu, ShellAccount, use_shell_account};
 use self::assistants::SidebarAssistants;
@@ -28,24 +29,12 @@ use self::channels::SidebarChannels;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SidebarMode {
     Chat,
-    Capabilities,
-    Settings,
-    Admin,
-}
-
-pub(crate) fn is_capabilities_route(pathname: &str) -> bool {
-    tab_current(pathname, "/skills", true)
-        || tab_current(pathname, "/settings/memory", true)
-        || tab_current(pathname, "/settings/connected-accounts", true)
+    SettingsAdmin,
 }
 
 fn sidebar_mode(pathname: &str) -> SidebarMode {
-    if tab_current(pathname, "/admin", true) {
-        SidebarMode::Admin
-    } else if is_capabilities_route(pathname) {
-        SidebarMode::Capabilities
-    } else if tab_current(pathname, "/settings", true) {
-        SidebarMode::Settings
+    if tab_current(pathname, "/settings", true) || tab_current(pathname, "/admin", true) {
+        SidebarMode::SettingsAdmin
     } else {
         SidebarMode::Chat
     }
@@ -80,8 +69,8 @@ pub fn AppSidebar() -> impl IntoView {
         </SidebarHeader>
         <div class="ob-sidebar-card">
             <SidebarContent>
-                // Keep Chat mode mounted (hidden on other modes) so the live channel socket and
-                // expanded Bot chevrons persist across route navigation.
+                // Keep Chat mode mounted (hidden on Settings/Admin mode) so the live channel socket
+                // and expanded Bot chevrons persist across route navigation.
                 <div class="ob-sidebar-group" hidden=move || mode.get() != SidebarMode::Chat>
                     <div class="ob-sidebar-top-actions">
                         <a class="ob-sidebar-new-btn" href="/">
@@ -111,14 +100,11 @@ pub fn AppSidebar() -> impl IntoView {
                     <SidebarChannels search />
                 </div>
 
-                <Show when=move || mode.get() == SidebarMode::Capabilities>
-                    <CapabilitiesNav />
-                </Show>
-                <Show when=move || mode.get() == SidebarMode::Settings>
+                <Show when=move || mode.get() == SidebarMode::SettingsAdmin>
                     <SettingsNav />
-                </Show>
-                <Show when=move || mode.get() == SidebarMode::Admin && account.admin_visible.get()>
-                    <AdminNav />
+                    <Show when=move || account.admin_visible.get()>
+                        <AdminNav />
+                    </Show>
                 </Show>
             </SidebarContent>
             <SidebarFooter>
@@ -128,41 +114,6 @@ pub fn AppSidebar() -> impl IntoView {
                 <AccountMenu compact_rail=false />
             </SidebarFooter>
         </div>
-    }
-}
-
-#[component]
-fn CapabilitiesNav() -> impl IntoView {
-    let i18n = use_i18n();
-    let location = use_location();
-    let nav_current = move |href: &'static str| {
-        let location = location.clone();
-        Signal::derive(move || tab_current(&location.pathname.get(), href, true))
-    };
-    view! {
-        <SidebarGroup>
-            <SidebarGroupLabel>{move || t!(i18n, shell.nav_capabilities)}</SidebarGroupLabel>
-            <SidebarNavList>
-                <SidebarRow
-                    href="/skills"
-                    icon=Icon::WandSparkles
-                    label=move || t_string!(i18n, shell.nav_skills).to_owned()
-                    current=nav_current("/skills")
-                />
-                <SidebarRow
-                    href="/settings/connected-accounts"
-                    icon=Icon::Plug
-                    label=move || t_string!(i18n, settings.nav_connected_accounts).to_owned()
-                    current=nav_current("/settings/connected-accounts")
-                />
-                <SidebarRow
-                    href="/settings/memory"
-                    icon=Icon::Brain
-                    label=move || t_string!(i18n, shell.nav_memory).to_owned()
-                    current=nav_current("/settings/memory")
-                />
-            </SidebarNavList>
-        </SidebarGroup>
     }
 }
 
@@ -306,12 +257,17 @@ fn MobilePrimaryNav() -> impl IntoView {
     let i18n = use_i18n();
     let location = use_location();
     let account = use_shell_account();
+    let shortcuts = use_rail_shortcuts();
+    let is_desktop = is_tauri_host();
+    let visible = Signal::derive(move || {
+        visible_rail_shortcuts(
+            &shortcuts.shortcuts.get(),
+            account.admin_visible.get(),
+            is_desktop,
+        )
+    });
     let loc_chat = location.clone();
-    let loc_approvals = location.clone();
-    let loc_agents = location.clone();
-    let loc_caps = location.clone();
-    let loc_settings = location.clone();
-    let loc_admin = location;
+    let loc_gear = location.clone();
     view! {
         <SidebarNavList>
             <SidebarRow
@@ -320,41 +276,29 @@ fn MobilePrimaryNav() -> impl IntoView {
                 label=move || t_string!(i18n, shell.nav_workbench).to_owned()
                 current=Signal::derive(move || is_workbench_route(&loc_chat.pathname.get()))
             />
-            <SidebarRow
-                href="/approvals"
-                icon=Icon::Inbox
-                label=move || t_string!(i18n, admin.nav_approvals).to_owned()
-                current=Signal::derive(move || tab_current(&loc_approvals.pathname.get(), "/approvals", true))
-            />
-            <SidebarRow
-                href="/agents"
-                icon=Icon::Sparkles
-                label=move || t_string!(i18n, shell.nav_agents).to_owned()
-                current=Signal::derive(move || tab_current(&loc_agents.pathname.get(), "/agents", true))
-            />
-            <SidebarRow
-                href="/skills"
-                icon=Icon::Blocks
-                label=move || t_string!(i18n, shell.nav_capabilities).to_owned()
-                current=Signal::derive(move || is_capabilities_route(&loc_caps.pathname.get()))
+            <For
+                each=move || visible.get()
+                key=|id| id.id()
+                children=move |id| {
+                    let loc = location.clone();
+                    view! {
+                        <SidebarRow
+                            href=id.href()
+                            icon=id.icon()
+                            label=move || id.label(i18n.get_locale()).to_owned()
+                            current=Signal::derive(move || id.is_current(&loc.pathname.get()))
+                        />
+                    }
+                }
             />
             <SidebarRow
                 href="/settings"
                 icon=Icon::Settings
-                label=move || t_string!(i18n, shell.nav_settings).to_owned()
+                label=move || t_string!(i18n, shell.nav_settings_admin).to_owned()
                 current=Signal::derive(move || {
-                    let path = loc_settings.pathname.get();
-                    tab_current(&path, "/settings", true) && !is_capabilities_route(&path)
+                    rail_gear_is_current(&loc_gear.pathname.get(), &visible.get())
                 })
             />
-            <Show when=move || account.admin_visible.get()>
-                <SidebarRow
-                    href="/admin"
-                    icon=Icon::ShieldCheck
-                    label=move || t_string!(i18n, shell.nav_admin).to_owned()
-                    current=Signal::derive(move || tab_current(&loc_admin.pathname.get(), "/admin", true))
-                />
-            </Show>
         </SidebarNavList>
     }
 }
@@ -364,26 +308,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sidebar_mode_routes_all_four_families() {
+    fn sidebar_mode_routes_two_stable_families() {
         assert_eq!(sidebar_mode("/"), SidebarMode::Chat);
         assert_eq!(sidebar_mode("/bot"), SidebarMode::Chat);
         assert_eq!(sidebar_mode("/channel/new"), SidebarMode::Chat);
         assert_eq!(sidebar_mode("/channel/c1"), SidebarMode::Chat);
         assert_eq!(sidebar_mode("/approvals"), SidebarMode::Chat);
         assert_eq!(sidebar_mode("/agents"), SidebarMode::Chat);
-        assert_eq!(sidebar_mode("/skills"), SidebarMode::Capabilities);
-        assert_eq!(sidebar_mode("/settings/memory"), SidebarMode::Capabilities);
-        assert_eq!(sidebar_mode("/settings"), SidebarMode::Settings);
-        assert_eq!(sidebar_mode("/settings/models"), SidebarMode::Settings);
+        assert_eq!(sidebar_mode("/skills"), SidebarMode::Chat);
+        assert_eq!(sidebar_mode("/settings"), SidebarMode::SettingsAdmin);
+        assert_eq!(sidebar_mode("/settings/models"), SidebarMode::SettingsAdmin);
+        assert_eq!(sidebar_mode("/settings/memory"), SidebarMode::SettingsAdmin);
         assert_eq!(
             sidebar_mode("/settings/connected-accounts"),
-            SidebarMode::Capabilities
+            SidebarMode::SettingsAdmin
         );
         assert_eq!(
             sidebar_mode("/settings/connected-accounts/github"),
-            SidebarMode::Capabilities
+            SidebarMode::SettingsAdmin
         );
-        assert_eq!(sidebar_mode("/admin"), SidebarMode::Admin);
-        assert_eq!(sidebar_mode("/admin/plugins/a/tools/b"), SidebarMode::Admin);
+        assert_eq!(sidebar_mode("/admin"), SidebarMode::SettingsAdmin);
+        assert_eq!(
+            sidebar_mode("/admin/plugins/a/tools/b"),
+            SidebarMode::SettingsAdmin
+        );
     }
 }

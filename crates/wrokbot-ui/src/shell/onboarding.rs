@@ -840,6 +840,10 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                 NoticeTone::Status,
                 t_string!(i18n, models.gateway_login_enrolled_confirm_refresh),
             ),
+            CardLoginNotice::LocalConfirmationNeeded => (
+                NoticeTone::Status,
+                t_string!(i18n, local_confirmation.required_action_hint),
+            ),
             CardLoginNotice::FreshAuthRequired => (
                 NoticeTone::Error,
                 t_string!(i18n, models.gateway_write_forbidden),
