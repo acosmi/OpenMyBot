@@ -8,7 +8,7 @@
 //! 3. Bounded write transaction re-verifying connection operability and revision (`409`) before
 //!    applying revision-tracked catalog inserts, updates, and retirements.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -30,6 +30,7 @@ use openmybot_contracts::sdk_gateway_model_catalog::{
     valid_sdk_gateway_model_id_shape,
 };
 use time::OffsetDateTime;
+use tokio::sync::Notify;
 use tokio_postgres::Transaction;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -105,9 +106,48 @@ struct ExistingCatalogRow {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConnectionCheck {
-    OperableAtExpectedRevision,
+    OperableAtExpectedRevision { credential_generation: i64 },
     Inoperable,
     RevisionMismatch,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RefreshFlightKey {
+    deployment: String,
+    tenant: String,
+    actor: String,
+    connection_id: Uuid,
+    expected_revision: i64,
+    credential_generation: i64,
+}
+
+struct RefreshFlight {
+    result: Mutex<Option<Result<SdkGatewayModelCatalogRefresh, Error>>>,
+    done: Notify,
+}
+
+struct RefreshFlightGuard<'a> {
+    map: &'a Mutex<HashMap<RefreshFlightKey, Arc<RefreshFlight>>>,
+    key: RefreshFlightKey,
+    flight: Arc<RefreshFlight>,
+}
+
+impl Drop for RefreshFlightGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut guard = self
+                .map
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard
+                .get(&self.key)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.flight))
+            {
+                guard.remove(&self.key);
+            }
+        }
+        self.flight.done.notify_waiters();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -126,6 +166,7 @@ pub struct PostgresSdkGatewayModelCatalog {
     accounts: Arc<PostgresGatewayAccounts>,
     origin: String,
     recovery_gate: RecoveryReadGate,
+    in_flight_refreshes: Mutex<HashMap<RefreshFlightKey, Arc<RefreshFlight>>>,
 }
 
 impl PostgresSdkGatewayModelCatalog {
@@ -152,6 +193,7 @@ impl PostgresSdkGatewayModelCatalog {
             accounts,
             origin,
             recovery_gate,
+            in_flight_refreshes: Mutex::new(HashMap::new()),
         })
     }
 
@@ -224,12 +266,12 @@ impl PostgresSdkGatewayModelCatalog {
             return Ok(ConnectionCheck::Inoperable);
         };
         let sql = if lock_for_share {
-            "SELECT owner_user_id, deleted_at, enabled, state, auth_generation, issuer, revision
+            "SELECT owner_user_id, deleted_at, enabled, state, auth_generation, issuer, revision, credential_generation
              FROM public.sdk_gateway_connections
              WHERE id = $1 AND deployment_id = $2 AND tenant_id = $3
              FOR SHARE"
         } else {
-            "SELECT owner_user_id, deleted_at, enabled, state, auth_generation, issuer, revision
+            "SELECT owner_user_id, deleted_at, enabled, state, auth_generation, issuer, revision, credential_generation
              FROM public.sdk_gateway_connections
              WHERE id = $1 AND deployment_id = $2 AND tenant_id = $3"
         };
@@ -260,6 +302,9 @@ impl PostgresSdkGatewayModelCatalog {
             .map_err(|_| Error::Unavailable)?;
         let issuer: String = row.try_get("issuer").map_err(|_| Error::Unavailable)?;
         let revision: i64 = row.try_get("revision").map_err(|_| Error::Unavailable)?;
+        let credential_generation: i64 = row
+            .try_get("credential_generation")
+            .map_err(|_| Error::Unavailable)?;
 
         if owner_user_id != target.auth.actor().as_str()
             || deleted_at.is_some()
@@ -293,7 +338,9 @@ impl PostgresSdkGatewayModelCatalog {
         if revision != target.expected_revision {
             return Ok(ConnectionCheck::RevisionMismatch);
         }
-        Ok(ConnectionCheck::OperableAtExpectedRevision)
+        Ok(ConnectionCheck::OperableAtExpectedRevision {
+            credential_generation,
+        })
     }
 
     async fn observe_connection_read_only(
@@ -638,41 +685,105 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
         };
         let started = Instant::now();
         let preflight_deadline = started + DB_PHASE_BUDGET;
-        match self
+        let credential_generation = match self
             .observe_connection_read_only(target, preflight_deadline)
             .await?
         {
-            ConnectionCheck::OperableAtExpectedRevision => {}
+            ConnectionCheck::OperableAtExpectedRevision {
+                credential_generation,
+            } => credential_generation,
             ConnectionCheck::Inoperable => return Err(Error::NotVisible),
             ConnectionCheck::RevisionMismatch => return Err(Error::Conflict),
-        }
+        };
 
-        let op_deadline = started + REFRESH_OPERATION_BUDGET;
-        let raw_models = match self
-            .fetch_gateway_models(
-                auth,
-                connection_id,
-                input.expected_connection_revision,
-                op_deadline,
-            )
-            .await
-        {
-            Ok(models) => models,
-            Err((failure, outcomes)) => {
-                let recheck_deadline = Instant::now() + DB_PHASE_BUDGET;
-                return match self
-                    .observe_connection_read_only(target, recheck_deadline)
-                    .await?
-                {
-                    ConnectionCheck::OperableAtExpectedRevision => {
-                        Err(classify_post_recheck_failure(failure, &outcomes))
-                    }
-                    ConnectionCheck::Inoperable | ConnectionCheck::RevisionMismatch => {
-                        Err(Error::Conflict)
-                    }
-                };
+        // Coalesce concurrent refreshes ONLY after caller auth and connection operability were
+        // verified, strictly isolated by `(deployment, tenant, actor, connection_id, revision,
+        // credential_generation)` (`spec revision R495`).
+        let flight_key = RefreshFlightKey {
+            deployment: self.deployment.as_str().to_owned(),
+            tenant: self.tenant.as_str().to_owned(),
+            actor: auth.actor().as_str().to_owned(),
+            connection_id,
+            expected_revision: input.expected_connection_revision,
+            credential_generation,
+        };
+        let (flight, is_leader) = {
+            let mut guard = self
+                .in_flight_refreshes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.get(&flight_key) {
+                (Arc::clone(existing), false)
+            } else {
+                let created = Arc::new(RefreshFlight {
+                    result: Mutex::new(None),
+                    done: Notify::new(),
+                });
+                guard.insert(flight_key.clone(), Arc::clone(&created));
+                (created, true)
             }
         };
+
+        if !is_leader {
+            let notified = flight.done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(result) = flight
+                .result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+            {
+                return result;
+            }
+            let wait_deadline = started + REFRESH_OPERATION_BUDGET + DB_PHASE_BUDGET;
+            let remaining = wait_deadline
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .ok_or(Error::Unavailable)?;
+            tokio::time::timeout(remaining, notified)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            return flight
+                .result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+                .unwrap_or(Err(Error::Unavailable));
+        }
+
+        let _flight_guard = RefreshFlightGuard {
+            map: &self.in_flight_refreshes,
+            key: flight_key,
+            flight: Arc::clone(&flight),
+        };
+        let result: Result<SdkGatewayModelCatalogRefresh, Error> = async {
+            let op_deadline = started + REFRESH_OPERATION_BUDGET;
+            let raw_models = match self
+                .fetch_gateway_models(
+                    auth,
+                    connection_id,
+                    input.expected_connection_revision,
+                    op_deadline,
+                )
+                .await
+            {
+                Ok(models) => models,
+                Err((failure, outcomes)) => {
+                    let recheck_deadline = Instant::now() + DB_PHASE_BUDGET;
+                    return match self
+                        .observe_connection_read_only(target, recheck_deadline)
+                        .await?
+                    {
+                        ConnectionCheck::OperableAtExpectedRevision { .. } => {
+                            Err(classify_post_recheck_failure(failure, &outcomes))
+                        }
+                        ConnectionCheck::Inoperable | ConnectionCheck::RevisionMismatch => {
+                            Err(Error::Conflict)
+                        }
+                    };
+                }
+            };
 
         let (selected, rejected) = normalize_gateway_items(connection_id, raw_models)?;
 
@@ -705,7 +816,7 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
             .inspect_connection_in_tx(&tx, &admission, target, true, write_deadline)
             .await
         {
-            Ok(ConnectionCheck::OperableAtExpectedRevision) => {}
+            Ok(ConnectionCheck::OperableAtExpectedRevision { .. }) => {}
             Ok(ConnectionCheck::Inoperable | ConnectionCheck::RevisionMismatch) => {
                 let _ = bounded(write_deadline, tx.rollback()).await;
                 return Err(Error::Conflict);
@@ -946,6 +1057,16 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
             retired: retired_count,
             rejected,
         })
+        }
+        .await;
+        {
+            let mut slot = flight
+                .result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some(result.clone());
+        }
+        result
     }
 
     async fn list(
@@ -1185,7 +1306,7 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                     .observe_connection_read_only(target, recheck_deadline)
                     .await?
                 {
-                    ConnectionCheck::OperableAtExpectedRevision => {
+                    ConnectionCheck::OperableAtExpectedRevision { .. } => {
                         Err(classify_post_recheck_failure(failure, &outcomes))
                     }
                     ConnectionCheck::Inoperable | ConnectionCheck::RevisionMismatch => {
@@ -1493,5 +1614,79 @@ mod tests {
             .unwrap();
         assert_eq!(confirmed_page.models.len(), 1);
         assert!(confirmed_page.models[0].enabled);
+    }
+}
+
+#[cfg(test)]
+mod singleflight_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn r495_refresh_singleflight_isolates_six_tuple_and_releases_on_drop() {
+        let conn_a = Uuid::now_v7();
+        let conn_b = Uuid::now_v7();
+        let base = RefreshFlightKey {
+            deployment: "dep-1".to_owned(),
+            tenant: "ten-1".to_owned(),
+            actor: "alice".to_owned(),
+            connection_id: conn_a,
+            expected_revision: 1,
+            credential_generation: 1,
+        };
+        // Every dimension of the 6-tuple must produce a distinct flight key.
+        let variants = [
+            RefreshFlightKey {
+                deployment: "dep-2".to_owned(),
+                ..base.clone()
+            },
+            RefreshFlightKey {
+                tenant: "ten-2".to_owned(),
+                ..base.clone()
+            },
+            RefreshFlightKey {
+                actor: "bob".to_owned(),
+                ..base.clone()
+            },
+            RefreshFlightKey {
+                connection_id: conn_b,
+                ..base.clone()
+            },
+            RefreshFlightKey {
+                expected_revision: 2,
+                ..base.clone()
+            },
+            RefreshFlightKey {
+                credential_generation: 2,
+                ..base.clone()
+            },
+        ];
+        for variant in variants {
+            assert_ne!(base, variant);
+        }
+
+        // Dropping RefreshFlightGuard removes the map entry and wakes waiting followers even if
+        // the leader failed/panicked without storing a result.
+        let map = Mutex::new(HashMap::<RefreshFlightKey, Arc<RefreshFlight>>::new());
+        let flight = Arc::new(RefreshFlight {
+            result: Mutex::new(None),
+            done: Notify::new(),
+        });
+        map.lock()
+            .unwrap()
+            .insert(base.clone(), Arc::clone(&flight));
+        let notified = flight.done.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let _guard = RefreshFlightGuard {
+                map: &map,
+                key: base.clone(),
+                flight: Arc::clone(&flight),
+            };
+            assert!(map.lock().unwrap().contains_key(&base));
+        }
+        notified.await;
+        assert!(!map.lock().unwrap().contains_key(&base));
+        assert!(flight.result.lock().unwrap().is_none());
     }
 }

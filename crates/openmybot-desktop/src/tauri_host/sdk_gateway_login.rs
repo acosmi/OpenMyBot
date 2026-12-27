@@ -14,6 +14,7 @@ use super::{
 };
 
 const LOGINS_PATH: &str = "/api/me/sdk-gateway-logins";
+const PREWARM_PATH: &str = "/api/me/sdk-gateway-logins/prewarm";
 const CONNECTIONS_PATH: &str = "/api/me/sdk-gateway-connections";
 
 pub(super) fn owns_path(path: &str) -> bool {
@@ -25,6 +26,7 @@ pub(super) fn owns_path(path: &str) -> bool {
 
 enum MatchedRoute<'a> {
     BeginLogin,
+    PrewarmLogin,
     GetLogin { raw_login_id: &'a str },
     CancelLogin { raw_login_id: &'a str },
     ListConnections,
@@ -34,6 +36,9 @@ enum MatchedRoute<'a> {
 fn match_route(path: &str) -> Option<MatchedRoute<'_>> {
     if path == LOGINS_PATH {
         return Some(MatchedRoute::BeginLogin);
+    }
+    if path == PREWARM_PATH {
+        return Some(MatchedRoute::PrewarmLogin);
     }
     if let Some(rest) = path.strip_prefix("/api/me/sdk-gateway-logins/") {
         if let Some(raw_login_id) = rest
@@ -85,6 +90,7 @@ impl DesktopTauriProtocol {
         let expected_method = match route {
             MatchedRoute::GetLogin { .. } | MatchedRoute::ListConnections => Method::GET,
             MatchedRoute::BeginLogin
+            | MatchedRoute::PrewarmLogin
             | MatchedRoute::CancelLogin { .. }
             | MatchedRoute::DisconnectConnection { .. } => Method::POST,
         };
@@ -92,10 +98,15 @@ impl DesktopTauriProtocol {
             request.body_mut().fill(0);
             return empty_response(StatusCode::METHOD_NOT_ALLOWED);
         }
-        let write = request.method() != Method::GET;
-        // All three POST write routes require fresh native window authority BEFORE body parsing;
-        // the two GET read/polling routes deliberately do not require freshness so long-running
-        // browser OAuth polls never fail mid-login.
+        let write = matches!(
+            route,
+            MatchedRoute::BeginLogin
+                | MatchedRoute::CancelLogin { .. }
+                | MatchedRoute::DisconnectConnection { .. }
+        );
+        // All three mutating POST write routes require fresh native window authority BEFORE body
+        // parsing; the two GET polling routes and the stateless prewarm route deliberately do not
+        // require freshness (`spec revision R495`).
         if write && !authority.is_fresh() {
             request.body_mut().fill(0);
             return error_response(AppError::SensitiveWriteRefused {
@@ -117,6 +128,13 @@ impl DesktopTauriProtocol {
                     Err(error) => return sensitive_body_error_response(error),
                 };
                 (AppCommand::BeginSdkGatewayLogin(input), true)
+            }
+            MatchedRoute::PrewarmLogin => {
+                if !request.body().is_empty() {
+                    request.body_mut().fill(0);
+                    return error_response(AppError::MalformedPayload { field: "body" });
+                }
+                (AppCommand::PrewarmSdkGatewayLogin, false)
             }
             MatchedRoute::GetLogin { raw_login_id } => {
                 if !request.body().is_empty() {
@@ -195,6 +213,7 @@ impl DesktopTauriProtocol {
                 json_response_with_status(&login, StatusCode::CREATED)
             }
             Ok(AppReply::SdkGatewayLogin(login)) => json_response(&login),
+            Ok(AppReply::SdkGatewayLoginPrewarmed) => empty_response(StatusCode::NO_CONTENT),
             Ok(AppReply::SdkGatewayConnections(list)) => json_response(&list),
             Ok(AppReply::SdkGatewayDisconnected(disconnected)) => json_response(&disconnected),
             Err(error) => error_response(error),
@@ -284,6 +303,10 @@ mod tests {
                 expires_at: OffsetDateTime::UNIX_EPOCH,
                 connection_id: None,
             })
+        }
+
+        async fn prewarm_login(&self, _auth: &AuthContext) -> Result<(), AppError> {
+            Ok(())
         }
 
         async fn get_login(
@@ -404,7 +427,7 @@ mod tests {
             );
         }
 
-        // Stale window: 2 GET routes remain allowed.
+        // Stale window: 2 GET routes and stateless POST prewarm remain allowed without freshness.
         for uri in [
             format!("/api/me/sdk-gateway-logins/{SAMPLE_ID}"),
             "/api/me/sdk-gateway-connections".to_owned(),
@@ -418,6 +441,19 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::OK, "uri={uri}");
             assert_eq!(resp.headers()[CACHE_CONTROL], "no-store");
         }
+        let stale_prewarm = stale_protocol
+            .handle(
+                "main",
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/me/sdk-gateway-logins/prewarm")
+                    .body(Vec::new())
+                    .expect("prewarm req"),
+            )
+            .await;
+        assert_eq!(stale_prewarm.status(), StatusCode::NO_CONTENT);
+        assert_eq!(stale_prewarm.headers()[CACHE_CONTROL], "no-store");
+        assert!(stale_prewarm.body().is_empty());
         let _ = std::fs::remove_dir_all(stale_dir);
 
         // Fresh window: all 5 routes succeed with expected status codes and no-store.
@@ -497,6 +533,43 @@ mod tests {
             )
             .await;
         assert_eq!(bad_name_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Wrong method on prewarm returns 405; non-empty body or query returns 400.
+        let prewarm_get = fresh_protocol
+            .handle(
+                "main",
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/me/sdk-gateway-logins/prewarm")
+                    .body(Vec::new())
+                    .expect("prewarm get"),
+            )
+            .await;
+        assert_eq!(prewarm_get.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        let prewarm_body = fresh_protocol
+            .handle(
+                "main",
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/me/sdk-gateway-logins/prewarm")
+                    .body(b"{}".to_vec())
+                    .expect("prewarm body"),
+            )
+            .await;
+        assert_eq!(prewarm_body.status(), StatusCode::BAD_REQUEST);
+
+        let prewarm_query = fresh_protocol
+            .handle(
+                "main",
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/me/sdk-gateway-logins/prewarm?x=1")
+                    .body(Vec::new())
+                    .expect("prewarm query"),
+            )
+            .await;
+        assert_eq!(prewarm_query.status(), StatusCode::BAD_REQUEST);
 
         // Wrong method on disconnect returns 405 (DELETE is NOT accepted for SDK gateway).
         let delete_resp = fresh_protocol

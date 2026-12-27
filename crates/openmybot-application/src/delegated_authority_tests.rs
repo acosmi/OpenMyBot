@@ -156,7 +156,7 @@ fn subscriptions() -> [SubscriptionRequest; 4] {
 }
 
 // Fixed independent expected inventory; no wildcard in the typed projection below.
-const EXPECTED_COMMANDS: [&str; 143] = [
+const EXPECTED_COMMANDS: [&str; 144] = [
     "GetRuntimeCapabilities",
     "SaveRunMessageTextArtifact",
     "GetArtifactMetadata",
@@ -174,6 +174,7 @@ const EXPECTED_COMMANDS: [&str; 143] = [
     "ListSdkGatewayModelCatalog",
     "GetSdkGatewayQuotaSummary",
     "BeginSdkGatewayLogin",
+    "PrewarmSdkGatewayLogin",
     "GetSdkGatewayLogin",
     "CancelSdkGatewayLogin",
     "ListSdkGatewayConnections",
@@ -321,6 +322,7 @@ fn variant_name(command: &AppCommand) -> &'static str {
         AppCommand::ListSdkGatewayModelCatalog(..) => "ListSdkGatewayModelCatalog",
         AppCommand::GetSdkGatewayQuotaSummary(..) => "GetSdkGatewayQuotaSummary",
         AppCommand::BeginSdkGatewayLogin(..) => "BeginSdkGatewayLogin",
+        AppCommand::PrewarmSdkGatewayLogin => "PrewarmSdkGatewayLogin",
         AppCommand::GetSdkGatewayLogin { .. } => "GetSdkGatewayLogin",
         AppCommand::CancelSdkGatewayLogin { .. } => "CancelSdkGatewayLogin",
         AppCommand::ListSdkGatewayConnections => "ListSdkGatewayConnections",
@@ -518,6 +520,7 @@ fn commands() -> Vec<AppCommand> {
                 name: String::new(),
             },
         ),
+        AppCommand::PrewarmSdkGatewayLogin,
         AppCommand::GetSdkGatewayLogin {
             login_id: String::new(),
         },
@@ -1145,6 +1148,10 @@ impl crate::sdk_gateway_login::SdkGatewayLoginAdministration for Poison {
         self.touched()
     }
 
+    async fn prewarm_login(&self, _auth: &AuthContext) -> Result<(), AppError> {
+        self.touched()
+    }
+
     async fn get_login(
         &self,
         _auth: &AuthContext,
@@ -1533,7 +1540,7 @@ fn assert_untouched(app: &Guarded, poison: &Poison) {
 async fn every_command_variant_refuses_unbound_delegation_before_dispatch() {
     let (app, poison) = guarded();
     let inventory = commands();
-    assert_eq!(inventory.len(), 143);
+    assert_eq!(inventory.len(), 144);
     assert_eq!(
         inventory.iter().map(variant_name).collect::<Vec<_>>(),
         EXPECTED_COMMANDS

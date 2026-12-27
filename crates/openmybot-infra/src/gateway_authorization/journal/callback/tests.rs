@@ -523,4 +523,47 @@ fn p06_owned_partial_drop_and_static_error() {
     ] {
         static_response(response, status, b"");
     }
+
+    // R495: Desktop-only 302 redirect builder preserves legal non-default HTTPS ports, enforces
+    // Referrer-Policy: no-referrer & Cache-Control: no-store, and rejects non-HTTPS/malformed origins.
+    for (origin, expected_location) in [
+        (
+            "https://gateway.acosmi.ai",
+            "Location: https://gateway.acosmi.ai/oauth/code/success\r\n",
+        ),
+        (
+            "https://gateway.acosmi.ai:443",
+            "Location: https://gateway.acosmi.ai/oauth/code/success\r\n",
+        ),
+        (
+            "https://gateway.example.test:8443",
+            "Location: https://gateway.example.test:8443/oauth/code/success\r\n",
+        ),
+    ] {
+        let bytes = build_desktop_success_redirect_bytes(origin).expect("valid desktop origin");
+        let raw = std::str::from_utf8(bytes.as_slice()).expect("ascii response");
+        assert!(raw.starts_with("HTTP/1.1 302 Found\r\n"), "{raw}");
+        assert!(raw.contains(expected_location), "{raw}");
+        assert!(raw.contains("Referrer-Policy: no-referrer\r\n"), "{raw}");
+        assert!(raw.contains("Cache-Control: no-store\r\n"), "{raw}");
+        assert!(raw.contains("Content-Length: 0\r\n"), "{raw}");
+        assert!(raw.contains("Connection: close\r\n"), "{raw}");
+        assert!(raw.ends_with("\r\n\r\n"), "{raw}");
+    }
+    for bad in [
+        "http://gateway.acosmi.ai",
+        "https://user:pass@gateway.acosmi.ai",
+        "https://gateway.acosmi.ai/api/v4",
+        "https://gateway.acosmi.ai?next=evil",
+        "https://gateway.acosmi.ai#frag",
+        "https://gateway.acosmi.ai\r\nX-Injected: 1",
+    ] {
+        assert_eq!(
+            build_desktop_success_redirect_bytes(bad)
+                .err()
+                .map(|err| err.kind()),
+            Some(CallbackErrorKind::Refused),
+            "invalid origin must fail closed: {bad}"
+        );
+    }
 }

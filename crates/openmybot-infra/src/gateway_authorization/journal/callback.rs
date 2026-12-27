@@ -862,19 +862,70 @@ enum ResponseStep {
     Flush,
     Shutdown,
 }
+enum ResponseBytes {
+    Static(&'static [u8]),
+    Owned(Box<[u8]>),
+}
+impl ResponseBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Static(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
 struct ResponseState {
-    bytes: &'static [u8],
+    bytes: ResponseBytes,
     offset: usize,
     step: ResponseStep,
 }
 impl ResponseState {
-    fn new(bytes: &'static [u8]) -> Self {
+    fn new(bytes: ResponseBytes) -> Self {
         Self {
             bytes,
             offset: 0,
             step: ResponseStep::Write,
         }
     }
+}
+
+fn build_desktop_success_redirect_bytes(
+    verified_origin: &str,
+) -> Result<ResponseBytes, CallbackError> {
+    let url = url::Url::parse(verified_origin)
+        .map_err(|_| CallbackError::new(CallbackErrorKind::Refused))?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path(), "" | "/")
+    {
+        return Err(CallbackError::new(CallbackErrorKind::Refused));
+    }
+    let origin = url.origin().ascii_serialization();
+    if origin.is_empty()
+        || origin.len() > 2048
+        || !origin.starts_with("https://")
+        || origin
+            .bytes()
+            .any(|b| matches!(b, b'\r' | b'\n' | b' ') || !(0x21..=0x7e).contains(&b))
+    {
+        return Err(CallbackError::new(CallbackErrorKind::Refused));
+    }
+    let response = format!(
+        "HTTP/1.1 302 Found\r\n\
+         Location: {origin}/oauth/code/success\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         Cache-Control: no-store\r\n\
+         Content-Length: 0\r\n\
+         Connection: close\r\n\
+         \r\n"
+    );
+    Ok(ResponseBytes::Owned(
+        response.into_bytes().into_boxed_slice(),
+    ))
 }
 enum ConnectionPhase {
     Read,
@@ -924,16 +975,17 @@ fn poll_response(
 ) -> Result<Option<Poll<Result<(), std::io::Error>>>, CallbackError> {
     loop {
         match state.step {
-            ResponseStep::Write if state.offset == state.bytes.len() => {
+            ResponseStep::Write if state.offset == state.bytes.as_slice().len() => {
                 state.step = ResponseStep::Flush;
             }
             ResponseStep::Write => {
+                let bytes = state.bytes.as_slice();
                 let result = checked_poll(journal, auth, registered, Some(cap), || {
-                    Pin::new(&mut *stream).poll_write(cx, &state.bytes[state.offset..])
+                    Pin::new(&mut *stream).poll_write(cx, &bytes[state.offset..])
                 })?;
                 return Ok(match result {
                     Some(Poll::Ready(Ok(written)))
-                        if written != 0 && written <= state.bytes.len() - state.offset =>
+                        if written != 0 && written <= bytes.len() - state.offset =>
                     {
                         state.offset += written;
                         checked_poll(journal, auth, registered, Some(cap), || {
@@ -1015,8 +1067,9 @@ fn poll_connection(
             match outcome {
                 Some(RequestOutcome::Terminal(value)) => return Ok(ProbeProgress::Terminal(value)),
                 Some(RequestOutcome::Probe(status)) => {
-                    connection.phase =
-                        ConnectionPhase::Response(ResponseState::new(status.response()));
+                    connection.phase = ConnectionPhase::Response(ResponseState::new(
+                        ResponseBytes::Static(status.response()),
+                    ));
                 }
                 None => {}
             }
@@ -1050,7 +1103,7 @@ async fn finish_response(
     registered: &RegisteredAttemptOwner,
     mut stream: TcpStream,
     cap: Instant,
-    response: &'static [u8],
+    response: ResponseBytes,
     ack: Ack,
 ) -> Result<(), CallbackError> {
     let cancel = registered.binding.flow.original_parent.cancelled();
@@ -1267,7 +1320,7 @@ pub(super) async fn wait_callback(
                 &registered,
                 stream,
                 cap,
-                RESPONSE_ERROR,
+                ResponseBytes::Static(RESPONSE_ERROR),
                 Ack::NotAttempted,
             )
             .await?;
@@ -1298,7 +1351,18 @@ pub(super) async fn wait_callback(
             }
             // Only the original RO returned successfully; no callback write has occurred.
             let ack = Ack::Timely;
-            finish_response(journal, auth, &registered, stream, cap, RESPONSE_CODE, ack).await?;
+            let response = if auth
+                .request_binding()
+                .is_some_and(|binding| binding.kind() == HostRequestBindingKind::DesktopWindow)
+            {
+                build_desktop_success_redirect_bytes(
+                    &registered.reply.resources.metadata.sdk_metadata().issuer,
+                )
+                .map_err(|error| error.with_readback(ack))?
+            } else {
+                ResponseBytes::Static(RESPONSE_CODE)
+            };
+            finish_response(journal, auth, &registered, stream, cap, response, ack).await?;
             enum CodeCompletion {
                 YieldAfterStreamDrop,
                 FinalDelivery,

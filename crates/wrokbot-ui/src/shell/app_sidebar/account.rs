@@ -22,12 +22,13 @@ use crate::api::desktop_transport::is_tauri_host;
 use crate::api::{
     begin_sdk_gateway_login, cancel_sdk_gateway_login, get_sdk_gateway_login,
     get_sdk_gateway_quota_summary, list_sdk_gateway_connections, load_current_user,
-    load_session_status, refresh_sdk_gateway_model_catalog, require_admin_status,
-    sign_out_current_session,
+    load_session_status, require_admin_status, sign_out_current_session,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::features::settings::models::sdk_gateway::{
-    LOGIN_POLL_INTERVAL_MS, PollDecision, poll_step_decision, render_quota_summary_card,
+    LOGIN_POLL_FAST_MS, LOGIN_POLL_WAITING_MS, LoginPollGate, PollDecision,
+    install_login_resume_wake, poll_step_decision, render_quota_summary_card,
+    schedule_post_enroll_catalog_convergence, trigger_sdk_gateway_prewarm,
 };
 use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;
@@ -165,6 +166,7 @@ enum CardQuotaState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CardLoginNotice {
     State(SdkGatewayLoginState),
+    #[cfg_attr(not(test), allow(dead_code))]
     ConfirmRefresh,
     FreshAuthRequired,
     Failed,
@@ -181,7 +183,7 @@ pub(crate) const fn card_login_error_notice(error: crate::api::ApiError) -> Card
     }
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(test)]
 #[must_use]
 pub(crate) fn card_login_refresh_notice<T>(
     result: &Result<T, crate::api::ApiError>,
@@ -248,6 +250,8 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
     let login_notice = RwSignal::new(None::<CardLoginNotice>);
     #[cfg(target_arch = "wasm32")]
     let poll_epoch = RwSignal::new(0_u64);
+    #[cfg(target_arch = "wasm32")]
+    let poll_gate = LoginPollGate::new();
 
     #[cfg(target_arch = "wasm32")]
     on_cleanup(move || {
@@ -291,10 +295,14 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
                     let next_operable_id = primary_gateway_connection(&list.connections)
                         .filter(|row| gateway_connection_operable(row))
                         .map(|row| row.connection_id.clone());
+                    let needs_prewarm = next_operable_id.is_none();
                     if quota_connection_id.get_untracked() != next_operable_id {
                         quota_connection_id.set(next_operable_id);
                         quota_epoch.update(|e| *e = e.saturating_add(1));
                         quota_state.set(CardQuotaState::Idle);
+                    }
+                    if needs_prewarm {
+                        trigger_sdk_gateway_prewarm();
                     }
                     gateway_connections.set(list.connections);
                 }
@@ -345,34 +353,39 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
 
     #[cfg(target_arch = "wasm32")]
     let finalize_card_enrolled = UnsyncCallback::new(move |enrolled_id: String| {
+        let convergence_epoch = poll_epoch.get_untracked();
         leptos::task::spawn_local_scoped_with_cancellation(async move {
             if let Ok(list) = list_sdk_gateway_connections().await {
-                if let Some(conn) = list.connections.iter().find(|row| {
-                    row.connection_id.eq_ignore_ascii_case(&enrolled_id)
-                        && gateway_connection_operable(row)
-                }) {
-                    let refresh_result =
-                        refresh_sdk_gateway_model_catalog(&conn.connection_id, conn.revision).await;
-                    if let Err(error) = &refresh_result {
-                        crate::local_confirmation::prompt_if_required(local_confirmation, *error);
-                    }
-                    login_notice.set(card_login_refresh_notice(&refresh_result));
-                }
                 gateway_connections.set(list.connections);
             }
             if let Some(dir) = caps {
                 dir.bump_v2_catalog();
                 dir.reload();
             }
+            let on_synced = UnsyncCallback::new(move |()| {
+                if let Some(dir) = caps {
+                    dir.bump_v2_catalog();
+                    dir.reload();
+                }
+            });
+            schedule_post_enroll_catalog_convergence(
+                enrolled_id,
+                0,
+                convergence_epoch,
+                poll_epoch,
+                on_synced,
+            );
         });
     });
 
     #[cfg(target_arch = "wasm32")]
+    #[allow(clippy::too_many_arguments)]
     fn poll_card_login(
         login_id: String,
         expected_epoch: u64,
         final_poll_done: bool,
         poll_epoch: RwSignal<u64>,
+        poll_gate: LoginPollGate,
         active_login: RwSignal<Option<SdkGatewayLogin>>,
         login_notice: RwSignal<Option<CardLoginNotice>>,
         caps: Option<RuntimeCapabilitiesDirectory>,
@@ -381,8 +394,12 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
         if poll_epoch.try_get_untracked() != Some(expected_epoch) {
             return;
         }
+        if !poll_gate.try_begin() {
+            return;
+        }
         leptos::task::spawn_local(async move {
             let result = get_sdk_gateway_login(&login_id).await;
+            let wake_again = poll_gate.finish_and_take_wake();
             if poll_epoch.try_get_untracked() != Some(expected_epoch) {
                 return;
             }
@@ -392,18 +409,33 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
                     match poll_step_decision(&snapshot, now_ms, final_poll_done) {
                         PollDecision::ScheduleNext(delay_ms) => {
                             active_login.set(Some(snapshot));
-                            schedule_timeout(delay_ms, move || {
+                            if wake_again {
                                 poll_card_login(
                                     login_id,
                                     expected_epoch,
                                     false,
                                     poll_epoch,
+                                    poll_gate,
                                     active_login,
                                     login_notice,
                                     caps,
                                     finalize_card_enrolled,
                                 );
-                            });
+                            } else {
+                                schedule_timeout(delay_ms, move || {
+                                    poll_card_login(
+                                        login_id,
+                                        expected_epoch,
+                                        false,
+                                        poll_epoch,
+                                        poll_gate,
+                                        active_login,
+                                        login_notice,
+                                        caps,
+                                        finalize_card_enrolled,
+                                    );
+                                });
+                            }
                         }
                         PollDecision::FinalPoll => {
                             active_login.set(Some(snapshot));
@@ -412,6 +444,7 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
                                 expected_epoch,
                                 true,
                                 poll_epoch,
+                                poll_gate,
                                 active_login,
                                 login_notice,
                                 caps,
@@ -453,6 +486,30 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
     }
 
     #[cfg(target_arch = "wasm32")]
+    install_login_resume_wake(
+        Signal::derive(move || active_login.get().is_some()),
+        UnsyncCallback::new(move |()| {
+            let Some(login) = active_login.try_get_untracked().flatten() else {
+                return;
+            };
+            let Some(epoch) = poll_epoch.try_get_untracked() else {
+                return;
+            };
+            poll_card_login(
+                login.login_id,
+                epoch,
+                false,
+                poll_epoch,
+                poll_gate,
+                active_login,
+                login_notice,
+                caps,
+                finalize_card_enrolled,
+            );
+        }),
+    );
+
+    #[cfg(target_arch = "wasm32")]
     let start_acosmi_login = UnsyncCallback::new(move |()| {
         if login_busy.get_untracked() || active_login.get_untracked().is_some() {
             return;
@@ -464,6 +521,7 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
             login_busy.set(false);
             match result {
                 Ok(login) => {
+                    poll_gate.reset();
                     let next_epoch = poll_epoch.get_untracked().saturating_add(1);
                     poll_epoch.set(next_epoch);
                     let login_id = login.login_id.clone();
@@ -478,12 +536,13 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
                         }
                     } else {
                         active_login.set(Some(login));
-                        schedule_timeout(LOGIN_POLL_INTERVAL_MS, move || {
+                        schedule_timeout(LOGIN_POLL_FAST_MS, move || {
                             poll_card_login(
                                 login_id,
                                 next_epoch,
                                 false,
                                 poll_epoch,
+                                poll_gate,
                                 active_login,
                                 login_notice,
                                 caps,
@@ -531,12 +590,14 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
                     crate::local_confirmation::prompt_if_required(local_confirmation, error);
                     login_notice.set(Some(card_login_error_notice(error)));
                     if error != crate::api::ApiError::NotFound && !current.state.is_terminal() {
-                        schedule_timeout(LOGIN_POLL_INTERVAL_MS, move || {
+                        poll_gate.reset();
+                        schedule_timeout(LOGIN_POLL_WAITING_MS, move || {
                             poll_card_login(
                                 current.login_id,
                                 cancel_epoch,
                                 false,
                                 poll_epoch,
+                                poll_gate,
                                 active_login,
                                 login_notice,
                                 caps,

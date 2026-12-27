@@ -23,11 +23,16 @@ use openmybot_contracts::sdk_gateway_model_catalog::{
 
 #[cfg(test)]
 use super::oauth_login_shared::LOGIN_EXPIRY_GRACE_MS;
-#[cfg(any(target_arch = "wasm32", test))]
-pub(crate) use super::oauth_login_shared::LOGIN_POLL_INTERVAL_MS;
 pub(crate) use super::oauth_login_shared::ReloginPrior;
 #[cfg(any(target_arch = "wasm32", test))]
-use super::oauth_login_shared::{PollTiming, evaluate_poll_timing, relogin_needs_repick};
+pub(crate) use super::oauth_login_shared::{LOGIN_POLL_FAST_MS, LOGIN_POLL_WAITING_MS};
+#[cfg(target_arch = "wasm32")]
+pub(crate) use super::oauth_login_shared::{
+    LoginPollGate, install_login_resume_wake, schedule_post_enroll_catalog_convergence,
+    trigger_sdk_gateway_prewarm,
+};
+#[cfg(any(target_arch = "wasm32", test))]
+use super::oauth_login_shared::{PollTiming, evaluate_adaptive_poll_timing, relogin_needs_repick};
 use super::oauth_login_shared::{ReadStatus, render_non_interactive_capability_gate};
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::api::ApiError;
@@ -76,15 +81,34 @@ pub(crate) fn poll_step_decision(
     if login.state.is_terminal() {
         return PollDecision::Stop(login.state);
     }
-    match evaluate_poll_timing(
+    let fast_phase = matches!(
+        login.state,
+        SdkGatewayLoginState::Starting | SdkGatewayLoginState::Completing
+    );
+    match evaluate_adaptive_poll_timing(
         login.expires_at.unix_timestamp_nanos(),
         now_ms,
         final_poll_done,
+        fast_phase,
     ) {
         PollTiming::ScheduleNext(delay) => PollDecision::ScheduleNext(delay),
         PollTiming::FinalPoll => PollDecision::FinalPoll,
         PollTiming::StopTimedOut => PollDecision::StopTimedOut,
     }
+}
+
+/// Suppress redundant frontend auto-refresh for a newly enrolled `(connection_id, revision)`
+/// while backend `run_login_task` completes its sole automatic `GET /api/v4/managed-models`
+/// refresh (`spec revision R495`).
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+fn should_suppress_newly_enrolled_auto_refresh(
+    conn: &SdkGatewayConnectionSummary,
+    recently_enrolled: Option<&(String, i64)>,
+) -> bool {
+    recently_enrolled.is_some_and(|(enrolled_id, enrolled_rev)| {
+        conn.connection_id.eq_ignore_ascii_case(enrolled_id) && conn.revision == *enrolled_rev
+    })
 }
 
 /// Determine whether a completed re-login replaced `connection_id` or advanced `revision`, which
@@ -117,6 +141,7 @@ pub(crate) enum GatewayFeedback {
     CatalogRefreshed(SdkGatewayModelCatalogRefresh),
     /// Sign-in enrolled while external browser unfocused the desktop window; prompt local
     /// confirmation before refreshing models (`V53-12` / `R494`).
+    #[cfg_attr(not(test), allow(dead_code))]
     EnrolledNeedsRefreshConfirmation,
     /// `202 ReconciliationRequired`: authority changed mid-write; reload without replay.
     WriteReconcileRequired,
@@ -162,7 +187,7 @@ pub(crate) fn should_clear_active_login_on_cancel(
 }
 
 /// Preserve the post-enrollment success message when external OAuth unfocused the desktop window.
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(test)]
 #[must_use]
 pub(crate) fn post_login_refresh_feedback(
     result: Result<SdkGatewayModelCatalogRefresh, ApiError>,
@@ -743,11 +768,21 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
     let feedback = RwSignal::new(None::<GatewayFeedback>);
     let confirm_disconnect_id = RwSignal::new(None::<String>);
     let poll_epoch = RwSignal::new(0_u64);
+    #[cfg(target_arch = "wasm32")]
+    let poll_gate = LoginPollGate::new();
+    #[cfg(target_arch = "wasm32")]
+    let recently_enrolled = RwSignal::new(None::<(String, i64)>);
 
     // Leaving `/settings/models` or unmounting immediately cancels any in-flight poll timer.
     on_cleanup(move || {
         poll_epoch.try_update(|epoch| *epoch = epoch.saturating_add(1));
     });
+
+    // Best-effort stateless connection prewarm on entering interactive SDK gateway settings.
+    #[cfg(target_arch = "wasm32")]
+    {
+        trigger_sdk_gateway_prewarm();
+    }
 
     // On-demand quota summary reader for one operable ready connection (zero background polling).
     let load_connection_quota = UnsyncCallback::new(move |connection_id: String| {
@@ -837,8 +872,20 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                 for target_id in quota_targets {
                     load_connection_quota.run(target_id);
                 }
+                // Clear the newly-enrolled suppression once persisted catalog rows arrive.
+                if let Some((ref enrolled_id, _)) = recently_enrolled.get_untracked()
+                    && loaded_catalog.as_ref().is_some_and(|entries| {
+                        entries
+                            .iter()
+                            .any(|entry| entry.connection_id.eq_ignore_ascii_case(enrolled_id))
+                    })
+                {
+                    recently_enrolled.set(None);
+                }
                 // Guarded one-shot auto-refresh (G4): if ProviderUnproven OR a ready connection has 0
-                // active persisted catalog rows, trigger at most one refresh per (id, revision).
+                // active persisted catalog rows, trigger at most one refresh per (id, revision),
+                // EXCEPT for a newly enrolled `(connection_id, revision)` whose backend initial
+                // refresh is already running (`spec revision R495`).
                 let unproven = matches!(
                     policy.get_untracked(),
                     SourceSurfacePolicy::Interactive {
@@ -846,18 +893,20 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                         ..
                     }
                 );
+                let suppressed = recently_enrolled.get_untracked();
                 let missing_catalog_conns: Vec<SdkGatewayConnectionSummary> = conns
                     .iter()
                     .filter(|conn| {
-                        unproven
-                            || loaded_catalog.as_ref().is_some_and(|entries| {
-                                !entries.iter().any(|entry| {
-                                    entry.enabled
-                                        && entry
-                                            .connection_id
-                                            .eq_ignore_ascii_case(&conn.connection_id)
-                                })
-                            })
+                        !should_suppress_newly_enrolled_auto_refresh(conn, suppressed.as_ref())
+                            && (unproven
+                                || loaded_catalog.as_ref().is_some_and(|entries| {
+                                    !entries.iter().any(|entry| {
+                                        entry.enabled
+                                            && entry
+                                                .connection_id
+                                                .eq_ignore_ascii_case(&conn.connection_id)
+                                    })
+                                }))
                     })
                     .cloned()
                     .collect();
@@ -886,6 +935,7 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
     let finalize_enrolled = UnsyncCallback::new(move |enrolled_id: String| {
         let prior = relogin_prior.get_untracked();
         relogin_prior.set(None);
+        let convergence_epoch = poll_epoch.get_untracked();
         leptos::task::spawn_local_scoped_with_cancellation(async move {
             if let Ok(list) = list_sdk_gateway_connections().await {
                 if relogin_requires_repick(prior.as_ref(), &list.connections, &enrolled_id) {
@@ -897,26 +947,40 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                         && row.enabled
                         && !row.needs_login
                 }) {
-                    let refresh_result =
-                        refresh_sdk_gateway_model_catalog(&conn.connection_id, conn.revision).await;
-                    if let Err(error) = &refresh_result {
-                        crate::local_confirmation::prompt_if_required(local_confirmation, *error);
-                    }
-                    feedback.set(Some(post_login_refresh_feedback(refresh_result)));
+                    // Backend `run_login_task` is the sole automatic refresher of
+                    // `GET /api/v4/managed-models`; suppress frontend auto-POST and observe via
+                    // bounded read-only catalog polling (`spec revision R495`).
+                    recently_enrolled.set(Some((conn.connection_id.clone(), conn.revision)));
                 }
             }
             caps.bump_v2_catalog();
             caps.reload();
             reload_all.run(());
+            let on_synced = UnsyncCallback::new(move |()| {
+                recently_enrolled.set(None);
+                caps.bump_v2_catalog();
+                caps.reload();
+                reload_all.run(());
+            });
+            schedule_post_enroll_catalog_convergence(
+                enrolled_id,
+                0,
+                convergence_epoch,
+                poll_epoch,
+                on_synced,
+            );
         });
     });
 
     #[cfg(target_arch = "wasm32")]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn schedule_poll(
+        delay_ms: i32,
         login_id: String,
         expected_epoch: u64,
         poll_epoch: RwSignal<u64>,
+        poll_gate: LoginPollGate,
         active_login: RwSignal<Option<SdkGatewayLogin>>,
         relogin_prior: RwSignal<Option<ReloginPrior>>,
         feedback: RwSignal<Option<GatewayFeedback>>,
@@ -924,12 +988,13 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
         reload_all: UnsyncCallback<()>,
         finalize_enrolled: UnsyncCallback<String>,
     ) {
-        schedule_timeout(LOGIN_POLL_INTERVAL_MS, move || {
+        schedule_timeout(delay_ms, move || {
             spawn_poll_step(
                 login_id,
                 expected_epoch,
                 false,
                 poll_epoch,
+                poll_gate,
                 active_login,
                 relogin_prior,
                 feedback,
@@ -941,11 +1006,13 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
     }
 
     #[cfg(target_arch = "wasm32")]
+    #[allow(clippy::too_many_arguments)]
     fn spawn_poll_step(
         login_id: String,
         expected_epoch: u64,
         final_poll_done: bool,
         poll_epoch: RwSignal<u64>,
+        poll_gate: LoginPollGate,
         active_login: RwSignal<Option<SdkGatewayLogin>>,
         relogin_prior: RwSignal<Option<ReloginPrior>>,
         feedback: RwSignal<Option<GatewayFeedback>>,
@@ -956,8 +1023,12 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
         if poll_epoch.try_get_untracked() != Some(expected_epoch) {
             return;
         }
+        if !poll_gate.try_begin() {
+            return;
+        }
         leptos::task::spawn_local(async move {
             let result = get_sdk_gateway_login(&login_id).await;
+            let wake_again = poll_gate.finish_and_take_wake();
             if poll_epoch.try_get_untracked() != Some(expected_epoch) {
                 return;
             }
@@ -968,12 +1039,13 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                         PollDecision::ScheduleNext(delay_ms) => {
                             active_login.set(Some(snapshot.clone()));
                             feedback.set(Some(GatewayFeedback::LoginState(snapshot.state)));
-                            schedule_timeout(delay_ms, move || {
+                            if wake_again {
                                 spawn_poll_step(
                                     login_id,
                                     expected_epoch,
                                     false,
                                     poll_epoch,
+                                    poll_gate,
                                     active_login,
                                     relogin_prior,
                                     feedback,
@@ -981,7 +1053,21 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                                     reload_all,
                                     finalize_enrolled,
                                 );
-                            });
+                            } else {
+                                schedule_poll(
+                                    delay_ms,
+                                    login_id,
+                                    expected_epoch,
+                                    poll_epoch,
+                                    poll_gate,
+                                    active_login,
+                                    relogin_prior,
+                                    feedback,
+                                    caps,
+                                    reload_all,
+                                    finalize_enrolled,
+                                );
+                            }
                         }
                         PollDecision::FinalPoll => {
                             active_login.set(Some(snapshot));
@@ -990,6 +1076,7 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                                 expected_epoch,
                                 true,
                                 poll_epoch,
+                                poll_gate,
                                 active_login,
                                 relogin_prior,
                                 feedback,
@@ -1060,6 +1147,33 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
         });
     }
 
+    // Immediate 0ms poll wake on window focus / visibilitychange while an OAuth login is active.
+    #[cfg(target_arch = "wasm32")]
+    install_login_resume_wake(
+        Signal::derive(move || active_login.get().is_some()),
+        UnsyncCallback::new(move |()| {
+            let Some(login) = active_login.try_get_untracked().flatten() else {
+                return;
+            };
+            let Some(epoch) = poll_epoch.try_get_untracked() else {
+                return;
+            };
+            spawn_poll_step(
+                login.login_id,
+                epoch,
+                false,
+                poll_epoch,
+                poll_gate,
+                active_login,
+                relogin_prior,
+                feedback,
+                caps,
+                reload_all,
+                finalize_enrolled,
+            );
+        }),
+    );
+
     let start_login =
         UnsyncCallback::new(move |(raw_name, prior): (String, Option<ReloginPrior>)| {
             if write_busy.get_untracked() || active_login.get_untracked().is_some() {
@@ -1083,6 +1197,7 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                 match result {
                     Ok(login) => {
                         connect_name.set(String::new());
+                        poll_gate.reset();
                         let next_epoch = poll_epoch.get_untracked().saturating_add(1);
                         poll_epoch.set(next_epoch);
                         let login_id = login.login_id.clone();
@@ -1102,9 +1217,11 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                             active_login.set(Some(login.clone()));
                             feedback.set(Some(GatewayFeedback::LoginState(login.state)));
                             schedule_poll(
+                                LOGIN_POLL_FAST_MS,
                                 login_id,
                                 next_epoch,
                                 poll_epoch,
+                                poll_gate,
                                 active_login,
                                 relogin_prior,
                                 feedback,
@@ -1165,10 +1282,13 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                     crate::local_confirmation::prompt_if_required(local_confirmation, error);
                     feedback.set(Some(write_error_feedback(error)));
                     if error != ApiError::NotFound && !current.state.is_terminal() {
+                        poll_gate.reset();
                         schedule_poll(
+                            LOGIN_POLL_WAITING_MS,
                             current.login_id,
                             cancel_epoch,
                             poll_epoch,
+                            poll_gate,
                             active_login,
                             relogin_prior,
                             feedback,
@@ -1662,15 +1782,15 @@ mod tests {
         let before_deadline_ms = (expires_secs as f64) * 1000.0;
         let past_grace_ms = (expires_secs as f64) * 1000.0 + LOGIN_EXPIRY_GRACE_MS;
 
-        for active in [
-            SdkGatewayLoginState::Starting,
-            SdkGatewayLoginState::Waiting,
-            SdkGatewayLoginState::Completing,
+        for (active, expected_delay) in [
+            (SdkGatewayLoginState::Starting, LOGIN_POLL_FAST_MS),
+            (SdkGatewayLoginState::Waiting, LOGIN_POLL_WAITING_MS),
+            (SdkGatewayLoginState::Completing, LOGIN_POLL_FAST_MS),
         ] {
             let snap = login_snapshot(active, expires_secs, None);
             assert_eq!(
                 poll_step_decision(&snap, before_deadline_ms, false),
-                PollDecision::ScheduleNext(LOGIN_POLL_INTERVAL_MS)
+                PollDecision::ScheduleNext(expected_delay)
             );
             // Crossing expires_at + 5s issues one final converging poll, then stops.
             assert_eq!(
@@ -2154,5 +2274,30 @@ mod tests {
         for locale in [Locale::en, Locale::zh_CN, Locale::ja, Locale::ko] {
             assert!(!feedback_text(locale, &feedback).is_empty());
         }
+    }
+
+    #[test]
+    fn newly_enrolled_auto_refresh_suppression_matches_exact_connection_and_revision() {
+        let conn = SdkGatewayConnectionSummary {
+            connection_id: CONN_A.to_owned(),
+            revision: 1,
+            name: "Acosmi".to_owned(),
+            state: SdkGatewayConnectionState::Ready,
+            enabled: true,
+            needs_login: false,
+        };
+        assert!(should_suppress_newly_enrolled_auto_refresh(
+            &conn,
+            Some(&(CONN_A.to_uppercase(), 1))
+        ));
+        assert!(!should_suppress_newly_enrolled_auto_refresh(
+            &conn,
+            Some(&(CONN_A.to_owned(), 2))
+        ));
+        assert!(!should_suppress_newly_enrolled_auto_refresh(
+            &conn,
+            Some(&(CONN_B.to_owned(), 1))
+        ));
+        assert!(!should_suppress_newly_enrolled_auto_refresh(&conn, None));
     }
 }

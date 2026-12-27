@@ -44,6 +44,10 @@ pub const SDK_GATEWAY_LOGIN_DEADLINE: Duration = Duration::from_secs(180);
 const POST_ENROLL_CATALOG_REFRESH_BUDGET: Duration = Duration::from_secs(30);
 /// Bounded wait for `CancelSdkGatewayLogin` to observe task terminal convergence.
 const CANCEL_CONVERGENCE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Debounce window for stateless connection prewarm (`spec revision R495`).
+const PREWARM_DEBOUNCE: Duration = Duration::from_secs(15);
+/// Bounded deadline for one stateless prewarm metadata discovery call (`spec revision R495`).
+const PREWARM_BUDGET: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ActorKey {
@@ -89,6 +93,36 @@ struct CoordinatorState {
     entries: HashMap<Uuid, LoginEntry>,
 }
 
+#[derive(Default)]
+struct PrewarmState {
+    in_flight: Option<Arc<Notify>>,
+    last_succeeded_at: Option<Instant>,
+}
+
+struct PrewarmInFlightGuard {
+    state: Arc<Mutex<PrewarmState>>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for PrewarmInFlightGuard {
+    fn drop(&mut self) {
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard
+                .in_flight
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &self.notify))
+            {
+                guard.in_flight = None;
+            }
+        }
+        self.notify.notify_waiters();
+    }
+}
+
 /// Host-memory coordinator for Desktop Local SDK gateway login and account administration.
 pub struct PostgresSdkGatewayLoginService {
     deployment: DeploymentId,
@@ -97,6 +131,7 @@ pub struct PostgresSdkGatewayLoginService {
     journal: Arc<GatewayAuthorizationJournal>,
     catalog: Arc<dyn SdkGatewayModelCatalog>,
     state: Arc<Mutex<CoordinatorState>>,
+    prewarm: Arc<Mutex<PrewarmState>>,
     root_cancel: CancellationToken,
     active_tasks: Mutex<Vec<JoinHandle<()>>>,
     login_deadline: Duration,
@@ -128,6 +163,7 @@ impl PostgresSdkGatewayLoginService {
             journal,
             catalog,
             state: Arc::new(Mutex::new(CoordinatorState::default())),
+            prewarm: Arc::new(Mutex::new(PrewarmState::default())),
             root_cancel: CancellationToken::new(),
             active_tasks: Mutex::new(Vec::new()),
             login_deadline: SDK_GATEWAY_LOGIN_DEADLINE,
@@ -256,6 +292,133 @@ impl SdkGatewayLoginAdministration for PostgresSdkGatewayLoginService {
 
         tracing::info!(login_id = %login_id, state = "starting", "SDK gateway login accepted");
         Ok(snapshot)
+    }
+
+    async fn prewarm_login(&self, auth: &AuthContext) -> Result<(), AppError> {
+        self.check_scope(auth)?;
+        if self.root_cancel.is_cancelled() {
+            return Err(AppError::DependencyUnavailable {
+                dependency: "sdk_gateway_login",
+            });
+        }
+        let deadline = Instant::now() + PREWARM_BUDGET;
+        let binding = auth.request_binding().ok_or(AppError::Unauthenticated)?;
+        if binding.kind()
+            != openmybot_contracts::request_binding::HostRequestBindingKind::DesktopWindow
+        {
+            return Err(AppError::Unauthenticated);
+        }
+        binding
+            .verify_current_before(auth, deadline.into_std())
+            .await
+            .map_err(|error| match error {
+                openmybot_contracts::HostRequestBindingError::Unavailable => {
+                    AppError::DependencyUnavailable {
+                        dependency: "sdk_gateway_login",
+                    }
+                }
+                openmybot_contracts::HostRequestBindingError::Missing
+                | openmybot_contracts::HostRequestBindingError::NotCurrent => {
+                    AppError::Unauthenticated
+                }
+            })?;
+
+        enum PrewarmTicket {
+            Debounced,
+            Follow(Arc<Notify>),
+            Lead(Arc<Notify>),
+        }
+
+        let ticket = {
+            let mut guard = self
+                .prewarm
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard
+                .last_succeeded_at
+                .is_some_and(|at| Instant::now().saturating_duration_since(at) < PREWARM_DEBOUNCE)
+            {
+                PrewarmTicket::Debounced
+            } else if let Some(existing) = guard.in_flight.clone() {
+                PrewarmTicket::Follow(existing)
+            } else {
+                let notify = Arc::new(Notify::new());
+                guard.in_flight = Some(Arc::clone(&notify));
+                PrewarmTicket::Lead(notify)
+            }
+        };
+
+        let leader_notify = match ticket {
+            PrewarmTicket::Debounced => return Ok(()),
+            PrewarmTicket::Follow(existing) => {
+                let notified = existing.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                // Re-check under lock after enabling notification to avoid lost wakeups.
+                let still_in_flight = {
+                    let check = self
+                        .prewarm
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    check
+                        .in_flight
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &existing))
+                };
+                if still_in_flight {
+                    tokio::select! {
+                        biased;
+                        () = self.root_cancel.cancelled() => {
+                            return Err(AppError::DependencyUnavailable {
+                                dependency: "sdk_gateway_login",
+                            });
+                        }
+                        () = tokio::time::sleep_until(deadline) => {}
+                        () = notified => {}
+                    }
+                }
+                return Ok(());
+            }
+            PrewarmTicket::Lead(notify) => notify,
+        };
+
+        let _flight_guard = PrewarmInFlightGuard {
+            state: Arc::clone(&self.prewarm),
+            notify: leader_notify,
+        };
+
+        let discovery_authority: Arc<dyn GatewayHttpAuthority> = Arc::new(DiscoveryOnlyAuthority {
+            auth: auth.clone(),
+            deadline,
+        });
+        let discovery_outcomes: Arc<dyn GatewayHttpOutcomes> = Arc::new(NoopGatewayOutcomes);
+        let Ok(account_client) =
+            self.accounts
+                .discovery_client(discovery_authority, discovery_outcomes, deadline)
+        else {
+            return Ok(());
+        };
+        let cancel = self.root_cancel.child_token();
+        let fetched = tokio::select! {
+            biased;
+            () = self.root_cancel.cancelled() => {
+                return Err(AppError::DependencyUnavailable {
+                    dependency: "sdk_gateway_login",
+                });
+            }
+            () = tokio::time::sleep_until(deadline) => None,
+            result = account_client.fetch_metadata(cancel) => result.ok(),
+        };
+        if let Some(metadata) = fetched {
+            // Deliberately drop `!Clone` GatewayDesktopMetadata immediately (zero caching).
+            drop(metadata);
+            let mut guard = self
+                .prewarm
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.last_succeeded_at = Some(Instant::now());
+        }
+        Ok(())
     }
 
     async fn get_login(

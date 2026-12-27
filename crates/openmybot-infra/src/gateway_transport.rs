@@ -4,7 +4,9 @@
 mod endpoints;
 mod framing;
 mod outcome;
-use crate::net::safe_http::{SafeDialer, SafeHttpError, SafeHttpStreamResponse};
+use crate::net::safe_http::{
+    SafeDialer, SafeHttpError, SafeHttpKeepAliveSlot, SafeHttpStreamResponse,
+};
 use acosmi::core::{HttpRequest, HttpResponse, HttpTransport, TransportError};
 use async_trait::async_trait;
 pub use endpoints::{
@@ -123,6 +125,7 @@ pub struct GatewayTransportFactory {
     dialer: SafeDialer,
     endpoints: VerifiedGatewayEndpoints,
     limits: GatewayTransportLimits,
+    keep_alive_slot: Option<SafeHttpKeepAliveSlot>,
 }
 impl GatewayTransportFactory {
     /// Bind the existing host SafeDialer, reviewed exact endpoints and closed budget ceilings.
@@ -135,7 +138,16 @@ impl GatewayTransportFactory {
             dialer,
             endpoints,
             limits,
+            keep_alive_slot: None,
         }
+    }
+
+    /// Opt in to the Desktop Local single-slot non-streaming HTTP/1.1 Keep-Alive lease
+    /// (`spec revision R495`). Never enabled on Server paths.
+    #[must_use]
+    pub(crate) fn with_keep_alive_slot(mut self, slot: Option<SafeHttpKeepAliveSlot>) -> Self {
+        self.keep_alive_slot = slot;
+        self
     }
     /// Create one operation's transport. Both absolute deadline and read-stall limit are mandatory.
     /// No authorization is inferred from construction; every execute calls the supplied fence.
@@ -228,11 +240,16 @@ impl HttpTransport for GatewayTransport {
             .map_or(deadline, |permit_deadline| deadline.min(permit_deadline));
         // Conservative effect marker: SafeDialer errors do not expose the exact send stage.
         attempt.dispatched();
+        let keep_alive_slot = if is_keep_alive_eligible(framed.descriptor) {
+            self.factory.keep_alive_slot.clone()
+        } else {
+            None
+        };
         let response = tokio::select! {
             biased;
             _ = cancel.cancelled() => { attempt.fail(GatewayFailure::Cancelled); return Err(TransportError::Rejected); }
             _ = tokio::time::sleep_until(deadline) => { attempt.fail(GatewayFailure::Timeout); return Err(TransportError::Rejected); }
-            response = self.factory.dialer.execute_stream(framed.request) => response,
+            response = self.factory.dialer.execute_stream_with_keep_alive(framed.request, keep_alive_slot.as_ref()) => response,
         };
         let mut response = match response {
             Ok(response) => response,
@@ -284,8 +301,9 @@ impl HttpTransport for GatewayTransport {
             }
         }));
         let state = BodyState {
-            _watcher: watcher,
+            watcher: Some(watcher),
             response: Some(response),
+            keep_alive_slot,
             cancel,
             attempt,
             deadline: body_deadline,
@@ -310,8 +328,16 @@ impl HttpTransport for GatewayTransport {
                 Ok(Some(bytes)) => Some((Ok(bytes), state)),
                 Ok(None) => {
                     if state.attempt.completed() {
+                        // Stop BodyWatch BEFORE returning the connection to the Keep-Alive slot.
+                        state.watcher.take();
+                        if let (Some(slot), Some(mut response)) =
+                            (state.keep_alive_slot.take(), state.response.take())
+                        {
+                            response.return_reusable_connection(&slot);
+                        }
                         None
                     } else {
+                        state.response.take();
                         state.terminal = true;
                         Some((Err(TransportError::Body), state))
                     }
@@ -336,13 +362,27 @@ impl HttpTransport for GatewayTransport {
     }
 }
 struct BodyState {
-    _watcher: BodyWatch,
+    watcher: Option<BodyWatch>,
     response: Option<SafeHttpStreamResponse>,
+    keep_alive_slot: Option<SafeHttpKeepAliveSlot>,
     cancel: CancellationToken,
     attempt: AttemptGuard,
     deadline: Instant,
     stall: Duration,
     terminal: bool,
+}
+
+const fn is_keep_alive_eligible(descriptor: GatewayRequestDescriptor) -> bool {
+    !descriptor.streaming
+        && matches!(
+            descriptor.kind,
+            GatewayRequestKind::OAuthDiscovery
+                | GatewayRequestKind::OAuthRegistration
+                | GatewayRequestKind::OAuthToken
+                | GatewayRequestKind::AccountProfile
+                | GatewayRequestKind::Catalogue
+                | GatewayRequestKind::QuotaSummary
+        )
 }
 
 struct BodyWatch(tokio::task::JoinHandle<()>);
@@ -383,5 +423,44 @@ fn map_http(error: SafeHttpError) -> GatewayFailure {
         | SafeHttpError::InvalidAllowlist
         | SafeHttpError::DestinationDenied => GatewayFailure::Rejected,
         _ => GatewayFailure::Body,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_alive_eligibility_allows_only_six_non_streaming_kinds() {
+        for allowed in [
+            GatewayRequestKind::OAuthDiscovery,
+            GatewayRequestKind::OAuthRegistration,
+            GatewayRequestKind::OAuthToken,
+            GatewayRequestKind::AccountProfile,
+            GatewayRequestKind::Catalogue,
+            GatewayRequestKind::QuotaSummary,
+        ] {
+            assert!(is_keep_alive_eligible(GatewayRequestDescriptor {
+                kind: allowed,
+                streaming: false,
+            }));
+            assert!(!is_keep_alive_eligible(GatewayRequestDescriptor {
+                kind: allowed,
+                streaming: true,
+            }));
+        }
+        for denied in [
+            GatewayRequestKind::Model,
+            GatewayRequestKind::OAuthRevocation,
+        ] {
+            assert!(!is_keep_alive_eligible(GatewayRequestDescriptor {
+                kind: denied,
+                streaming: false,
+            }));
+            assert!(!is_keep_alive_eligible(GatewayRequestDescriptor {
+                kind: denied,
+                streaming: true,
+            }));
+        }
     }
 }

@@ -419,6 +419,7 @@ impl AgentToolGateway {
                 | AppReply::SdkGatewayModelCatalog(_)
                 | AppReply::SdkGatewayQuotaSummary(_)
                 | AppReply::SdkGatewayLogin(_)
+                | AppReply::SdkGatewayLoginPrewarmed
                 | AppReply::SdkGatewayConnections(_)
                 | AppReply::SdkGatewayDisconnected(_)
                 | AppReply::AccountBridgeConnections(_)
