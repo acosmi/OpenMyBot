@@ -48,6 +48,7 @@ pub mod app;
 mod configuration_writes;
 #[cfg(feature = "design-gallery")]
 pub mod design_gallery;
+pub(crate) mod dom_id;
 mod editor_notice;
 mod editor_runtime;
 pub mod features;

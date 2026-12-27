@@ -451,7 +451,7 @@ impl RuntimeCapabilitiesDirectory {
     }
 
     /// Non-reactive variant of `model_selection_v2_ready`.
-    #[cfg(any(target_arch = "wasm32", test))]
+    #[cfg(test)]
     pub(crate) fn model_selection_v2_ready_untracked(self) -> bool {
         self.entry_untracked(RuntimeCapabilityId::ModelSelectionV2)
             .is_some_and(|entry| entry.state() == RuntimeCapabilityState::Ready)

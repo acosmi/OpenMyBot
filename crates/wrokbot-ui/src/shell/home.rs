@@ -13,6 +13,7 @@ use crate::api::ApiError;
 use crate::api::channel_new_href;
 #[cfg(target_arch = "wasm32")]
 use crate::api::{channel_route_href, mint_run_id, route_channel_message};
+use crate::dom_id::bounded_dom_token;
 use crate::features::agents::{AgentDirectory, use_agent_directory};
 use crate::features::bot_threads::model::ModelComposerV2;
 use crate::features::channels::composer::controls::{
@@ -238,7 +239,7 @@ pub fn HomePage() -> impl IntoView {
         assistant_picker_value.set(
             selected_mention
                 .get()
-                .map(|selected| selected.agent_id.as_str().to_owned()),
+                .map(|selected| home_assistant_option_value(selected.agent_id.as_str())),
         );
         if inputs_locked.get() {
             agent_picker_open.set(false);
@@ -248,12 +249,7 @@ pub fn HomePage() -> impl IntoView {
         if inputs_locked.get_untracked() {
             return;
         }
-        if let Some(agent) = value.and_then(|id| {
-            agents
-                .get_untracked()
-                .into_iter()
-                .find(|agent| agent.id.as_str() == id && valid_home_agent(agent))
-        }) {
+        if let Some(agent) = resolve_home_assistant(&agents.get_untracked(), value.as_deref()) {
             let text = draft.get_untracked();
             if active_mention(&text).is_none() {
                 draft.set(format!("{text} @"));
@@ -618,9 +614,10 @@ pub fn HomePage() -> impl IntoView {
                             <SelectTrigger aria_label=move || t_string!(i18n, home.choose_agent).to_owned() placeholder=move || t_string!(i18n, home.auto_assistant).to_owned()/>
                             <SelectContent>
                                 <For each=move || { agents.get().into_iter().filter(valid_home_agent).collect::<Vec<_>>() } key=|agent| agent.id.clone() children=move |agent| {
-                                    let id = agent.id.as_str().to_owned();
+                                    let option_id = home_assistant_option_id(agent.id.as_str());
+                                    let option_value = home_assistant_option_value(agent.id.as_str());
                                     let label = agent.name.clone();
-                                    view! { <SelectItem id=format!("home-assistant-{id}") value=id label=label disabled=inputs_locked>
+                                    view! { <SelectItem id=option_id value=option_value label=label disabled=inputs_locked>
                                         <strong>{agent.name}</strong><small>{agent.role_description}</small>
                                         {agent.endpoint.is_some().then(|| view! { <small>{move || t!(i18n, shell.remote_agent)}</small> })}
                                     </SelectItem> }
@@ -811,6 +808,32 @@ fn insert_mention(
     let active = active_mention(&updated)?;
     updated.replace_range(active.start.., &format!("@{} ", agent.name));
     Some(updated)
+}
+
+fn home_assistant_option_id(agent_id: &str) -> String {
+    bounded_dom_token(
+        "home-assistant",
+        "wrokbot.home.assistant_dom_id.v1",
+        &[agent_id],
+    )
+}
+
+fn home_assistant_option_value(agent_id: &str) -> String {
+    bounded_dom_token(
+        "home-assistant-val",
+        "wrokbot.home.assistant_value.v1",
+        &[agent_id],
+    )
+}
+
+fn resolve_home_assistant(agents: &[AgentProfile], token: Option<&str>) -> Option<AgentProfile> {
+    let token = token?;
+    agents
+        .iter()
+        .find(|agent| {
+            home_assistant_option_value(agent.id.as_str()) == token && valid_home_agent(agent)
+        })
+        .cloned()
 }
 
 #[cfg(test)]
@@ -1018,5 +1041,45 @@ mod tests {
         );
         assert_eq!(mention_candidates(&candidates, "desk").len(), 1);
         assert_eq!(mention_candidates(&candidates, "").len(), 2);
+    }
+
+    #[test]
+    fn home_assistant_tokens_are_bounded_and_resolve_raw_bot_id() {
+        use crate::dom_id::tests::{assert_valid_dom_id, assert_valid_listbox_value};
+
+        let long_id = format!("org/team:assistant?k=1&v={}", "a".repeat(300));
+        let special_id = "assistant:中文 空格/v1";
+        let dup_a = agent(&long_id, "Same Name", false, AgentVisibility::Public);
+        let dup_b = agent(special_id, "Same Name", false, AgentVisibility::Public);
+        let invalid = agent("bad\nid", "Bad", false, AgentVisibility::Public);
+        let list = [dup_a.clone(), dup_b.clone(), invalid.clone()];
+
+        let id_a = home_assistant_option_id(dup_a.id.as_str());
+        let id_b = home_assistant_option_id(dup_b.id.as_str());
+        let val_a = home_assistant_option_value(dup_a.id.as_str());
+        let val_b = home_assistant_option_value(dup_b.id.as_str());
+        assert_valid_dom_id(&id_a);
+        assert_valid_dom_id(&id_b);
+        assert_valid_listbox_value(&val_a);
+        assert_valid_listbox_value(&val_b);
+        assert_ne!(id_a, id_b);
+        assert_ne!(val_a, val_b);
+
+        assert_eq!(
+            resolve_home_assistant(&list, Some(&val_a)).map(|a| a.id),
+            Some(dup_a.id)
+        );
+        assert_eq!(
+            resolve_home_assistant(&list, Some(&val_b)).map(|a| a.id),
+            Some(dup_b.id)
+        );
+        assert!(
+            resolve_home_assistant(
+                &list,
+                Some(&home_assistant_option_value(invalid.id.as_str()))
+            )
+            .is_none()
+        );
+        assert!(resolve_home_assistant(&list, None).is_none());
     }
 }

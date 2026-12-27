@@ -4,8 +4,6 @@
 //! expectedConnectionRevision, modelId, expectedCatalogRevision)` tuple without guessing or
 //! repairing revisions. Disabled entries are shown disabled and never become selections.
 
-use core::fmt::Write as _;
-
 use leptos::prelude::*;
 use openmybot_contracts::account_bridge::AccountBridgeModelCatalogEntry;
 use openmybot_contracts::custom_model_catalog::CustomModelCatalogEntry;
@@ -21,6 +19,7 @@ use crate::api::{
     list_all_account_bridge_model_catalog, list_all_custom_model_catalog,
     list_all_sdk_gateway_model_catalog,
 };
+use crate::dom_id::bounded_dom_token;
 use crate::features::channels::composer::models::ModelSelectionStatus;
 use crate::features::channels::composer::status::SlotNotice;
 use crate::i18n::{Locale, t, t_string, td_string, use_i18n};
@@ -28,12 +27,34 @@ use crate::primitives::{
     Notice, NoticePresentation, NoticeTone, Select, SelectContent, SelectItem, SelectTrigger,
 };
 use crate::runtime_capabilities::RuntimeCapabilitiesDirectory;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 use crate::runtime_capabilities::{allow_catalog_in_picker, is_account_bridge_source_unproven};
+#[cfg(any(target_arch = "wasm32", test))]
+use openmybot_contracts::runtime_capabilities::RuntimeCapabilityEntry;
 #[cfg(target_arch = "wasm32")]
 use openmybot_contracts::runtime_capabilities::RuntimeCapabilityId;
 
 const AGENT_DEFAULT_VALUE: &str = "agent-default";
+const MODEL_SELECTION_KEY_DOMAIN: &str = "wrokbot.picker.model_selection_v2.v1";
+const MODEL_DISABLED_VALUE_DOMAIN: &str = "wrokbot.picker.model_disabled_choice.v1";
+const MODEL_OPTION_DOM_ID_DOMAIN: &str = "wrokbot.picker.model_option_dom_id.v1";
+
+/// Unified capability gate for fetching SDK Gateway and Account Bridge catalogs in the v2 picker.
+#[cfg(any(target_arch = "wasm32", test))]
+const fn picker_catalog_flags(
+    picker_v2_enabled: bool,
+    sdk_gateway_entry: Option<RuntimeCapabilityEntry>,
+    account_bridge_entry: Option<RuntimeCapabilityEntry>,
+) -> (bool, bool, bool) {
+    let include_sdk_gateway = allow_catalog_in_picker(sdk_gateway_entry, picker_v2_enabled);
+    let bridge_candidate_unproven = is_account_bridge_source_unproven(account_bridge_entry);
+    let include_account_bridge = allow_catalog_in_picker(account_bridge_entry, picker_v2_enabled);
+    (
+        include_sdk_gateway,
+        include_account_bridge,
+        bridge_candidate_unproven,
+    )
+}
 
 /// Closed status of the catalog the picker reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,18 +344,14 @@ impl ModelComposerV2 {
         #[cfg(target_arch = "wasm32")]
         {
             let caps = use_context::<RuntimeCapabilitiesDirectory>();
-            let include_sdk_gateway = caps.is_some_and(|caps| {
-                allow_catalog_in_picker(
-                    caps.entry_untracked(RuntimeCapabilityId::ModelSdkGateway),
-                    caps.model_selection_v2_ready_untracked(),
-                )
-            });
+            let picker_v2 =
+                caps.is_some_and(RuntimeCapabilitiesDirectory::picker_v2_enabled_untracked);
+            let sdk_entry =
+                caps.and_then(|caps| caps.entry_untracked(RuntimeCapabilityId::ModelSdkGateway));
             let bridge_entry =
                 caps.and_then(|caps| caps.entry_untracked(RuntimeCapabilityId::ModelAccountBridge));
-            let bridge_candidate_unproven = is_account_bridge_source_unproven(bridge_entry);
-            let include_account_bridge = caps.is_some_and(|caps| {
-                allow_catalog_in_picker(bridge_entry, caps.picker_v2_enabled_untracked())
-            });
+            let (include_sdk_gateway, include_account_bridge, bridge_candidate_unproven) =
+                picker_catalog_flags(picker_v2, sdk_entry, bridge_entry);
             leptos::task::spawn_local(async move {
                 let custom = list_all_custom_model_catalog().await;
                 let sdk = if include_sdk_gateway {
@@ -821,38 +838,53 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
     .into_any()
 }
 
-/// Stable, collision-free picker option value covering the complete v2 selection tuple.
+/// Stable, bounded, collision-resistant picker option value covering the complete v2 selection
+/// tuple.
 ///
-/// Never reverse-parsed by splitting on delimiters; `choose()` matches directly against `choices`.
+/// Never reverse-parsed by splitting on delimiters; `choose()` maps the bounded token directly
+/// back to the raw `RunModelSelectionV2` DTO in `choices`.
 pub(crate) fn selection_key(selection: &RunModelSelectionV2) -> String {
-    format!(
-        "{}|{}|{}|{}|{}",
-        selection.source().as_str(),
-        selection.connection_id(),
-        selection.expected_connection_revision(),
-        selection.expected_catalog_revision(),
-        selection.model_id(),
+    let conn_rev = selection.expected_connection_revision().to_string();
+    let cat_rev = selection.expected_catalog_revision().to_string();
+    bounded_dom_token(
+        "sel",
+        MODEL_SELECTION_KEY_DOMAIN,
+        &[
+            selection.source().as_str(),
+            selection.connection_id(),
+            &conn_rev,
+            &cat_rev,
+            selection.model_id(),
+        ],
     )
 }
 
-/// Unique fallback option value for a disabled catalog row (never collides across models on the
-/// same connection).
+/// Unique bounded fallback option value for a disabled catalog row (never collides across models
+/// or connections and stays inside the listbox value limit).
 fn disabled_choice_value(choice: &CatalogChoice) -> String {
-    format!("disabled|{}|{}", choice.source.as_str(), choice.model_id)
+    bounded_dom_token(
+        "disabled",
+        MODEL_DISABLED_VALUE_DOMAIN,
+        &[
+            choice.source.as_str(),
+            &choice.connection_id,
+            &choice.model_id,
+        ],
+    )
 }
 
-/// Injective ASCII DOM `id` derived from `(prefix, source, model_id)` so multiple models under the
-/// same connection never collide in the DOM listbox.
+/// Deterministic, bounded ASCII DOM `id` derived from `(source, connection_id, model_id)` so
+/// arbitrary-length catalog rows never exceed `listbox` 128-byte DOM ID bounds or collide.
 fn option_dom_id(prefix: &str, choice: &CatalogChoice) -> String {
-    let mut out = String::with_capacity(prefix.len() + 24 + choice.model_id.len() * 2);
-    out.push_str(prefix);
-    out.push('-');
-    out.push_str(choice.source.as_str());
-    out.push('-');
-    for byte in choice.model_id.as_bytes() {
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
+    bounded_dom_token(
+        prefix,
+        MODEL_OPTION_DOM_ID_DOMAIN,
+        &[
+            choice.source.as_str(),
+            &choice.connection_id,
+            &choice.model_id,
+        ],
+    )
 }
 
 #[cfg(test)]
@@ -1288,5 +1320,139 @@ mod tests {
         .expect("ready entry");
         assert!(allow_catalog_in_picker(Some(ready), true));
         assert!(!allow_catalog_in_picker(Some(ready), false));
+    }
+
+    #[test]
+    fn bounded_picker_tokens_handle_uuid_512b_and_full_89_bridge_catalog_without_overflow() {
+        use std::collections::HashSet;
+
+        use crate::dom_id::tests::{assert_valid_dom_id, assert_valid_listbox_value};
+
+        Owner::new().with(|| {
+            // 1. Real 36B UUID SDK Gateway model (`sdk_gateway:<36B uuid>:<36B uuid>` = 85B).
+            let uuid_model = "13f7776c-0af9-4083-8958-2d18f584f633";
+            let sdk_uuid = sdk_entry(uuid_model, "智谱GLM-5.2", Some(false), true);
+            let sdk_uuid_choice = choice_from_sdk_gateway(&sdk_uuid);
+
+            // 2. Contract-max 512-byte model_id (previously panicked listbox value & id caps).
+            let conn = "01991389-7380-7000-8000-000000000099";
+            let long_model_suffix = "m".repeat(512 - format!("sdk_gateway:{conn}:").len());
+            let sdk_max = sdk_entry(&long_model_suffix, "Max 512B Model", Some(true), true);
+            assert_eq!(sdk_max.model_id.len(), 512);
+            let sdk_max_choice = choice_from_sdk_gateway(&sdk_max);
+
+            // 3. Duplicate display names across distinct sources/connections + disabled row.
+            let custom_dup = choice(&entry());
+            let sdk_dup = choice_from_sdk_gateway(&sdk_entry(
+                "local-dup-model",
+                "Local",
+                None,
+                true,
+            ));
+            let long_disabled_suffix = "d".repeat(512 - format!("sdk_gateway:{conn}:").len());
+            let sdk_disabled_512 = choice_from_sdk_gateway(&sdk_entry(
+                &long_disabled_suffix,
+                "Disabled Max 512B",
+                None,
+                false,
+            ));
+
+            // 4. Full 89-model Account Bridge catalog (with long realistic model identifiers).
+            let mut choices = vec![
+                custom_dup,
+                sdk_uuid_choice.clone(),
+                sdk_max_choice.clone(),
+                sdk_dup,
+                sdk_disabled_512,
+            ];
+            for idx in 0..89 {
+                let model = format!(
+                    "antigravity/claude-opus-4-5-20251101-thinking-variant-{idx:02}-extended-context"
+                );
+                let row = bridge_entry(
+                    &model,
+                    &format!("Bridge Model {idx}"),
+                    Some(idx % 2 == 0),
+                    false,
+                    true,
+                );
+                choices.push(choice_from_account_bridge(&row));
+            }
+
+            let mut seen_run_ids = HashSet::new();
+            let mut seen_bot_ids = HashSet::new();
+            let mut seen_values = HashSet::new();
+            for choice in &choices {
+                let run_dom_id = option_dom_id("run-model-v2", choice);
+                let bot_dom_id = option_dom_id("bot-model", choice);
+                assert_valid_dom_id(&run_dom_id);
+                assert_valid_dom_id(&bot_dom_id);
+                assert!(seen_run_ids.insert(run_dom_id));
+                assert!(seen_bot_ids.insert(bot_dom_id));
+
+                let value = choice
+                    .selection
+                    .as_ref()
+                    .map_or_else(|| disabled_choice_value(choice), selection_key);
+                assert_valid_listbox_value(&value);
+                assert_ne!(value, AGENT_DEFAULT_VALUE);
+                assert!(seen_values.insert(value));
+            }
+
+            // Selecting via bounded hashed key freezes the exact original un-hashed DTO.
+            let composer = ModelComposerV2::new(Signal::derive(|| true));
+            composer.install(choices);
+
+            let expected_uuid = sdk_uuid_choice.selection.clone().expect("enabled uuid");
+            composer.choose(&selection_key(&expected_uuid));
+            assert_eq!(composer.freeze(), Some(expected_uuid));
+
+            let expected_512 = sdk_max_choice.selection.clone().expect("enabled 512B");
+            composer.choose(&selection_key(&expected_512));
+            let frozen_512 = composer.freeze().expect("512B selection freezes");
+            assert_eq!(frozen_512, expected_512);
+            assert_eq!(frozen_512.model_id().len(), 512);
+        });
+    }
+
+    #[test]
+    fn picker_catalog_flags_unifies_sdk_gateway_with_picker_v2_enabled() {
+        use openmybot_contracts::runtime_capabilities::{
+            RuntimeCapabilityEntry, RuntimeCapabilityId, RuntimeCapabilityReasonCode,
+        };
+
+        let sdk_ready = RuntimeCapabilityEntry::try_new(
+            RuntimeCapabilityId::ModelSdkGateway,
+            RuntimeCapabilityReasonCode::CurrentChecksAvailable.state(),
+            RuntimeCapabilityReasonCode::CurrentChecksAvailable,
+        )
+        .expect("sdk ready");
+        let sdk_unproven = RuntimeCapabilityEntry::try_new(
+            RuntimeCapabilityId::ModelSdkGateway,
+            RuntimeCapabilityReasonCode::ProviderUnproven.state(),
+            RuntimeCapabilityReasonCode::ProviderUnproven,
+        )
+        .expect("sdk unproven");
+        let bridge_unproven = RuntimeCapabilityEntry::try_new(
+            RuntimeCapabilityId::ModelAccountBridge,
+            RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven.state(),
+            RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven,
+        )
+        .expect("bridge unproven");
+
+        // When picker_v2_enabled is true (including via AccountBridgeSourceUnproven fallback),
+        // SDK Gateway follows the same picker_v2_enabled gate.
+        assert_eq!(
+            picker_catalog_flags(true, Some(sdk_ready), Some(bridge_unproven)),
+            (true, true, true)
+        );
+        assert_eq!(
+            picker_catalog_flags(true, Some(sdk_unproven), Some(bridge_unproven)),
+            (true, true, true)
+        );
+        assert_eq!(
+            picker_catalog_flags(false, Some(sdk_ready), Some(bridge_unproven)),
+            (false, false, true)
+        );
     }
 }
