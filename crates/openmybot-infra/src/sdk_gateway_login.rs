@@ -2469,3 +2469,54 @@ print(json.dumps({'stopped':True}),flush=True)
         }
     }
 }
+
+#[cfg(test)]
+mod prewarm_unit_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn r495_prewarm_debounce_and_notify_piggyback_wake_cleanly_on_drop() {
+        let state = Arc::new(Mutex::new(PrewarmState::default()));
+
+        // 1. Concurrent follower sees in-flight leader and wakes immediately when leader drops.
+        let notify = Arc::new(Notify::new());
+        state.lock().unwrap().in_flight = Some(Arc::clone(&notify));
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let _guard = PrewarmInFlightGuard {
+                state: Arc::clone(&state),
+                notify: Arc::clone(&notify),
+            };
+            assert!(state.lock().unwrap().in_flight.is_some());
+        }
+        tokio::time::timeout(Duration::from_millis(200), notified)
+            .await
+            .expect("piggybacked prewarm follower must wake on leader drop");
+        assert!(state.lock().unwrap().in_flight.is_none());
+
+        // 2. Successful prewarm sets debounce timestamp for 15s; expired timestamp clears debounce.
+        let now = Instant::now();
+        state.lock().unwrap().last_succeeded_at = Some(now);
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .last_succeeded_at
+                .is_some_and(|at| Instant::now().saturating_duration_since(at) < PREWARM_DEBOUNCE)
+        );
+        if let Some(past) = now.checked_sub(PREWARM_DEBOUNCE + Duration::from_secs(1)) {
+            state.lock().unwrap().last_succeeded_at = Some(past);
+            assert!(
+                !state
+                    .lock()
+                    .unwrap()
+                    .last_succeeded_at
+                    .is_some_and(
+                        |at| Instant::now().saturating_duration_since(at) < PREWARM_DEBOUNCE
+                    )
+            );
+        }
+    }
+}

@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -123,6 +124,7 @@ struct RefreshFlightKey {
 
 struct RefreshFlight {
     result: Mutex<Option<Result<SdkGatewayModelCatalogRefresh, Error>>>,
+    finished: AtomicBool,
     done: Notify,
 }
 
@@ -146,8 +148,36 @@ impl Drop for RefreshFlightGuard<'_> {
                 guard.remove(&self.key);
             }
         }
+        // Release-store `finished` BEFORE `notify_waiters()` so followers that call
+        // `notified.enable()` and then acquire-load `finished` can NEVER lose a wakeup even when
+        // the leader was cancelled or panicked without storing `result`.
+        self.flight.finished.store(true, Ordering::Release);
         self.flight.done.notify_waiters();
     }
+}
+
+async fn wait_for_refresh_flight(
+    flight: &RefreshFlight,
+    wait_deadline: Instant,
+) -> Result<SdkGatewayModelCatalogRefresh, Error> {
+    let notified = flight.done.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if !flight.finished.load(Ordering::Acquire) {
+        let remaining = wait_deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or(Error::Unavailable)?;
+        tokio::time::timeout(remaining, notified)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+    }
+    flight
+        .result
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .unwrap_or(Err(Error::Unavailable))
 }
 
 #[derive(Clone, Copy)]
@@ -717,6 +747,7 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
             } else {
                 let created = Arc::new(RefreshFlight {
                     result: Mutex::new(None),
+                    finished: AtomicBool::new(false),
                     done: Notify::new(),
                 });
                 guard.insert(flight_key.clone(), Arc::clone(&created));
@@ -725,31 +756,8 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
         };
 
         if !is_leader {
-            let notified = flight.done.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Some(result) = flight
-                .result
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-            {
-                return result;
-            }
             let wait_deadline = started + REFRESH_OPERATION_BUDGET + DB_PHASE_BUDGET;
-            let remaining = wait_deadline
-                .checked_duration_since(Instant::now())
-                .filter(|left| !left.is_zero())
-                .ok_or(Error::Unavailable)?;
-            tokio::time::timeout(remaining, notified)
-                .await
-                .map_err(|_| Error::Unavailable)?;
-            return flight
-                .result
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-                .unwrap_or(Err(Error::Unavailable));
+            return wait_for_refresh_flight(&flight, wait_deadline).await;
         }
 
         let _flight_guard = RefreshFlightGuard {
@@ -1664,19 +1672,17 @@ mod singleflight_tests {
             assert_ne!(base, variant);
         }
 
-        // Dropping RefreshFlightGuard removes the map entry and wakes waiting followers even if
-        // the leader failed/panicked without storing a result.
+        // Case 1: Dropping RefreshFlightGuard BEFORE follower enables notification (exact leader
+        // cancel/panic lost-wakeup race window) MUST resolve immediately without waiting 35s!
         let map = Mutex::new(HashMap::<RefreshFlightKey, Arc<RefreshFlight>>::new());
         let flight = Arc::new(RefreshFlight {
             result: Mutex::new(None),
+            finished: AtomicBool::new(false),
             done: Notify::new(),
         });
         map.lock()
             .unwrap()
             .insert(base.clone(), Arc::clone(&flight));
-        let notified = flight.done.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
         {
             let _guard = RefreshFlightGuard {
                 map: &map,
@@ -1684,9 +1690,99 @@ mod singleflight_tests {
                 flight: Arc::clone(&flight),
             };
             assert!(map.lock().unwrap().contains_key(&base));
+            // Drop guard BEFORE follower calls `wait_for_refresh_flight` (and without storing result).
         }
-        notified.await;
         assert!(!map.lock().unwrap().contains_key(&base));
-        assert!(flight.result.lock().unwrap().is_none());
+        assert!(flight.finished.load(Ordering::Acquire));
+        let started = Instant::now();
+        let outcome = wait_for_refresh_flight(&flight, started + Duration::from_secs(35)).await;
+        assert_eq!(outcome, Err(Error::Unavailable));
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "follower must never hang after leader cancel/drop"
+        );
+
+        // Case 2: Concurrent leader & follower on identical 6-tuple execute upstream fetch once;
+        // different credential_generation executes independently.
+        let upstream_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let map = Arc::new(Mutex::new(
+            HashMap::<RefreshFlightKey, Arc<RefreshFlight>>::new(),
+        ));
+        let run_coalesced = |key: RefreshFlightKey,
+                             map: Arc<Mutex<HashMap<RefreshFlightKey, Arc<RefreshFlight>>>>,
+                             calls: Arc<std::sync::atomic::AtomicUsize>,
+                             gate: Arc<Notify>| async move {
+            let (flight, is_leader) = {
+                let mut guard = map.lock().unwrap();
+                if let Some(existing) = guard.get(&key) {
+                    (Arc::clone(existing), false)
+                } else {
+                    let created = Arc::new(RefreshFlight {
+                        result: Mutex::new(None),
+                        finished: AtomicBool::new(false),
+                        done: Notify::new(),
+                    });
+                    guard.insert(key.clone(), Arc::clone(&created));
+                    (created, true)
+                }
+            };
+            if !is_leader {
+                return wait_for_refresh_flight(&flight, Instant::now() + Duration::from_secs(5))
+                    .await;
+            }
+            let _guard = RefreshFlightGuard {
+                map: &map,
+                key,
+                flight: Arc::clone(&flight),
+            };
+            calls.fetch_add(1, Ordering::SeqCst);
+            gate.notified().await;
+            let receipt = SdkGatewayModelCatalogRefresh {
+                connection_id: conn_a.to_string(),
+                connection_revision: 1,
+                total: 3,
+                added: 3,
+                changed: 0,
+                retired: 0,
+                rejected: 0,
+            };
+            *flight.result.lock().unwrap() = Some(Ok(receipt.clone()));
+            Ok(receipt)
+        };
+
+        let gate_gen1 = Arc::new(Notify::new());
+        let f1 = tokio::spawn(run_coalesced(
+            base.clone(),
+            Arc::clone(&map),
+            Arc::clone(&upstream_calls),
+            Arc::clone(&gate_gen1),
+        ));
+        tokio::task::yield_now().await;
+        let f2 = tokio::spawn(run_coalesced(
+            base.clone(),
+            Arc::clone(&map),
+            Arc::clone(&upstream_calls),
+            Arc::clone(&gate_gen1),
+        ));
+        // Different credential_generation must NOT coalesce with gen 1!
+        let gen2_key = RefreshFlightKey {
+            credential_generation: 2,
+            ..base.clone()
+        };
+        let gate_gen2 = Arc::new(Notify::new());
+        let f3 = tokio::spawn(run_coalesced(
+            gen2_key,
+            Arc::clone(&map),
+            Arc::clone(&upstream_calls),
+            Arc::clone(&gate_gen2),
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        gate_gen1.notify_waiters();
+        gate_gen2.notify_waiters();
+        let (r1, r2, r3) = tokio::join!(f1, f2, f3);
+        assert_eq!(r1.unwrap().unwrap().total, 3);
+        assert_eq!(r2.unwrap().unwrap().total, 3);
+        assert_eq!(r3.unwrap().unwrap().total, 3);
+        assert_eq!(upstream_calls.load(Ordering::SeqCst), 2);
     }
 }

@@ -544,12 +544,78 @@ fn p06_owned_partial_drop_and_static_error() {
         let raw = std::str::from_utf8(bytes.as_slice()).expect("ascii response");
         assert!(raw.starts_with("HTTP/1.1 302 Found\r\n"), "{raw}");
         assert!(raw.contains(expected_location), "{raw}");
-        assert!(raw.contains("Referrer-Policy: no-referrer\r\n"), "{raw}");
-        assert!(raw.contains("Cache-Control: no-store\r\n"), "{raw}");
         assert!(raw.contains("Content-Length: 0\r\n"), "{raw}");
+        assert!(
+            raw.contains("Content-Type: text/plain; charset=utf-8\r\n"),
+            "{raw}"
+        );
         assert!(raw.contains("Connection: close\r\n"), "{raw}");
+        assert!(raw.contains("Cache-Control: no-store\r\n"), "{raw}");
+        assert!(raw.contains("Referrer-Policy: no-referrer\r\n"), "{raw}");
         assert!(raw.ends_with("\r\n\r\n"), "{raw}");
+
+        // Server bindings always return static 200 OK RESPONSE_CODE; DesktopWindow returns 302.
+        assert_eq!(
+            select_callback_code_response(Some(HostRequestBindingKind::ServerSession), origin)
+                .as_slice(),
+            RESPONSE_CODE
+        );
+        assert_eq!(
+            select_callback_code_response(
+                Some(HostRequestBindingKind::ServerSingleUserOwner),
+                origin
+            )
+            .as_slice(),
+            RESPONSE_CODE
+        );
+        assert_eq!(
+            select_callback_code_response(Some(HostRequestBindingKind::DesktopWindow), origin)
+                .as_slice(),
+            bytes.as_slice()
+        );
     }
+
+    // Full concatenated Location length boundary: 2048B accepted; 2049B rejected and falls back
+    // to static 200 RESPONSE_CODE (R495 §7.3e J53).
+    let suffix_len = "/oauth/code/success".len();
+    let base_prefix = "https://";
+    let base_suffix = ".example.test";
+    let label_budget_2048 = 2048 - suffix_len - base_prefix.len() - base_suffix.len();
+    let make_origin_of_location_len = |target_location_len: usize| {
+        let needed_host_chars =
+            target_location_len - suffix_len - base_prefix.len() - base_suffix.len();
+        let mut labels = String::new();
+        let mut remaining = needed_host_chars;
+        while remaining > 0 {
+            if !labels.is_empty() {
+                labels.push('.');
+                remaining -= 1;
+            }
+            let chunk = remaining.min(60);
+            for _ in 0..chunk {
+                labels.push('a');
+            }
+            remaining -= chunk;
+        }
+        format!("{base_prefix}{labels}{base_suffix}")
+    };
+    let _ = label_budget_2048;
+    let exact_2048_origin = make_origin_of_location_len(2048);
+    assert_eq!(exact_2048_origin.len() + suffix_len, 2048);
+    assert!(build_desktop_success_redirect_bytes(&exact_2048_origin).is_ok());
+
+    let over_2049_origin = make_origin_of_location_len(2049);
+    assert_eq!(over_2049_origin.len() + suffix_len, 2049);
+    assert!(build_desktop_success_redirect_bytes(&over_2049_origin).is_err());
+    assert_eq!(
+        select_callback_code_response(
+            Some(HostRequestBindingKind::DesktopWindow),
+            &over_2049_origin
+        )
+        .as_slice(),
+        RESPONSE_CODE
+    );
+
     for bad in [
         "http://gateway.acosmi.ai",
         "https://user:pass@gateway.acosmi.ai",
@@ -564,6 +630,12 @@ fn p06_owned_partial_drop_and_static_error() {
                 .map(|err| err.kind()),
             Some(CallbackErrorKind::Refused),
             "invalid origin must fail closed: {bad}"
+        );
+        // R495 §7.3e J53: invalid redirect construction on DesktopWindow falls back to static 200.
+        assert_eq!(
+            select_callback_code_response(Some(HostRequestBindingKind::DesktopWindow), bad)
+                .as_slice(),
+            RESPONSE_CODE
         );
     }
 }

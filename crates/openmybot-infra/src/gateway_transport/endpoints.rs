@@ -170,6 +170,11 @@ impl VerifiedGatewayEndpoints {
         self.account_profile = Some(account_profile);
         Ok(self)
     }
+    pub(super) fn is_web_oauth_profile(&self) -> bool {
+        self.oauth
+            .as_ref()
+            .is_some_and(|set| set.profile == GatewayOAuthProfile::Web)
+    }
     pub(super) fn classify(&self, url: &Url) -> Option<GatewayRequestKind> {
         if url.as_str().len() > 2048 {
             return None;

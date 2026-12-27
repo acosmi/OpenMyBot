@@ -30,8 +30,7 @@ use crate::features::computer::native::{
 #[cfg(target_arch = "wasm32")]
 use crate::features::settings::models::sdk_gateway::{
     LOGIN_POLL_FAST_MS, LOGIN_POLL_WAITING_MS, LoginPollGate, PollDecision,
-    install_login_resume_wake, poll_step_decision, schedule_post_enroll_catalog_convergence,
-    trigger_sdk_gateway_prewarm,
+    install_login_resume_wake, poll_step_decision, trigger_sdk_gateway_prewarm,
 };
 use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;
@@ -359,6 +358,7 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
     #[cfg(target_arch = "wasm32")]
     on_cleanup(move || {
         poll_epoch.try_update(|epoch| *epoch = epoch.saturating_add(1));
+        poll_gate.reset();
     });
 
     let sdk_policy = Signal::derive(move || {
@@ -404,33 +404,63 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
     }
 
     // Use `spawn_local` (with fallible `try_set` on modal-local signals) so closing the modal
-    // mid-enrollment never panics on disposed signals and still updates session-scoped `caps`.
+    // mid-enrollment never panics on disposed signals and delegates catalog suppression & bounded
+    // read-only convergence directly to session-scoped `RuntimeCapabilitiesDirectory` (zero
+    // detached `UnsyncCallback` arena allocations).
     #[cfg(target_arch = "wasm32")]
     let finalize_enrolled = UnsyncCallback::new(move |enrolled_id: String| {
-        let convergence_epoch = poll_epoch.try_get_untracked().unwrap_or(0);
         leptos::task::spawn_local(async move {
+            let mut enrolled_rev = None;
             if let Ok(list) = list_sdk_gateway_connections().await {
+                enrolled_rev = list
+                    .connections
+                    .iter()
+                    .find(|row| {
+                        row.connection_id.eq_ignore_ascii_case(&enrolled_id)
+                            && gateway_connection_operable(row)
+                    })
+                    .map(|row| row.revision);
                 _ = gateway_connections.try_set(list.connections);
             }
             if let Some(dir) = caps {
-                dir.bump_v2_catalog();
-                dir.reload();
+                dir.record_sdk_gateway_enrolled_syncing(enrolled_id, enrolled_rev);
             }
-            let on_synced = UnsyncCallback::new(move |()| {
-                if let Some(dir) = caps {
-                    dir.bump_v2_catalog();
-                    dir.reload();
-                }
-            });
-            schedule_post_enroll_catalog_convergence(
-                enrolled_id,
-                0,
-                convergence_epoch,
-                poll_epoch,
-                on_synced,
-            );
         });
     });
+
+    #[cfg(target_arch = "wasm32")]
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_onboarding_poll(
+        delay_ms: i32,
+        login_id: String,
+        expected_epoch: u64,
+        poll_epoch: RwSignal<u64>,
+        poll_gate: LoginPollGate,
+        active_login: RwSignal<Option<SdkGatewayLogin>>,
+        login_notice: RwSignal<Option<CardLoginNotice>>,
+        caps: Option<RuntimeCapabilitiesDirectory>,
+        finalize_enrolled: UnsyncCallback<String>,
+    ) {
+        let Some(timer_gen) = poll_gate.next_timer_generation() else {
+            return;
+        };
+        schedule_timeout(delay_ms, move || {
+            if !poll_gate.is_timer_current(timer_gen) {
+                return;
+            }
+            poll_onboarding_login(
+                login_id,
+                expected_epoch,
+                false,
+                poll_epoch,
+                poll_gate,
+                active_login,
+                login_notice,
+                caps,
+                finalize_enrolled,
+            );
+        });
+    }
 
     #[cfg(target_arch = "wasm32")]
     #[allow(clippy::too_many_arguments)]
@@ -448,7 +478,11 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
         if poll_epoch.try_get_untracked() != Some(expected_epoch) {
             return;
         }
-        if !poll_gate.try_begin() {
+        let still_active = active_login
+            .try_get_untracked()
+            .flatten()
+            .is_some_and(|cur| cur.login_id == login_id && !cur.state.is_terminal());
+        if !still_active || !poll_gate.try_begin() {
             return;
         }
         leptos::task::spawn_local(async move {
@@ -477,19 +511,17 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                                         finalize_enrolled,
                                     );
                                 } else {
-                                    schedule_timeout(delay_ms, move || {
-                                        poll_onboarding_login(
-                                            login_id,
-                                            expected_epoch,
-                                            false,
-                                            poll_epoch,
-                                            poll_gate,
-                                            active_login,
-                                            login_notice,
-                                            caps,
-                                            finalize_enrolled,
-                                        );
-                                    });
+                                    schedule_onboarding_poll(
+                                        delay_ms,
+                                        login_id,
+                                        expected_epoch,
+                                        poll_epoch,
+                                        poll_gate,
+                                        active_login,
+                                        login_notice,
+                                        caps,
+                                        finalize_enrolled,
+                                    );
                                 }
                             }
                         }
@@ -508,6 +540,8 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                             );
                         }
                         PollDecision::StopTimedOut => {
+                            poll_epoch.try_update(|e| *e = e.saturating_add(1));
+                            poll_gate.reset();
                             _ = active_login.try_set(None);
                             _ = login_notice.try_set(Some(CardLoginNotice::State(
                                 SdkGatewayLoginState::Expired,
@@ -517,6 +551,8 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                             }
                         }
                         PollDecision::Stop(terminal) => {
+                            poll_epoch.try_update(|e| *e = e.saturating_add(1));
+                            poll_gate.reset();
                             _ = active_login.try_set(None);
                             if terminal == SdkGatewayLoginState::Enrolled {
                                 if let Some(conn_id) = snapshot.connection_id {
@@ -535,6 +571,8 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                     }
                 }
                 Err(_) => {
+                    poll_epoch.try_update(|e| *e = e.saturating_add(1));
+                    poll_gate.reset();
                     _ = active_login.try_set(None);
                     _ = login_notice.try_set(Some(CardLoginNotice::Failed));
                 }
@@ -603,19 +641,17 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                     } else {
                         _ = active_login.try_set(Some(login));
                         if poll_epoch.try_get_untracked() == Some(next_epoch) {
-                            schedule_timeout(LOGIN_POLL_FAST_MS, move || {
-                                poll_onboarding_login(
-                                    login_id,
-                                    next_epoch,
-                                    false,
-                                    poll_epoch,
-                                    poll_gate,
-                                    active_login,
-                                    login_notice,
-                                    caps,
-                                    finalize_enrolled,
-                                );
-                            });
+                            schedule_onboarding_poll(
+                                LOGIN_POLL_FAST_MS,
+                                login_id,
+                                next_epoch,
+                                poll_epoch,
+                                poll_gate,
+                                active_login,
+                                login_notice,
+                                caps,
+                                finalize_enrolled,
+                            );
                         }
                     }
                 }
@@ -677,19 +713,17 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                         && poll_epoch.try_get_untracked() == Some(cancel_epoch)
                     {
                         poll_gate.reset();
-                        schedule_timeout(LOGIN_POLL_WAITING_MS, move || {
-                            poll_onboarding_login(
-                                current.login_id,
-                                cancel_epoch,
-                                false,
-                                poll_epoch,
-                                poll_gate,
-                                active_login,
-                                login_notice,
-                                caps,
-                                finalize_enrolled,
-                            );
-                        });
+                        schedule_onboarding_poll(
+                            LOGIN_POLL_WAITING_MS,
+                            current.login_id,
+                            cancel_epoch,
+                            poll_epoch,
+                            poll_gate,
+                            active_login,
+                            login_notice,
+                            caps,
+                            finalize_enrolled,
+                        );
                     }
                 }
             }

@@ -143,11 +143,21 @@ impl GatewayTransportFactory {
     }
 
     /// Opt in to the Desktop Local single-slot non-streaming HTTP/1.1 Keep-Alive lease
-    /// (`spec revision R495`). Never enabled on Server paths.
+    /// (`spec revision R495`). Never enabled on `GatewayOAuthProfile::Web` / Server paths.
     #[must_use]
     pub(crate) fn with_keep_alive_slot(mut self, slot: Option<SafeHttpKeepAliveSlot>) -> Self {
-        self.keep_alive_slot = slot;
+        if !self.endpoints.is_web_oauth_profile() {
+            self.keep_alive_slot = slot;
+        }
         self
+    }
+
+    /// Enable a Desktop Local single-slot non-streaming HTTP/1.1 Keep-Alive lease
+    /// (`spec revision R495`). Cloning the returned factory shares the single slot across
+    /// operations; ignored on `GatewayOAuthProfile::Web` (Server) endpoints.
+    #[must_use]
+    pub fn with_desktop_keep_alive(self) -> Self {
+        self.with_keep_alive_slot(Some(SafeHttpKeepAliveSlot::new()))
     }
     /// Create one operation's transport. Both absolute deadline and read-stall limit are mandatory.
     /// No authorization is inferred from construction; every execute calls the supplied fence.

@@ -905,27 +905,38 @@ fn build_desktop_success_redirect_bytes(
         return Err(CallbackError::new(CallbackErrorKind::Refused));
     }
     let origin = url.origin().ascii_serialization();
-    if origin.is_empty()
-        || origin.len() > 2048
-        || !origin.starts_with("https://")
-        || origin
-            .bytes()
-            .any(|b| matches!(b, b'\r' | b'\n' | b' ') || !(0x21..=0x7e).contains(&b))
-    {
+    if origin.is_empty() || !origin.starts_with("https://") {
+        return Err(CallbackError::new(CallbackErrorKind::Refused));
+    }
+    let location = format!("{origin}/oauth/code/success");
+    if location.len() > 2048 || !location.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
         return Err(CallbackError::new(CallbackErrorKind::Refused));
     }
     let response = format!(
         "HTTP/1.1 302 Found\r\n\
-         Location: {origin}/oauth/code/success\r\n\
-         Referrer-Policy: no-referrer\r\n\
-         Cache-Control: no-store\r\n\
+         Location: {location}\r\n\
          Content-Length: 0\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
          Connection: close\r\n\
+         Cache-Control: no-store\r\n\
+         Referrer-Policy: no-referrer\r\n\
          \r\n"
     );
     Ok(ResponseBytes::Owned(
         response.into_bytes().into_boxed_slice(),
     ))
+}
+
+fn select_callback_code_response(
+    binding_kind: Option<HostRequestBindingKind>,
+    verified_origin: &str,
+) -> ResponseBytes {
+    if binding_kind == Some(HostRequestBindingKind::DesktopWindow) {
+        build_desktop_success_redirect_bytes(verified_origin)
+            .unwrap_or(ResponseBytes::Static(RESPONSE_CODE))
+    } else {
+        ResponseBytes::Static(RESPONSE_CODE)
+    }
 }
 enum ConnectionPhase {
     Read,
@@ -1351,17 +1362,10 @@ pub(super) async fn wait_callback(
             }
             // Only the original RO returned successfully; no callback write has occurred.
             let ack = Ack::Timely;
-            let response = if auth
-                .request_binding()
-                .is_some_and(|binding| binding.kind() == HostRequestBindingKind::DesktopWindow)
-            {
-                build_desktop_success_redirect_bytes(
-                    &registered.reply.resources.metadata.sdk_metadata().issuer,
-                )
-                .map_err(|error| error.with_readback(ack))?
-            } else {
-                ResponseBytes::Static(RESPONSE_CODE)
-            };
+            let response = select_callback_code_response(
+                auth.request_binding().map(|binding| binding.kind()),
+                &registered.reply.resources.metadata.sdk_metadata().issuer,
+            );
             finish_response(journal, auth, &registered, stream, cap, response, ack).await?;
             enum CodeCompletion {
                 YieldAfterStreamDrop,

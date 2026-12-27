@@ -28,8 +28,7 @@ pub(crate) use super::oauth_login_shared::ReloginPrior;
 pub(crate) use super::oauth_login_shared::{LOGIN_POLL_FAST_MS, LOGIN_POLL_WAITING_MS};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use super::oauth_login_shared::{
-    LoginPollGate, install_login_resume_wake, schedule_post_enroll_catalog_convergence,
-    trigger_sdk_gateway_prewarm,
+    LoginPollGate, install_login_resume_wake, trigger_sdk_gateway_prewarm,
 };
 #[cfg(any(target_arch = "wasm32", test))]
 use super::oauth_login_shared::{PollTiming, evaluate_adaptive_poll_timing, relogin_needs_repick};
@@ -95,20 +94,6 @@ pub(crate) fn poll_step_decision(
         PollTiming::FinalPoll => PollDecision::FinalPoll,
         PollTiming::StopTimedOut => PollDecision::StopTimedOut,
     }
-}
-
-/// Suppress redundant frontend auto-refresh for a newly enrolled `(connection_id, revision)`
-/// while backend `run_login_task` completes its sole automatic `GET /api/v4/managed-models`
-/// refresh (`spec revision R495`).
-#[cfg(any(target_arch = "wasm32", test))]
-#[must_use]
-fn should_suppress_newly_enrolled_auto_refresh(
-    conn: &SdkGatewayConnectionSummary,
-    recently_enrolled: Option<&(String, i64)>,
-) -> bool {
-    recently_enrolled.is_some_and(|(enrolled_id, enrolled_rev)| {
-        conn.connection_id.eq_ignore_ascii_case(enrolled_id) && conn.revision == *enrolled_rev
-    })
 }
 
 /// Determine whether a completed re-login replaced `connection_id` or advanced `revision`, which
@@ -770,12 +755,12 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
     let poll_epoch = RwSignal::new(0_u64);
     #[cfg(target_arch = "wasm32")]
     let poll_gate = LoginPollGate::new();
-    #[cfg(target_arch = "wasm32")]
-    let recently_enrolled = RwSignal::new(None::<(String, i64)>);
 
     // Leaving `/settings/models` or unmounting immediately cancels any in-flight poll timer.
     on_cleanup(move || {
         poll_epoch.try_update(|epoch| *epoch = epoch.saturating_add(1));
+        #[cfg(target_arch = "wasm32")]
+        poll_gate.reset();
     });
 
     // Best-effort stateless connection prewarm on entering interactive SDK gateway settings.
@@ -872,20 +857,9 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                 for target_id in quota_targets {
                     load_connection_quota.run(target_id);
                 }
-                // Clear the newly-enrolled suppression once persisted catalog rows arrive.
-                if let Some((ref enrolled_id, _)) = recently_enrolled.get_untracked()
-                    && loaded_catalog.as_ref().is_some_and(|entries| {
-                        entries
-                            .iter()
-                            .any(|entry| entry.connection_id.eq_ignore_ascii_case(enrolled_id))
-                    })
-                {
-                    recently_enrolled.set(None);
-                }
-                // Guarded one-shot auto-refresh (G4): if ProviderUnproven OR a ready connection has 0
-                // active persisted catalog rows, trigger at most one refresh per (id, revision),
-                // EXCEPT for a newly enrolled `(connection_id, revision)` whose backend initial
-                // refresh is already running (`spec revision R495`).
+                // Guarded one-shot auto-refresh (G4): session-scoped `RuntimeCapabilitiesDirectory`
+                // suppresses newly enrolled `(connection_id, revision)` pairs for 30s across all
+                // entry points so backend `run_login_task` remains the sole automatic refresher.
                 let unproven = matches!(
                     policy.get_untracked(),
                     SourceSurfacePolicy::Interactive {
@@ -893,20 +867,18 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                         ..
                     }
                 );
-                let suppressed = recently_enrolled.get_untracked();
                 let missing_catalog_conns: Vec<SdkGatewayConnectionSummary> = conns
                     .iter()
                     .filter(|conn| {
-                        !should_suppress_newly_enrolled_auto_refresh(conn, suppressed.as_ref())
-                            && (unproven
-                                || loaded_catalog.as_ref().is_some_and(|entries| {
-                                    !entries.iter().any(|entry| {
-                                        entry.enabled
-                                            && entry
-                                                .connection_id
-                                                .eq_ignore_ascii_case(&conn.connection_id)
-                                    })
-                                }))
+                        unproven
+                            || loaded_catalog.as_ref().is_some_and(|entries| {
+                                !entries.iter().any(|entry| {
+                                    entry.enabled
+                                        && entry
+                                            .connection_id
+                                            .eq_ignore_ascii_case(&conn.connection_id)
+                                })
+                            })
                     })
                     .cloned()
                     .collect();
@@ -935,40 +907,28 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
     let finalize_enrolled = UnsyncCallback::new(move |enrolled_id: String| {
         let prior = relogin_prior.get_untracked();
         relogin_prior.set(None);
-        let convergence_epoch = poll_epoch.get_untracked();
         leptos::task::spawn_local_scoped_with_cancellation(async move {
+            let mut enrolled_rev = None;
             if let Ok(list) = list_sdk_gateway_connections().await {
                 if relogin_requires_repick(prior.as_ref(), &list.connections, &enrolled_id) {
                     repick_notice.set(true);
                 }
-                if let Some(conn) = list.connections.iter().find(|row| {
-                    row.connection_id.eq_ignore_ascii_case(&enrolled_id)
-                        && row.state == SdkGatewayConnectionState::Ready
-                        && row.enabled
-                        && !row.needs_login
-                }) {
-                    // Backend `run_login_task` is the sole automatic refresher of
-                    // `GET /api/v4/managed-models`; suppress frontend auto-POST and observe via
-                    // bounded read-only catalog polling (`spec revision R495`).
-                    recently_enrolled.set(Some((conn.connection_id.clone(), conn.revision)));
-                }
+                enrolled_rev = list
+                    .connections
+                    .iter()
+                    .find(|row| {
+                        row.connection_id.eq_ignore_ascii_case(&enrolled_id)
+                            && row.state == SdkGatewayConnectionState::Ready
+                            && row.enabled
+                            && !row.needs_login
+                    })
+                    .map(|row| row.revision);
             }
-            caps.bump_v2_catalog();
-            caps.reload();
+            // Record in session-scoped `RuntimeCapabilitiesDirectory` so suppression and bounded
+            // read-only catalog convergence survive navigating away from `/settings/models` and
+            // cover all entry points without duplicating `POST /refresh` (`spec revision R495`).
+            caps.record_sdk_gateway_enrolled_syncing(enrolled_id, enrolled_rev);
             reload_all.run(());
-            let on_synced = UnsyncCallback::new(move |()| {
-                recently_enrolled.set(None);
-                caps.bump_v2_catalog();
-                caps.reload();
-                reload_all.run(());
-            });
-            schedule_post_enroll_catalog_convergence(
-                enrolled_id,
-                0,
-                convergence_epoch,
-                poll_epoch,
-                on_synced,
-            );
         });
     });
 
@@ -988,7 +948,13 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
         reload_all: UnsyncCallback<()>,
         finalize_enrolled: UnsyncCallback<String>,
     ) {
+        let Some(timer_gen) = poll_gate.next_timer_generation() else {
+            return;
+        };
         schedule_timeout(delay_ms, move || {
+            if !poll_gate.is_timer_current(timer_gen) {
+                return;
+            }
             spawn_poll_step(
                 login_id,
                 expected_epoch,
@@ -1023,7 +989,11 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
         if poll_epoch.try_get_untracked() != Some(expected_epoch) {
             return;
         }
-        if !poll_gate.try_begin() {
+        let still_active = active_login
+            .try_get_untracked()
+            .flatten()
+            .is_some_and(|cur| cur.login_id == login_id && !cur.state.is_terminal());
+        if !still_active || !poll_gate.try_begin() {
             return;
         }
         leptos::task::spawn_local(async move {
@@ -1086,6 +1056,8 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                             );
                         }
                         PollDecision::StopTimedOut => {
+                            poll_epoch.try_update(|e| *e = e.saturating_add(1));
+                            poll_gate.reset();
                             active_login.set(None);
                             relogin_prior.set(None);
                             feedback.set(Some(GatewayFeedback::LoginState(
@@ -1095,6 +1067,8 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                             reload_all.run(());
                         }
                         PollDecision::Stop(terminal) => {
+                            poll_epoch.try_update(|e| *e = e.saturating_add(1));
+                            poll_gate.reset();
                             active_login.set(None);
                             feedback.set(Some(GatewayFeedback::LoginState(terminal)));
                             match terminal {
@@ -1130,6 +1104,8 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                     }
                 }
                 Err(ApiError::Unauthorized | ApiError::NotFound) => {
+                    poll_epoch.try_update(|e| *e = e.saturating_add(1));
+                    poll_gate.reset();
                     active_login.set(None);
                     relogin_prior.set(None);
                     feedback.set(Some(GatewayFeedback::WriteFailed));
@@ -1137,6 +1113,8 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                     reload_all.run(());
                 }
                 Err(_) => {
+                    poll_epoch.try_update(|e| *e = e.saturating_add(1));
+                    poll_gate.reset();
                     active_login.set(None);
                     relogin_prior.set(None);
                     feedback.set(Some(GatewayFeedback::WriteFailed));
@@ -2274,30 +2252,5 @@ mod tests {
         for locale in [Locale::en, Locale::zh_CN, Locale::ja, Locale::ko] {
             assert!(!feedback_text(locale, &feedback).is_empty());
         }
-    }
-
-    #[test]
-    fn newly_enrolled_auto_refresh_suppression_matches_exact_connection_and_revision() {
-        let conn = SdkGatewayConnectionSummary {
-            connection_id: CONN_A.to_owned(),
-            revision: 1,
-            name: "Acosmi".to_owned(),
-            state: SdkGatewayConnectionState::Ready,
-            enabled: true,
-            needs_login: false,
-        };
-        assert!(should_suppress_newly_enrolled_auto_refresh(
-            &conn,
-            Some(&(CONN_A.to_uppercase(), 1))
-        ));
-        assert!(!should_suppress_newly_enrolled_auto_refresh(
-            &conn,
-            Some(&(CONN_A.to_owned(), 2))
-        ));
-        assert!(!should_suppress_newly_enrolled_auto_refresh(
-            &conn,
-            Some(&(CONN_B.to_owned(), 1))
-        ));
-        assert!(!should_suppress_newly_enrolled_auto_refresh(&conn, None));
     }
 }

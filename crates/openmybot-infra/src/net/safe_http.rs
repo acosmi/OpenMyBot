@@ -3289,13 +3289,57 @@ mod tests {
         });
 
         let origin = format!("https://idp.test:{}", upstream_addr.port());
-        let location = format!("{origin}/oauth/code/success");
 
+        // Step 1: Real loopback TCP first-hop response simulating Desktop callback server.
+        let callback_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let callback_addr = callback_listener.local_addr().unwrap();
+        let expected_location = format!("{origin}/oauth/code/success");
+        let first_hop_wire = format!(
+            "HTTP/1.1 302 Found\r\n\
+             Location: {expected_location}\r\n\
+             Content-Length: 0\r\n\
+             Content-Type: text/plain; charset=utf-8\r\n\
+             Connection: close\r\n\
+             Cache-Control: no-store\r\n\
+             Referrer-Policy: no-referrer\r\n\
+             \r\n"
+        );
+        let callback_server = tokio::spawn(async move {
+            let (mut sock, _) = callback_listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 2048];
+            let _ = sock.read(&mut req_buf).await.unwrap();
+            sock.write_all(first_hop_wire.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        let mut client = TcpStream::connect(callback_addr).await.unwrap();
+        let raw_get = format!(
+            "GET /callback?code=TESTCODE&state=TESTSTATE HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            callback_addr.port()
+        );
+        client.write_all(raw_get.as_bytes()).await.unwrap();
+        let mut raw_resp = Vec::new();
+        client.read_to_end(&mut raw_resp).await.unwrap();
+        callback_server.await.unwrap();
+        let first_hop_text = std::str::from_utf8(&raw_resp).unwrap();
+        assert!(first_hop_text.starts_with("HTTP/1.1 302 Found\r\n"));
+        assert!(first_hop_text.contains("Content-Length: 0\r\n"));
+        assert!(first_hop_text.contains("Content-Type: text/plain; charset=utf-8\r\n"));
+        assert!(first_hop_text.contains("Connection: close\r\n"));
+        assert!(first_hop_text.contains("Cache-Control: no-store\r\n"));
+        assert!(first_hop_text.contains("Referrer-Policy: no-referrer\r\n"));
+        let location = first_hop_text
+            .lines()
+            .find_map(|line| line.strip_prefix("Location: "))
+            .expect("Location header");
+        assert_eq!(location, expected_location);
+
+        // Step 2: Follow second hop over owned TLS without Referer (honoring Referrer-Policy: no-referrer).
         let resolver = Arc::new(ScriptedResolver::default());
         resolver.push("idp.test", vec![upstream_addr]);
         let dialer = SafeDialer::with_extra_roots(loopback_policy(), resolver, [root]).unwrap();
         let req = SafeHttpRequest::get(
-            Url::parse(&location).unwrap(),
+            Url::parse(location).unwrap(),
             SchemePolicy::HttpsOnly,
             SafeHttpBudget::new(16 * 1024, Duration::from_secs(5)).unwrap(),
         )

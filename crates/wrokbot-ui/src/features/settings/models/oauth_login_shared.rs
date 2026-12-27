@@ -27,11 +27,6 @@ pub(crate) const LOGIN_POLL_FAST_MS: i32 = 350;
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) const LOGIN_POLL_WAITING_MS: i32 = 1000;
 
-/// Bounded read-only catalog polling delays after `Enrolled` while backend `run_login_task`
-/// commits the sole automatic `GET /api/v4/managed-models` refresh (`spec revision R495`).
-#[cfg(target_arch = "wasm32")]
-const POST_ENROLL_CATALOG_READ_DELAYS_MS: &[i32] = &[350, 700, 1200, 2000, 3000];
-
 /// Grace window past `expires_at` before issuing one final converging poll and stopping.
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) const LOGIN_EXPIRY_GRACE_MS: f64 = 5000.0;
@@ -115,14 +110,16 @@ fn evaluate_poll_timing_with_interval(
     }
 }
 
-/// Single in-flight guard ensuring `focus`/`visibilitychange` 0ms wakes never overlap duplicate
-/// `GET /api/me/sdk-gateway-logins/{id}` requests while guaranteeing one immediate follow-up poll
+/// Single in-flight guard and monotonic timer-generation tracker ensuring `focus`/`visibilitychange`
+/// 0ms wakes invalidate older pending `setTimeout` chains, never overlap duplicate
+/// `GET /api/me/sdk-gateway-logins/{id}` requests, and guarantee one immediate follow-up poll
 /// if a wake arrived mid-request (`spec revision R495`).
 #[cfg(any(target_arch = "wasm32", test))]
 #[derive(Clone, Copy)]
 pub(crate) struct LoginPollGate {
     in_flight: RwSignal<bool>,
     wake_pending: RwSignal<bool>,
+    timer_gen: RwSignal<u64>,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -131,16 +128,30 @@ impl LoginPollGate {
         Self {
             in_flight: RwSignal::new(false),
             wake_pending: RwSignal::new(false),
+            timer_gen: RwSignal::new(0),
         }
     }
 
-    /// Attempt to start a poll request. Returns `false` and coalesces one follow-up wake if a
-    /// poll is already in flight.
+    /// Mint the sole valid generation for the next scheduled `setTimeout`, superseding all older timers.
+    pub(crate) fn next_timer_generation(self) -> Option<u64> {
+        let next = self.timer_gen.try_get_untracked()?.saturating_add(1);
+        _ = self.timer_gen.try_set(next);
+        Some(next)
+    }
+
+    /// True iff `generation` is still the sole active scheduled timer generation.
+    pub(crate) fn is_timer_current(self, generation: u64) -> bool {
+        self.timer_gen.try_get_untracked() == Some(generation)
+    }
+
+    /// Attempt to start a poll request, invalidating any older pending `setTimeout` chain.
+    /// Returns `false` and coalesces one follow-up wake if a poll is already in flight.
     pub(crate) fn try_begin(self) -> bool {
         if self.in_flight.try_get_untracked().unwrap_or(true) {
             _ = self.wake_pending.try_set(true);
             return false;
         }
+        _ = self.next_timer_generation();
         _ = self.in_flight.try_set(true);
         _ = self.wake_pending.try_set(false);
         true
@@ -154,8 +165,10 @@ impl LoginPollGate {
         wake
     }
 
-    /// Reset gate state when starting a new login epoch or cancelling.
+    /// Invalidate all pending scheduled timers and clear in-flight/wake state on new login,
+    /// terminal convergence, or cancellation.
     pub(crate) fn reset(self) {
+        _ = self.next_timer_generation();
         _ = self.in_flight.try_set(false);
         _ = self.wake_pending.try_set(false);
     }
@@ -213,55 +226,6 @@ pub(crate) fn install_login_resume_wake(active: Signal<bool>, on_wake: UnsyncCal
                     }
                 }
             });
-        });
-    });
-}
-
-/// Bounded read-only catalog convergence after `Enrolled`: observes backend `run_login_task`'s
-/// sole automatic `GET /api/v4/managed-models` refresh via `GET` catalog reads without issuing a
-/// duplicate `POST /refresh` write (`spec revision R495`).
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn schedule_post_enroll_catalog_convergence(
-    enrolled_connection_id: String,
-    step_index: usize,
-    epoch: u64,
-    epoch_signal: RwSignal<u64>,
-    on_synced: UnsyncCallback<()>,
-) {
-    let Some(&delay_ms) = POST_ENROLL_CATALOG_READ_DELAYS_MS.get(step_index) else {
-        return;
-    };
-    crate::primitives::timing::schedule_timeout(delay_ms, move || {
-        if epoch_signal.try_get_untracked() != Some(epoch) {
-            return;
-        }
-        leptos::task::spawn_local(async move {
-            if epoch_signal.try_get_untracked() != Some(epoch) {
-                return;
-            }
-            let has_entries = crate::api::list_all_sdk_gateway_model_catalog()
-                .await
-                .is_ok_and(|entries| {
-                    entries.iter().any(|entry| {
-                        entry
-                            .connection_id
-                            .eq_ignore_ascii_case(&enrolled_connection_id)
-                    })
-                });
-            if epoch_signal.try_get_untracked() != Some(epoch) {
-                return;
-            }
-            if has_entries {
-                on_synced.run(());
-            } else {
-                schedule_post_enroll_catalog_convergence(
-                    enrolled_connection_id,
-                    step_index + 1,
-                    epoch,
-                    epoch_signal,
-                    on_synced,
-                );
-            }
         });
     });
 }
@@ -336,21 +300,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn login_poll_gate_enforces_single_in_flight_and_coalesces_wake() {
+    fn login_poll_gate_enforces_single_in_flight_coalesces_wake_and_invalidates_stale_timers() {
         Owner::new().with(|| {
             let gate = LoginPollGate::new();
+            let scheduled = gate.next_timer_generation().expect("timer gen");
+            assert!(gate.is_timer_current(scheduled));
+
+            // An immediate focus wake calls `try_begin()`, invalidating the previously scheduled
+            // timer so returning from the browser never multiplies polling chains.
             assert!(gate.try_begin());
+            assert!(!gate.is_timer_current(scheduled));
+
             // Concurrent wake while in-flight is rejected and recorded as one pending wake.
             assert!(!gate.try_begin());
             assert!(!gate.try_begin());
             assert!(gate.finish_and_take_wake());
-            // Next poll starts cleanly and has no pending wake unless another arrives.
-            assert!(gate.try_begin());
-            assert!(!gate.finish_and_take_wake());
-            // Reset clears stale state.
-            assert!(gate.try_begin());
-            assert!(!gate.try_begin());
+
+            // Scheduling a new timer issues a fresh generation; resetting on terminal state
+            // invalidates it so a late timer can never re-enter terminal finalization.
+            let next_timer = gate.next_timer_generation().expect("next gen");
+            assert!(gate.is_timer_current(next_timer));
             gate.reset();
+            assert!(!gate.is_timer_current(next_timer));
             assert!(gate.try_begin());
             assert!(!gate.finish_and_take_wake());
         });
