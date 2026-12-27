@@ -580,11 +580,8 @@ impl PostgresSdkGatewayModelCatalog {
         };
         let url = url::Url::parse(&format!("{api}/entitlements/window-continue-pref"))
             .map_err(|_| (FetchFailure::AuthoritySetup, outcomes.clone()))?;
-        let body = serde_json::to_vec(&serde_json::json!({
-            "enabled": enabled,
-            "source": WINDOW_CONTINUE_PREF_SOURCE,
-        }))
-        .map_err(|_| (FetchFailure::AuthoritySetup, outcomes.clone()))?;
+        let body = build_window_continue_pref_body(enabled)
+            .map_err(|_| (FetchFailure::AuthoritySetup, outcomes.clone()))?;
 
         let mut token = zeroize::Zeroizing::new(
             client
@@ -595,8 +592,13 @@ impl PostgresSdkGatewayModelCatalog {
         let mut refreshed = false;
         loop {
             let mut headers = http::HeaderMap::new();
-            let auth_value = http::HeaderValue::from_str(&format!("Bearer {}", token.as_str()))
+            let mut bearer =
+                zeroize::Zeroizing::new(Vec::with_capacity("Bearer ".len() + token.len()));
+            bearer.extend_from_slice(b"Bearer ");
+            bearer.extend_from_slice(token.as_bytes());
+            let mut auth_value = http::HeaderValue::from_bytes(bearer.as_slice())
                 .map_err(|_| (FetchFailure::AuthoritySetup, outcomes.clone()))?;
+            auth_value.set_sensitive(true);
             headers.insert(http::header::AUTHORIZATION, auth_value);
             headers.insert(
                 http::header::CONTENT_TYPE,
@@ -656,21 +658,8 @@ impl PostgresSdkGatewayModelCatalog {
             if response.status != http::StatusCode::OK {
                 return Err((FetchFailure::SdkCall, outcomes));
             }
-            #[derive(serde::Deserialize)]
-            struct PrefData {
-                enabled: bool,
-            }
-            #[derive(serde::Deserialize)]
-            struct Envelope {
-                code: i64,
-                data: PrefData,
-            }
-            let envelope: Envelope = serde_json::from_slice(&raw)
-                .map_err(|_| (FetchFailure::SdkCall, outcomes.clone()))?;
-            if envelope.code != 0 {
-                return Err((FetchFailure::SdkCall, outcomes));
-            }
-            return Ok(envelope.data.enabled);
+            return parse_window_continue_pref_response(&raw)
+                .map_err(|_| (FetchFailure::SdkCall, outcomes));
         }
     }
 
@@ -1548,6 +1537,30 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
     }
 }
 
+fn build_window_continue_pref_body(enabled: bool) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec(&serde_json::json!({
+        "enabled": enabled,
+        "source": WINDOW_CONTINUE_PREF_SOURCE,
+    }))
+}
+
+fn parse_window_continue_pref_response(raw: &[u8]) -> Result<bool, ()> {
+    #[derive(serde::Deserialize)]
+    struct PrefData {
+        enabled: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        code: i64,
+        data: PrefData,
+    }
+    let envelope: Envelope = serde_json::from_slice(raw).map_err(|_| ())?;
+    if envelope.code != 0 {
+        return Err(());
+    }
+    Ok(envelope.data.enabled)
+}
+
 fn classify_window_continue_pref_failure(
     failure: FetchFailure,
     outcomes: &RefreshOutcomes,
@@ -1563,16 +1576,15 @@ fn classify_window_continue_pref_snapshots(
         FetchFailure::AuthoritySetup => Error::Unavailable,
         FetchFailure::InventoryViolation => Error::VendorFailure,
         FetchFailure::SdkCall => {
-            // Inspect only the final WindowContinuePreference attempt (strict refresh may emit >3 snapshots).
-            let Some((_, snap)) = snapshots.iter().rev().find(|(desc, _)| {
-                desc.is_some_and(|d| d.kind() == GatewayRequestKind::WindowContinuePreference)
-            }) else {
+            // Inspect the final attempt directly so a trailing pre-framing `(None, unsent)`
+            // timeout/rejection never falls back to an earlier 401 POST snapshot.
+            let Some((Some(desc), snap)) = snapshots.last() else {
                 return Error::Unavailable;
             };
-            if !snap.may_have_sent()
+            if desc.kind() != GatewayRequestKind::WindowContinuePreference
+                || !snap.may_have_sent()
                 || (!snap.permit_released()
                     && snap.failure() == Some(GatewayFailure::CleanupUnknown))
-                || matches!(snap.response_status(), Some(401 | 403))
             {
                 return Error::Unavailable;
             }
@@ -2061,41 +2073,41 @@ mod singleflight_tests {
         let desc_token =
             GatewayRequestDescriptor::new_for_test(GatewayRequestKind::OAuthToken, false);
 
-        // Simulate 401 -> discovery -> metadata -> token refresh -> final 401 (>3 snapshots).
-        let snap_for =
-            |status: u16| GatewayAttemptSnapshot::new_for_test(true, Some(status), true, None);
-        let outcomes_401 = vec![
-            (Some(desc_pref), snap_for(401)),
-            (Some(desc_meta), snap_for(200)),
-            (Some(desc_meta), snap_for(200)),
-            (Some(desc_token), snap_for(200)),
-            (Some(desc_pref), snap_for(401)),
-        ];
-        assert_eq!(
-            classify_window_continue_pref_snapshots(FetchFailure::SdkCall, &outcomes_401),
-            Error::Unavailable
-        );
+        // Post-refresh final 401 or 403 after authority succeeded and permit released -> VendorFailure.
+        let snap_for = |status: u16| {
+            crate::gateway_transport::snapshot_for_test(true, Some(status), true, None)
+        };
+        for final_status in [401, 403, 500] {
+            let outcomes = vec![
+                (Some(desc_pref), snap_for(401)),
+                (Some(desc_meta), snap_for(200)),
+                (Some(desc_meta), snap_for(200)),
+                (Some(desc_token), snap_for(200)),
+                (Some(desc_pref), snap_for(final_status)),
+            ];
+            assert_eq!(
+                classify_window_continue_pref_snapshots(FetchFailure::SdkCall, &outcomes),
+                Error::VendorFailure
+            );
+        }
 
-        // Final 500 after refresh -> VendorFailure.
-        let outcomes_500 = vec![
+        // Trailing pre-framing `(None, unsent)` after a 401 retry must NOT fall back to the 1st 401 -> Unavailable.
+        let unsent = crate::gateway_transport::snapshot_for_test(false, None, true, None);
+        let outcomes_preframe = vec![
             (Some(desc_pref), snap_for(401)),
-            (Some(desc_meta), snap_for(200)),
             (Some(desc_token), snap_for(200)),
-            (Some(desc_pref), snap_for(500)),
+            (None, unsent),
         ];
         assert_eq!(
-            classify_window_continue_pref_snapshots(FetchFailure::SdkCall, &outcomes_500),
-            Error::VendorFailure
+            classify_window_continue_pref_snapshots(FetchFailure::SdkCall, &outcomes_preframe),
+            Error::Unavailable
         );
 
         // Unsent or CleanupUnknown -> Unavailable.
         assert_eq!(
             classify_window_continue_pref_snapshots(
                 FetchFailure::SdkCall,
-                &[(
-                    Some(desc_pref),
-                    GatewayAttemptSnapshot::new_for_test(false, None, true, None),
-                )],
+                &[(Some(desc_pref), unsent)],
             ),
             Error::Unavailable
         );
@@ -2104,7 +2116,7 @@ mod singleflight_tests {
                 FetchFailure::SdkCall,
                 &[(
                     Some(desc_pref),
-                    GatewayAttemptSnapshot::new_for_test(
+                    crate::gateway_transport::snapshot_for_test(
                         true,
                         None,
                         false,
@@ -2114,5 +2126,35 @@ mod singleflight_tests {
             ),
             Error::Unavailable
         );
+    }
+
+    #[test]
+    fn window_continue_pref_body_and_response_envelope_are_strict() {
+        for enabled in [true, false] {
+            let body: serde_json::Value =
+                serde_json::from_slice(&build_window_continue_pref_body(enabled).unwrap()).unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({ "enabled": enabled, "source": "wrokbot-gui" })
+            );
+        }
+        assert_eq!(
+            parse_window_continue_pref_response(br#"{"code":0,"data":{"enabled":true}}"#),
+            Ok(true)
+        );
+        assert_eq!(
+            parse_window_continue_pref_response(
+                br#"{"code":0,"message":"ok","data":{"enabled":false}}"#
+            ),
+            Ok(false)
+        );
+        for bad in [
+            br#"{"code":1,"data":{"enabled":true}}"#.as_slice(),
+            br#"{"code":0,"data":{}}"#.as_slice(),
+            br#"{"code":0,"data":{"enabled":"true"}}"#.as_slice(),
+            br#"{"data":{"enabled":true}}"#.as_slice(),
+        ] {
+            assert_eq!(parse_window_continue_pref_response(bad), Err(()));
+        }
     }
 }

@@ -294,7 +294,15 @@ impl DesktopTauriProtocol {
             )
             .await;
         if let Err(error) = self.sdk_catalog_binding_current(label, &authority) {
-            return error_response(error);
+            return if result.is_ok()
+                || matches!(
+                    result,
+                    Err(AppError::ReconciliationRequired { accepted: true })
+                ) {
+                error_response(AppError::ReconciliationRequired { accepted: true })
+            } else {
+                error_response(error)
+            };
         }
         match result {
             Ok(AppReply::SdkGatewayWindowContinuePreference(reply)) => json_response(&reply),
