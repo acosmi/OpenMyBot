@@ -2269,6 +2269,13 @@ impl DesktopTauriProtocol {
                 .sdk_gateway_quota_summary(label, request, authority, raw_connection_id)
                 .await;
         }
+        if let Some(raw_connection_id) =
+            sdk_gateway_model_catalog::extract_window_continue_pref_connection_id(&path)
+        {
+            return self
+                .sdk_gateway_window_continue_pref(label, request, authority, raw_connection_id)
+                .await;
+        }
         if sdk_gateway_login::owns_path(&path) {
             return self.sdk_gateway_login(label, request, authority).await;
         }

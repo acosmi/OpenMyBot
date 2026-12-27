@@ -418,6 +418,7 @@ impl AgentToolGateway {
                 | AppReply::SdkGatewayModelCatalogRefresh(_)
                 | AppReply::SdkGatewayModelCatalog(_)
                 | AppReply::SdkGatewayQuotaSummary(_)
+                | AppReply::SdkGatewayWindowContinuePreference(_)
                 | AppReply::SdkGatewayLogin(_)
                 | AppReply::SdkGatewayLoginPrewarmed
                 | AppReply::SdkGatewayConnections(_)

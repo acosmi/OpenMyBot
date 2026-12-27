@@ -187,6 +187,7 @@ impl GatewayHttpAuthority for AuthorityInner {
                 request.kind(),
                 GatewayRequestKind::Catalogue
                     | GatewayRequestKind::QuotaSummary
+                    | GatewayRequestKind::WindowContinuePreference
                     | GatewayRequestKind::Model
             ) =>
             {
@@ -218,6 +219,7 @@ impl GatewayHttpAuthority for AuthorityInner {
         match request.kind() {
             GatewayRequestKind::Catalogue
             | GatewayRequestKind::QuotaSummary
+            | GatewayRequestKind::WindowContinuePreference
             | GatewayRequestKind::Model
                 if connection.state != "ready" =>
             {
@@ -225,6 +227,7 @@ impl GatewayHttpAuthority for AuthorityInner {
             }
             GatewayRequestKind::Catalogue
             | GatewayRequestKind::QuotaSummary
+            | GatewayRequestKind::WindowContinuePreference
             | GatewayRequestKind::Model => {
                 if connection.pending_operation_id.is_some() {
                     return Err(GatewayFenceError::CleanupUnknown);

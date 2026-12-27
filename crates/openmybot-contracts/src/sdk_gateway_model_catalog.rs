@@ -484,6 +484,108 @@ impl<'de> Deserialize<'de> for GetSdkGatewayQuotaSummary {
     }
 }
 
+/// Closed HTTP request body for `POST /api/me/sdk-gateway-connections/{connection_id}/window-continue-pref` (`spec revision R496`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSdkGatewayWindowContinuePreferenceBody {
+    /// Whether the 5-hour rolling window should continue using subscription quota after reaching its soft limit.
+    pub enabled: bool,
+}
+
+impl<'de> Deserialize<'de> for SetSdkGatewayWindowContinuePreferenceBody {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Wire {
+            enabled: bool,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Ok(Self {
+            enabled: wire.enabled,
+        })
+    }
+}
+
+/// Application command input for updating one SDK gateway connection's 5-hour window soft-continue preference (`spec revision R496`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSdkGatewayWindowContinuePreferenceRequest {
+    /// Target actor-owned SDK gateway connection UUID (validated by [`valid_sdk_gateway_uuid`]).
+    pub connection_id: String,
+    /// Desired 5-hour window soft-continue setting.
+    pub enabled: bool,
+}
+
+impl SetSdkGatewayWindowContinuePreferenceRequest {
+    /// Validate canonical 36-byte UUID syntax on `connection_id`.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        valid_sdk_gateway_uuid(&self.connection_id)
+    }
+}
+
+impl<'de> Deserialize<'de> for SetSdkGatewayWindowContinuePreferenceRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Wire {
+            connection_id: String,
+            enabled: bool,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let value = Self {
+            connection_id: wire.connection_id,
+            enabled: wire.enabled,
+        };
+        if !value.is_valid() {
+            return Err(serde::de::Error::custom(
+                "invalid_sdk_gateway_window_continue_pref_request",
+            ));
+        }
+        Ok(value)
+    }
+}
+
+/// Closed response DTO returned by `POST /api/me/sdk-gateway-connections/{connection_id}/window-continue-pref` (`spec revision R496`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SdkGatewayWindowContinuePreferenceResponse {
+    /// Canonical lowercase connection UUID.
+    pub connection_id: String,
+    /// Authoritative upstream 5-hour window soft-continue setting.
+    pub enabled: bool,
+}
+
+impl SdkGatewayWindowContinuePreferenceResponse {
+    /// Validate canonical lowercase UUID syntax on `connection_id`.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        canonical_uuid(&self.connection_id)
+    }
+}
+
+impl<'de> Deserialize<'de> for SdkGatewayWindowContinuePreferenceResponse {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Wire {
+            connection_id: String,
+            enabled: bool,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let value = Self {
+            connection_id: wire.connection_id,
+            enabled: wire.enabled,
+        };
+        if !value.is_valid() {
+            return Err(serde::de::Error::custom(
+                "invalid_sdk_gateway_window_continue_pref_response",
+            ));
+        }
+        Ok(value)
+    }
+}
+
 /// Read-only subscription primary pool projection from `/entitlements/quota-summary` (`spec revision R492`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1079,5 +1181,52 @@ mod tests {
         let mut bad_ver = wire;
         bad_ver["schemaVersion"] = json!(2);
         assert!(serde_json::from_value::<SdkGatewayQuotaSummaryResponse>(bad_ver).is_err());
+    }
+
+    #[test]
+    fn window_continue_pref_dtos_are_closed_and_validated() {
+        let body: SetSdkGatewayWindowContinuePreferenceBody =
+            serde_json::from_value(json!({"enabled": false})).unwrap();
+        assert!(!body.enabled);
+        assert!(
+            serde_json::from_value::<SetSdkGatewayWindowContinuePreferenceBody>(
+                json!({"enabled": true, "source": "spoofed"})
+            )
+            .is_err()
+        );
+        let req = SetSdkGatewayWindowContinuePreferenceRequest {
+            connection_id: CONN.to_owned(),
+            enabled: true,
+        };
+        assert!(req.is_valid());
+        let req_wire = serde_json::to_value(&req).unwrap();
+        assert_eq!(
+            serde_json::from_value::<SetSdkGatewayWindowContinuePreferenceRequest>(req_wire)
+                .unwrap(),
+            req
+        );
+        assert!(
+            serde_json::from_value::<SetSdkGatewayWindowContinuePreferenceRequest>(
+                json!({"connectionId": "bad", "enabled": true})
+            )
+            .is_err()
+        );
+        let resp = SdkGatewayWindowContinuePreferenceResponse {
+            connection_id: CONN.to_owned(),
+            enabled: false,
+        };
+        assert!(resp.is_valid());
+        assert!(
+            serde_json::from_value::<SdkGatewayWindowContinuePreferenceResponse>(
+                json!({"connectionId": CONN.to_ascii_uppercase(), "enabled": false})
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<SdkGatewayWindowContinuePreferenceResponse>(
+                json!({"connectionId": CONN, "enabled": false, "extra": 1})
+            )
+            .is_err()
+        );
     }
 }

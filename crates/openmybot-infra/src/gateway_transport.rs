@@ -30,6 +30,8 @@ pub enum GatewayRequestKind {
     Catalogue,
     /// Protected read-only connection quota summary (`spec revision R492`).
     QuotaSummary,
+    /// Protected 5-hour window soft-continue preference update (`spec revision R496`).
+    WindowContinuePreference,
     /// Current authenticated gateway account profile.
     AccountProfile,
     /// One host-selected model wire endpoint.
@@ -58,7 +60,7 @@ impl GatewayRequestDescriptor {
     pub const fn streaming(self) -> bool {
         self.streaming
     }
-    #[cfg(all(test, feature = "desktop-local", target_os = "macos"))]
+    #[cfg(test)]
     pub(crate) const fn new_for_test(kind: GatewayRequestKind, streaming: bool) -> Self {
         Self { kind, streaming }
     }
@@ -462,6 +464,7 @@ mod tests {
         for denied in [
             GatewayRequestKind::Model,
             GatewayRequestKind::OAuthRevocation,
+            GatewayRequestKind::WindowContinuePreference,
         ] {
             assert!(!is_keep_alive_eligible(GatewayRequestDescriptor {
                 kind: denied,

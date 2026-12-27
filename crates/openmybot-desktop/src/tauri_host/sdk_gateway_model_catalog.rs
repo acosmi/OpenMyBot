@@ -8,6 +8,7 @@ use openmybot_contracts::sdk_gateway_model_catalog::{
     GetSdkGatewayQuotaSummary, MAX_SDK_GATEWAY_MODEL_CATALOG_RESPONSE_BYTES,
     MAX_SDK_GATEWAY_QUOTA_SUMMARY_RESPONSE_BYTES, RefreshSdkGatewayModelCatalog,
     RefreshSdkGatewayModelCatalogBody, SdkGatewayModelCatalogPageRequest,
+    SetSdkGatewayWindowContinuePreferenceBody, SetSdkGatewayWindowContinuePreferenceRequest,
     valid_sdk_gateway_catalog_cursor, valid_sdk_gateway_uuid,
 };
 
@@ -32,6 +33,12 @@ pub(super) fn extract_refresh_connection_id(path: &str) -> Option<&str> {
 pub(super) fn extract_quota_summary_connection_id(path: &str) -> Option<&str> {
     path.strip_prefix("/api/me/sdk-gateway-connections/")
         .and_then(|rest| rest.strip_suffix("/quota-summary"))
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+}
+
+pub(super) fn extract_window_continue_pref_connection_id(path: &str) -> Option<&str> {
+    path.strip_prefix("/api/me/sdk-gateway-connections/")
+        .and_then(|rest| rest.strip_suffix("/window-continue-pref"))
         .filter(|id| !id.is_empty() && !id.contains('/'))
 }
 
@@ -233,6 +240,69 @@ impl DesktopTauriProtocol {
         }
     }
 
+    pub(super) async fn sdk_gateway_window_continue_pref(
+        &self,
+        label: &str,
+        mut request: Request<Vec<u8>>,
+        authority: WindowAuthority,
+        raw_connection_id: &str,
+    ) -> Response<Vec<u8>> {
+        if let Err(error) = self.sdk_catalog_binding_current(label, &authority) {
+            request.body_mut().fill(0);
+            return error_response(error);
+        }
+        if !(authority.auth.has_role(Role::User) || authority.auth.has_role(Role::Admin)) {
+            request.body_mut().fill(0);
+            return error_response(AppError::NotVisible);
+        }
+        if request.method() != Method::POST {
+            request.body_mut().fill(0);
+            return empty_response(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        if request.uri().query().is_some() {
+            request.body_mut().fill(0);
+            return error_response(AppError::MalformedPayload { field: "query" });
+        }
+        let Some(connection_id) = percent_decode_segment(raw_connection_id)
+            .filter(|decoded| valid_sdk_gateway_uuid(decoded))
+        else {
+            request.body_mut().fill(0);
+            return error_response(AppError::MalformedPayload {
+                field: "connection_id",
+            });
+        };
+        let body = match parse_sensitive_body::<SetSdkGatewayWindowContinuePreferenceBody>(
+            &mut request,
+            API_BODY_MAX_BYTES,
+        ) {
+            Ok(body) => body,
+            Err(error) => return sensitive_body_error_response(error),
+        };
+        if let Err(error) = self.sdk_catalog_binding_current(label, &authority) {
+            return error_response(error);
+        }
+        let result = self
+            .transport
+            .execute(
+                authority.auth.clone(),
+                AppCommand::SetSdkGatewayWindowContinuePreference(
+                    SetSdkGatewayWindowContinuePreferenceRequest {
+                        connection_id,
+                        enabled: body.enabled,
+                    },
+                ),
+            )
+            .await;
+        if let Err(error) = self.sdk_catalog_binding_current(label, &authority) {
+            return error_response(error);
+        }
+        match result {
+            Ok(AppReply::SdkGatewayWindowContinuePreference(reply)) => json_response(&reply),
+            Err(error) => error_response(error),
+            Ok(_) => error_response(unavailable()),
+        }
+    }
+
     fn sdk_catalog_binding_current(
         &self,
         label: &str,
@@ -361,6 +431,10 @@ mod tests {
             actor: String,
             input: GetSdkGatewayQuotaSummary,
         },
+        WindowContinuePref {
+            actor: String,
+            input: SetSdkGatewayWindowContinuePreferenceRequest,
+        },
     }
 
     #[derive(Default)]
@@ -371,6 +445,14 @@ mod tests {
         list_reply: Mutex<Option<Result<SdkGatewayModelCatalogPage, SdkGatewayModelCatalogError>>>,
         quota_reply:
             Mutex<Option<Result<SdkGatewayQuotaSummaryResponse, SdkGatewayModelCatalogError>>>,
+        window_continue_pref_reply: Mutex<
+            Option<
+                Result<
+                    openmybot_contracts::sdk_gateway_model_catalog::SdkGatewayWindowContinuePreferenceResponse,
+                    SdkGatewayModelCatalogError,
+                >,
+            >,
+        >,
     }
 
     #[derive(Clone, Default)]
@@ -492,6 +574,37 @@ mod tests {
                         }]),
                         window_five_hour_continue_enabled: Some(true),
                     })
+                })
+        }
+
+        async fn set_window_continue_preference(
+            &self,
+            auth: &AuthContext,
+            input: &SetSdkGatewayWindowContinuePreferenceRequest,
+        ) -> Result<
+            openmybot_contracts::sdk_gateway_model_catalog::SdkGatewayWindowContinuePreferenceResponse,
+            SdkGatewayModelCatalogError,
+        >{
+            self.0
+                .calls
+                .lock()
+                .unwrap()
+                .push(RecordedCall::WindowContinuePref {
+                    actor: auth.actor().as_str().to_owned(),
+                    input: input.clone(),
+                });
+            self.0
+                .window_continue_pref_reply
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| {
+                    Ok(
+                        openmybot_contracts::sdk_gateway_model_catalog::SdkGatewayWindowContinuePreferenceResponse {
+                            connection_id: CONN.to_owned(),
+                            enabled: input.enabled,
+                        },
+                    )
                 })
         }
     }
@@ -899,5 +1012,55 @@ mod tests {
             quota_capped.len(),
             MAX_SDK_GATEWAY_QUOTA_SUMMARY_RESPONSE_BYTES
         );
+    }
+
+    #[tokio::test]
+    async fn window_continue_pref_route_enforces_post_uuid_body_and_no_fresh_requirement() {
+        let fixture = HostFixture::new(None);
+        let path = format!("/api/me/sdk-gateway-connections/{CONN}/window-continue-pref");
+
+        // GET -> 405
+        let res_get = fixture.send(Method::GET, &path, Vec::new()).await;
+        assert_eq!(res_get.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        // Query string rejected -> 400
+        let res_query = fixture
+            .send(
+                Method::POST,
+                &format!("{path}?foo=1"),
+                br#"{"enabled":false}"#.to_vec(),
+            )
+            .await;
+        assert_eq!(res_query.status(), StatusCode::BAD_REQUEST);
+
+        // Invalid UUID rejected -> 400
+        let res_uuid = fixture
+            .send(
+                Method::POST,
+                "/api/me/sdk-gateway-connections/not-a-uuid/window-continue-pref",
+                br#"{"enabled":false}"#.to_vec(),
+            )
+            .await;
+        assert_eq!(res_uuid.status(), StatusCode::BAD_REQUEST);
+
+        // Extra field rejected -> 400
+        let res_extra = fixture
+            .send(
+                Method::POST,
+                &path,
+                br#"{"enabled":false,"source":"evil"}"#.to_vec(),
+            )
+            .await;
+        assert_eq!(res_extra.status(), StatusCode::BAD_REQUEST);
+
+        // Valid POST works without requiring is_fresh()
+        let res_ok = fixture
+            .send(Method::POST, &path, br#"{"enabled":false}"#.to_vec())
+            .await;
+        assert_eq!(res_ok.status(), StatusCode::OK);
+        let decoded: openmybot_contracts::sdk_gateway_model_catalog::SdkGatewayWindowContinuePreferenceResponse =
+            serde_json::from_slice(res_ok.body()).unwrap();
+        assert_eq!(decoded.connection_id, CONN);
+        assert!(!decoded.enabled);
     }
 }

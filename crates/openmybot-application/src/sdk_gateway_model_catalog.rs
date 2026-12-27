@@ -6,7 +6,8 @@ use openmybot_contracts::error::AppError;
 use openmybot_contracts::sdk_gateway_model_catalog::{
     GetSdkGatewayQuotaSummary, RefreshSdkGatewayModelCatalog, SdkGatewayModelCatalogPage,
     SdkGatewayModelCatalogPageRequest, SdkGatewayModelCatalogRefresh,
-    SdkGatewayQuotaSummaryResponse,
+    SdkGatewayQuotaSummaryResponse, SdkGatewayWindowContinuePreferenceResponse,
+    SetSdkGatewayWindowContinuePreferenceRequest,
 };
 
 /// Closed port errors for SDK gateway model catalog refresh and listing; never carry upstream bodies or SQL.
@@ -75,6 +76,13 @@ pub trait SdkGatewayModelCatalog: Send + Sync {
         auth: &AuthContext,
         input: &GetSdkGatewayQuotaSummary,
     ) -> Result<SdkGatewayQuotaSummaryResponse, SdkGatewayModelCatalogError>;
+
+    /// Update one operable SDK gateway connection's 5-hour window soft-continue preference (`spec revision R496`).
+    async fn set_window_continue_preference(
+        &self,
+        auth: &AuthContext,
+        input: &SetSdkGatewayWindowContinuePreferenceRequest,
+    ) -> Result<SdkGatewayWindowContinuePreferenceResponse, SdkGatewayModelCatalogError>;
 }
 
 /// Fail-closed placeholder for hosts that do not assemble SDK gateway model catalog support.
@@ -103,6 +111,14 @@ impl SdkGatewayModelCatalog for NoSdkGatewayModelCatalog {
         _auth: &AuthContext,
         _input: &GetSdkGatewayQuotaSummary,
     ) -> Result<SdkGatewayQuotaSummaryResponse, SdkGatewayModelCatalogError> {
+        Err(SdkGatewayModelCatalogError::Unavailable)
+    }
+
+    async fn set_window_continue_preference(
+        &self,
+        _auth: &AuthContext,
+        _input: &SetSdkGatewayWindowContinuePreferenceRequest,
+    ) -> Result<SdkGatewayWindowContinuePreferenceResponse, SdkGatewayModelCatalogError> {
         Err(SdkGatewayModelCatalogError::Unavailable)
     }
 }
@@ -186,6 +202,29 @@ pub async fn get_sdk_gateway_quota_summary(
     Ok(summary)
 }
 
+/// Update one operable SDK gateway connection's 5-hour window soft-continue preference (`spec revision R496`).
+pub async fn set_sdk_gateway_window_continue_preference(
+    port: Option<&dyn SdkGatewayModelCatalog>,
+    auth: &AuthContext,
+    input: SetSdkGatewayWindowContinuePreferenceRequest,
+) -> Result<SdkGatewayWindowContinuePreferenceResponse, AppError> {
+    let port = port.ok_or_else(unavailable)?;
+    require_actor(auth)?;
+    if !input.is_valid() {
+        return Err(AppError::MalformedPayload {
+            field: "connection_id",
+        });
+    }
+    let response = port
+        .set_window_continue_preference(auth, &input)
+        .await
+        .map_err(SdkGatewayModelCatalogError::into_app_error)?;
+    if !response.is_valid() {
+        return Err(unavailable());
+    }
+    Ok(response)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -228,6 +267,8 @@ mod tests {
         refresh_result: Result<SdkGatewayModelCatalogRefresh, SdkGatewayModelCatalogError>,
         list_result: Result<SdkGatewayModelCatalogPage, SdkGatewayModelCatalogError>,
         quota_summary_result: Result<SdkGatewayQuotaSummaryResponse, SdkGatewayModelCatalogError>,
+        window_continue_pref_result:
+            Result<SdkGatewayWindowContinuePreferenceResponse, SdkGatewayModelCatalogError>,
         calls: Mutex<usize>,
     }
 
@@ -258,6 +299,16 @@ mod tests {
         ) -> Result<SdkGatewayQuotaSummaryResponse, SdkGatewayModelCatalogError> {
             *self.calls.lock().unwrap() += 1;
             self.quota_summary_result.clone()
+        }
+
+        async fn set_window_continue_preference(
+            &self,
+            _auth: &AuthContext,
+            _input: &SetSdkGatewayWindowContinuePreferenceRequest,
+        ) -> Result<SdkGatewayWindowContinuePreferenceResponse, SdkGatewayModelCatalogError>
+        {
+            *self.calls.lock().unwrap() += 1;
+            self.window_continue_pref_result.clone()
         }
     }
 
@@ -342,6 +393,10 @@ mod tests {
                 window_limits: None,
                 window_five_hour_continue_enabled: None,
             }),
+            window_continue_pref_result: Ok(SdkGatewayWindowContinuePreferenceResponse {
+                connection_id: CONN.to_owned(),
+                enabled: false,
+            }),
             calls: Mutex::new(0),
         };
 
@@ -420,7 +475,65 @@ mod tests {
                 field: "connection_id",
             })
         );
+        assert_eq!(
+            set_sdk_gateway_window_continue_preference(
+                None,
+                &auth,
+                SetSdkGatewayWindowContinuePreferenceRequest {
+                    connection_id: "invalid".to_owned(),
+                    enabled: true,
+                },
+            )
+            .await,
+            Err(AppError::DependencyUnavailable {
+                dependency: "sdk_gateway_model_catalog",
+            })
+        );
+        assert_eq!(
+            set_sdk_gateway_window_continue_preference(
+                Some(&stub),
+                &roleless_auth(),
+                SetSdkGatewayWindowContinuePreferenceRequest {
+                    connection_id: CONN.to_owned(),
+                    enabled: true,
+                },
+            )
+            .await,
+            Err(AppError::NotVisible)
+        );
+        assert_eq!(
+            set_sdk_gateway_window_continue_preference(
+                Some(&stub),
+                &auth,
+                SetSdkGatewayWindowContinuePreferenceRequest {
+                    connection_id: "not-a-uuid".to_owned(),
+                    enabled: true,
+                },
+            )
+            .await,
+            Err(AppError::MalformedPayload {
+                field: "connection_id",
+            })
+        );
         assert_eq!(*stub.calls.lock().unwrap(), 0);
+        let pref = set_sdk_gateway_window_continue_preference(
+            Some(&stub),
+            &auth,
+            SetSdkGatewayWindowContinuePreferenceRequest {
+                connection_id: CONN.to_owned(),
+                enabled: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            pref,
+            SdkGatewayWindowContinuePreferenceResponse {
+                connection_id: CONN.to_owned(),
+                enabled: false,
+            }
+        );
+        *stub.calls.lock().unwrap() = 0;
 
         let refreshed = refresh_sdk_gateway_model_catalog(
             Some(&stub),

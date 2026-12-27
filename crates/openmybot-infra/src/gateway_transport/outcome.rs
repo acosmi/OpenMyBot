@@ -54,6 +54,22 @@ impl GatewayAttemptSnapshot {
     pub const fn failure(self) -> Option<GatewayFailure> {
         self.failure
     }
+    #[cfg(test)]
+    pub(crate) const fn new_for_test(
+        may_have_sent: bool,
+        response_status: Option<u16>,
+        permit_released: bool,
+        failure: Option<GatewayFailure>,
+    ) -> Self {
+        Self {
+            may_have_sent,
+            response_status,
+            permit_released,
+            complete: false,
+            stream_stalled: false,
+            failure,
+        }
+    }
 }
 /// Transport-minted read handle. Observers cannot alter facts or supply a shared mutable slot.
 #[derive(Clone)]

@@ -836,6 +836,16 @@ where
                 )
                 .await?,
             )),
+            AppCommand::SetSdkGatewayWindowContinuePreference(input) => {
+                Ok(AppReply::SdkGatewayWindowContinuePreference(
+                    crate::sdk_gateway_model_catalog::set_sdk_gateway_window_continue_preference(
+                        self.sdk_gateway_model_catalog.as_deref(),
+                        auth,
+                        input,
+                    )
+                    .await?,
+                ))
+            }
             AppCommand::BeginSdkGatewayLogin(input) => Ok(AppReply::SdkGatewayLogin(
                 crate::sdk_gateway_login::begin_sdk_gateway_login(
                     self.sdk_gateway_login.as_deref(),
@@ -2709,6 +2719,26 @@ mod tests {
         assert_eq!(
             quota_span.value_of("operation"),
             Some("get_sdk_gateway_quota_summary")
+        );
+
+        let (pref_reply, pref_span) = capture(service.execute(
+            auth_for("actor-1"),
+            AppCommand::SetSdkGatewayWindowContinuePreference(
+                openmybot_contracts::sdk_gateway_model_catalog::SetSdkGatewayWindowContinuePreferenceRequest {
+                    connection_id: "01234567-89ab-4def-8123-456789abcdef".to_owned(),
+                    enabled: false,
+                },
+            ),
+        ));
+        assert_eq!(
+            pref_reply,
+            Err(AppError::DependencyUnavailable {
+                dependency: "sdk_gateway_model_catalog",
+            })
+        );
+        assert_eq!(
+            pref_span.value_of("operation"),
+            Some("set_sdk_gateway_window_continue_preference")
         );
     }
 
