@@ -550,6 +550,11 @@ pub fn AppLayout(children: Children) -> impl IntoView {
     install_gate_background_inert(login_gate, location.clone(), caps);
     let workbench_route = Signal::derive(move || is_workbench_route(&location.pathname.get()));
     let collapsed = RwSignal::new(false);
+    crate::shell::layout_widths::LayoutWidthsControl::provide(
+        Signal::derive(move || !collapsed.get()),
+        Signal::derive(move || workbench_route.get() && controls.wide.get() && controls.open.get()),
+        controls.expanded_wide,
+    );
 
     view! {
         <a class="ob-skip-link" href="#main-content">
@@ -610,6 +615,7 @@ pub fn AppLayout(children: Children) -> impl IntoView {
             <WorkspaceLoginGate />
             <OnboardingModal />
             <crate::local_confirmation::LocalConfirmationDialog />
+            <crate::shell::layout_widths::ResizeBackdrop />
         </SidebarProvider>
     }
 }

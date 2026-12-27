@@ -107,7 +107,9 @@
     "rail_open_page": "Open",
     "rail_reset_defaults": "Reset defaults",
     "rail_settings_row_title": "Tool Rail shortcuts",
-    "rail_settings_row_help": "Choose up to 6 shortcuts for the left tool rail, reorder them, or open any tool page directly."
+    "rail_settings_row_help": "Choose up to 6 shortcuts for the left tool rail, reorder them, or open any tool page directly.",
+    "resize_sidebar": "Resize sidebar width",
+    "resize_workspace_pane": "Resize workspace pane width"
   },
   "auth": {
     "sign_in_title": "Sign in to Wrok Bot",

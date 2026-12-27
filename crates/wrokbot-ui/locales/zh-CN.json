@@ -107,7 +107,9 @@
     "rail_open_page": "打开",
     "rail_reset_defaults": "恢复默认",
     "rail_settings_row_title": "工具快捷栏",
-    "rail_settings_row_help": "自由选择并排序左侧工具快捷栏（最多 6 项），或直接打开全部已授权工具页面。"
+    "rail_settings_row_help": "自由选择并排序左侧工具快捷栏（最多 6 项），或直接打开全部已授权工具页面。",
+    "resize_sidebar": "调整侧栏宽度",
+    "resize_workspace_pane": "调整右侧工作区宽度"
   },
   "auth": {
     "sign_in_title": "登录 Wrok Bot",

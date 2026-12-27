@@ -46,6 +46,7 @@ pub fn AppSidebar() -> impl IntoView {
     let i18n = use_i18n();
     let location = use_location();
     let sidebar = use_sidebar();
+    let is_compact = Signal::derive(move || sidebar.viewport() == SidebarViewport::Compact);
     let account = use_shell_account();
     let search_open = RwSignal::new(false);
     let search = RwSignal::new(String::new());
@@ -108,12 +109,18 @@ pub fn AppSidebar() -> impl IntoView {
                 </Show>
             </SidebarContent>
             <SidebarFooter>
-                <Show when=move || sidebar.viewport() == SidebarViewport::Compact>
+                <Show when=move || is_compact.get()>
                     <MobilePrimaryNav />
                 </Show>
                 <AccountMenu compact_rail=false />
             </SidebarFooter>
         </div>
+        <Show when=move || !is_compact.get()>
+            <crate::shell::layout_widths::PaneResizeHandle
+                side=crate::shell::layout_widths::ResizeSide::Sidebar
+                aria_label=move || t_string!(i18n, shell.resize_sidebar).to_owned()
+            />
+        </Show>
     }
 }
 
