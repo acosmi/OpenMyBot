@@ -27,6 +27,7 @@ pub(crate) use super::oauth_login_shared::ReloginPrior;
 use super::oauth_login_shared::{
     CatalogRowView, ReadStatus, render_connection_tech_details, render_inline_notices,
     render_model_catalog_disclosure, render_non_interactive_capability_gate,
+    render_optional_name_field,
 };
 #[cfg(any(target_arch = "wasm32", test))]
 use super::oauth_login_shared::{PollTiming, evaluate_poll_timing, relogin_needs_repick};
@@ -45,8 +46,8 @@ use crate::icons::Icon;
 #[cfg(target_arch = "wasm32")]
 use crate::primitives::timing::schedule_timeout;
 use crate::primitives::{
-    CopyButton, Field, IconSize, IconView, Input, InputType, Label, Notice, NoticeTone, Select,
-    SelectContent, SelectItem, SelectTrigger,
+    CopyButton, IconSize, IconView, Label, NoticeTone, Select, SelectContent, SelectItem,
+    SelectTrigger,
 };
 use crate::runtime_capabilities::{
     RuntimeCapabilitiesDirectory, SourceSurfacePolicy, source_surface_policy,
@@ -1027,20 +1028,16 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
                     </div>
                     <details class="ob-advanced-disclosure">
                         <summary>{move || t!(i18n, models.bridge_advanced_custom_name)}</summary>
-                        <Field
-                            control_id="account-bridge-name"
-                            label=move || t_string!(i18n, models.bridge_name_label).to_owned()
-                            error=move || t_string!(i18n, models.bridge_name_invalid).to_owned()
-                            invalid=name_invalid
-                            disabled=controls_disabled
-                        >
-                            <Input
-                                value=connect_name
-                                input_type=InputType::Text
-                                placeholder=move || t_string!(i18n, models.bridge_name_placeholder).to_owned()
-                                on_submit=submit_connect
-                            />
-                        </Field>
+                        {render_optional_name_field(
+                            "account-bridge-name",
+                            |l| td_string!(l, models.bridge_name_label),
+                            |l| td_string!(l, models.bridge_name_invalid),
+                            |l| td_string!(l, models.bridge_name_placeholder),
+                            connect_name,
+                            name_invalid,
+                            controls_disabled,
+                            submit_connect,
+                        )}
                     </details>
                 </div>
                 <div class="ob-compact-row-actions">
@@ -1072,7 +1069,10 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
                 if connections_status.get() == ReadStatus::Failed {
                     return view! {
                         <div class="ob-model-card-row">
-                            <Notice tone=NoticeTone::Error>{td_string!(locale, models.load_failed)}</Notice>
+                            {render_inline_notices(vec![(
+                                NoticeTone::Error,
+                                td_string!(locale, models.load_failed).to_owned(),
+                            )])}
                         </div>
                     }.into_any();
                 }
@@ -1214,24 +1214,14 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
             }}
         </div>
 
-        {move || {
-            if catalog_status.get() == ReadStatus::Failed {
-                return render_inline_notices(vec![(
-                    NoticeTone::Error,
-                    t_string!(i18n, models.bridge_catalog_load_failed).to_owned(),
-                )]);
-            }
-            if catalog_status.get() == ReadStatus::Ready
-                && (!catalog.with(Vec::is_empty) || !connections.with(Vec::is_empty))
-            {
-                return render_model_catalog_disclosure(
-                    Signal::derive(move || t_string!(i18n, models.bridge_catalog_title)),
-                    Signal::derive(move || t_string!(i18n, models.bridge_catalog_empty)),
-                    catalog_rows,
-                );
-            }
-            ().into_any()
-        }}
+        {render_model_catalog_disclosure(
+            catalog_status,
+            Signal::derive(move || !catalog.with(Vec::is_empty) || !connections.with(Vec::is_empty)),
+            |l| td_string!(l, models.bridge_catalog_load_failed),
+            |l| td_string!(l, models.bridge_catalog_title),
+            |l| td_string!(l, models.bridge_catalog_empty),
+            catalog_rows,
+        )}
     }
 }
 

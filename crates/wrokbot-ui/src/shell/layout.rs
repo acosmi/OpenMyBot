@@ -529,7 +529,8 @@ pub fn AppLayout(children: Children) -> impl IntoView {
     ShellAccount::provide();
     RailShortcutsControl::provide();
     OnboardingControl::provide();
-    WorkspaceLoginGateControl::provide();
+    let login_gate = WorkspaceLoginGateControl::provide();
+    let caps = use_context::<crate::runtime_capabilities::RuntimeCapabilitiesDirectory>();
     provide_context(ShellTitle(RwSignal::new(Vec::new())));
 
     let controls = WorkspaceControls::new();
@@ -545,6 +546,7 @@ pub fn AppLayout(children: Children) -> impl IntoView {
     install_workbench_route_policy(controls, has_existing_bot_thread);
 
     let location = use_location();
+    install_gate_background_inert(login_gate, location.clone(), caps);
     let workbench_route = Signal::derive(move || is_workbench_route(&location.pathname.get()));
     let collapsed = RwSignal::new(false);
 
@@ -609,6 +611,56 @@ pub fn AppLayout(children: Children) -> impl IntoView {
             <crate::local_confirmation::LocalConfirmationDialog />
         </SidebarProvider>
     }
+}
+
+/// Keep occluded shell regions non-focusable (`inert` + `aria-hidden`) and skip-link hidden
+/// while Desktop `WorkspaceLoginGate` blocks the viewport, operating on descendants inside
+/// `.ob-app-shell` so `modal.rs`'s top-level `data-openmybot-modal-inert` cleanup never strips it.
+#[inline(never)]
+fn install_gate_background_inert(
+    login_gate: WorkspaceLoginGateControl,
+    location: leptos_router::location::Location,
+    caps: Option<crate::runtime_capabilities::RuntimeCapabilitiesDirectory>,
+) {
+    #[cfg(target_arch = "wasm32")]
+    if is_tauri_host() {
+        Effect::new(move |_| {
+            let blocking = login_gate
+                .current_state(&location.pathname.get(), caps)
+                .is_blocking();
+            let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+                return;
+            };
+            if let Ok(Some(skip)) = document.query_selector(".ob-skip-link") {
+                if blocking {
+                    _ = skip.set_attribute("hidden", "");
+                } else {
+                    _ = skip.remove_attribute("hidden");
+                }
+            }
+            if let Ok(nodes) =
+                document.query_selector_all(".ob-icon-rail, .ob-sidebar-nav, .ob-workbench-body")
+            {
+                use wasm_bindgen::JsCast as _;
+                for idx in 0..nodes.length() {
+                    if let Some(el) = nodes
+                        .item(idx)
+                        .and_then(|node| node.dyn_into::<web_sys::Element>().ok())
+                    {
+                        if blocking {
+                            _ = el.set_attribute("inert", "");
+                            _ = el.set_attribute("aria-hidden", "true");
+                        } else {
+                            _ = el.remove_attribute("inert");
+                            _ = el.remove_attribute("aria-hidden");
+                        }
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (login_gate, location, caps);
 }
 
 /// Zone 1 primary function rail: fixed `/` anchor, 8-choose-6 customizable shortcuts,

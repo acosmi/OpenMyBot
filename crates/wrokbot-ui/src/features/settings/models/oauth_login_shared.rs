@@ -10,7 +10,8 @@ use leptos::prelude::*;
 
 use crate::i18n::{Locale, t, t_string, td_string, use_i18n};
 use crate::primitives::{
-    Button, ButtonSize, ButtonVariant, Notice, NoticePresentation, NoticeTone,
+    Button, ButtonSize, ButtonVariant, Field, Input, InputType, Notice, NoticePresentation,
+    NoticeTone,
 };
 use crate::runtime_capabilities::{
     RuntimeCapabilitiesDirectory, SourceSurfacePolicy, capability_reason_text,
@@ -176,9 +177,25 @@ impl LoginPollGate {
     }
 }
 
+/// Focus event handler that prewarms the Desktop SDK gateway connection without per-callsite
+/// closure monomorphization (`spec revision R495`).
+pub(crate) fn prewarm_on_focus(_: leptos::ev::FocusEvent) {
+    #[cfg(target_arch = "wasm32")]
+    trigger_sdk_gateway_prewarm();
+}
+
+/// Mouse-enter event handler that prewarms the Desktop SDK gateway connection (`spec revision R495`).
+pub(crate) fn prewarm_on_mouseenter(_: leptos::ev::MouseEvent) {
+    #[cfg(target_arch = "wasm32")]
+    trigger_sdk_gateway_prewarm();
+}
+
 /// Best-effort fire-and-forget Desktop SDK gateway connection prewarm (`spec revision R495`).
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn trigger_sdk_gateway_prewarm() {
+    if !crate::api::desktop_transport::is_tauri_host() {
+        return;
+    }
     leptos::task::spawn_local(async move {
         crate::api::prewarm_sdk_gateway_login().await;
     });
@@ -409,20 +426,83 @@ pub(super) fn render_inline_notices(items: Vec<(NoticeTone, String)>) -> AnyView
     .into_any()
 }
 
+/// Shared non-generic optional connection-name field for collapsed advanced disclosures.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_optional_name_field(
+    control_id: &'static str,
+    label: fn(Locale) -> &'static str,
+    error: fn(Locale) -> &'static str,
+    placeholder: fn(Locale) -> &'static str,
+    value: RwSignal<String>,
+    invalid: RwSignal<bool>,
+    disabled: Signal<bool>,
+    on_submit: UnsyncCallback<()>,
+) -> AnyView {
+    let i18n = use_i18n();
+    view! {
+        <Field
+            control_id=control_id
+            label=move || label(i18n.get_locale()).to_owned()
+            error=move || error(i18n.get_locale()).to_owned()
+            invalid=invalid
+            disabled=disabled
+        >
+            <Input
+                value=value
+                input_type=InputType::Text
+                placeholder=move || placeholder(i18n.get_locale()).to_owned()
+                on_submit=on_submit
+            />
+        </Field>
+    }
+    .into_any()
+}
+
 /// Shared non-generic collapsible and searchable model catalog card (`UI spec v5.3` §8.1).
+/// Keeps `<details>` mounted across background `ReadStatus::Loading` refreshes so open state and
+/// search queries are preserved.
 #[inline(never)]
 pub(super) fn render_model_catalog_disclosure(
-    title: Signal<&'static str>,
-    empty_text: Signal<&'static str>,
+    status: RwSignal<ReadStatus>,
+    has_items: Signal<bool>,
+    failed_text: fn(Locale) -> &'static str,
+    title: fn(Locale) -> &'static str,
+    empty_text: fn(Locale) -> &'static str,
     rows: Signal<Vec<CatalogRowView>>,
 ) -> AnyView {
     let i18n = use_i18n();
     let query = RwSignal::new(String::new());
+    let details_ref = NodeRef::<leptos::html::Details>::new();
+
+    #[cfg(target_arch = "wasm32")]
+    Effect::new(move |_| {
+        let hide = status.get() == ReadStatus::Failed || !has_items.get();
+        if let Some(el) = details_ref.get() {
+            if hide {
+                _ = el.set_attribute("hidden", "");
+            } else {
+                _ = el.remove_attribute("hidden");
+            }
+        }
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = has_items;
 
     view! {
-        <details class="ob-model-card">
+        {move || {
+            if status.get() == ReadStatus::Failed {
+                render_inline_notices(vec![(
+                    NoticeTone::Error,
+                    failed_text(i18n.get_locale()).to_owned(),
+                )])
+            } else {
+                ().into_any()
+            }
+        }}
+        <details class="ob-model-card" node_ref=details_ref>
             <summary class="ob-model-catalog-summary">
-                <span>{move || title.get()}</span>
+                <span>{move || title(i18n.get_locale())}</span>
                 <span class="text-xs text-fg-muted">
                     {move || td_string!(i18n.get_locale(), models.catalog_count, count = rows.with(Vec::len))}
                 </span>
@@ -438,9 +518,10 @@ pub(super) fn render_model_catalog_disclosure(
                 />
             </div>
             {move || {
+                let locale = i18n.get_locale();
                 let q = query.get();
-                let empty = empty_text.get();
-                let no_match = t_string!(i18n, models.catalog_search_empty);
+                let empty = empty_text(locale);
+                let no_match = td_string!(locale, models.catalog_search_empty);
                 rows.with(|list| render_catalog_rows(list, &q, empty, no_match))
             }}
         </details>

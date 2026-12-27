@@ -4091,11 +4091,10 @@ html[data-window-chrome="macos-overlay"] .ob-sidebar-provider[data-state="rail"]
 .ob-model-catalog-list { max-height: 280px; overflow-y: auto; }
 .ob-status-dot[data-tone="caution"] { background: var(--caution); }
 .ob-status-dot[data-tone="muted"] { background: var(--fg-weak); }
-.ob-quota-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px; margin-top: 8px; }
+.ob-quota-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); gap: 8px; margin-top: 8px; }
 .ob-quota-tile { display: grid; gap: 4px; padding: 8px 10px; border-radius: var(--radius-md); background: var(--bg-subtle); font-size: var(--text-xs); color: var(--fg-secondary); }
 .ob-quota-meter { width: 100%; height: 4px; border: 0; border-radius: var(--radius-full); background: var(--border); accent-color: var(--fg-secondary); }
 .ob-login-gate { position: fixed; inset: 0; z-index: var(--z-tooltip); display: flex; flex-direction: column; background: var(--bg); }
-.ob-login-gate > :first-child { flex: 0 0 var(--chrome-height); }
 .ob-login-gate .ob-auth-state { flex: 1; min-height: 0; overflow: auto; }
 .ob-login-gate .ob-sign-card { background: var(--bg-pane); }
 .ob-login-gate .ob-sign-actions > .ob-onboarding-link { width: 100%; justify-content: center; }

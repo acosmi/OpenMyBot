@@ -26,9 +26,9 @@ use openmybot_contracts::sdk_gateway_model_catalog::{
 use super::oauth_login_shared::LOGIN_EXPIRY_GRACE_MS;
 pub(crate) use super::oauth_login_shared::ReloginPrior;
 use super::oauth_login_shared::{
-    CatalogRowView, ReadStatus, render_connection_tech_details, render_inline_notices,
-    render_model_catalog_disclosure, render_non_interactive_capability_gate,
-    split_connection_summary,
+    CatalogRowView, ReadStatus, prewarm_on_focus, prewarm_on_mouseenter,
+    render_connection_tech_details, render_inline_notices, render_model_catalog_disclosure,
+    render_non_interactive_capability_gate, render_optional_name_field, split_connection_summary,
 };
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) use super::oauth_login_shared::{LOGIN_POLL_FAST_MS, LOGIN_POLL_WAITING_MS};
@@ -52,9 +52,7 @@ use crate::i18n::{Locale, t, t_string, td_string, use_i18n};
 use crate::icons::Icon;
 #[cfg(target_arch = "wasm32")]
 use crate::primitives::timing::schedule_timeout;
-use crate::primitives::{
-    Field, IconSize, IconView, Input, InputType, Notice, NoticePresentation, NoticeTone,
-};
+use crate::primitives::{IconSize, IconView, NoticeTone};
 use crate::runtime_capabilities::{
     RuntimeCapabilitiesDirectory, SourceSurfacePolicy, source_surface_policy,
 };
@@ -938,12 +936,6 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
         poll_gate.reset();
     });
 
-    // Best-effort stateless connection prewarm on entering interactive SDK gateway settings.
-    #[cfg(target_arch = "wasm32")]
-    {
-        trigger_sdk_gateway_prewarm();
-    }
-
     // On-demand quota summary reader for one operable ready connection (zero background polling).
     let load_connection_quota = UnsyncCallback::new(move |connection_id: String| {
         let mut next_epoch = 1_u64;
@@ -1611,13 +1603,7 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
         }}
 
         <div class="ob-model-card">
-            <div
-                class="ob-model-card-head"
-                on:focusin=move |_| {
-                    #[cfg(target_arch = "wasm32")]
-                    trigger_sdk_gateway_prewarm();
-                }
-            >
+            <div class="ob-model-card-head">
                 <p class="text-xs text-fg-muted m-0">{move || t!(i18n, models.gateway_signin_hint)}</p>
                 <div class="ob-compact-row-actions">
                     <button
@@ -1642,6 +1628,8 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                         data-size="sm"
                         disabled=move || controls_disabled.get()
                         aria-busy=move || (write_busy.get() && !login_in_progress.get()).to_string()
+                        on:focus=prewarm_on_focus
+                        on:mouseenter=prewarm_on_mouseenter
                         on:click=move |_| start_login.run((String::new(), None))
                     >
                         <IconView icon=Icon::LogIn size=IconSize::Inline />
@@ -1684,7 +1672,10 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                 if connections_status.get() == ReadStatus::Failed {
                     return view! {
                         <div class="ob-model-card-row">
-                            <Notice tone=NoticeTone::Error>{move || t!(i18n, models.load_failed)}</Notice>
+                            {render_inline_notices(vec![(
+                                NoticeTone::Error,
+                                t_string!(i18n, models.load_failed).to_owned(),
+                            )])}
                         </div>
                     }.into_any();
                 }
@@ -1733,11 +1724,10 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                             Some(ConnectionQuotaState::Loading) => view! {
                                 <p class="text-xs text-fg-muted m-0" role="status">{td_string!(locale, common.loading)}</p>
                             }.into_any(),
-                            Some(ConnectionQuotaState::Failed) => view! {
-                                <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
-                                    {td_string!(locale, models.gateway_quota_load_failed)}
-                                </Notice>
-                            }.into_any(),
+                            Some(ConnectionQuotaState::Failed) => render_inline_notices(vec![(
+                                NoticeTone::Caution,
+                                td_string!(locale, models.gateway_quota_load_failed).to_owned(),
+                            )]),
                             Some(ConnectionQuotaState::Ready(summary)) => {
                                 render_quota_summary_card(locale, &summary)
                             }
@@ -1861,20 +1851,16 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
                     <summary>{move || t!(i18n, models.gateway_advanced_custom_name)}</summary>
                     <div class="ob-compact-row">
                         <div class="ob-compact-row-main">
-                            <Field
-                                control_id="sdk-gateway-name"
-                                label=move || t_string!(i18n, models.gateway_name_label).to_owned()
-                                error=move || t_string!(i18n, models.gateway_name_invalid).to_owned()
-                                invalid=name_invalid
-                                disabled=controls_disabled
-                            >
-                                <Input
-                                    value=connect_name
-                                    input_type=InputType::Text
-                                    placeholder=move || t_string!(i18n, models.gateway_name_placeholder).to_owned()
-                                    on_submit=submit_connect
-                                />
-                            </Field>
+                            {render_optional_name_field(
+                                "sdk-gateway-name",
+                                |l| td_string!(l, models.gateway_name_label),
+                                |l| td_string!(l, models.gateway_name_invalid),
+                                |l| td_string!(l, models.gateway_name_placeholder),
+                                connect_name,
+                                name_invalid,
+                                controls_disabled,
+                                submit_connect,
+                            )}
                         </div>
                         <div class="ob-compact-row-actions">
                             <button
@@ -1897,24 +1883,14 @@ fn SdkGatewayInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoView {
             </div>
         </div>
 
-        {move || {
-            if catalog_status.get() == ReadStatus::Failed {
-                return render_inline_notices(vec![(
-                    NoticeTone::Error,
-                    t_string!(i18n, models.gateway_catalog_load_failed).to_owned(),
-                )]);
-            }
-            if catalog_status.get() == ReadStatus::Ready
-                && (!catalog.with(Vec::is_empty) || !connections.with(Vec::is_empty))
-            {
-                return render_model_catalog_disclosure(
-                    Signal::derive(move || t_string!(i18n, models.gateway_catalog_title)),
-                    Signal::derive(move || t_string!(i18n, models.gateway_catalog_empty)),
-                    catalog_rows,
-                );
-            }
-            ().into_any()
-        }}
+        {render_model_catalog_disclosure(
+            catalog_status,
+            Signal::derive(move || !catalog.with(Vec::is_empty) || !connections.with(Vec::is_empty)),
+            |l| td_string!(l, models.gateway_catalog_load_failed),
+            |l| td_string!(l, models.gateway_catalog_title),
+            |l| td_string!(l, models.gateway_catalog_empty),
+            catalog_rows,
+        )}
     }
 }
 

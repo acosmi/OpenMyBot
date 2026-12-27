@@ -115,8 +115,10 @@ pub(crate) struct WorkspaceGateInputs {
     pub(crate) is_desktop: bool,
     pub(crate) route_exempt: bool,
     pub(crate) skipped: bool,
+    pub(crate) unlocked_once: bool,
     pub(crate) enrolled_syncing_hint: bool,
     pub(crate) caps_status: RuntimeCapabilitiesStatus,
+    pub(crate) selection_v2: Option<RuntimeCapabilityEntry>,
     pub(crate) custom: Option<RuntimeCapabilityEntry>,
     pub(crate) sdk_gateway: Option<RuntimeCapabilityEntry>,
     pub(crate) account_bridge: Option<RuntimeCapabilityEntry>,
@@ -144,6 +146,18 @@ pub(crate) enum WorkspaceLoginGateState {
     BridgeUnprovenCandidate,
     /// State 5: at least one source is Ready, OR Web/Server host, OR route-exempt, OR skipped.
     Ready,
+}
+
+impl WorkspaceLoginGateState {
+    /// True while the full-screen opaque gate blocks the underlying shell.
+    #[cfg(any(target_arch = "wasm32", test))]
+    #[must_use]
+    pub(crate) const fn is_blocking(self) -> bool {
+        matches!(
+            self,
+            Self::UnknownLoading | Self::UnknownError | Self::LoginRequired { .. }
+        )
+    }
 }
 
 /// True iff `sdk_gateway` capability requires probing `GET /api/me/sdk-gateway-connections`.
@@ -175,6 +189,8 @@ pub(crate) const fn needs_bridge_probe(entry: Option<RuntimeCapabilityEntry>) ->
                 RuntimeCapabilityState::Unavailable,
                 RuntimeCapabilityReasonCode::AccountBridgeSourceUnproven
                     | RuntimeCapabilityReasonCode::ProviderUnproven
+                    | RuntimeCapabilityReasonCode::ProviderExpired
+                    | RuntimeCapabilityReasonCode::ProviderDisconnected
             )
         ),
         None => false,
@@ -235,12 +251,13 @@ const fn is_entry_ready(entry: Option<RuntimeCapabilityEntry>) -> bool {
     }
 }
 
-/// True iff at least one source is confirmed Ready or has an operable connection (used to clear
-/// stale `skipped` state when the user establishes their first connection).
-#[cfg(any(target_arch = "wasm32", test))]
+/// True iff at least one source is confirmed Ready or has an operable connection (used to verify
+/// when stale `skipped` state clears on establishing a first connection).
+#[cfg(test)]
 #[must_use]
 pub(crate) const fn has_any_operable_or_ready_source(inputs: &WorkspaceGateInputs) -> bool {
-    is_entry_ready(inputs.custom)
+    is_entry_ready(inputs.selection_v2)
+        || is_entry_ready(inputs.custom)
         || is_entry_ready(inputs.sdk_gateway)
         || is_entry_ready(inputs.account_bridge)
         || matches!(inputs.sdk_probe, SdkGateProbe::HasOperable)
@@ -279,28 +296,25 @@ pub(crate) const fn classify_workspace_login_gate(
         return WorkspaceLoginGateState::Ready;
     }
 
-    // State 5 fast path: any confirmed Ready source unlocks immediately regardless of probes.
+    // State 5 fast path: any confirmed Ready source (including `ModelSelectionV2` for >24h active
+    // catalogs or mixed ready+expired connections) unlocks immediately regardless of probes.
     if matches!(inputs.caps_status, RuntimeCapabilitiesStatus::Ready)
-        && (is_entry_ready(inputs.custom)
+        && (is_entry_ready(inputs.selection_v2)
+            || is_entry_ready(inputs.custom)
             || is_entry_ready(inputs.sdk_gateway)
             || is_entry_ready(inputs.account_bridge))
     {
         return WorkspaceLoginGateState::Ready;
     }
 
-    // Smooth transition right after OAuth enrollment while capabilities reload on localhost.
-    if inputs.enrolled_syncing_hint
-        && matches!(
-            inputs.caps_status,
-            RuntimeCapabilitiesStatus::Idle | RuntimeCapabilitiesStatus::Loading
-        )
-    {
+    // Smooth transition right after OAuth enrollment while capabilities & SDK probes settle.
+    if inputs.enrolled_syncing_hint {
         return WorkspaceLoginGateState::ConnectedCatalogSyncing { sdk_syncing: true };
     }
 
     match inputs.caps_status {
         RuntimeCapabilitiesStatus::Idle | RuntimeCapabilitiesStatus::Loading => {
-            if inputs.route_exempt || inputs.skipped {
+            if inputs.route_exempt || inputs.skipped || inputs.unlocked_once {
                 return WorkspaceLoginGateState::Ready;
             }
             return WorkspaceLoginGateState::UnknownLoading;
@@ -382,7 +396,9 @@ pub(crate) const fn classify_workspace_login_gate(
             },
             (
                 RuntimeCapabilityState::Unavailable,
-                RuntimeCapabilityReasonCode::ProviderUnproven,
+                RuntimeCapabilityReasonCode::ProviderUnproven
+                | RuntimeCapabilityReasonCode::ProviderExpired
+                | RuntimeCapabilityReasonCode::ProviderDisconnected,
             ) => match inputs.bridge_probe {
                 BridgeGateProbe::NotNeeded | BridgeGateProbe::Loading => any_loading = true,
                 BridgeGateProbe::Failed => any_error = true,
@@ -396,9 +412,7 @@ pub(crate) const fn classify_workspace_login_gate(
             )
             | (
                 RuntimeCapabilityState::Unavailable,
-                RuntimeCapabilityReasonCode::ProviderExpired
-                | RuntimeCapabilityReasonCode::ProviderDisconnected
-                | RuntimeCapabilityReasonCode::AccountBridgeSourceBlocked
+                RuntimeCapabilityReasonCode::AccountBridgeSourceBlocked
                 | RuntimeCapabilityReasonCode::ReleaseDependencyMissing
                 | RuntimeCapabilityReasonCode::ReleaseDependencyUnproven,
             )
@@ -421,6 +435,9 @@ pub(crate) const fn classify_workspace_login_gate(
         return WorkspaceLoginGateState::Ready;
     }
     if any_loading {
+        if inputs.unlocked_once {
+            return WorkspaceLoginGateState::Ready;
+        }
         return WorkspaceLoginGateState::UnknownLoading;
     }
     if any_error {
@@ -436,6 +453,7 @@ pub(crate) const fn classify_workspace_login_gate(
 #[derive(Clone, Copy)]
 pub(crate) struct WorkspaceLoginGateControl {
     skipped: RwSignal<bool>,
+    unlocked_once: RwSignal<bool>,
     anti_flash_elapsed: RwSignal<bool>,
     enrolled_syncing_hint: RwSignal<bool>,
     sdk_probe: RwSignal<SdkGateProbe>,
@@ -445,11 +463,49 @@ pub(crate) struct WorkspaceLoginGateControl {
     recheck_trigger: RwSignal<u64>,
 }
 
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+fn sync_unlocked_after_probes(
+    control: WorkspaceLoginGateControl,
+    sdk: Option<RuntimeCapabilityEntry>,
+    bridge: Option<RuntimeCapabilityEntry>,
+) {
+    let sdk_probe = control
+        .sdk_probe
+        .try_get_untracked()
+        .unwrap_or(SdkGateProbe::NotNeeded);
+    let bridge_probe = control
+        .bridge_probe
+        .try_get_untracked()
+        .unwrap_or(BridgeGateProbe::NotNeeded);
+    if matches!(sdk_probe, SdkGateProbe::HasOperable)
+        || matches!(
+            bridge_probe,
+            BridgeGateProbe::OperableEmptyCatalog | BridgeGateProbe::OperableWithModels
+        )
+    {
+        _ = control.unlocked_once.try_set(true);
+        _ = control.skipped.try_set(false);
+        return;
+    }
+    let sdk_settled = !needs_sdk_probe(sdk)
+        || !matches!(sdk_probe, SdkGateProbe::NotNeeded | SdkGateProbe::Loading);
+    let bridge_settled = !needs_bridge_probe(bridge)
+        || !matches!(
+            bridge_probe,
+            BridgeGateProbe::NotNeeded | BridgeGateProbe::Loading
+        );
+    if sdk_settled && bridge_settled {
+        _ = control.unlocked_once.try_set(false);
+    }
+}
+
 impl WorkspaceLoginGateControl {
     /// Provide the mount-scoped login gate controller inside `AppLayout`.
     pub(crate) fn provide() -> Self {
         let control = Self {
             skipped: RwSignal::new(false),
+            unlocked_once: RwSignal::new(false),
             anti_flash_elapsed: RwSignal::new(false),
             enrolled_syncing_hint: RwSignal::new(false),
             sdk_probe: RwSignal::new(SdkGateProbe::NotNeeded),
@@ -463,13 +519,14 @@ impl WorkspaceLoginGateControl {
         if is_tauri_host() {
             let caps = use_context::<RuntimeCapabilitiesDirectory>();
             let account = use_context::<ShellAccount>();
-            let last_principal = RwSignal::new(None::<Option<String>>);
+            let last_principal = RwSignal::new(None::<String>);
 
             schedule_timeout(WORKSPACE_GATE_ANTI_FLASH_MS, move || {
                 _ = control.anti_flash_elapsed.try_set(true);
             });
 
-            // Clear mount-scoped skip state on sign-out or owner principal switch.
+            // Clear mount-scoped skip/unlock state ONLY on sign-out or owner principal switch;
+            // initial `None -> Some(user)` hydration records the principal without resetting state.
             if let Some(account) = account {
                 Effect::new(move |_| {
                     let next_principal = account
@@ -477,14 +534,26 @@ impl WorkspaceLoginGateControl {
                         .get()
                         .map(|user| user.id.as_str().to_owned());
                     let prev = last_principal.get_untracked();
-                    if let Some(prev_val) = prev
-                        && prev_val != next_principal
-                    {
-                        control.skipped.set(false);
-                        control.enrolled_syncing_hint.set(false);
-                        control.recheck_trigger.update(|n| *n = n.saturating_add(1));
+                    match (prev, next_principal) {
+                        (None, Some(initial)) => {
+                            last_principal.set(Some(initial));
+                        }
+                        (Some(prev_id), Some(next_id)) if prev_id != next_id => {
+                            last_principal.set(Some(next_id));
+                            control.skipped.set(false);
+                            control.unlocked_once.set(false);
+                            control.enrolled_syncing_hint.set(false);
+                            control.recheck_trigger.update(|n| *n = n.saturating_add(1));
+                        }
+                        (Some(_), None) => {
+                            last_principal.set(None);
+                            control.skipped.set(false);
+                            control.unlocked_once.set(false);
+                            control.enrolled_syncing_hint.set(false);
+                            control.recheck_trigger.update(|n| *n = n.saturating_add(1));
+                        }
+                        _ => {}
                     }
-                    last_principal.set(Some(next_principal));
                 });
             }
 
@@ -495,6 +564,7 @@ impl WorkspaceLoginGateControl {
                     let status = caps.status.get();
                     let _catalog_epoch = caps.v2_catalog_epoch.get();
                     let _recheck = control.recheck_trigger.get();
+                    let selection_v2 = caps.entry(RuntimeCapabilityId::ModelSelectionV2);
                     let custom = caps.entry(RuntimeCapabilityId::ModelCustomV1);
                     let sdk = caps.entry(RuntimeCapabilityId::ModelSdkGateway);
                     let bridge = caps.entry(RuntimeCapabilityId::ModelAccountBridge);
@@ -505,50 +575,52 @@ impl WorkspaceLoginGateControl {
                         }
                         return;
                     }
-                    control.enrolled_syncing_hint.set(false);
 
-                    if is_entry_ready(custom) || is_entry_ready(sdk) || is_entry_ready(bridge) {
+                    if is_entry_ready(selection_v2)
+                        || is_entry_ready(custom)
+                        || is_entry_ready(sdk)
+                        || is_entry_ready(bridge)
+                    {
                         control.probe_epoch.update(|e| *e = e.saturating_add(1));
                         control.sdk_probe.set(SdkGateProbe::NotNeeded);
                         control.bridge_probe.set(BridgeGateProbe::NotNeeded);
+                        control.enrolled_syncing_hint.set(false);
                         control.skipped.set(false);
+                        control.unlocked_once.set(true);
                         return;
                     }
 
                     let epoch = control.probe_epoch.get_untracked().saturating_add(1);
                     control.probe_epoch.set(epoch);
+                    let run_sdk = needs_sdk_probe(sdk);
+                    let run_bridge = needs_bridge_probe(bridge);
 
-                    if needs_sdk_probe(sdk) {
+                    if run_sdk {
                         control.sdk_probe.set(SdkGateProbe::Loading);
                         leptos::task::spawn_local(async move {
-                            let next = match list_sdk_gateway_connections().await {
-                                Ok(list) => sdk_connection_probe_from_list(&list),
-                                Err(_) => SdkGateProbe::IncompleteOrFailed,
-                            };
+                            let result = list_sdk_gateway_connections().await;
                             if control.probe_epoch.try_get_untracked() != Some(epoch) {
                                 return;
                             }
-                            if has_any_operable_or_ready_source(&WorkspaceGateInputs {
-                                is_desktop: true,
-                                route_exempt: false,
-                                skipped: false,
-                                enrolled_syncing_hint: false,
-                                caps_status: RuntimeCapabilitiesStatus::Ready,
-                                custom: None,
-                                sdk_gateway: None,
-                                account_bridge: None,
-                                sdk_probe: next,
-                                bridge_probe: BridgeGateProbe::NotNeeded,
-                            }) {
-                                _ = control.skipped.try_set(false);
+                            let next = match &result {
+                                Ok(list) => sdk_connection_probe_from_list(list),
+                                Err(_) => SdkGateProbe::IncompleteOrFailed,
+                            };
+                            if next == SdkGateProbe::HasOperable
+                                && let Ok(list) = &result
+                            {
+                                caps.maybe_auto_refresh_sdk_gateway_connections(&list.connections);
                             }
                             _ = control.sdk_probe.try_set(next);
+                            _ = control.enrolled_syncing_hint.try_set(false);
+                            sync_unlocked_after_probes(control, sdk, bridge);
                         });
                     } else {
                         control.sdk_probe.set(SdkGateProbe::NotNeeded);
+                        control.enrolled_syncing_hint.set(false);
                     }
 
-                    if needs_bridge_probe(bridge) {
+                    if run_bridge {
                         control.bridge_probe.set(BridgeGateProbe::Loading);
                         leptos::task::spawn_local(async move {
                             let next = match list_account_bridge_connections().await {
@@ -576,17 +648,15 @@ impl WorkspaceLoginGateControl {
                             if control.probe_epoch.try_get_untracked() != Some(epoch) {
                                 return;
                             }
-                            if matches!(
-                                next,
-                                BridgeGateProbe::OperableEmptyCatalog
-                                    | BridgeGateProbe::OperableWithModels
-                            ) {
-                                _ = control.skipped.try_set(false);
-                            }
                             _ = control.bridge_probe.try_set(next);
+                            sync_unlocked_after_probes(control, sdk, bridge);
                         });
                     } else {
                         control.bridge_probe.set(BridgeGateProbe::NotNeeded);
+                    }
+
+                    if !run_sdk && !run_bridge {
+                        sync_unlocked_after_probes(control, sdk, bridge);
                     }
                 });
             }
@@ -602,6 +672,7 @@ impl WorkspaceLoginGateControl {
     #[cfg(any(target_arch = "wasm32", test))]
     pub(crate) fn mark_enrolled_syncing(self) {
         self.skipped.try_set(false);
+        self.unlocked_once.try_set(true);
         self.enrolled_syncing_hint.try_set(true);
     }
 
@@ -622,8 +693,10 @@ impl WorkspaceLoginGateControl {
             is_desktop: is_tauri_host(),
             route_exempt: is_login_gate_exempt_route(pathname),
             skipped: self.skipped.get(),
+            unlocked_once: self.unlocked_once.get(),
             enrolled_syncing_hint: self.enrolled_syncing_hint.get(),
             caps_status: caps.map_or(RuntimeCapabilitiesStatus::Loading, |dir| dir.status.get()),
+            selection_v2: caps.and_then(|dir| dir.entry(RuntimeCapabilityId::ModelSelectionV2)),
             custom: caps.and_then(|dir| dir.entry(RuntimeCapabilityId::ModelCustomV1)),
             sdk_gateway: caps.and_then(|dir| dir.entry(RuntimeCapabilityId::ModelSdkGateway)),
             account_bridge: caps.and_then(|dir| dir.entry(RuntimeCapabilityId::ModelAccountBridge)),
@@ -1124,7 +1197,7 @@ pub(crate) fn WorkspaceLoginGate() -> impl IntoView {
             if matches!(state, WorkspaceLoginGateState::UnknownLoading) && !gate.anti_flash_elapsed.get() {
                 return view! {
                     <div id="workspace-login-gate" class="ob-login-gate" data-state="loading" aria-busy="true">
-                        <div on:mousedown=crate::api::desktop_chrome::start_drag />
+                        <div class="ob-shell-topbar" on:mousedown=crate::api::desktop_chrome::start_drag />
                     </div>
                 }
                 .into_any();
@@ -1225,15 +1298,7 @@ pub(crate) fn WorkspaceLoginGate() -> impl IntoView {
                     view! {
                         <h2 class="text-base font-semibold text-fg m-0">{title}</h2>
                         <p class="text-sm text-fg-muted m-0">{subtitle}</p>
-                        <div
-                            class="ob-sign-actions"
-                            on:focusin=move |_| {
-                                #[cfg(target_arch = "wasm32")]
-                                if sdk_interactive {
-                                    trigger_sdk_gateway_prewarm();
-                                }
-                            }
-                        >
+                        <div class="ob-sign-actions">
                             {sdk_controls}
                             <a id="workspace-gate-configure-models" class="ob-onboarding-link" href="/settings/models">
                                 {configure}
@@ -1257,7 +1322,7 @@ pub(crate) fn WorkspaceLoginGate() -> impl IntoView {
                     role="region"
                     aria-label=title
                 >
-                    <div on:mousedown=crate::api::desktop_chrome::start_drag />
+                    <div class="ob-shell-topbar" on:mousedown=crate::api::desktop_chrome::start_drag />
                     <div class="ob-auth-state">
                         <div class="ob-sign-card">
                             <div class="ob-sign-header">
@@ -1385,9 +1450,7 @@ pub(crate) fn OnboardingModal() -> impl IntoView {
                 title=move || t_string!(i18n, onboarding.title).to_owned()
                 description=move || t_string!(i18n, onboarding.description).to_owned()
             >
-                <Show when=move || control.open.get()>
-                    <OnboardingBody control />
-                </Show>
+                {move || control.open.get().then(|| view! { <OnboardingBody control /> })}
             </DialogContent>
         </Dialog>
     }
@@ -1512,28 +1575,30 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
         }
     };
 
-    let current_index = Signal::derive(move || {
+    let step_idx = move || {
         let current = control.step.get();
         steps.iter().position(|step| *step == current).unwrap_or(0)
-    });
-    let has_prev = Signal::derive(move || current_index.get() > 0);
-    let has_next = Signal::derive(move || current_index.get() + 1 < steps.len());
+    };
+    let step_idx_untracked = move || {
+        let current = control.step.get_untracked();
+        steps.iter().position(|step| *step == current).unwrap_or(0)
+    };
 
     let go_prev = move |_| {
-        let idx = current_index.get_untracked();
+        let idx = step_idx_untracked();
         if idx > 0 {
             control.step.set(steps[idx - 1]);
         }
     };
     let go_next = move |_| {
-        let idx = current_index.get_untracked();
+        let idx = step_idx_untracked();
         if idx + 1 < steps.len() {
             control.step.set(steps[idx + 1]);
         }
     };
 
     let on_tablist_keydown = move |event: leptos::ev::KeyboardEvent| {
-        let idx = current_index.get_untracked();
+        let idx = step_idx_untracked();
         let next = match event.key().as_str() {
             "ArrowRight" => Some((idx + 1) % steps.len()),
             "ArrowLeft" => Some((idx + steps.len() - 1) % steps.len()),
@@ -1950,7 +2015,7 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                 {move || t!(i18n, onboarding.skip)}
             </button>
             <div class="ob-onboarding-footer-end">
-                {move || has_prev.get().then(|| view! {
+                {move || (step_idx() > 0).then(|| view! {
                     <button
                         type="button"
                         class="ob-button"
@@ -1961,7 +2026,7 @@ fn OnboardingBody(control: OnboardingControl) -> impl IntoView {
                         {t_string!(i18n, onboarding.back)}
                     </button>
                 })}
-                {move || if has_next.get() {
+                {move || if step_idx() + 1 < steps.len() {
                     view! {
                         <button
                             id="onboarding-next"
@@ -2013,8 +2078,10 @@ mod tests {
             is_desktop: true,
             route_exempt: false,
             skipped: false,
+            unlocked_once: false,
             enrolled_syncing_hint: false,
             caps_status: RuntimeCapabilitiesStatus::Ready,
+            selection_v2: None,
             custom: Some(cap(
                 RuntimeCapabilityId::ModelCustomV1,
                 RuntimeCapabilityReasonCode::ModelKeyMissing,
@@ -2273,7 +2340,8 @@ mod tests {
             WorkspaceLoginGateState::BridgeUnprovenCandidate
         );
 
-        // State 5: Custom API Ready unlocks even when SDK & Bridge are unconfigured.
+        // State 5: Custom API Ready OR ModelSelectionV2 Ready unlocks even when SDK >24h stale or
+        // Account Bridge has mixed expired + ready connections.
         let mut custom_ready = base_desktop_inputs();
         custom_ready.custom = Some(cap(
             RuntimeCapabilityId::ModelCustomV1,
@@ -2284,6 +2352,91 @@ mod tests {
             WorkspaceLoginGateState::Ready
         );
         assert!(has_any_operable_or_ready_source(&custom_ready));
+
+        let mut stale_sdk_active_v2 = base_desktop_inputs();
+        stale_sdk_active_v2.selection_v2 = Some(cap(
+            RuntimeCapabilityId::ModelSelectionV2,
+            RuntimeCapabilityReasonCode::CurrentChecksAvailable,
+        ));
+        stale_sdk_active_v2.sdk_gateway = Some(cap(
+            RuntimeCapabilityId::ModelSdkGateway,
+            RuntimeCapabilityReasonCode::ProviderUnproven,
+        ));
+        stale_sdk_active_v2.sdk_probe = SdkGateProbe::HasOperable;
+        assert_eq!(
+            classify_workspace_login_gate(&stale_sdk_active_v2),
+            WorkspaceLoginGateState::Ready
+        );
+        assert!(has_any_operable_or_ready_source(&stale_sdk_active_v2));
+
+        // Multi-connection Account Bridge with ProviderExpired still probes for operable siblings.
+        let mut expired_bridge = base_desktop_inputs();
+        expired_bridge.account_bridge = Some(cap(
+            RuntimeCapabilityId::ModelAccountBridge,
+            RuntimeCapabilityReasonCode::ProviderExpired,
+        ));
+        assert!(needs_bridge_probe(expired_bridge.account_bridge));
+        expired_bridge.bridge_probe = BridgeGateProbe::OperableWithModels;
+        assert_eq!(
+            classify_workspace_login_gate(&expired_bridge),
+            WorkspaceLoginGateState::Ready
+        );
+        expired_bridge.bridge_probe = BridgeGateProbe::NoneOperable;
+        assert_eq!(
+            classify_workspace_login_gate(&expired_bridge),
+            WorkspaceLoginGateState::LoginRequired {
+                has_expired_sdk: false,
+                sdk_interactive: true,
+            }
+        );
+
+        // Post-enrollment hint unlocks smoothly across both caps reload and in-flight SDK probe.
+        let mut post_enroll = base_desktop_inputs();
+        post_enroll.enrolled_syncing_hint = true;
+        post_enroll.sdk_gateway = Some(cap(
+            RuntimeCapabilityId::ModelSdkGateway,
+            RuntimeCapabilityReasonCode::ProviderUnproven,
+        ));
+        post_enroll.sdk_probe = SdkGateProbe::Loading;
+        assert_eq!(
+            classify_workspace_login_gate(&post_enroll),
+            WorkspaceLoginGateState::ConnectedCatalogSyncing { sdk_syncing: true }
+        );
+
+        // Once unlocked, background caps/probe reloads never flash full-screen UnknownLoading,
+        // while settled zero-source states still return cleanly to LoginRequired.
+        let mut background_reload = base_desktop_inputs();
+        background_reload.unlocked_once = true;
+        background_reload.caps_status = RuntimeCapabilitiesStatus::Loading;
+        assert_eq!(
+            classify_workspace_login_gate(&background_reload),
+            WorkspaceLoginGateState::Ready
+        );
+        let mut settled_disconnect = base_desktop_inputs();
+        settled_disconnect.unlocked_once = true;
+        assert_eq!(
+            classify_workspace_login_gate(&settled_disconnect),
+            WorkspaceLoginGateState::LoginRequired {
+                has_expired_sdk: false,
+                sdk_interactive: true,
+            }
+        );
+
+        // Blocking classification matches exact opaque overlay states.
+        assert!(WorkspaceLoginGateState::UnknownLoading.is_blocking());
+        assert!(WorkspaceLoginGateState::UnknownError.is_blocking());
+        assert!(
+            WorkspaceLoginGateState::LoginRequired {
+                has_expired_sdk: false,
+                sdk_interactive: true,
+            }
+            .is_blocking()
+        );
+        assert!(
+            !WorkspaceLoginGateState::ConnectedCatalogSyncing { sdk_syncing: true }.is_blocking()
+        );
+        assert!(!WorkspaceLoginGateState::BridgeUnprovenCandidate.is_blocking());
+        assert!(!WorkspaceLoginGateState::Ready.is_blocking());
 
         // Route exemption for `/settings/models` unlocks without needing `skipped = true`.
         assert!(is_login_gate_exempt_route("/settings/models"));
@@ -2311,6 +2464,7 @@ mod tests {
             assert!(gate.skipped.get_untracked());
             gate.mark_enrolled_syncing();
             assert!(!gate.skipped.get_untracked());
+            assert!(gate.unlocked_once.get_untracked());
             assert!(gate.enrolled_syncing_hint.get_untracked());
         });
     }

@@ -14,7 +14,7 @@ use crate::{
     },
     i18n::{t, t_string, td_string, use_i18n},
     icons::Icon,
-    primitives::{IconSize, IconView, Notice, NoticeTone},
+    primitives::{IconSize, IconView, NoticeTone},
 };
 use form::{EditTarget, ModelDeleteDialog, ModelEditor};
 use leptos::prelude::*;
@@ -225,7 +225,10 @@ fn CustomConnections(editor: EditorLocation) -> impl IntoView {
                     }.into_any(),
                     Status::Failed(WriteError::Unknown) => view! {
                         <div class="ob-model-card-row">
-                            <Notice tone=NoticeTone::Error>{td_string!(locale, models.unknown)}</Notice>
+                            {oauth_login_shared::render_inline_notices(vec![(
+                                NoticeTone::Error,
+                                td_string!(locale, models.unknown).to_owned(),
+                            )])}
                         </div>
                     }.into_any(),
                     _ => ().into_any(),
@@ -243,7 +246,10 @@ fn CustomConnections(editor: EditorLocation) -> impl IntoView {
                 if directory.status.get() == DirectoryStatus::Failed {
                     return view! {
                         <div class="ob-model-card-row">
-                            <Notice tone=NoticeTone::Error>{td_string!(locale, models.load_failed)}</Notice>
+                            {oauth_login_shared::render_inline_notices(vec![(
+                                NoticeTone::Error,
+                                td_string!(locale, models.load_failed).to_owned(),
+                            )])}
                         </div>
                     }.into_any();
                 }
