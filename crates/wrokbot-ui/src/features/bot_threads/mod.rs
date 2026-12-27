@@ -23,6 +23,7 @@ use openmybot_contracts::ids::{BotId, ThreadId};
 use crate::api::bot_chat_href;
 #[cfg(target_arch = "wasm32")]
 use crate::api::{ApiError, complete_thread, list_bot_threads, set_thread_title};
+use crate::dom_id::bounded_dom_token;
 use crate::i18n::{Locale, t, t_string, td_string, use_i18n};
 use crate::icons::Icon;
 use crate::primitives::{
@@ -344,9 +345,8 @@ fn BotWorkRow(
         Signal::derive(move || thread.with_value(|thread| selected.get().as_ref() == Some(thread)));
     let updated_at = row.updated_at;
     let archived = row.status == ThreadStatusFilter::Archived;
-    let id_token = row.thread_id.as_str().to_owned();
-    let control_id = StoredValue::new(format!("bot-work-title-{id_token}"));
-    let menu_id = format!("bot-work-menu-{id_token}");
+    let control_id = StoredValue::new(bot_work_title_dom_id(row.thread_id.as_str()));
+    let menu_id = bot_work_menu_dom_id(row.thread_id.as_str());
 
     view! {
         <li class="ob-sidebar-row">
@@ -567,6 +567,22 @@ fn work_notice_text(locale: Locale, notice: WorkNotice) -> String {
     }
 }
 
+fn bot_work_title_dom_id(thread_id: &str) -> String {
+    bounded_dom_token(
+        "bot-work-title",
+        "wrokbot.bot_work.title_dom_id.v1",
+        &[thread_id],
+    )
+}
+
+fn bot_work_menu_dom_id(thread_id: &str) -> String {
+    bounded_dom_token(
+        "bot-work-menu",
+        "wrokbot.bot_work.menu_dom_id.v1",
+        &[thread_id],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,5 +682,21 @@ mod tests {
         let untitled = filter_rows(&rows, Locale::en, "UNTITLED");
         assert_eq!(untitled.len(), 1);
         assert_eq!(untitled[0].thread_id, ThreadId::new("t-2"));
+    }
+
+    #[test]
+    fn bot_work_row_dom_ids_are_bounded_for_long_and_special_thread_ids() {
+        use crate::dom_id::tests::assert_valid_dom_id;
+
+        let long_thread = format!("thread/org:{}?q=1 空格", "t".repeat(200));
+        let title_id = bot_work_title_dom_id(&long_thread);
+        let menu_id = bot_work_menu_dom_id(&long_thread);
+
+        assert_valid_dom_id(&title_id);
+        assert_valid_dom_id(&menu_id);
+        assert_valid_dom_id(&format!("{menu_id}-trigger"));
+        assert_valid_dom_id(&format!("{menu_id}-content"));
+        assert_ne!(title_id, menu_id);
+        assert_ne!(menu_id, bot_work_menu_dom_id("thread-other"));
     }
 }
