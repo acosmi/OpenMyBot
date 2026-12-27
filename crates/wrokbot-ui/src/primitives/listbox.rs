@@ -60,6 +60,7 @@ pub(crate) struct ListboxContext {
     pending_initial: StoredValue<InitialActive>,
     typeahead: RwSignal<String>,
     typeahead_generation: RwSignal<u64>,
+    framed: StoredValue<bool>,
 }
 
 pub(crate) struct ListboxRootOptions {
@@ -125,6 +126,7 @@ pub(crate) fn listbox_root(options: ListboxRootOptions, children: Children) -> i
         pending_initial: StoredValue::new(InitialActive::CommittedOrFirst),
         typeahead: RwSignal::new(String::new()),
         typeahead_generation: RwSignal::new(0),
+        framed: StoredValue::new(false),
     };
     install_lifecycle(context.clone());
     view! {
@@ -155,6 +157,49 @@ pub(crate) fn listbox_popup(children: Children) -> impl IntoView {
             node_ref=context.content_ref
         >
             {children()}
+        </div>
+    }
+    .into_any()
+}
+
+pub(crate) fn listbox_popup_framed(
+    header: Option<AnyView>,
+    footer: Option<AnyView>,
+    children: Children,
+) -> impl IntoView {
+    let context = use_listbox_context();
+    context.framed.set_value(true);
+    let listbox_id = listbox_id(&context);
+    let dismiss_context = context.clone();
+    let escape_context = context.clone();
+    view! {
+        <div
+            class="ob-listbox-dismiss"
+            hidden=move || !context.open.get()
+            on:click=move |_| close_cancel(dismiss_context.clone(), true)
+        ></div>
+        <div
+            class="ob-listbox-popup ob-listbox-framed"
+            data-state=move || if context.open.get() { "open" } else { "closed" }
+            hidden=move || !context.open.get()
+            on:keydown=move |event: KeyboardEvent| {
+                if event.key() == "Escape" && escape_context.open.get_untracked() {
+                    event.prevent_default();
+                    close_cancel(escape_context.clone(), true);
+                }
+            }
+        >
+            {header}
+            <div
+                id=listbox_id
+                class="ob-listbox-list"
+                role="listbox"
+                aria-label=move || context.owner_label.get()
+                node_ref=context.content_ref
+            >
+                {children()}
+            </div>
+            {footer}
         </div>
     }
     .into_any()
@@ -399,7 +444,7 @@ pub(crate) fn handle_select_key(event: KeyboardEvent, context: ListboxContext) {
             event.prevent_default();
             close_cancel(context, true);
         }
-        "Tab" if context.open.get_untracked() => {
+        "Tab" if context.open.get_untracked() && !context.framed.get_value() => {
             if !select_active(context.clone(), false) {
                 close_cancel(context, false);
             }

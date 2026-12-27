@@ -174,7 +174,8 @@ use openmybot_contracts::sdk_gateway_model_catalog::RefreshSdkGatewayModelCatalo
 use openmybot_contracts::sdk_gateway_model_catalog::valid_sdk_gateway_catalog_cursor;
 use openmybot_contracts::sdk_gateway_model_catalog::{
     SdkGatewayModelCatalogEntry, SdkGatewayModelCatalogPage, SdkGatewayModelCatalogRefresh,
-    SdkGatewayQuotaSummaryResponse,
+    SdkGatewayQuotaSummaryResponse, SdkGatewayWindowContinuePreferenceResponse,
+    SetSdkGatewayWindowContinuePreferenceBody,
 };
 use openmybot_contracts::tool::{PendingToolApprovals, ToolApprovalDecision, ToolApprovalResolved};
 use openmybot_contracts::ui::{SessionStatus, UiPreferences, UpdateUiPreferences};
@@ -2214,6 +2215,49 @@ pub async fn get_sdk_gateway_quota_summary(
     }
 }
 
+/// Persist the actor's 5-hour rolling window soft-continue preference for one SDK gateway
+/// connection (`POST /api/me/sdk-gateway-connections/{id}/window-continue-pref`, `spec revision R496`).
+pub async fn set_sdk_gateway_window_continue_preference(
+    connection_id: &str,
+    enabled: bool,
+) -> Result<SdkGatewayWindowContinuePreferenceResponse, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = sdk_gateway_window_continue_pref_path(connection_id)?;
+        let body = SetSdkGatewayWindowContinuePreferenceBody { enabled };
+        let request = Request::post(&path)
+            .json(&body)
+            .map_err(|_| ApiError::NotSubmitted)?;
+        let response = Request::send(request).await?;
+        if response.status() != 200 {
+            return Err(command_response_error(&response).await);
+        }
+        let reply = crate::api::request::Request::decode::<
+            SdkGatewayWindowContinuePreferenceResponse,
+        >(&response)
+        .await
+        .map_err(|_| ApiError::InvalidResponse)?;
+        if !reply.is_valid() || !reply.connection_id.eq_ignore_ascii_case(connection_id) {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(reply)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (
+            connection_id,
+            enabled,
+            SetSdkGatewayWindowContinuePreferenceBody { enabled },
+        );
+        Err(ApiError::Unavailable)
+    }
+}
+
 /// Read the actor's bounded list of non-deleted account bridge connections (`spec revision R486`).
 pub async fn list_account_bridge_connections() -> Result<AccountBridgeConnectionList, ApiError> {
     #[cfg(target_arch = "wasm32")]
@@ -2550,6 +2594,16 @@ fn sdk_gateway_quota_summary_path(connection_id: &str) -> Result<String, ApiErro
     }
     Ok(format!(
         "/api/me/sdk-gateway-connections/{connection_id}/quota-summary"
+    ))
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn sdk_gateway_window_continue_pref_path(connection_id: &str) -> Result<String, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(format!(
+        "/api/me/sdk-gateway-connections/{connection_id}/window-continue-pref"
     ))
 }
 
@@ -7139,6 +7193,11 @@ mod tests {
             sdk_gateway_quota_summary_path(uuid).unwrap(),
             format!("/api/me/sdk-gateway-connections/{uuid}/quota-summary")
         );
+        assert_eq!(
+            sdk_gateway_window_continue_pref_path(uuid).unwrap(),
+            format!("/api/me/sdk-gateway-connections/{uuid}/window-continue-pref")
+        );
+        assert!(sdk_gateway_window_continue_pref_path("not-a-uuid").is_err());
         assert_eq!(
             custom_model_catalog_path(None).unwrap(),
             "/api/me/custom-model-catalog"
