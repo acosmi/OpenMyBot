@@ -80,10 +80,13 @@ pub fn HomePage() -> impl IntoView {
         let agent_id = frozen_model_agent
             .get()
             .or_else(|| selected_mention.get().map(|selection| selection.agent_id));
-        let Some(agent_id) = agent_id else {
-            return false;
-        };
-        supports_explicit_model(&agents.get(), &agent_id)
+        match agent_id {
+            Some(agent_id) => supports_explicit_model(&agents.get(), &agent_id),
+            None => agents
+                .get()
+                .iter()
+                .any(|agent| valid_home_agent(agent) && agent.endpoint.is_none()),
+        }
     });
     let model_agent = Signal::derive(move || {
         frozen_model_agent
@@ -118,10 +121,12 @@ pub fn HomePage() -> impl IntoView {
             skill_composer.selected.set(intent.selected_skill_slugs);
             if intent.model_selection_v2.is_some() {
                 model_composer.clear();
+                model_composer.mark_hydrated();
                 model_composer_v2
                     .restore_selection(intent.model_selection_v2, Some(intent.agent_id.clone()));
             } else {
                 model_composer_v2.clear();
+                model_composer_v2.mark_hydrated();
                 model_composer
                     .restore_selection(intent.model_selection, Some(intent.agent_id.clone()));
             }
@@ -148,12 +153,14 @@ pub fn HomePage() -> impl IntoView {
                 .set(intent.selected_skill_slugs.clone());
             if intent.model_selection_v2.is_some() {
                 model_composer.clear();
+                model_composer.mark_hydrated();
                 model_composer_v2.restore_selection(
                     intent.model_selection_v2.clone(),
                     Some(intent.agent_id.clone()),
                 );
             } else {
                 model_composer_v2.clear();
+                model_composer_v2.mark_hydrated();
                 model_composer.restore_selection(
                     intent.model_selection.clone(),
                     Some(intent.agent_id.clone()),
@@ -210,6 +217,15 @@ pub fn HomePage() -> impl IntoView {
             .is_some_and(|selection| !selection_is_present(&text, selection))
         {
             selected_mention.set(None);
+            if frozen_model_agent.get_untracked().is_none()
+                && agents.with_untracked(|list| {
+                    list.iter()
+                        .any(|agent| valid_home_agent(agent) && agent.endpoint.is_none())
+                })
+            {
+                model_composer.rebind_local_agent(None);
+                model_composer_v2.rebind_local_agent(None);
+            }
         }
     });
 
@@ -226,11 +242,17 @@ pub fn HomePage() -> impl IntoView {
         let current = draft.get_untracked();
         let previous = selected_mention.get_untracked();
         if let Some(updated) = insert_mention(&current, previous.as_ref(), &agent) {
+            let new_agent_id = agent.id.clone();
+            let is_builtin = agent.endpoint.is_none();
             draft.set(updated);
             selected_mention.set(Some(MentionSelection {
                 agent_id: agent.id,
                 display_text: agent.name,
             }));
+            if is_builtin {
+                model_composer.rebind_local_agent(Some(new_agent_id.clone()));
+                model_composer_v2.rebind_local_agent(Some(new_agent_id));
+            }
         }
     });
 
@@ -270,6 +292,13 @@ pub fn HomePage() -> impl IntoView {
 
     #[cfg(target_arch = "wasm32")]
     let send_navigate = navigate;
+    #[cfg(target_arch = "wasm32")]
+    let model_pref = use_context::<
+        crate::features::channels::composer::model_preference::ModelPreferenceControl,
+    >();
+    #[cfg(target_arch = "wasm32")]
+    let observed_runs =
+        use_context::<crate::features::channels::run_observation::ObservedRunDirectory>();
     #[cfg(not(target_arch = "wasm32"))]
     let _ = navigate;
     let send = UnsyncCallback::new(move |_| {
@@ -355,10 +384,26 @@ pub fn HomePage() -> impl IntoView {
                                 return;
                             }
                         };
+                        let target_is_builtin = supports_explicit_model(&roster, &agent_id);
                         if (model_selection.is_some() || model_selection_v2.is_some())
-                            && !supports_explicit_model(&roster, &agent_id)
+                            && !target_is_builtin
                         {
-                            notice.set(Some(SubmissionNotice::ModelAgentConflict));
+                            notice.set(Some(SubmissionNotice::AutoRouteRemoteConflict));
+                            submitting.set(false);
+                            return;
+                        }
+                        if let Some(caps) = caps
+                            && crate::features::channels::composer::model_preference::requires_explicit_model_because_default_missing(
+                                crate::api::desktop_transport::is_tauri_host(),
+                                caps.status.get_untracked(),
+                                caps.entry_untracked(
+                                    openmybot_contracts::runtime_capabilities::RuntimeCapabilityId::AgentTools,
+                                ),
+                                target_is_builtin,
+                                model_selection.is_some() || model_selection_v2.is_some(),
+                            )
+                        {
+                            notice.set(Some(SubmissionNotice::DefaultModelMissing));
                             submitting.set(false);
                             return;
                         }
@@ -380,6 +425,29 @@ pub fn HomePage() -> impl IntoView {
                 match execute_start_attempt(attempt, retry_unknown).await {
                     Ok(started) => {
                         let href = channel_route_href(started.channel.id.as_str());
+                        if let Some(pref) = model_pref {
+                            pref.set_channel_handoff(
+                                crate::features::channels::composer::model_preference::ChannelStartHandoff {
+                                    channel_id: started.channel.id.as_str().to_owned(),
+                                    thread_id: started.channel.thread_id.clone(),
+                                    run_id: started.attempt.run_id.clone(),
+                                    agent_id: started.attempt.agent_id.clone(),
+                                    model_selection: started.attempt.model_selection.clone(),
+                                    model_selection_v2: started.attempt.model_selection_v2.clone(),
+                                },
+                            );
+                        }
+                        if let (Some(runs), Some(tid)) =
+                            (observed_runs, started.channel.thread_id.clone())
+                        {
+                            runs.record(
+                                tid,
+                                crate::features::channels::run_observation::RunObservation::running(
+                                    started.attempt.run_id.clone(),
+                                    String::new(),
+                                ),
+                            );
+                        }
                         resumable.set(Some(started.attempt));
                         submitting.set(false);
                         match href {

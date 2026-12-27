@@ -20,6 +20,9 @@ use crate::api::{
     list_all_sdk_gateway_model_catalog,
 };
 use crate::dom_id::bounded_dom_token;
+use crate::features::channels::composer::model_preference::{
+    ModelPreferenceControl, PreferredModel,
+};
 use crate::features::channels::composer::models::ModelSelectionStatus;
 use crate::features::channels::composer::status::SlotNotice;
 use crate::i18n::{Locale, t, t_string, td_string, use_i18n};
@@ -279,6 +282,10 @@ pub(crate) struct ModelComposerV2 {
     pub(crate) selected: RwSignal<Option<RunModelSelectionV2>>,
     /// The catalog dropped or changed the chosen entry, so it must be chosen again.
     repick: RwSignal<bool>,
+    /// True while a stored preference is waiting for capabilities + catalog hydration.
+    pub(crate) pending_hydration: RwSignal<bool>,
+    /// True once initial hydration or barrier/handoff restore has completed.
+    pub(crate) hydrated: RwSignal<bool>,
     /// The catalog rows the picker shows.
     choices: RwSignal<Vec<CatalogChoice>>,
     /// The catalog read status.
@@ -302,9 +309,13 @@ impl ModelComposerV2 {
     /// The catalog is read when the picker is mounted, not here: a conversation that never shows
     /// the picker must not issue a catalog request.
     pub(crate) fn new(supports_explicit: Signal<bool>) -> Self {
+        let has_stored = use_context::<ModelPreferenceControl>()
+            .is_some_and(ModelPreferenceControl::has_stored_preference);
         Self {
             selected: RwSignal::new(None),
             repick: RwSignal::new(false),
+            pending_hydration: RwSignal::new(has_stored),
+            hydrated: RwSignal::new(false),
             choices: RwSignal::new(Vec::new()),
             status: RwSignal::new(CatalogStatus::Idle),
             open: RwSignal::new(false),
@@ -322,9 +333,13 @@ impl ModelComposerV2 {
         supports_explicit: Signal<bool>,
         agent: Signal<Option<BotId>>,
     ) -> Self {
+        let has_stored = use_context::<ModelPreferenceControl>()
+            .is_some_and(ModelPreferenceControl::has_stored_preference);
         Self {
             selected: RwSignal::new(None),
             repick: RwSignal::new(false),
+            pending_hydration: RwSignal::new(has_stored),
+            hydrated: RwSignal::new(false),
             choices: RwSignal::new(Vec::new()),
             status: RwSignal::new(CatalogStatus::Idle),
             open: RwSignal::new(false),
@@ -423,25 +438,42 @@ impl ModelComposerV2 {
     /// visible refusal rather than a silently downgraded request. A remote assistant cannot carry
     /// an explicit local model selection at all, so it never freezes one.
     pub(crate) fn freeze(self) -> Option<RunModelSelectionV2> {
-        if !self.supports_explicit.get_untracked() {
+        if !self.supports_explicit.get_untracked()
+            || self.repick.get_untracked()
+            || self.pending_hydration.get_untracked()
+            || self.status.get_untracked() != CatalogStatus::Ready
+        {
             return None;
         }
-        self.selected.get_untracked()
+        let selected = self.selected.get_untracked()?;
+        let present = self.choices.with_untracked(|choices| {
+            choices
+                .iter()
+                .any(|choice| choice.selection.as_ref() == Some(&selected))
+        });
+        present.then_some(selected)
     }
 
     /// Freeze the channel entry's selection.
     ///
     /// Returns `Ok(None)` for `"Agent default"`, `Ok(Some(v2))` for a ready matching catalog
     /// entry, and `Err(ApiError::Conflict)` if a previously chosen entry became unavailable
-    /// (`repick`), the directory is not ready, or the assistant drifted / does not support
-    /// explicit selection (never silently downgrading to Agent default).
+    /// (`repick`), hydration is still pending, the directory is not ready, or the assistant
+    /// drifted / does not support explicit selection (never silently downgrading to Agent default).
     pub(crate) fn freeze_channel(self) -> Result<Option<RunModelSelectionV2>, ApiError> {
-        if self.repick.get_untracked() {
+        let supports_explicit = self.supports_explicit.get_untracked();
+        let Some(selection) = self.selected.get_untracked() else {
+            return if supports_explicit
+                && (self.repick.get_untracked() || self.pending_hydration.get_untracked())
+            {
+                Err(ApiError::Conflict)
+            } else {
+                Ok(None)
+            };
+        };
+        if supports_explicit && self.repick.get_untracked() {
             return Err(ApiError::Conflict);
         }
-        let Some(selection) = self.selected.get_untracked() else {
-            return Ok(None);
-        };
         if !self.supports_explicit.get_untracked() {
             return Err(ApiError::Conflict);
         }
@@ -468,16 +500,18 @@ impl ModelComposerV2 {
     pub(crate) fn selection_status(self) -> ModelSelectionStatus {
         let selection = self.selected.get();
         let repick = self.repick.get();
+        let pending_hydration = self.pending_hydration.get();
         let status = self.status.get();
         let supports_explicit = self.supports_explicit.get();
         let selected_agent = self.selected_agent.get();
         let current_agent = self.agent.map(|agent| agent.get());
         self.choices.with(|choices| {
-            classify_channel_selection(
+            classify_channel_selection_with_hydration(
                 status,
                 choices,
                 selection.as_ref(),
                 repick,
+                pending_hydration,
                 supports_explicit,
                 selected_agent.as_ref(),
                 current_agent.as_ref().and_then(Option::as_ref),
@@ -485,7 +519,7 @@ impl ModelComposerV2 {
         })
     }
 
-    /// Restore a frozen v2 selection (e.g. from an unknown-write recovery barrier).
+    /// Restore a frozen v2 selection (e.g. from an unknown-write recovery barrier or handoff).
     pub(crate) fn restore_selection(
         self,
         selection: Option<RunModelSelectionV2>,
@@ -495,7 +529,72 @@ impl ModelComposerV2 {
         self.selected.set(selection);
         self.selected_agent.set(selected_agent);
         self.repick.set(false);
+        self.pending_hydration.set(false);
+        self.hydrated.set(true);
         self.open.set(false);
+    }
+
+    /// Mark hydration complete (e.g. when a recovery barrier or channel handoff won).
+    pub(crate) fn mark_hydrated(self) {
+        self.pending_hydration.set(false);
+        self.hydrated.set(true);
+    }
+
+    /// Smoothly rebind an explicit selection on a user-initiated switch to a local built-in
+    /// assistant (leaves underlying `freeze_channel()`/`classify_channel_selection()` drift guards intact).
+    pub(crate) fn rebind_local_agent(self, new_agent: Option<BotId>) {
+        if self.selected.get_untracked().is_some() {
+            self.selected_agent.set(new_agent);
+        }
+    }
+
+    /// Hydrate once from a principal-scoped stored preference against a `Ready` v2 catalog.
+    /// Missing, disabled, retired, or deleted connections always set `repick = true`.
+    pub(crate) fn hydrate_from_preference(self, pref: Option<PreferredModel>) {
+        if self.hydrated.get_untracked()
+            || self.selected.get_untracked().is_some()
+            || self.repick.get_untracked()
+        {
+            return;
+        }
+        let Some(pref) = pref else {
+            self.pending_hydration.set(false);
+            self.hydrated.set(true);
+            return;
+        };
+        let matched = self.choices.with_untracked(|choices| {
+            match &pref {
+                PreferredModel::V2 {
+                    source,
+                    connection_id,
+                    model_id,
+                } => choices.iter().find_map(|choice| {
+                    choice.selection.as_ref().filter(|sel| {
+                        sel.source() == *source
+                            && sel.connection_id() == connection_id
+                            && sel.model_id() == model_id
+                    })
+                }),
+                PreferredModel::V1 { connection_id } => choices.iter().find_map(|choice| {
+                    choice.selection.as_ref().filter(|sel| {
+                        sel.source() == ModelSelectionIntentSource::Custom
+                            && sel.connection_id() == connection_id
+                    })
+                }),
+            }
+            .cloned()
+        });
+        if let Some(selection) = matched {
+            self.selected.set(Some(selection));
+            if let Some(agent) = self.agent {
+                self.selected_agent.set(agent.get_untracked());
+            }
+            self.repick.set(false);
+        } else {
+            self.repick.set(true);
+        }
+        self.pending_hydration.set(false);
+        self.hydrated.set(true);
     }
 
     /// Clear the explicit selection back to Agent default (and clear any `repick` warning).
@@ -503,6 +602,7 @@ impl ModelComposerV2 {
         self.selected.set(None);
         self.selected_agent.set(None);
         self.repick.set(false);
+        self.pending_hydration.set(false);
         self.open.set(false);
     }
 
@@ -556,6 +656,10 @@ impl ModelComposerV2 {
     fn choose(self, value: &str) {
         if self.allow_agent_default && value == AGENT_DEFAULT_VALUE {
             self.clear();
+            self.mark_hydrated();
+            if let Some(pref_control) = use_context::<ModelPreferenceControl>() {
+                pref_control.clear_stored();
+            }
             return;
         }
         if self.status.get_untracked() != CatalogStatus::Ready
@@ -569,15 +673,20 @@ impl ModelComposerV2 {
                 .filter(|selection| selection_key(selection) == value)
         });
         if let Some(chosen) = chosen {
+            if let Some(pref_control) = use_context::<ModelPreferenceControl>() {
+                pref_control.save_v2(&chosen);
+            }
             self.selected.set(Some(chosen));
             if let Some(agent) = self.agent {
                 self.selected_agent.set(agent.get_untracked());
             }
             self.repick.set(false);
+            self.mark_hydrated();
         }
     }
 }
 
+#[cfg(test)]
 fn classify_channel_selection(
     status: CatalogStatus,
     choices: &[CatalogChoice],
@@ -587,9 +696,40 @@ fn classify_channel_selection(
     selected_agent: Option<&BotId>,
     current_agent: Option<&BotId>,
 ) -> ModelSelectionStatus {
+    classify_channel_selection_with_hydration(
+        status,
+        choices,
+        selection,
+        repick,
+        false,
+        supports_explicit,
+        selected_agent,
+        current_agent,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_channel_selection_with_hydration(
+    status: CatalogStatus,
+    choices: &[CatalogChoice],
+    selection: Option<&RunModelSelectionV2>,
+    repick: bool,
+    pending_hydration: bool,
+    supports_explicit: bool,
+    selected_agent: Option<&BotId>,
+    current_agent: Option<&BotId>,
+) -> ModelSelectionStatus {
     let Some(selection) = selection else {
-        return if repick {
+        return if !supports_explicit {
+            ModelSelectionStatus::AgentDefault
+        } else if repick {
             ModelSelectionStatus::Unavailable
+        } else if pending_hydration {
+            if status == CatalogStatus::Failed {
+                ModelSelectionStatus::DirectoryFailed
+            } else {
+                ModelSelectionStatus::Loading
+            }
         } else {
             ModelSelectionStatus::AgentDefault
         };
@@ -654,6 +794,40 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
             }
         });
     }
+    let pref_control = use_context::<ModelPreferenceControl>();
+    // Hydrate once only after capabilities are Ready, the principal is resolved, and the active
+    // v2 catalog is Ready (failed loads leave `hydrated == false` so retries can hydrate).
+    Effect::new(move |_| {
+        let caps_ready = caps.is_none_or(|c| {
+            c.status.get() == crate::runtime_capabilities::RuntimeCapabilitiesStatus::Ready
+        });
+        let principal_ready = pref_control.is_some_and(ModelPreferenceControl::principal_ready);
+        let principal_error = pref_control.is_some_and(ModelPreferenceControl::principal_error);
+        if state.hydrated.get()
+            || state.selected.get().is_some()
+            || state.repick.get()
+            || !caps_ready
+            || !state.supports_explicit.get()
+            || state.status.get() != CatalogStatus::Ready
+        {
+            return;
+        }
+        if let Some(pref_control) = pref_control {
+            if principal_error {
+                if state.pending_hydration.get_untracked() {
+                    state.repick.set(true);
+                }
+                state.mark_hydrated();
+                return;
+            }
+            if !principal_ready {
+                return;
+            }
+            state.hydrate_from_preference(pref_control.load_untracked());
+        } else {
+            state.mark_hydrated();
+        }
+    });
     let picker_value = RwSignal::new(
         state
             .selected
@@ -814,7 +988,11 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
                                     id=dom_id
                                     value=value
                                     label=label
-                                    disabled=Signal::derive(move || entry_disabled || !supports.get())
+                                    disabled=Signal::derive(move || {
+                                        entry_disabled
+                                            || !supports.get()
+                                            || state.status.get() != CatalogStatus::Ready
+                                    })
                                 >
                                     <strong>{name}</strong>
                                     <small>{move || summary_choice.with_value(|c| choice_summary(i18n.get_locale(), c))}</small>
@@ -1454,5 +1632,92 @@ mod tests {
             picker_catalog_flags(false, Some(sdk_ready), Some(bridge_unproven)),
             (false, false, true)
         );
+    }
+
+    #[test]
+    fn v2_hydration_loading_freeze_guard_and_rebind_semantics() {
+        Owner::new().with(|| {
+            let entry = entry();
+            let expected = selection_v2(&entry).expect("enabled");
+            let supports = RwSignal::new(true);
+            let agent = RwSignal::new(Some(BotId::new("builtin-a")));
+            let composer = ModelComposerV2::new_for_channel(
+                Signal::derive(move || supports.get()),
+                Signal::derive(move || agent.get()),
+            );
+
+            // Pending hydration blocks built-in sends while Loading, but not remote-only channels.
+            composer.pending_hydration.set(true);
+            assert_eq!(composer.selection_status(), ModelSelectionStatus::Loading);
+            assert_eq!(composer.freeze_channel(), Err(ApiError::Conflict));
+            composer.status.set(CatalogStatus::Failed);
+            assert_eq!(
+                composer.selection_status(),
+                ModelSelectionStatus::DirectoryFailed
+            );
+            supports.set(false);
+            assert_eq!(
+                composer.selection_status(),
+                ModelSelectionStatus::AgentDefault
+            );
+            assert_eq!(composer.freeze_channel(), Ok(None));
+
+            // Exact V2 preference hydrates to live entry revision.
+            supports.set(true);
+            composer.install(vec![choice(&entry)]);
+            composer.hydrate_from_preference(Some(PreferredModel::V2 {
+                source: expected.source(),
+                connection_id: expected.connection_id().to_owned(),
+                model_id: expected.model_id().to_owned(),
+            }));
+            assert_eq!(composer.freeze(), Some(expected.clone()));
+            assert_eq!(composer.freeze_channel(), Ok(Some(expected.clone())));
+
+            // Direct freeze() refuses while catalog is Loading (prevents stale send on refresh).
+            composer.status.set(CatalogStatus::Loading);
+            assert_eq!(composer.freeze(), None);
+            composer.status.set(CatalogStatus::Ready);
+
+            // Smooth rebind on explicit local built-in switch works even from a transient remote
+            // state; unconfirmed drift still fails.
+            agent.set(Some(BotId::new("builtin-b")));
+            assert_eq!(composer.freeze_channel(), Err(ApiError::Conflict));
+            supports.set(false);
+            composer.rebind_local_agent(Some(BotId::new("builtin-b")));
+            assert_eq!(composer.freeze_channel(), Err(ApiError::Conflict));
+            supports.set(true);
+            assert_eq!(composer.freeze_channel(), Ok(Some(expected)));
+
+            // Missing V2 preference sets repick = true rather than falling back to AgentDefault.
+            let missing = ModelComposerV2::new_for_channel(
+                Signal::derive(|| true),
+                Signal::derive(|| Some(BotId::new("builtin-a"))),
+            );
+            missing.pending_hydration.set(true);
+            missing.install(vec![choice(&entry)]);
+            missing.hydrate_from_preference(Some(PreferredModel::V2 {
+                source: ModelSelectionIntentSource::SdkGateway,
+                connection_id: "01234567-89ab-4def-8123-456789abcdef".to_owned(),
+                model_id: "sdk_gateway:01234567-89ab-4def-8123-456789abcdef:missing".to_owned(),
+            }));
+            assert!(missing.repick.get_untracked());
+            assert_eq!(
+                missing.selection_status(),
+                ModelSelectionStatus::Unavailable
+            );
+            assert_eq!(missing.freeze_channel(), Err(ApiError::Conflict));
+
+            // V1 Custom preference also hydrates cleanly against v2 catalog.
+            let v1_match = ModelComposerV2::new_for_channel(
+                Signal::derive(|| true),
+                Signal::derive(|| Some(BotId::new("builtin-a"))),
+            );
+            v1_match.pending_hydration.set(true);
+            v1_match.install(vec![choice(&entry)]);
+            v1_match.hydrate_from_preference(Some(PreferredModel::V1 {
+                connection_id: entry.connection_id.clone(),
+            }));
+            assert_eq!(v1_match.freeze(), selection_v2(&entry));
+        });
     }
 }
