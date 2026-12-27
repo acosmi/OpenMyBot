@@ -225,12 +225,22 @@ pub(crate) fn compute_drag_width(
     }
 }
 
-/// Active pointer drag state (only `Some` while user is dragging a seam).
+/// Active pointer drag state (only `Some` while a seam press/drag is active).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ActiveDrag {
     side: ResizeSide,
     start_x: f64,
     start_width: f64,
+    start_eff: EffectiveLayoutWidths,
+    moved: bool,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+const DRAG_THRESHOLD_PX: f64 = 3.0;
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn crosses_drag_threshold(start_x: f64, client_x: f64) -> bool {
+    (client_x - start_x).abs() >= DRAG_THRESHOLD_PX
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -286,8 +296,8 @@ impl LayoutWidthsControl {
         Effect::new(move |_| {
             let eff = self.effective();
             apply_css_vars(eff);
-            // Cancel an active drag cleanly if shrinking crossed a breakpoint into Sheet mode.
-            if let Some(side) = self.dragging.get_untracked() {
+            // Cancel an active press/drag cleanly if shrinking crossed a breakpoint into Sheet mode.
+            if let Some(side) = self.active_drag.get_untracked().map(|drag| drag.side) {
                 let valid = match side {
                     ResizeSide::Sidebar => eff.show_sidebar_handle,
                     ResizeSide::ThirdPane => eff.show_third_handle,
@@ -297,6 +307,7 @@ impl LayoutWidthsControl {
                 }
             }
         });
+        on_cleanup(move || self.cancel_drag());
 
         #[cfg(target_arch = "wasm32")]
         {
@@ -406,23 +417,32 @@ impl LayoutWidthsControl {
             side,
             start_x: client_x,
             start_width,
+            start_eff: eff,
+            moved: false,
         }));
-        self.dragging.set(Some(side));
 
         #[cfg(target_arch = "wasm32")]
         if let Some(window) = web_sys::window() {
             let on_move = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(
                 move |ev: web_sys::PointerEvent| {
-                    let Some(drag) = self.active_drag.try_get_untracked().flatten() else {
+                    let Some(mut drag) = self.active_drag.try_get_untracked().flatten() else {
                         return;
                     };
-                    let eff = self.effective_untracked();
+                    let client_x = f64::from(ev.client_x());
+                    if !drag.moved {
+                        if !crosses_drag_threshold(drag.start_x, client_x) {
+                            return;
+                        }
+                        drag.moved = true;
+                        self.active_drag.try_set(Some(drag));
+                        self.dragging.try_set(Some(drag.side));
+                    }
                     let next = compute_drag_width(
                         drag.side,
                         drag.start_x,
                         drag.start_width,
-                        f64::from(ev.client_x()),
-                        eff,
+                        client_x,
+                        drag.start_eff,
                     );
                     self.stored.update(|stored| match drag.side {
                         ResizeSide::Sidebar => stored.sidebar_w = Some(next),
@@ -433,7 +453,12 @@ impl LayoutWidthsControl {
             );
             let on_end = Closure::<dyn FnMut(web_sys::PointerEvent)>::new(
                 move |_: web_sys::PointerEvent| {
-                    if self.active_drag.try_get_untracked().flatten().is_some() {
+                    if self
+                        .active_drag
+                        .try_get_untracked()
+                        .flatten()
+                        .is_some_and(|drag| drag.moved)
+                    {
                         persist_stored_widths(self.stored.get_untracked());
                     }
                     self.cancel_drag();
@@ -599,7 +624,14 @@ pub(crate) fn ResizeBackdrop() -> impl IntoView {
                 class="ob-resize-backdrop"
                 aria-hidden="true"
                 on:pointerup=move |_| {
-                    persist_stored_widths(control.stored.get_untracked());
+                    if control
+                        .active_drag
+                        .try_get_untracked()
+                        .flatten()
+                        .is_some_and(|drag| drag.moved)
+                    {
+                        persist_stored_widths(control.stored.get_untracked());
+                    }
                     control.cancel_drag();
                 }
             />
@@ -757,5 +789,19 @@ mod tests {
         assert_eq!(sb, 298.0);
         let tp = compute_drag_width(ResizeSide::ThirdPane, 900.0, 489.6, 850.0, eff);
         assert!((tp - 539.6).abs() < 0.01);
+
+        // Micro-jitter stays below DRAG_THRESHOLD_PX so click/dblclick stay unobstructed.
+        assert!(!crosses_drag_threshold(300.0, 300.0));
+        assert!(!crosses_drag_threshold(300.0, 302.5));
+        assert!(crosses_drag_threshold(300.0, 303.0));
+        assert!(crosses_drag_threshold(300.0, 297.0));
+
+        // Using frozen start_eff prevents a one-way ratchet when dragging left then back right
+        // under a budget-clamped Zone 4 width (1280px, sidebar=420, third=None -> 376).
+        let start_eff = compute_effective_widths(1280.0, true, true, false, Some(420.0), None);
+        let left = compute_drag_width(ResizeSide::Sidebar, 472.0, 420.0, 432.0, start_eff);
+        assert_eq!(left, 380.0);
+        let back_right = compute_drag_width(ResizeSide::Sidebar, 472.0, 420.0, 472.0, start_eff);
+        assert_eq!(back_right, 420.0);
     }
 }
