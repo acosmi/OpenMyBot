@@ -292,11 +292,12 @@ impl RailShortcutsControl {
         control
     }
 
-    pub(crate) fn toggle(self, id: RailShortcutId) {
-        let mut next = self.shortcuts.get_untracked();
+    pub(crate) fn toggle(self, id: RailShortcutId, admin_visible: bool, is_desktop: bool) {
+        let mut next =
+            visible_rail_shortcuts(&self.shortcuts.get_untracked(), admin_visible, is_desktop);
         if let Some(pos) = next.iter().position(|existing| *existing == id) {
             next.remove(pos);
-        } else if next.len() < MAX_RAIL_SHORTCUTS {
+        } else if id.is_authorized(admin_visible, is_desktop) && next.len() < MAX_RAIL_SHORTCUTS {
             next.push(id);
         }
         save_rail_shortcuts_storage(&next);
@@ -304,43 +305,31 @@ impl RailShortcutsControl {
     }
 
     pub(crate) fn move_up(self, id: RailShortcutId, admin_visible: bool, is_desktop: bool) {
-        let mut next = self.shortcuts.get_untracked();
-        let visible = visible_rail_shortcuts(&next, admin_visible, is_desktop);
-        let Some(vis_idx) = visible.iter().position(|item| *item == id) else {
+        let mut next =
+            visible_rail_shortcuts(&self.shortcuts.get_untracked(), admin_visible, is_desktop);
+        let Some(vis_idx) = next.iter().position(|item| *item == id) else {
             return;
         };
         if vis_idx == 0 {
             return;
         }
-        let prev_id = visible[vis_idx - 1];
-        if let (Some(a), Some(b)) = (
-            next.iter().position(|item| *item == id),
-            next.iter().position(|item| *item == prev_id),
-        ) {
-            next.swap(a, b);
-            save_rail_shortcuts_storage(&next);
-            self.shortcuts.set(next);
-        }
+        next.swap(vis_idx, vis_idx - 1);
+        save_rail_shortcuts_storage(&next);
+        self.shortcuts.set(next);
     }
 
     pub(crate) fn move_down(self, id: RailShortcutId, admin_visible: bool, is_desktop: bool) {
-        let mut next = self.shortcuts.get_untracked();
-        let visible = visible_rail_shortcuts(&next, admin_visible, is_desktop);
-        let Some(vis_idx) = visible.iter().position(|item| *item == id) else {
+        let mut next =
+            visible_rail_shortcuts(&self.shortcuts.get_untracked(), admin_visible, is_desktop);
+        let Some(vis_idx) = next.iter().position(|item| *item == id) else {
             return;
         };
-        if vis_idx + 1 >= visible.len() {
+        if vis_idx + 1 >= next.len() {
             return;
         }
-        let next_id = visible[vis_idx + 1];
-        if let (Some(a), Some(b)) = (
-            next.iter().position(|item| *item == id),
-            next.iter().position(|item| *item == next_id),
-        ) {
-            next.swap(a, b);
-            save_rail_shortcuts_storage(&next);
-            self.shortcuts.set(next);
-        }
+        next.swap(vis_idx, vis_idx + 1);
+        save_rail_shortcuts_storage(&next);
+        self.shortcuts.set(next);
     }
 
     pub(crate) fn reset_defaults(self) {
@@ -394,9 +383,9 @@ pub(crate) fn RailShortcutsEditor(#[prop(optional)] close_on_navigate: bool) -> 
                     let selected_pos = Signal::derive(move || {
                         visible_selected.get().iter().position(|item| *item == id)
                     });
-                    let total_selected = Signal::derive(move || control.shortcuts.get().len());
                     let check_disabled = Signal::derive(move || {
-                        selected_pos.get().is_none() && total_selected.get() >= MAX_RAIL_SHORTCUTS
+                        selected_pos.get().is_none()
+                            && visible_selected.get().len() >= MAX_RAIL_SHORTCUTS
                     });
                     let can_move_up =
                         Signal::derive(move || selected_pos.get().is_some_and(|pos| pos > 0));
@@ -412,7 +401,9 @@ pub(crate) fn RailShortcutsEditor(#[prop(optional)] close_on_navigate: bool) -> 
                                     type="checkbox"
                                     prop:checked=move || selected_pos.get().is_some()
                                     disabled=move || check_disabled.get()
-                                    on:change=move |_| control.toggle(id)
+                                    on:change=move |_| {
+                                        control.toggle(id, account.admin_visible.get_untracked(), is_desktop);
+                                    }
                                 />
                                 <IconView icon=id.icon() size=IconSize::Inline />
                                 <span>{move || id.label(i18n.get_locale())}</span>
@@ -835,13 +826,46 @@ mod tests {
                 control.shortcuts.get_untracked(),
                 vec![RailShortcutId::Approvals, RailShortcutId::Skills]
             );
-            control.toggle(RailShortcutId::Approvals);
-            control.toggle(RailShortcutId::Skills);
+            control.toggle(RailShortcutId::Approvals, true, true);
+            control.toggle(RailShortcutId::Skills, true, true);
             assert!(control.shortcuts.get_untracked().is_empty());
             assert_eq!(
                 serialize_rail_shortcuts(&control.shortcuts.get_untracked()),
                 "[]"
             );
+
+            // Hidden unauthorized shortcuts in storage must not deadlock the 6-slot cap.
+            control.shortcuts.set(vec![
+                RailShortcutId::Approvals,
+                RailShortcutId::Skills,
+                RailShortcutId::Agents,
+                RailShortcutId::Models,
+                RailShortcutId::Computers,
+                RailShortcutId::Playground,
+            ]);
+            control.toggle(RailShortcutId::Memory, false, true);
+            control.toggle(RailShortcutId::ConnectedAccounts, false, true);
+            assert_eq!(
+                control.shortcuts.get_untracked(),
+                vec![
+                    RailShortcutId::Approvals,
+                    RailShortcutId::Skills,
+                    RailShortcutId::Agents,
+                    RailShortcutId::Models,
+                    RailShortcutId::Memory,
+                    RailShortcutId::ConnectedAccounts,
+                ]
+            );
+            // Unauthorized item cannot be pinned while non-admin.
+            control.toggle(RailShortcutId::Approvals, false, true);
+            control.toggle(RailShortcutId::Computers, false, true);
+            assert!(
+                !control
+                    .shortcuts
+                    .get_untracked()
+                    .contains(&RailShortcutId::Computers)
+            );
+
             control.reset_defaults();
             assert_eq!(
                 control.shortcuts.get_untracked(),
