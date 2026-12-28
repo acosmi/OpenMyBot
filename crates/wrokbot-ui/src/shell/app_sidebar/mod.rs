@@ -11,6 +11,7 @@ use leptos_router::hooks::use_location;
 
 use crate::api::desktop_transport::is_tauri_host;
 use crate::features::admin::server_only_admin_surfaces_visible;
+use crate::features::agents::use_new_bot_modal;
 use crate::features::computer::workspace::is_workbench_route;
 use crate::features::layout::tab_current;
 use crate::i18n::{t, t_string, use_i18n};
@@ -48,8 +49,10 @@ pub fn AppSidebar() -> impl IntoView {
     let sidebar = use_sidebar();
     let is_compact = Signal::derive(move || sidebar.viewport() == SidebarViewport::Compact);
     let account = use_shell_account();
+    let new_bot_modal = use_new_bot_modal();
     let search_open = RwSignal::new(false);
     let search = RwSignal::new(String::new());
+    let show_archived = RwSignal::new(false);
     let is_desktop = is_tauri_host();
     let show_channels = !is_desktop;
     let mode_location = location.clone();
@@ -76,36 +79,69 @@ pub fn AppSidebar() -> impl IntoView {
                 // (on Server Web) and expanded Bot chevrons persist across route navigation.
                 <div class="ob-sidebar-group" hidden=move || mode.get() != SidebarMode::Chat>
                     <div class="ob-sidebar-top-actions">
-                        <a class="ob-sidebar-new-btn" href="/">
-                            <IconView icon=Icon::Plus size=IconSize::Inline />
-                            <span>
-                                {move || if is_desktop {
-                                    t_string!(i18n, shell.new_bot)
-                                } else {
-                                    t_string!(i18n, shell.nav_chat)
-                                }}
-                            </span>
-                        </a>
+                        {if is_desktop {
+                            view! {
+                                <button
+                                    type="button"
+                                    class="ob-sidebar-new-btn"
+                                    on:click=move |_| new_bot_modal.open()
+                                >
+                                    <IconView icon=Icon::Plus size=IconSize::Inline />
+                                    <span>{move || t_string!(i18n, shell.new_bot)}</span>
+                                </button>
+                            }
+                            .into_any()
+                        } else {
+                            view! {
+                                <a class="ob-sidebar-new-btn" href="/">
+                                    <IconView icon=Icon::Plus size=IconSize::Inline />
+                                    <span>{move || t_string!(i18n, shell.nav_chat)}</span>
+                                </a>
+                            }
+                            .into_any()
+                        }}
                         <button
                             class="ob-sidebar-search-toggle"
                             type="button"
                             aria-label=move || t_string!(i18n, shell.search_toggle).to_owned()
                             aria-expanded=move || search_open.get().to_string()
                             aria-controls="sidebar-search-panel"
-                            on:click=move |_| search_open.update(|open| *open = !*open)
+                            on:click=move |_| {
+                                let next = !search_open.get_untracked();
+                                search_open.set(next);
+                                if !next {
+                                    search.set(String::new());
+                                    show_archived.set(false);
+                                }
+                            }
                         >
                             <IconView icon=Icon::Search size=IconSize::Inline />
                         </button>
                     </div>
-                    <div id="sidebar-search-panel" hidden=move || !search_open.get()>
+                    <div
+                        id="sidebar-search-panel"
+                        class="ob-sidebar-search-panel"
+                        hidden=move || !search_open.get()
+                    >
                         <Input
                             value=search
                             input_type=InputType::Search
                             aria_label=move || t_string!(i18n, channels.search_label).to_owned()
                             placeholder=move || t_string!(i18n, channels.search_placeholder)
                         />
+                        {is_desktop.then(|| view! {
+                            <button
+                                type="button"
+                                class="ob-sidebar-new-btn ob-sidebar-archive-toggle"
+                                aria-pressed=move || show_archived.get().to_string()
+                                on:click=move |_| show_archived.update(|v| *v = !*v)
+                            >
+                                <IconView icon=Icon::Archive size=IconSize::Inline />
+                                <span>{move || t!(i18n, shell.archived_bots)}</span>
+                            </button>
+                        })}
                     </div>
-                    <SidebarAssistants search />
+                    <SidebarAssistants search show_archived />
                     {show_channels.then(|| view! { <SidebarChannels search /> })}
                 </div>
 

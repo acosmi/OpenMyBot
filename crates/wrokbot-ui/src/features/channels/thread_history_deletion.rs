@@ -110,6 +110,20 @@ impl DeletionSession {
         )
     }
 
+    const fn show_submit_for_phase(phase: Option<DeletionPhase>) -> bool {
+        matches!(
+            phase,
+            Some(
+                DeletionPhase::Confirm
+                    | DeletionPhase::Submitting
+                    | DeletionPhase::Pending
+                    | DeletionPhase::ReconciliationRequired
+                    | DeletionPhase::Conflict
+                    | DeletionPhase::Failed
+            )
+        )
+    }
+
     #[cfg(any(target_arch = "wasm32", test))]
     fn apply_result(
         &mut self,
@@ -252,11 +266,13 @@ pub(crate) fn ThreadHistoryDeletionDialog() -> AnyView {
 fn thread_history_deletion_body(control: ThreadHistoryDeletionControl) -> AnyView {
     let i18n = use_i18n();
     #[cfg(target_arch = "wasm32")]
+    let dialog_owner = Owner::current();
+    #[cfg(target_arch = "wasm32")]
     let bot_work = use_bot_work();
     #[cfg(target_arch = "wasm32")]
     let observed_runs = expect_context::<ObservedRunDirectory>();
 
-    let submit = move |_| {
+    let submit = UnsyncCallback::new(move |_| {
         let Some(current) = control.session.get_untracked() else {
             return;
         };
@@ -276,7 +292,7 @@ fn thread_history_deletion_body(control: ThreadHistoryDeletionControl) -> AnyVie
         #[cfg(target_arch = "wasm32")]
         {
             let thread_id = target.thread_id().clone();
-            leptos::task::spawn_local_scoped_with_cancellation(async move {
+            let task = async move {
                 let result = delete_thread_history(thread_id.clone(), request_id).await;
                 let mut post_action = DeletionPostAction::None;
                 let mut applied = false;
@@ -320,13 +336,20 @@ fn thread_history_deletion_body(control: ThreadHistoryDeletionControl) -> AnyVie
                     }
                     DeletionPostAction::None => {}
                 }
-            });
+            };
+            // Spawn under the stable dialog owner rather than the button click owner so reactive
+            // footer updates cannot dispose and abort the in-flight deletion request.
+            if let Some(owner) = &dialog_owner {
+                owner.with(|| leptos::task::spawn_local_scoped_with_cancellation(task));
+            } else {
+                leptos::task::spawn_local(task);
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = (epoch, target, request_id);
         }
-    };
+    });
 
     let busy = Signal::derive(move || {
         control.session.with(|s| {
@@ -334,15 +357,10 @@ fn thread_history_deletion_body(control: ThreadHistoryDeletionControl) -> AnyVie
                 .is_some_and(|s| s.phase == DeletionPhase::Submitting)
         })
     });
-    let show_submit = Signal::derive(move || {
-        control.session.with(|s| {
-            s.as_ref().is_some_and(|s| {
-                !matches!(
-                    s.phase,
-                    DeletionPhase::Cleared | DeletionPhase::NotFound { .. }
-                )
-            })
-        })
+    let show_submit = Memo::new(move |_| {
+        DeletionSession::show_submit_for_phase(
+            control.session.with(|s| s.as_ref().map(|s| s.phase)),
+        )
     });
 
     view! {
@@ -394,37 +412,32 @@ fn thread_history_deletion_body(control: ThreadHistoryDeletionControl) -> AnyVie
                     }
                 }}
             </Button>
-            {move || {
-                show_submit.get().then(|| {
-                    view! {
-                        <Button
-                            variant=ButtonVariant::DangerText
-                            size=ButtonSize::Medium
-                            disabled=busy
-                            loading=busy
-                            on_activate=submit
-                        >
-                            {move || {
-                                let phase = control
-                                    .session
-                                    .with(|s| s.as_ref().map(|s| s.phase));
-                                match phase {
-                                    Some(DeletionPhase::Pending) => {
-                                        t_string!(i18n, thread_deletion.continue_action).to_owned()
-                                    }
-                                    Some(
-                                        DeletionPhase::ReconciliationRequired
-                                        | DeletionPhase::Conflict
-                                        | DeletionPhase::Failed,
-                                    ) => t_string!(i18n, common.retry).to_owned(),
-                                    _ => t_string!(i18n, thread_deletion.confirm_action).to_owned(),
-                                }
-                            }}
-                        </Button>
-                    }
-                    .into_any()
-                })
-            }}
+            <Show when=move || show_submit.get()>
+                <Button
+                    variant=ButtonVariant::DangerText
+                    size=ButtonSize::Medium
+                    disabled=busy
+                    loading=busy
+                    on_activate=submit
+                >
+                    {move || {
+                        let phase = control
+                            .session
+                            .with(|s| s.as_ref().map(|s| s.phase));
+                        match phase {
+                            Some(DeletionPhase::Pending) => {
+                                t_string!(i18n, thread_deletion.continue_action).to_owned()
+                            }
+                            Some(
+                                DeletionPhase::ReconciliationRequired
+                                | DeletionPhase::Conflict
+                                | DeletionPhase::Failed,
+                            ) => t_string!(i18n, common.retry).to_owned(),
+                            _ => t_string!(i18n, thread_deletion.confirm_action).to_owned(),
+                        }
+                    }}
+                </Button>
+            </Show>
         </DialogFooter>
     }
     .into_any()
@@ -554,5 +567,33 @@ mod tests {
             }
         );
         assert!(!after_202.can_submit());
+    }
+
+    #[test]
+    fn submit_button_remains_mounted_across_submitting_and_hides_only_on_terminal_phases() {
+        for phase in [
+            DeletionPhase::Confirm,
+            DeletionPhase::Submitting,
+            DeletionPhase::Pending,
+            DeletionPhase::ReconciliationRequired,
+            DeletionPhase::Conflict,
+            DeletionPhase::Failed,
+        ] {
+            assert!(DeletionSession::show_submit_for_phase(Some(phase)));
+        }
+        assert!(!DeletionSession::show_submit_for_phase(Some(
+            DeletionPhase::Cleared
+        )));
+        assert!(!DeletionSession::show_submit_for_phase(Some(
+            DeletionPhase::NotFound {
+                after_accepted: false,
+            }
+        )));
+        assert!(!DeletionSession::show_submit_for_phase(Some(
+            DeletionPhase::NotFound {
+                after_accepted: true,
+            }
+        )));
+        assert!(!DeletionSession::show_submit_for_phase(None));
     }
 }
