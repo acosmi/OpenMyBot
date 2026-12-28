@@ -10,10 +10,10 @@
       "sha256": "f46144a1d90f176785620a6c7945365760bccf00bdf712a7bc614b341f454d7e"
     },
     {
-      "source": "artifacts/wrok-bot-3d/output/gui-logo/wrok-bot-logo-static.png",
+      "source": "Official 2026-12-28 Wrok Bot brand icon static squircle export (512x512 RGBA)",
       "file": "wrok-bot-motion-still.png",
-      "bytes": 121384,
-      "sha256": "6fabb3c4c8428b0abb101ecab061dddc5b10ece04366bf35385df88da9353e79"
+      "bytes": 184777,
+      "sha256": "1ed05c99cae62883e2d4630c14a60e8711f6142d1ff7a2320f2b5cc1cf67cc93"
     }
   ]
 }
