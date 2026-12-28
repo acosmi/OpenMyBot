@@ -19,14 +19,12 @@ pub(crate) enum ComposerModel {
     /// Channel entries using only the v1 run model selection (design gallery only).
     #[cfg(feature = "design-gallery")]
     Run(ModelComposer),
-    /// Channel entries that switch dynamically from v1 to multi-source v2 when `use_v2` is true.
+    /// Entries that switch dynamically from v1 to multi-source v2 when `use_v2` is true.
     Channel {
         v1: ModelComposer,
         v2: ModelComposerV2,
         use_v2: Signal<bool>,
     },
-    /// The direct assistant: explicit v2 catalog selection of `SubmitThreadInput`.
-    Direct(ModelComposerV2),
 }
 
 /// One composer action button.
@@ -56,16 +54,6 @@ pub(crate) fn choice_notices(
                 v1.status_notices(i18n, locked)
             }
         }
-        ComposerModel::Direct(model) => (!model.supports_explicit.get())
-            .then(|| {
-                SlotNotice::new(
-                    NoticeTone::Caution,
-                    t_string!(i18n, bot_work.remote_assistant_unsupported),
-                )
-                .blocking()
-            })
-            .into_iter()
-            .collect(),
     };
     if skills.invalid.get() {
         notices.push(SlotNotice::new(
@@ -139,7 +127,6 @@ pub(crate) fn ComposerControls(
                     </Show>
                 }
                 .into_any(),
-                ComposerModel::Direct(model) => view! { <ModelPickerV2 state=model disabled/> }.into_any(),
             }}
             <SkillPicker state=skills disabled/>
             {take_over.map(|(visible, take_over)| view! {

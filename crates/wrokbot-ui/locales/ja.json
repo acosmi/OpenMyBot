@@ -308,7 +308,7 @@
     "hidden_help": "あなたにのみ非表示になっています。ここから開いて元に戻せます。",
     "hidden_badge": "非表示",
     "action_error": "アシスタントの操作を完了できませんでした。",
-    "start_channel": "チャンネルを開始",
+    "start_channel": "会話を開始",
     "duplicate": "複製",
     "hide": "非表示にする",
     "unhide": "再表示",

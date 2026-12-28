@@ -3,7 +3,7 @@
 use leptos::prelude::*;
 use openmybot_contracts::agent::{AgentProfile as AgentProfileDto, AgentVisibility};
 
-use crate::api::channel_new_href;
+use crate::api::bot_chat_href;
 #[cfg(target_arch = "wasm32")]
 use crate::api::{delete_agent, duplicate_agent, load_agent_with_abort_signal, set_agent_hidden};
 use crate::i18n::{t, t_string, use_i18n};
@@ -164,7 +164,7 @@ pub fn AgentProfilePanel(
             let delete_id = StoredValue::new(current.id.clone());
             #[cfg(not(target_arch = "wasm32"))]
             let _ = (duplicate_id, hide_id, delete_id);
-            let start_href = channel_new_href(start_id.as_str())
+            let start_href = bot_chat_href(start_id.as_str())
                 .expect("server Agent id must be route-safe");
             let delete_name = StoredValue::new(name.clone());
             view! {

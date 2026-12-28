@@ -296,41 +296,20 @@ pub(crate) struct ModelComposerV2 {
     open: RwSignal<bool>,
     /// Whether the current assistant supports an explicit local model selection.
     pub(crate) supports_explicit: Signal<bool>,
-    /// Channel entries allow choosing "Agent default" (`None`); direct-Bot requires an explicit entry.
-    allow_agent_default: bool,
-    /// Current target agent (present for channel entries to detect agent drift).
-    agent: Option<Signal<Option<BotId>>>,
-    /// Agent bound when the user picked the explicit model (channel entries).
+    /// Current target agent used to detect agent drift across send entries.
+    agent: Signal<Option<BotId>>,
+    /// Agent bound when the user picked the explicit model.
     selected_agent: RwSignal<Option<BotId>>,
     request_epoch: RwSignal<u64>,
 }
 
 impl ModelComposerV2 {
-    /// Build the composer for the direct-Bot (`/bot`) entry, where an explicit selection is required.
+    /// Build the unified multi-source v2 composer shared by `/`, `/bot`, `/channel/new`, and
+    /// `/channel/:id`, where `"Agent default"` (`None`) is allowed alongside explicit multi-source
+    /// v2 selections.
     ///
     /// The catalog is read when the picker is mounted, not here: a conversation that never shows
     /// the picker must not issue a catalog request.
-    pub(crate) fn new(supports_explicit: Signal<bool>) -> Self {
-        let has_stored = use_context::<ModelPreferenceControl>()
-            .is_some_and(ModelPreferenceControl::has_stored_preference);
-        Self {
-            selected: RwSignal::new(None),
-            repick: RwSignal::new(false),
-            pending_hydration: RwSignal::new(has_stored),
-            hydrated: RwSignal::new(false),
-            choices: RwSignal::new(Vec::new()),
-            status: RwSignal::new(CatalogStatus::Idle),
-            open: RwSignal::new(false),
-            supports_explicit,
-            allow_agent_default: false,
-            agent: None,
-            selected_agent: RwSignal::new(None),
-            request_epoch: RwSignal::new(0),
-        }
-    }
-
-    /// Build the composer for channel entries (`/`, `/channel/new`, `/channel/:id`), where
-    /// `"Agent default"` (`None`) is allowed alongside explicit multi-source v2 selections.
     pub(crate) fn new_for_channel(
         supports_explicit: Signal<bool>,
         agent: Signal<Option<BotId>>,
@@ -346,8 +325,7 @@ impl ModelComposerV2 {
             status: RwSignal::new(CatalogStatus::Idle),
             open: RwSignal::new(false),
             supports_explicit,
-            allow_agent_default: true,
-            agent: Some(agent),
+            agent,
             selected_agent: RwSignal::new(None),
             request_epoch: RwSignal::new(0),
         }
@@ -434,29 +412,7 @@ impl ModelComposerV2 {
         self.status.set(CatalogStatus::Ready);
     }
 
-    /// The frozen selection the next direct-Bot submission must carry.
-    ///
-    /// A submission without a selection is refused by the Server, so a missing choice is a
-    /// visible refusal rather than a silently downgraded request. A remote assistant cannot carry
-    /// an explicit local model selection at all, so it never freezes one.
-    pub(crate) fn freeze(self) -> Option<RunModelSelectionV2> {
-        if !self.supports_explicit.get_untracked()
-            || self.repick.get_untracked()
-            || self.pending_hydration.get_untracked()
-            || self.status.get_untracked() != CatalogStatus::Ready
-        {
-            return None;
-        }
-        let selected = self.selected.get_untracked()?;
-        let present = self.choices.with_untracked(|choices| {
-            choices
-                .iter()
-                .any(|choice| choice.selection.as_ref() == Some(&selected))
-        });
-        present.then_some(selected)
-    }
-
-    /// Freeze the channel entry's selection.
+    /// Freeze the entry's selection.
     ///
     /// Returns `Ok(None)` for `"Agent default"`, `Ok(Some(v2))` for a ready matching catalog
     /// entry, and `Err(ApiError::Conflict)` if a previously chosen entry became unavailable
@@ -479,9 +435,7 @@ impl ModelComposerV2 {
         if !self.supports_explicit.get_untracked() {
             return Err(ApiError::Conflict);
         }
-        if let Some(agent) = self.agent
-            && self.selected_agent.get_untracked() != agent.get_untracked()
-        {
+        if self.selected_agent.get_untracked() != self.agent.get_untracked() {
             return Err(ApiError::Conflict);
         }
         if self.status.get_untracked() != CatalogStatus::Ready {
@@ -498,7 +452,7 @@ impl ModelComposerV2 {
         Ok(Some(selection))
     }
 
-    /// Reactive selection status for channel entries (mirrors `ModelComposer::selection_status`).
+    /// Reactive selection status (mirrors `ModelComposer::selection_status`).
     pub(crate) fn selection_status(self) -> ModelSelectionStatus {
         let selection = self.selected.get();
         let repick = self.repick.get();
@@ -506,7 +460,7 @@ impl ModelComposerV2 {
         let status = self.status.get();
         let supports_explicit = self.supports_explicit.get();
         let selected_agent = self.selected_agent.get();
-        let current_agent = self.agent.map(|agent| agent.get());
+        let current_agent = self.agent.get();
         self.choices.with(|choices| {
             classify_channel_selection_with_hydration(
                 status,
@@ -516,7 +470,7 @@ impl ModelComposerV2 {
                 pending_hydration,
                 supports_explicit,
                 selected_agent.as_ref(),
-                current_agent.as_ref().and_then(Option::as_ref),
+                current_agent.as_ref(),
             )
         })
     }
@@ -588,9 +542,7 @@ impl ModelComposerV2 {
         });
         if let Some(selection) = matched {
             self.selected.set(Some(selection));
-            if let Some(agent) = self.agent {
-                self.selected_agent.set(agent.get_untracked());
-            }
+            self.selected_agent.set(self.agent.get_untracked());
             self.repick.set(false);
         } else {
             self.repick.set(true);
@@ -656,7 +608,7 @@ impl ModelComposerV2 {
 
     /// Apply the value emitted by a catalog option without split-parsing or rebuilding its selection.
     fn choose(self, value: &str) {
-        if self.allow_agent_default && value == AGENT_DEFAULT_VALUE {
+        if value == AGENT_DEFAULT_VALUE {
             self.clear();
             self.mark_hydrated();
             if let Some(pref_control) = use_context::<ModelPreferenceControl>() {
@@ -679,9 +631,7 @@ impl ModelComposerV2 {
                 pref_control.save_v2(&chosen);
             }
             self.selected.set(Some(chosen));
-            if let Some(agent) = self.agent {
-                self.selected_agent.set(agent.get_untracked());
-            }
+            self.selected_agent.set(self.agent.get_untracked());
             self.repick.set(false);
             self.mark_hydrated();
         }
@@ -840,20 +790,13 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
         if disabled.get() {
             state.open.set(false);
         }
-        let next_value = if state.allow_agent_default {
-            match state.selection_status() {
-                ModelSelectionStatus::AgentDefault => Some(AGENT_DEFAULT_VALUE.to_owned()),
-                ModelSelectionStatus::Ready => state
-                    .selected
-                    .get()
-                    .map(|selection| selection_key(&selection)),
-                _ => None,
-            }
-        } else {
-            state
+        let next_value = match state.selection_status() {
+            ModelSelectionStatus::AgentDefault => Some(AGENT_DEFAULT_VALUE.to_owned()),
+            ModelSelectionStatus::Ready => state
                 .selected
                 .get()
-                .map(|selection| selection_key(&selection))
+                .map(|selection| selection_key(&selection)),
+            _ => None,
         };
         picker_value.set(next_value);
     });
@@ -864,16 +807,8 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
             state.choose(&value);
         }
     });
-    let select_id = if state.allow_agent_default {
-        "run-model-picker-v2"
-    } else {
-        "bot-model-picker"
-    };
-    let item_prefix = if state.allow_agent_default {
-        "run-model-v2"
-    } else {
-        "bot-model"
-    };
+    let select_id = "run-model-picker-v2";
+    let item_prefix = "run-model-v2";
 
     let picker_header = view! {
         <div class="ob-picker-header">
@@ -914,80 +849,43 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
             >
                 <SelectTrigger
                     aria_label=move || t_string!(i18n, models.choose_for_next).to_owned()
-                    placeholder=move || {
-                        let locale = i18n.get_locale();
-                        if state.allow_agent_default {
-                            return match state.selection_status() {
-                                ModelSelectionStatus::AgentDefault => {
-                                    t_string!(i18n, models.use_agent_default).to_owned()
-                                }
-                                ModelSelectionStatus::Ready => {
-                                    let key = picker_value.get();
-                                    state
-                                        .choices
-                                        .get()
-                                        .into_iter()
-                                        .find(|choice| choice.selection.as_ref().map(selection_key) == key)
-                                        .map_or_else(
-                                            || t_string!(i18n, models.use_agent_default).to_owned(),
-                                            |choice| choice.name,
-                                        )
-                                }
-                                ModelSelectionStatus::Loading => {
-                                    t_string!(i18n, common.loading).to_owned()
-                                }
-                                ModelSelectionStatus::DirectoryFailed
-                                | ModelSelectionStatus::Unavailable
-                                | ModelSelectionStatus::AgentConflict => {
-                                    t_string!(i18n, models.selection_unavailable_label).to_owned()
-                                }
-                            };
+                    placeholder=move || match state.selection_status() {
+                        ModelSelectionStatus::AgentDefault => {
+                            t_string!(i18n, models.use_agent_default).to_owned()
                         }
-                        match state.status.get() {
-                            CatalogStatus::Idle | CatalogStatus::Loading => {
-                                t_string!(i18n, common.loading).to_owned()
-                            }
-                            CatalogStatus::Ready if state.selected.get().is_some() => {
-                                let key = picker_value.get();
-                                state
-                                    .choices
-                                    .get()
-                                    .into_iter()
-                                    .find(|choice| choice.selection.as_ref().map(selection_key) == key)
-                                    .map_or_else(
-                                        || source_badge_label(locale, ModelSelectionIntentSource::Custom).to_owned(),
-                                        |choice| choice.name,
-                                    )
-                            }
-                            CatalogStatus::Ready if state.repick.get() => {
-                                t_string!(i18n, bot_work.model_repick).to_owned()
-                            }
-                            CatalogStatus::Ready => {
-                                if caps.is_some_and(RuntimeCapabilitiesDirectory::picker_v2_enabled) {
-                                    t_string!(i18n, bot_work.model_choose_v2).to_owned()
-                                } else {
-                                    t_string!(i18n, bot_work.model_choose).to_owned()
-                                }
-                            }
-                            CatalogStatus::Failed => {
-                                t_string!(i18n, models.selection_unavailable_label).to_owned()
-                            }
+                        ModelSelectionStatus::Ready => {
+                            let key = picker_value.get();
+                            state
+                                .choices
+                                .get()
+                                .into_iter()
+                                .find(|choice| choice.selection.as_ref().map(selection_key) == key)
+                                .map_or_else(
+                                    || t_string!(i18n, models.use_agent_default).to_owned(),
+                                    |choice| choice.name,
+                                )
+                        }
+                        ModelSelectionStatus::Loading => {
+                            t_string!(i18n, common.loading).to_owned()
+                        }
+                        ModelSelectionStatus::DirectoryFailed
+                        | ModelSelectionStatus::Unavailable
+                        | ModelSelectionStatus::AgentConflict => {
+                            t_string!(i18n, models.selection_unavailable_label).to_owned()
                         }
                     }
                 />
                 <SelectContent header=picker_header footer=picker_footer>
-                    {state.allow_agent_default.then(|| view! {
-                        <SelectItem
-                            id="run-model-v2-agent-default"
-                            value=AGENT_DEFAULT_VALUE
-                            label=move || t_string!(i18n, models.use_agent_default).to_owned()
-                        >
-                            <span class="ob-picker-row">
-                                <IconView icon=Icon::Bot size=IconSize::Inline />
-                                <span>{move || t!(i18n, models.use_agent_default)}</span>
-                            </span>
-                        </SelectItem>
-                    })}
+                    <SelectItem
+                        id="run-model-v2-agent-default"
+                        value=AGENT_DEFAULT_VALUE
+                        label=move || t_string!(i18n, models.use_agent_default).to_owned()
+                    >
+                        <span class="ob-picker-row">
+                            <IconView icon=Icon::Bot size=IconSize::Inline />
+                            <span>{move || t!(i18n, models.use_agent_default)}</span>
+                        </span>
+                    </SelectItem>
                     <For
                         each=move || state.choices.get()
                         // Key on explicit unredacted fields (never Debug, because RunModelSelectionV2::Debug is redacted).
@@ -1195,7 +1093,10 @@ mod tests {
     #[test]
     fn picker_option_value_selects_the_frozen_catalog_entry() {
         Owner::new().with(|| {
-            let composer = ModelComposerV2::new(Signal::derive(|| true));
+            let composer = ModelComposerV2::new_for_channel(
+                Signal::derive(|| true),
+                Signal::derive(|| Some(BotId::new("bot"))),
+            );
             let entry = entry();
             let expected = selection_v2(&entry).expect("enabled catalog entry assembles");
             composer.install(vec![choice(&entry)]);
@@ -1203,7 +1104,8 @@ mod tests {
             // `selected` directly and bypassing the menu's value contract.
             composer.choose(&selection_key(&expected));
             let frozen = composer
-                .freeze()
+                .freeze_channel()
+                .expect("choosing the menu option freezes")
                 .expect("choosing the menu option selects a model");
             assert_eq!(frozen, expected);
             let body = super::super::submit::v2_body(
@@ -1220,43 +1122,53 @@ mod tests {
     #[test]
     fn a_remote_assistant_can_never_freeze_a_local_selection() {
         Owner::new().with(|| {
-            let composer = ModelComposerV2::new(Signal::derive(|| false));
+            let composer = ModelComposerV2::new_for_channel(
+                Signal::derive(|| false),
+                Signal::derive(|| Some(BotId::new("remote"))),
+            );
+            assert_eq!(composer.freeze_channel(), Ok(None));
             composer.selected.set(selection_v2(&entry()));
-            assert!(composer.freeze().is_none());
+            assert_eq!(composer.freeze_channel(), Err(ApiError::Conflict));
         });
     }
 
     #[test]
-    fn a_builtin_assistant_without_a_choice_has_no_selection_to_send() {
+    fn a_builtin_assistant_without_a_choice_uses_agent_default() {
         Owner::new().with(|| {
-            let composer = ModelComposerV2::new(Signal::derive(|| true));
-            assert!(composer.freeze().is_none());
+            let composer = ModelComposerV2::new_for_channel(
+                Signal::derive(|| true),
+                Signal::derive(|| Some(BotId::new("bot"))),
+            );
+            assert_eq!(composer.freeze_channel(), Ok(None));
         });
     }
 
     #[test]
     fn the_choice_is_kept_across_sends_until_the_catalog_stops_offering_it_unchanged() {
         Owner::new().with(|| {
-            let composer = ModelComposerV2::new(Signal::derive(|| true));
+            let composer = ModelComposerV2::new_for_channel(
+                Signal::derive(|| true),
+                Signal::derive(|| Some(BotId::new("bot"))),
+            );
             let entry = entry();
             composer.install(vec![choice(&entry)]);
             composer.choose(&selection_key(&selection_v2(&entry).expect("enabled")));
-            let chosen = composer.freeze();
+            let chosen = composer.freeze_channel().expect("chosen");
             assert!(chosen.is_some());
             // Every send freezes the same choice; nothing clears it after a send.
-            assert_eq!(composer.freeze(), chosen);
+            assert_eq!(composer.freeze_channel(), Ok(chosen.clone()));
             // The same entry read again keeps the choice.
             composer.install(vec![choice(&entry)]);
-            assert_eq!(composer.freeze(), chosen);
+            assert_eq!(composer.freeze_channel(), Ok(chosen));
             assert!(!composer.repick.get_untracked());
             // A new catalog revision is a different selection: it must be chosen again.
             let mut revised = entry;
             revised.catalog_revision = 8;
             composer.install(vec![choice(&revised)]);
-            assert!(composer.freeze().is_none());
+            assert_eq!(composer.freeze_channel(), Err(ApiError::Conflict));
             assert!(composer.repick.get_untracked());
             composer.choose(&selection_key(&selection_v2(&revised).expect("enabled")));
-            assert_eq!(composer.freeze(), selection_v2(&revised));
+            assert_eq!(composer.freeze_channel(), Ok(selection_v2(&revised)));
             assert!(!composer.repick.get_untracked());
         });
     }
@@ -1287,15 +1199,18 @@ mod tests {
                 option_dom_id("run-model-v2", &cd2)
             );
 
-            let composer = ModelComposerV2::new(Signal::derive(|| true));
+            let composer = ModelComposerV2::new_for_channel(
+                Signal::derive(|| true),
+                Signal::derive(|| Some(BotId::new("bot"))),
+            );
             composer.install(vec![c1.clone(), c2.clone(), cd1.clone(), cd2]);
             composer.choose(&selection_key(s2));
-            assert_eq!(composer.freeze(), Some(s2.clone()));
+            assert_eq!(composer.freeze_channel(), Ok(Some(s2.clone())));
             composer.choose(&selection_key(s1));
-            assert_eq!(composer.freeze(), Some(s1.clone()));
+            assert_eq!(composer.freeze_channel(), Ok(Some(s1.clone())));
             // Disabled value cannot overwrite or become a selection.
             composer.choose(&disabled_choice_value(&cd1));
-            assert_eq!(composer.freeze(), Some(s1.clone()));
+            assert_eq!(composer.freeze_channel(), Ok(Some(s1.clone())));
         });
     }
 
@@ -1489,12 +1404,15 @@ mod tests {
             assert!(!summary_zh.contains("支持图像输入"), "{summary_zh}");
             assert!(!summary_zh.contains("仅文本"), "{summary_zh}");
 
-            let composer = ModelComposerV2::new(Signal::derive(|| true));
+            let composer = ModelComposerV2::new_for_channel(
+                Signal::derive(|| true),
+                Signal::derive(|| Some(BotId::new("bot"))),
+            );
             composer.install(vec![ca, cb, cr.clone(), cd]);
             composer.choose(&selection_key(&sa));
-            assert_eq!(composer.freeze(), Some(sa.clone()));
+            assert_eq!(composer.freeze_channel(), Ok(Some(sa.clone())));
             composer.choose(&disabled_choice_value(&cr));
-            assert_eq!(composer.freeze(), Some(sa));
+            assert_eq!(composer.freeze_channel(), Ok(Some(sa)));
         });
     }
 
@@ -1635,16 +1553,22 @@ mod tests {
             }
 
             // Selecting via bounded hashed key freezes the exact original un-hashed DTO.
-            let composer = ModelComposerV2::new(Signal::derive(|| true));
+            let composer = ModelComposerV2::new_for_channel(
+                Signal::derive(|| true),
+                Signal::derive(|| Some(BotId::new("bot"))),
+            );
             composer.install(choices);
 
             let expected_uuid = sdk_uuid_choice.selection.clone().expect("enabled uuid");
             composer.choose(&selection_key(&expected_uuid));
-            assert_eq!(composer.freeze(), Some(expected_uuid));
+            assert_eq!(composer.freeze_channel(), Ok(Some(expected_uuid)));
 
             let expected_512 = sdk_max_choice.selection.clone().expect("enabled 512B");
             composer.choose(&selection_key(&expected_512));
-            let frozen_512 = composer.freeze().expect("512B selection freezes");
+            let frozen_512 = composer
+                .freeze_channel()
+                .expect("512B selection freezes")
+                .expect("512B selection present");
             assert_eq!(frozen_512, expected_512);
             assert_eq!(frozen_512.model_id().len(), 512);
         });
@@ -1727,12 +1651,11 @@ mod tests {
                 connection_id: expected.connection_id().to_owned(),
                 model_id: expected.model_id().to_owned(),
             }));
-            assert_eq!(composer.freeze(), Some(expected.clone()));
             assert_eq!(composer.freeze_channel(), Ok(Some(expected.clone())));
 
-            // Direct freeze() refuses while catalog is Loading (prevents stale send on refresh).
+            // freeze_channel() refuses while catalog is Loading (prevents stale send on refresh).
             composer.status.set(CatalogStatus::Loading);
-            assert_eq!(composer.freeze(), None);
+            assert_eq!(composer.freeze_channel(), Err(ApiError::Conflict));
             composer.status.set(CatalogStatus::Ready);
 
             // Smooth rebind on explicit local built-in switch works even from a transient remote
@@ -1774,7 +1697,7 @@ mod tests {
             v1_match.hydrate_from_preference(Some(PreferredModel::V1 {
                 connection_id: entry.connection_id.clone(),
             }));
-            assert_eq!(v1_match.freeze(), selection_v2(&entry));
+            assert_eq!(v1_match.freeze_channel(), Ok(selection_v2(&entry)));
         });
     }
 }

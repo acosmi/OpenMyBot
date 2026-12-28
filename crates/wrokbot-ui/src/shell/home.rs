@@ -5,19 +5,37 @@ use leptos_router::hooks::use_navigate;
 use openmybot_contracts::agent::AgentProfile;
 #[cfg(test)]
 use openmybot_contracts::agent::AgentVisibility;
-use openmybot_contracts::ids::BotId;
+#[cfg(any(target_arch = "wasm32", test))]
+use openmybot_contracts::command::ThreadConversationSnapshot;
+use openmybot_contracts::command::ThreadRunAnchor;
+use openmybot_contracts::ids::{BotId, RunId, ThreadId};
+use openmybot_contracts::model_connections::RunModelSelection;
 use openmybot_contracts::text::trim_ecmascript;
+use openmybot_contracts::versioned_model_selection::RunModelSelectionV2;
 
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::api::ApiError;
-use crate::api::channel_new_href;
+use crate::api::bot_chat_href;
 #[cfg(target_arch = "wasm32")]
-use crate::api::{channel_route_href, mint_run_id, route_channel_message};
+use crate::api::{
+    begin_thread_run_with_skills_and_model, load_thread_conversation, mint_run_id, mint_thread_id,
+    route_channel_message, submit_thread_input,
+};
 use crate::dom_id::bounded_dom_token;
 use crate::features::agents::{AgentDirectory, use_agent_directory};
 use crate::features::bot_threads::model::ModelComposerV2;
+#[cfg(target_arch = "wasm32")]
+use crate::features::bot_threads::submit::{
+    AcceptedInput, DirectSubmissionOutcome, submit_direct_input, v2_body,
+};
+#[cfg(target_arch = "wasm32")]
+use crate::features::bot_threads::use_bot_work;
 use crate::features::channels::composer::controls::{
     ComposerAction, ComposerControls, ComposerModel, choice_notices,
+};
+#[cfg(target_arch = "wasm32")]
+use crate::features::channels::composer::model_intents::{
+    RunIntent, RunRecovery, is_definite_rejection,
 };
 use crate::features::channels::composer::model_intents::{RunSubmissionActions, SubmissionSource};
 use crate::features::channels::composer::models::ModelComposer;
@@ -26,13 +44,11 @@ use crate::features::channels::composer::presentation::{
 };
 use crate::features::channels::composer::skills::SkillComposer;
 use crate::features::channels::composer::status::{SlotNotice, StatusSlot};
-use crate::features::channels::new::{
-    StartAttempt, SubmissionNotice, create_uncertain_notice, model_notice, submission_slot_notice,
-};
 #[cfg(target_arch = "wasm32")]
-use crate::features::channels::new::{
-    StartFailure, StartFailureKind, definite_notice, execute_start_attempt,
-};
+use crate::features::channels::conversation::read_back_direct_input;
+#[cfg(target_arch = "wasm32")]
+use crate::features::channels::new::definite_notice;
+use crate::features::channels::new::{SubmissionNotice, model_notice, submission_slot_notice};
 use crate::features::layout::{PageShell, PageWidth};
 use crate::i18n::{t, t_string, use_i18n};
 use crate::primitives::{
@@ -41,6 +57,38 @@ use crate::primitives::{
 };
 use crate::runtime_capabilities::{HomeModelReadiness, RuntimeCapabilitiesDirectory};
 use crate::shell::layout::set_shell_title;
+
+/// One direct-Bot first-message attempt frozen on `/` across an unknown-receipt retry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HomeDirectAttempt {
+    thread_id: ThreadId,
+    run_id: RunId,
+    agent_id: BotId,
+    message: String,
+    selected_skill_slugs: Vec<String>,
+    model_selection: Option<RunModelSelection>,
+    model_selection_v2: Option<RunModelSelectionV2>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HomeRetryReadFact {
+    Original,
+    Absent,
+    Other,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn home_retry_read_fact(
+    snapshot: &ThreadConversationSnapshot,
+    run_id: &RunId,
+) -> HomeRetryReadFact {
+    match snapshot.active_run_id.as_ref() {
+        Some(active) if active == run_id => HomeRetryReadFact::Original,
+        Some(_) => HomeRetryReadFact::Other,
+        None => HomeRetryReadFact::Absent,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MentionSelection {
@@ -98,52 +146,28 @@ pub fn HomePage() -> impl IntoView {
     let caps = use_context::<RuntimeCapabilitiesDirectory>();
     let submitting = RwSignal::new(false);
     let notice = RwSignal::new(None::<SubmissionNotice>);
-    let uncertain_create = RwSignal::new(false);
     let begin_unknown = RwSignal::new(false);
     let submission_blocked = RwSignal::new(false);
-    let resumable = RwSignal::new(None::<StartAttempt>);
+    let resumable = RwSignal::new(None::<HomeDirectAttempt>);
     let submissions = expect_context::<RunSubmissionActions>();
     let use_v2 = Signal::derive(move || {
         if let Some(attempt) = resumable.get() {
-            return attempt.model_selection_v2.is_some();
-        }
-        if let Some(intent) = submissions.create_unknown(SubmissionSource::Home) {
-            return intent.model_selection_v2.is_some();
+            if attempt.model_selection_v2.is_some() {
+                return true;
+            }
+            if attempt.model_selection.is_some() {
+                return false;
+            }
         }
         caps.is_some_and(RuntimeCapabilitiesDirectory::picker_v2_enabled)
     });
 
     Effect::new(move |_| {
-        if let Some(intent) = submissions.create_unknown(SubmissionSource::Home) {
-            uncertain_create.set(true);
-            frozen_model_agent.set(Some(intent.agent_id.clone()));
-            draft.set(intent.message);
-            skill_composer.selected.set(intent.selected_skill_slugs);
-            if intent.model_selection_v2.is_some() {
-                model_composer.clear();
-                model_composer.mark_hydrated();
-                model_composer_v2
-                    .restore_selection(intent.model_selection_v2, Some(intent.agent_id.clone()));
-            } else {
-                model_composer_v2.clear();
-                model_composer_v2.mark_hydrated();
-                model_composer
-                    .restore_selection(intent.model_selection, Some(intent.agent_id.clone()));
-            }
-            if let Some(agent) = agents
-                .get()
-                .into_iter()
-                .find(|agent| agent.id == intent.agent_id)
-            {
-                selected_mention.set(Some(MentionSelection {
-                    agent_id: agent.id,
-                    display_text: agent.name,
-                }));
-            }
-        }
         if resumable.get_untracked().is_none()
             && let Some(recovery) = submissions.run_unknown_for_source(SubmissionSource::Home)
-            && let Some(channel) = recovery.channel
+            && recovery.channel.is_none()
+            && recovery.intent.anchor == ThreadRunAnchor::DirectBot
+            && let Some(thread_id) = recovery.intent.thread_id.clone()
         {
             let intent = recovery.intent;
             frozen_model_agent.set(Some(intent.agent_id.clone()));
@@ -176,12 +200,11 @@ pub fn HomePage() -> impl IntoView {
                     display_text: agent.name,
                 }));
             }
-            resumable.set(Some(StartAttempt {
-                source: SubmissionSource::Home,
+            resumable.set(Some(HomeDirectAttempt {
+                thread_id,
+                run_id: intent.run_id,
                 agent_id: intent.agent_id,
                 message: intent.message,
-                run_id: intent.run_id,
-                channel: Some(channel),
                 selected_skill_slugs: intent.selected_skill_slugs,
                 model_selection: intent.model_selection,
                 model_selection_v2: intent.model_selection_v2,
@@ -194,10 +217,9 @@ pub fn HomePage() -> impl IntoView {
         if submitting.get() {
             return;
         }
-        let owns_barrier = submissions.create_unknown(SubmissionSource::Home).is_some()
-            || submissions
-                .run_unknown_for_source(SubmissionSource::Home)
-                .is_some();
+        let owns_barrier = submissions
+            .run_unknown_for_source(SubmissionSource::Home)
+            .is_some();
         submission_blocked.set(!owns_barrier && submissions.has_barrier());
     });
 
@@ -230,10 +252,7 @@ pub fn HomePage() -> impl IntoView {
     });
 
     let inputs_locked = Signal::derive(move || {
-        submitting.get()
-            || resumable.get().is_some()
-            || uncertain_create.get()
-            || submission_blocked.get()
+        submitting.get() || resumable.get().is_some() || submission_blocked.get()
     });
     let choose_mention = UnsyncCallback::new(move |agent: AgentProfile| {
         if inputs_locked.get_untracked() {
@@ -281,7 +300,6 @@ pub fn HomePage() -> impl IntoView {
     });
     let send_disabled = Signal::derive(move || {
         submitting.get()
-            || uncertain_create.get()
             || submission_blocked.get()
             || (resumable.get().is_none()
                 && (!has_agents.get()
@@ -293,9 +311,7 @@ pub fn HomePage() -> impl IntoView {
     #[cfg(target_arch = "wasm32")]
     let send_navigate = navigate;
     #[cfg(target_arch = "wasm32")]
-    let model_pref = use_context::<
-        crate::features::channels::composer::model_preference::ModelPreferenceControl,
-    >();
+    let bot_work = use_bot_work();
     #[cfg(target_arch = "wasm32")]
     let observed_runs =
         use_context::<crate::features::channels::run_observation::ObservedRunDirectory>();
@@ -407,82 +423,182 @@ pub fn HomePage() -> impl IntoView {
                             submitting.set(false);
                             return;
                         }
-                        let attempt = StartAttempt {
-                            source: SubmissionSource::Home,
+                        let thread_id = match mint_thread_id().await {
+                            Ok(id) => id,
+                            Err(_) => {
+                                notice.set(Some(SubmissionNotice::Rejected));
+                                submitting.set(false);
+                                return;
+                            }
+                        };
+                        let attempt = HomeDirectAttempt {
+                            thread_id,
+                            run_id: mint_run_id(),
                             agent_id,
                             message,
-                            run_id: mint_run_id(),
-                            channel: None,
                             selected_skill_slugs,
                             model_selection,
                             model_selection_v2,
                         };
-                        // Route selection and run identity are now fixed. Retries never reroute.
+                        // Route selection, thread id, and run identity are now fixed. Retries
+                        // never reroute or mint a second thread.
                         resumable.set(Some(attempt.clone()));
                         attempt
                     }
                 };
-                match execute_start_attempt(attempt, retry_unknown).await {
-                    Ok(started) => {
-                        let href = channel_route_href(started.channel.id.as_str());
-                        if let Some(pref) = model_pref {
-                            pref.set_channel_handoff(
-                                crate::features::channels::composer::model_preference::ChannelStartHandoff {
-                                    channel_id: started.channel.id.as_str().to_owned(),
-                                    thread_id: started.channel.thread_id.clone(),
-                                    run_id: started.attempt.run_id.clone(),
-                                    agent_id: started.attempt.agent_id.clone(),
-                                    model_selection: started.attempt.model_selection.clone(),
-                                    model_selection_v2: started.attempt.model_selection_v2.clone(),
-                                },
-                            );
-                        }
-                        if let (Some(runs), Some(tid)) =
-                            (observed_runs, started.channel.thread_id.clone())
-                        {
-                            runs.record(
-                                tid,
-                                crate::features::channels::run_observation::RunObservation::running(
-                                    started.attempt.run_id.clone(),
-                                    String::new(),
-                                ),
-                            );
-                        }
-                        resumable.set(Some(started.attempt));
-                        submitting.set(false);
-                        match href {
-                            Ok(href) => navigate_after_send(&href, Default::default()),
-                            Err(_) => notice.set(Some(SubmissionNotice::NavigationFailed)),
-                        }
+                let recovery = RunRecovery {
+                    source: SubmissionSource::Home,
+                    intent: RunIntent {
+                        thread_id: Some(attempt.thread_id.clone()),
+                        run_id: attempt.run_id.clone(),
+                        agent_id: attempt.agent_id.clone(),
+                        anchor: ThreadRunAnchor::DirectBot,
+                        message: attempt.message.clone(),
+                        selected_skill_slugs: attempt.selected_skill_slugs.clone(),
+                        model_selection: attempt.model_selection.clone(),
+                        model_selection_v2: attempt.model_selection_v2.clone(),
+                    },
+                    channel: None,
+                };
+                let complete_start = |accepted: HomeDirectAttempt| {
+                    if let Some(runs) = observed_runs {
+                        runs.record(
+                            accepted.thread_id.clone(),
+                            crate::features::channels::run_observation::RunObservation::running(
+                                accepted.run_id.clone(),
+                                String::new(),
+                            ),
+                        );
                     }
-                    Err(failure) => {
-                        let StartFailure {
-                            attempt,
-                            kind,
-                            error,
-                        } = *failure;
-                        match kind {
-                            StartFailureKind::CreateUncertain => {
-                                uncertain_create.set(true);
-                                resumable.set(Some(attempt));
-                                notice.set(None);
-                            }
-                            StartFailureKind::BeginUnknown => {
-                                resumable.set(Some(attempt));
-                                begin_unknown.set(true);
-                                notice.set(None);
-                            }
-                            StartFailureKind::CreateDefinite | StartFailureKind::BeginDefinite => {
+                    bot_work.open_after_start(&accepted.agent_id, &accepted.thread_id);
+                    let href = bot_chat_href(accepted.agent_id.as_str());
+                    resumable.set(Some(accepted));
+                    submitting.set(false);
+                    match href {
+                        Ok(href) => navigate_after_send(&href, Default::default()),
+                        Err(_) => notice.set(Some(SubmissionNotice::NavigationFailed)),
+                    }
+                };
+                if let Some(selection_v2) = attempt.model_selection_v2.as_ref() {
+                    let body = v2_body(
+                        &attempt.run_id,
+                        &attempt.agent_id,
+                        &attempt.message,
+                        &attempt.selected_skill_slugs,
+                        selection_v2,
+                    );
+                    let outcome = submit_direct_input(
+                        submissions,
+                        &recovery,
+                        retry_unknown,
+                        async {
+                            submit_thread_input(&attempt.thread_id, &body)
+                                .await
+                                .map(|reply| AcceptedInput::from_outcome(&reply))
+                        },
+                        read_back_direct_input(&attempt.thread_id, &attempt.run_id),
+                    )
+                    .await;
+                    match outcome {
+                        DirectSubmissionOutcome::Accepted(_) => complete_start(attempt),
+                        DirectSubmissionOutcome::Failed(error) => {
+                            if is_definite_rejection(error) {
                                 resumable.set(None);
                                 frozen_model_agent.set(None);
-                                let rejected = definite_notice(error);
+                                let rejected = definite_notice(Some(error));
                                 if rejected == SubmissionNotice::Conflict {
                                     model_composer.directory_reload();
                                     model_composer_v2.reload();
                                 }
                                 notice.set(Some(rejected));
+                            } else {
+                                resumable.set(Some(attempt));
+                                begin_unknown.set(true);
+                                notice.set(None);
                             }
-                            StartFailureKind::Blocked => submission_blocked.set(true),
+                            submitting.set(false);
+                        }
+                        DirectSubmissionOutcome::Blocked => {
+                            if !retry_unknown {
+                                resumable.set(None);
+                            }
+                            submission_blocked.set(true);
+                            submitting.set(false);
+                        }
+                    }
+                    return;
+                }
+                if retry_unknown {
+                    match load_thread_conversation(&attempt.thread_id).await {
+                        Ok(snapshot) => match home_retry_read_fact(&snapshot, &attempt.run_id) {
+                            HomeRetryReadFact::Original => {
+                                submissions.acknowledge_observed(
+                                    &attempt.thread_id,
+                                    &ThreadRunAnchor::DirectBot,
+                                    &attempt.agent_id,
+                                    &attempt.run_id,
+                                );
+                                complete_start(attempt);
+                                return;
+                            }
+                            HomeRetryReadFact::Other => {
+                                resumable.set(Some(attempt));
+                                begin_unknown.set(true);
+                                notice.set(Some(SubmissionNotice::Conflict));
+                                submitting.set(false);
+                                return;
+                            }
+                            // Unmaterialized threads return an empty 200 snapshot; fall through to
+                            // idempotent `run_id` replay on `BeginThreadRun(DirectBot)`.
+                            HomeRetryReadFact::Absent => {}
+                        },
+                        Err(_) => {
+                            resumable.set(Some(attempt));
+                            begin_unknown.set(true);
+                            notice.set(None);
+                            submitting.set(false);
+                            return;
+                        }
+                    }
+                }
+                let Some(ticket) = submissions.start_run(&recovery, retry_unknown) else {
+                    if !retry_unknown {
+                        resumable.set(None);
+                    }
+                    submission_blocked.set(true);
+                    submitting.set(false);
+                    return;
+                };
+                let result = begin_thread_run_with_skills_and_model(
+                    &attempt.thread_id,
+                    &attempt.agent_id,
+                    &attempt.run_id,
+                    ThreadRunAnchor::DirectBot,
+                    &attempt.message,
+                    &attempt.selected_skill_slugs,
+                    attempt.model_selection.as_ref(),
+                )
+                .await;
+                match result {
+                    Ok(_) => {
+                        ticket.accepted();
+                        complete_start(attempt);
+                    }
+                    Err(error) => {
+                        ticket.failed(error);
+                        if is_definite_rejection(error) {
+                            resumable.set(None);
+                            frozen_model_agent.set(None);
+                            let rejected = definite_notice(Some(error));
+                            if rejected == SubmissionNotice::Conflict {
+                                model_composer.directory_reload();
+                                model_composer_v2.reload();
+                            }
+                            notice.set(Some(rejected));
+                        } else {
+                            resumable.set(Some(attempt));
+                            begin_unknown.set(true);
+                            notice.set(None);
                         }
                         submitting.set(false);
                     }
@@ -524,9 +640,6 @@ pub fn HomePage() -> impl IntoView {
     });
     let notices = Signal::derive(move || {
         let mut notices = Vec::new();
-        if uncertain_create.get() {
-            notices.push(create_uncertain_notice(i18n, show_channels));
-        }
         if begin_unknown.get() {
             notices.push(SlotNotice::new(
                 NoticeTone::Error,
@@ -759,7 +872,7 @@ fn valid_home_agent(agent: &AgentProfile) -> bool {
     !agent.name.is_empty()
         && agent.name.len() <= 512
         && !agent.name.chars().any(char::is_control)
-        && channel_new_href(agent.id.as_str()).is_ok()
+        && bot_chat_href(agent.id.as_str()).is_ok()
 }
 
 #[cfg(test)]
@@ -1149,5 +1262,31 @@ mod tests {
             .is_none()
         );
         assert!(resolve_home_assistant(&list, None).is_none());
+    }
+
+    #[test]
+    fn home_retry_read_fact_treats_empty_snapshot_as_absent_for_idempotent_replay() {
+        let original = RunId::new("run-home-1");
+        let empty = ThreadConversationSnapshot::default();
+        assert_eq!(
+            home_retry_read_fact(&empty, &original),
+            HomeRetryReadFact::Absent
+        );
+        let same = ThreadConversationSnapshot {
+            active_run_id: Some(original.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            home_retry_read_fact(&same, &original),
+            HomeRetryReadFact::Original
+        );
+        let other = ThreadConversationSnapshot {
+            active_run_id: Some(RunId::new("run-other")),
+            ..Default::default()
+        };
+        assert_eq!(
+            home_retry_read_fact(&other, &original),
+            HomeRetryReadFact::Other
+        );
     }
 }
