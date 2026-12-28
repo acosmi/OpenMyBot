@@ -1210,6 +1210,9 @@
     "role_admin": "관리자",
     "role_member": "멤버",
     "profile_source": "세부 정보는 현재 인증 서비스에서 제공됩니다. 프로필 편집은 아직 지원되지 않습니다.",
+    "desktop_profile_source": "세부 정보는 연결된 Acosmi 계정에서 제공됩니다. 남은 한도 확인과 모델 관리는 사이드바 계정 메뉴 또는 모델 서비스에서 이용할 수 있습니다.",
+    "desktop_signed_out_title": "Acosmi 계정에 로그인되지 않음",
+    "desktop_signed_out_help": "Acosmi 계정에 로그인하면 계정 정보, 남은 한도 및 사용 가능한 모델을 동기화할 수 있습니다.",
     "usage_title": "사용량 및 접근 권한",
     "usage_pending": "사용량 합계와 계정 권한 정보는 아직 연결되지 않았습니다.",
     "cap_boundary": "아래의 실행당 비용 한도는 예산을 제어하기 위한 설정입니다. 실제 사용량, 계정 잔액 또는 요금제 한도가 아닙니다."

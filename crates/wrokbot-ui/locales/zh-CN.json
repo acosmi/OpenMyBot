@@ -1210,6 +1210,9 @@
     "role_admin": "管理员",
     "role_member": "成员",
     "profile_source": "资料来自当前登录的身份服务。个人资料编辑尚未开放。",
+    "desktop_profile_source": "资料来自当前连接的 Acosmi 账号；剩余额度与模型管理请见左下角账号菜单或「模型服务」。",
+    "desktop_signed_out_title": "尚未登录 Acosmi 账号",
+    "desktop_signed_out_help": "登录 Acosmi 账号后可同步账号资料、剩余额度与可用模型。",
     "usage_title": "用量与权益",
     "usage_pending": "累计用量与账户权益服务尚未接通，暂时无法查询。",
     "cap_boundary": "下方的每次运行费用上限是预算控制，不代表已用量、账户余额或套餐额度。"

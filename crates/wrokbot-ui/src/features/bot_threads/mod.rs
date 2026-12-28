@@ -64,6 +64,9 @@ pub fn BotWorkList(
     /// Optional signal synchronized with whether any currently visible row matches the open thread.
     #[prop(optional)]
     child_selected: Option<RwSignal<bool>>,
+    /// Render flush-left as a top-level single-layer task list (Desktop single-assistant mode).
+    #[prop(optional)]
+    flat: bool,
 ) -> impl IntoView {
     let i18n = use_i18n();
     let work = use_bot_work();
@@ -179,6 +182,7 @@ pub fn BotWorkList(
     view! {
         <ul
             class="ob-sidebar-list ob-sidebar-work"
+            data-flat=flat.then_some("true")
             aria-label=move || t_string!(i18n, bot_work.list_label).to_owned()
         >
             // Every visible fact is part of the key, so a renamed, completed or newly busy
@@ -214,7 +218,7 @@ pub fn BotWorkList(
         <Show when=move || !loading.get() && !failed.get() && !rows.with(Vec::is_empty) && visible_rows.with(Vec::is_empty)>
             <p class="ob-sidebar-search-empty" role="status">{move || t!(i18n, common.no_results)}</p>
         </Show>
-        <div class="ob-sidebar-work-footer">
+        <div class="ob-sidebar-work-footer" data-flat=flat.then_some("true")>
             <Show when=move || next_cursor.get().is_some() && !filter_active.get()>
                 <Button variant=ButtonVariant::Ghost size=ButtonSize::Small on_activate=load_more>
                     {move || t!(i18n, bot_work.load_more)}
