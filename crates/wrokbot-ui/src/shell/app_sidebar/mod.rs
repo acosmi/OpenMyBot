@@ -50,7 +50,8 @@ pub fn AppSidebar() -> impl IntoView {
     let account = use_shell_account();
     let search_open = RwSignal::new(false);
     let search = RwSignal::new(String::new());
-    let show_channels = !is_tauri_host();
+    let is_desktop = is_tauri_host();
+    let show_channels = !is_desktop;
     let mode_location = location.clone();
     let mode = Memo::new(move |_| sidebar_mode(&mode_location.pathname.get()));
 
@@ -77,7 +78,13 @@ pub fn AppSidebar() -> impl IntoView {
                     <div class="ob-sidebar-top-actions">
                         <a class="ob-sidebar-new-btn" href="/">
                             <IconView icon=Icon::Plus size=IconSize::Inline />
-                            <span>{move || t!(i18n, shell.nav_chat)}</span>
+                            <span>
+                                {move || if is_desktop {
+                                    t_string!(i18n, shell.new_bot)
+                                } else {
+                                    t_string!(i18n, shell.nav_chat)
+                                }}
+                            </span>
                         </a>
                         <button
                             class="ob-sidebar-search-toggle"

@@ -1210,6 +1210,9 @@
     "role_admin": "Administrator",
     "role_member": "Member",
     "profile_source": "Details come from your current identity service. Profile editing is not available yet.",
+    "desktop_profile_source": "Details come from your connected Acosmi account. Check remaining quota and manage models in the sidebar account menu or Model services.",
+    "desktop_signed_out_title": "Not signed in to Acosmi",
+    "desktop_signed_out_help": "Sign in to your Acosmi account to sync profile details, quota, and available models.",
     "usage_title": "Usage and access",
     "usage_pending": "Usage totals and account entitlements are not connected yet.",
     "cap_boundary": "The per-run cost limit below controls your budget. It is not usage, account balance, or a plan allowance."

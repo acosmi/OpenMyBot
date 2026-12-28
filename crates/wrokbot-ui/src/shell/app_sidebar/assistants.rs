@@ -1,6 +1,8 @@
 //! The assistant group: converged Bot tree expanding only the active Bot, user-toggled Bots,
-//! and (on Desktop Local with no active `/bot` route) the first listed Bot (`O(1)` fetch, mount-
-//! scoped state, never persisted) to avoid 4N concurrent fetches.
+//! and (on Desktop Local multi-assistant fallback with no active `/bot` route) the first listed
+//! Bot (`O(1)` fetch, mount-scoped state, never persisted). On Desktop Local with a single listed
+//! assistant and no unlisted active assistant, flattens directly to a single-layer task list
+//! without the redundant group heading or duplicate `+` triggers (`UI spec v5.3 V53-16`).
 
 use std::collections::HashSet;
 
@@ -15,8 +17,24 @@ use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;
 use crate::primitives::{
     Button, ButtonSize, ButtonVariant, IconSize, IconView, Notice, NoticePresentation, NoticeTone,
-    SidebarGroup, SidebarGroupLabel, SidebarNavList, SidebarRow, bot_mascot_src,
+    SidebarGroupLabel, SidebarNavList, SidebarRow, bot_mascot_src,
 };
+
+fn flat_desktop_agent(
+    is_desktop: bool,
+    agents: &[AgentProfile],
+    has_unlisted: bool,
+) -> Option<BotId> {
+    (is_desktop && !has_unlisted && agents.len() == 1).then(|| agents[0].id.clone())
+}
+
+const fn show_assistant_group_header(is_desktop: bool) -> bool {
+    !is_desktop
+}
+
+const fn show_row_new_chat_action(is_desktop: bool, shown: bool) -> bool {
+    !is_desktop && shown
+}
 
 fn default_expanded_assistant_id(
     is_desktop: bool,
@@ -74,21 +92,29 @@ pub(super) fn SidebarAssistants(search: RwSignal<String>) -> impl IntoView {
                 .with(|agents| agents.iter().all(|listed| listed.id != agent.id))
         })
     });
+    let flat_sole = Memo::new(move |_| {
+        let has_unlisted = unlisted.with(Option::is_some);
+        directory
+            .agents
+            .with(|agents| flat_desktop_agent(is_desktop, agents, has_unlisted))
+    });
     view! {
-        <SidebarGroup>
-            <div id="sidebar-assistants" tabindex="-1" class="ob-sidebar-group-heading">
-                <SidebarGroupLabel>{move || t!(i18n, shell.nav_agents)}</SidebarGroupLabel>
-                <button
-                    id="sidebar-new-bot"
-                    type="button"
-                    class="ob-sidebar-row-action"
-                    aria-label=move || t_string!(i18n, shell.new_bot).to_owned()
-                    title=move || t_string!(i18n, shell.new_bot).to_owned()
-                    on:click=move |_| new_bot_modal.open()
-                >
-                    <IconView icon=Icon::Plus size=IconSize::Inline />
-                </button>
-            </div>
+        <div id="sidebar-assistants" tabindex="-1" class="ob-sidebar-group">
+            {show_assistant_group_header(is_desktop).then(|| view! {
+                <div class="ob-sidebar-group-heading">
+                    <SidebarGroupLabel>{move || t!(i18n, shell.nav_agents)}</SidebarGroupLabel>
+                    <button
+                        id="sidebar-new-bot"
+                        type="button"
+                        class="ob-sidebar-row-action"
+                        aria-label=move || t_string!(i18n, shell.new_bot).to_owned()
+                        title=move || t_string!(i18n, shell.new_bot).to_owned()
+                        on:click=move |_| new_bot_modal.open()
+                    >
+                        <IconView icon=Icon::Plus size=IconSize::Inline />
+                    </button>
+                </div>
+            })}
             <Show when=move || directory.loading.get() && directory.agents.with(Vec::is_empty)>
                 <p class="ob-sidebar-loading" role="status">{move || t!(i18n, common.loading)}</p>
             </Show>
@@ -101,19 +127,35 @@ pub(super) fn SidebarAssistants(search: RwSignal<String>) -> impl IntoView {
             <Show when=move || !directory.loading.get() && !directory.failed.get() && directory.agents.with(Vec::is_empty) && unlisted.with(Option::is_none)>
                 <p class="ob-sidebar-search-empty">{move || t!(i18n, agents.empty_title)}</p>
             </Show>
-            <SidebarNavList>
-                <For each=move || directory.agents.get() key=|agent| agent.id.clone() children=move |agent| {
-                    view! { <AssistantRow agent expanded default_dismissed default_expanded_id search /> }
-                } />
-                // An assistant opened by link that the directory does not list keeps its work list.
-                {move || unlisted.get().map(|agent| view! { <AssistantRow agent expanded default_dismissed default_expanded_id search /> })}
-            </SidebarNavList>
-        </SidebarGroup>
+            <For
+                each=move || flat_sole.get().into_iter()
+                key=|id| id.clone()
+                children=move |agent_id| {
+                    view! {
+                        <BotWorkList
+                            agent_id
+                            filter=Signal::derive(move || search.get())
+                            flat=true
+                        />
+                    }
+                }
+            />
+            <Show when=move || flat_sole.with(Option::is_none) && (!directory.agents.with(Vec::is_empty) || unlisted.with(Option::is_some))>
+                <SidebarNavList>
+                    <For each=move || directory.agents.get() key=|agent| agent.id.clone() children=move |agent| {
+                        view! { <AssistantRow agent expanded default_dismissed default_expanded_id search is_desktop /> }
+                    } />
+                    // An assistant opened by link that the directory does not list keeps its work list.
+                    {move || unlisted.get().map(|agent| view! { <AssistantRow agent expanded default_dismissed default_expanded_id search is_desktop /> })}
+                </SidebarNavList>
+            </Show>
+        </div>
     }
 }
 
-/// One assistant row: the active Bot carries `+` (`work.start_new()`) and its expanded work list;
-/// non-active Bots stay compact single lines unless expanded via chevron (or Desktop default-first).
+/// One assistant row: on Server Web the active Bot carries `+` (`work.start_new()`) and its
+/// expanded work list; on Desktop Local multi-assistant fallback redundant `+` controls are
+/// suppressed in favor of the sole top `+ New Bot` trigger while non-active Bots keep chevrons.
 #[component]
 fn AssistantRow(
     agent: AgentProfile,
@@ -121,6 +163,7 @@ fn AssistantRow(
     default_dismissed: RwSignal<bool>,
     default_expanded_id: Memo<Option<BotId>>,
     search: RwSignal<String>,
+    is_desktop: bool,
 ) -> impl IntoView {
     let i18n = use_i18n();
     let work = use_bot_work();
@@ -194,16 +237,18 @@ fn AssistantRow(
                             }
                         }
                     >
-                        <button
-                            class="ob-sidebar-row-action"
-                            type="button"
-                            aria-label=move || t_string!(i18n, bot_chat.new_chat).to_owned()
-                            title=move || t_string!(i18n, bot_chat.new_chat).to_owned()
-                            disabled=move || work.resolving.get() || work.new_pending.get()
-                            on:click=move |_| work.start_new()
-                        >
-                            <IconView icon=Icon::Plus size=IconSize::Inline />
-                        </button>
+                        {show_row_new_chat_action(is_desktop, true).then(|| view! {
+                            <button
+                                class="ob-sidebar-row-action"
+                                type="button"
+                                aria-label=move || t_string!(i18n, bot_chat.new_chat).to_owned()
+                                title=move || t_string!(i18n, bot_chat.new_chat).to_owned()
+                                disabled=move || work.resolving.get() || work.new_pending.get()
+                                on:click=move |_| work.start_new()
+                            >
+                                <IconView icon=Icon::Plus size=IconSize::Inline />
+                            </button>
+                        })}
                     </Show>
                 }
             }
@@ -295,5 +340,29 @@ mod tests {
         assert!(!parent_row_is_current(true, true));
         assert!(!parent_row_is_current(false, false));
         assert!(!parent_row_is_current(false, true));
+    }
+
+    #[test]
+    fn flat_desktop_agent_only_flattens_sole_listed_desktop_assistant() {
+        let single = [agent("sole")];
+        let multi = [agent("first"), agent("second")];
+        assert_eq!(
+            flat_desktop_agent(true, &single, false),
+            Some(BotId::new("sole"))
+        );
+        assert_eq!(flat_desktop_agent(false, &single, false), None);
+        assert_eq!(flat_desktop_agent(true, &single, true), None);
+        assert_eq!(flat_desktop_agent(true, &multi, false), None);
+        assert_eq!(flat_desktop_agent(true, &[], false), None);
+    }
+
+    #[test]
+    fn desktop_suppresses_redundant_header_and_row_plus_controls() {
+        assert!(!show_assistant_group_header(true));
+        assert!(show_assistant_group_header(false));
+        assert!(!show_row_new_chat_action(true, true));
+        assert!(!show_row_new_chat_action(true, false));
+        assert!(show_row_new_chat_action(false, true));
+        assert!(!show_row_new_chat_action(false, false));
     }
 }

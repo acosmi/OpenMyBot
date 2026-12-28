@@ -3744,6 +3744,7 @@ summary::-webkit-details-marker {
 .ob-sidebar-work, .ob-sidebar-work-footer { padding-inline-start: 14px; }
 .ob-sidebar-work { margin-top: 4px; }
 .ob-sidebar-work-footer { margin-top: 2px; display: flex; flex-wrap: wrap; gap: 4px; }
+:is(.ob-sidebar-work, .ob-sidebar-work-footer)[data-flat] { padding-inline-start: 0; margin-top: 0; }
 .ob-work-dot { width: 6px; height: 6px; flex: 0 0 6px; border-radius: var(--radius-full); background: var(--fg-muted); opacity: .45; }
 .ob-work-dot[data-status="running"] { background: var(--info); opacity: 1; }
 .ob-work-dot[data-status="attention"] { background: var(--caution); opacity: 1; }
