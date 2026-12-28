@@ -48,6 +48,17 @@ pub(crate) struct BotWork {
     /// Bumped whenever the open conversation changed its work.
     pub(crate) changes: RwSignal<u64>,
     resolve_generation: RwSignal<u64>,
+    /// One-shot handoff from `/` or sidebar row click to open a known conversation synchronously.
+    pending_open: StoredValue<Option<(BotId, ThreadId)>>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn take_pending_open(
+    pending: &mut Option<(BotId, ThreadId)>,
+    agent_id: &BotId,
+) -> Option<ThreadId> {
+    let (target, thread_id) = pending.take()?;
+    (target == *agent_id).then_some(thread_id)
 }
 
 impl BotWork {
@@ -68,6 +79,7 @@ impl BotWork {
             new_error: RwSignal::new(false),
             changes: RwSignal::new(0),
             resolve_generation: RwSignal::new(0),
+            pending_open: StoredValue::new(None),
         };
         // A newer resolution reruns this Effect, which cancels the previous task.
         #[cfg(target_arch = "wasm32")]
@@ -82,6 +94,17 @@ impl BotWork {
             let Some(resolving_for) = agent_id.clone() else {
                 return agent_id;
             };
+            let handed_off = work
+                .pending_open
+                .try_update_value(|slot| take_pending_open(slot, &resolving_for))
+                .flatten();
+            if let Some(id) = handed_off {
+                work.thread.set(Some(OpenThread { id, fresh: false }));
+                work.history_unavailable.set(false);
+                work.thread_error.set(false);
+                work.resolving.set(false);
+                return agent_id;
+            }
             work.resolving.set(true);
             work.history_unavailable.set(false);
             work.thread_error.set(false);
@@ -133,6 +156,7 @@ impl BotWork {
     /// Open the conversation picked in the work list. The browser keeps only the most recently
     /// opened conversation; the Server's list stays the work identity.
     pub(crate) fn open(self, id: ThreadId) {
+        self.pending_open.set_value(None);
         #[cfg(target_arch = "wasm32")]
         if let Some(agent_id) = self.agent_id.get_untracked() {
             remember_thread(&agent_id, &id);
@@ -146,12 +170,20 @@ impl BotWork {
     pub(crate) fn remember_for(self, agent_id: &BotId, thread_id: &ThreadId) {
         #[cfg(target_arch = "wasm32")]
         remember_thread(agent_id, thread_id);
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = (agent_id, thread_id);
+        self.pending_open
+            .set_value(Some((agent_id.clone(), thread_id.clone())));
+    }
+
+    /// Hand off a freshly accepted direct conversation from `/` to `/bot?agent=<id>` without
+    /// waiting on `load_thread_status` or depending on `localStorage`.
+    pub(crate) fn open_after_start(self, agent_id: &BotId, thread_id: &ThreadId) {
+        self.remember_for(agent_id, thread_id);
+        self.work_changed();
     }
 
     /// Mint and open a new conversation with the shown assistant.
     pub(crate) fn start_new(self) {
+        self.pending_open.set_value(None);
         let Some(agent_id) = self.agent_id.get_untracked() else {
             return;
         };
@@ -200,8 +232,12 @@ impl BotWork {
     ) {
         #[cfg(target_arch = "wasm32")]
         clear_remembered_if_matches(row_agent_id, deleted_thread);
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = row_agent_id;
+        if self.pending_open.with_value(|slot| {
+            slot.as_ref()
+                .is_some_and(|(agent, thread)| agent == row_agent_id && thread == deleted_thread)
+        }) {
+            self.pending_open.set_value(None);
+        }
         let is_open = self
             .thread
             .with_untracked(|open| open.as_ref().is_some_and(|open| open.id == *deleted_thread));
@@ -259,5 +295,42 @@ fn clear_remembered_if_matches(agent_id: &BotId, deleted_thread: &ThreadId) {
     let key = bot_thread_key(agent_id.as_str());
     if storage.get_item(&key).ok().flatten().as_deref() == Some(deleted_thread.as_str()) {
         _ = storage.remove_item(&key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_open_consumes_once_for_matching_agent_and_clears_on_mismatch() {
+        let mut slot = Some((BotId::new("bot-a"), ThreadId::new("thread-1")));
+        assert_eq!(
+            take_pending_open(&mut slot, &BotId::new("bot-a")),
+            Some(ThreadId::new("thread-1"))
+        );
+        assert!(slot.is_none());
+        assert_eq!(take_pending_open(&mut slot, &BotId::new("bot-a")), None);
+
+        let mut mismatch = Some((BotId::new("bot-a"), ThreadId::new("thread-2")));
+        assert_eq!(take_pending_open(&mut mismatch, &BotId::new("bot-b")), None);
+        assert!(mismatch.is_none());
+    }
+
+    #[test]
+    fn open_after_start_stages_pending_open_and_bumps_changes() {
+        Owner::new().with(|| {
+            BotWork::provide();
+            let work = use_bot_work();
+            assert_eq!(work.changes.get_untracked(), 0);
+            work.open_after_start(&BotId::new("bot-a"), &ThreadId::new("thread-9"));
+            assert_eq!(work.changes.get_untracked(), 1);
+            let taken = work
+                .pending_open
+                .try_update_value(|slot| take_pending_open(slot, &BotId::new("bot-a")))
+                .flatten();
+            assert_eq!(taken, Some(ThreadId::new("thread-9")));
+            assert!(work.pending_open.get_value().is_none());
+        });
     }
 }

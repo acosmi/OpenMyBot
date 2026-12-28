@@ -55,11 +55,8 @@ pub(crate) struct RunIntent {
     pub(crate) message: String,
     pub(crate) selected_skill_slugs: Vec<String>,
     pub(crate) model_selection: Option<RunModelSelection>,
-    /// The frozen v2 selection a direct-Bot submission carries.
-    ///
-    /// The direct-Bot entry accepts only a v2 body whose selection is `custom`, so the intent
-    /// keeps that selection next to the v1 one instead of replacing it. The channel entry leaves
-    /// it empty and keeps using `BeginThreadRun`.
+    /// The frozen multi-source v2 model selection carried by a run submission when explicit v2
+    /// selection is active (`SubmitThreadInput` on direct-Bot or `BeginThreadRun` v2 on channel).
     pub(crate) model_selection_v2: Option<RunModelSelectionV2>,
 }
 
@@ -91,17 +88,22 @@ impl SubmissionBarrier {
                 #[cfg(any(target_arch = "wasm32", test))]
                 SubmissionSource::Conversation => None,
             },
-            Self::Run(recovery) => recovery.channel.as_ref().map_or_else(
-                || match &recovery.intent.anchor {
-                    ThreadRunAnchor::DirectBot => {
-                        bot_chat_href(recovery.intent.agent_id.as_str()).ok()
-                    }
-                    ThreadRunAnchor::Channel { channel_id } => {
-                        channel_route_href(channel_id.as_str()).ok()
-                    }
-                },
-                |channel| channel_route_href(channel.id.as_str()).ok(),
-            ),
+            Self::Run(recovery) => {
+                if recovery.source == SubmissionSource::Home && recovery.channel.is_none() {
+                    return Some("/".to_owned());
+                }
+                recovery.channel.as_ref().map_or_else(
+                    || match &recovery.intent.anchor {
+                        ThreadRunAnchor::DirectBot => {
+                            bot_chat_href(recovery.intent.agent_id.as_str()).ok()
+                        }
+                        ThreadRunAnchor::Channel { channel_id } => {
+                            channel_route_href(channel_id.as_str()).ok()
+                        }
+                    },
+                    |channel| channel_route_href(channel.id.as_str()).ok(),
+                )
+            }
         }
     }
 }
@@ -594,5 +596,18 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn home_direct_bot_run_barrier_links_back_to_home() {
+        let home_direct = SubmissionBarrier::Run(Box::new(RunRecovery {
+            source: SubmissionSource::Home,
+            intent: intent(1),
+            channel: None,
+        }));
+        assert_eq!(home_direct.href(), Some("/".to_owned()));
+
+        let bot_direct = SubmissionBarrier::Run(Box::new(recovery(1)));
+        assert_eq!(bot_direct.href(), Some("/bot?agent=agent".to_owned()));
     }
 }

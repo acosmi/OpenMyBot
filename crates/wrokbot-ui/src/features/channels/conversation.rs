@@ -54,7 +54,7 @@ use crate::features::bot_threads::submit::{DirectSubmissionOutcome, submit_direc
 use crate::features::channels::composer::controls::{
     ComposerAction, ComposerControls, ComposerModel, choice_notices,
 };
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 use crate::features::channels::composer::model_intents::SubmissionSource;
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::features::channels::composer::model_intents::is_definite_rejection;
@@ -297,7 +297,6 @@ fn stop_notice_for(error: crate::api::ApiError) -> DirectNotice {
 /// The closed text of one direct-Bot notice.
 fn direct_notice_text(locale: Locale, notice: DirectNotice) -> String {
     match notice {
-        DirectNotice::ModelRequired => td_string!(locale, bot_work.model_required),
         DirectNotice::InputLimit => td_string!(locale, bot_work.input_limit),
         DirectNotice::UnpricedBudget => td_string!(locale, channels.submit_unpriced_budget),
         DirectNotice::Rejected => td_string!(locale, channels.submit_rejected),
@@ -346,11 +345,61 @@ fn work_stop_offered(
                 .any(|item| item.state == PendingInputState::Pending))
 }
 
+/// Whether the Server holds at least one dispatchable `Pending` input for this conversation.
+///
+/// `Held` rows paused by "stop and take over" never block starting a fresh direct run, matching
+/// the backend's own occupancy gate.
+fn has_pending_server_input(items: &[PendingInput]) -> bool {
+    items
+        .iter()
+        .any(|item| item.state == PendingInputState::Pending)
+}
+
+/// Which endpoint a `/bot` unknown-receipt retry must replay on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectRetryRoute {
+    SubmitThreadInput,
+    BeginThreadRun,
+}
+
+const fn direct_retry_route(intent: &RunIntent) -> DirectRetryRoute {
+    if intent.model_selection_v2.is_some() {
+        DirectRetryRoute::SubmitThreadInput
+    } else {
+        DirectRetryRoute::BeginThreadRun
+    }
+}
+
+/// Preserve the retained `RunRecovery` (including `SubmissionSource::Home`) when retrying an
+/// adopted cross-route `DirectBot` unknown receipt on `/bot`, falling back to `Conversation` for
+/// fresh `/bot` submissions.
+#[cfg(any(target_arch = "wasm32", test))]
+fn resolve_direct_submit_recovery(
+    retry_unknown: bool,
+    retained: Option<RunRecovery>,
+    attempt: &RunIntent,
+) -> RunRecovery {
+    if retry_unknown
+        && let Some(recovery) = retained
+        && recovery.intent == *attempt
+    {
+        return recovery;
+    }
+    RunRecovery {
+        source: SubmissionSource::Conversation,
+        intent: attempt.clone(),
+        channel: None,
+    }
+}
+
 /// Read one direct-Bot submission back by its run id (§7.4): a row in the conversation's pending
 /// list means the Server accepted it, and the foreground Run being it means it started. Anything
 /// else stays unconfirmed.
 #[cfg(target_arch = "wasm32")]
-async fn read_back_direct_input(thread: &ThreadId, run_id: &RunId) -> Option<AcceptedInput> {
+pub(crate) async fn read_back_direct_input(
+    thread: &ThreadId,
+    run_id: &RunId,
+) -> Option<AcceptedInput> {
     if let Ok(page) = list_pending_inputs(thread).await
         && page.items.iter().any(|item| &item.run_id == run_id)
     {
@@ -975,8 +1024,6 @@ struct DirectWork {
 /// Why a direct-Bot submission or stop did not complete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DirectNotice {
-    /// No usable catalog entry is chosen, so the Server would refuse the body.
-    ModelRequired,
     /// The conversation already holds the full pending and held budget.
     InputLimit,
     /// The selected model is unpriced while a per-run cost limit is active.
@@ -1096,7 +1143,7 @@ fn ConversationSurface(
         Signal::derive(move || agent_id.get_value()),
     );
     let channel_model_v2 = ModelComposerV2::new_for_channel(
-        Signal::derive(move || !direct && model_support.get() == Some(true)),
+        Signal::derive(move || model_support.get() == Some(true)),
         Signal::derive(move || agent_id.get_value()),
     );
     let caps = use_context::<RuntimeCapabilitiesDirectory>();
@@ -1104,11 +1151,6 @@ fn ConversationSurface(
         crate::features::channels::composer::model_preference::ModelPreferenceControl,
     >();
     let handoff_used_v2 = RwSignal::new(false);
-    // The direct assistant submits through `SubmitThreadInput`, which accepts a v2 body
-    // carrying the frozen catalog selection from any enabled v2 model source.
-    let direct_model = ModelComposerV2::new(Signal::derive(move || {
-        direct && model_support.get() == Some(true)
-    }));
     // The Server's acceptance receipt for the last direct-Bot submission. A queued receipt is
     // shown as "accepted, waiting to be handled"; a started one needs no line, because the
     // conversation itself becomes that Run. It is dropped by the next submission and whenever
@@ -1150,11 +1192,13 @@ fn ConversationSurface(
     let resumable_recovery = RwSignal::new(None::<RunRecovery>);
     let submissions = expect_context::<RunSubmissionActions>();
     let use_channel_v2 = Signal::derive(move || {
-        if direct {
-            return false;
-        }
         if let Some(attempt) = resumable.get() {
-            return attempt.model_selection_v2.is_some();
+            if attempt.model_selection_v2.is_some() {
+                return true;
+            }
+            if attempt.model_selection.is_some() {
+                return false;
+            }
         }
         if handoff_used_v2.get() {
             return true;
@@ -1203,7 +1247,15 @@ fn ConversationSurface(
         }
     }
     // Direct input recovery uses the same app-owned barrier as the other send entries.
-    let direct_retry = Signal::derive(move || if direct { resumable.get() } else { None });
+    // Gated on `begin_unknown` so an in-flight non-v2 `BeginThreadRun(DirectBot)` does not flash
+    // the unknown-receipt error while waiting for its first ACK.
+    let direct_retry = Signal::derive(move || {
+        if direct && begin_unknown.get() {
+            resumable.get()
+        } else {
+            None
+        }
+    });
     Effect::new(move |_| {
         if submitting.get() {
             return;
@@ -1227,16 +1279,16 @@ fn ConversationSurface(
         skill_composer
             .selected
             .set(intent.selected_skill_slugs.clone());
-        if direct {
-            direct_model.restore_selection(intent.model_selection_v2.clone(), None);
-            direct_local_item.set(Some(intent.clone()));
-        } else if intent.model_selection_v2.is_some() {
+        if intent.model_selection_v2.is_some() {
             model_composer.clear();
             model_composer.mark_hydrated();
             channel_model_v2.restore_selection(
                 intent.model_selection_v2.clone(),
                 Some(intent.agent_id.clone()),
             );
+            if direct {
+                direct_local_item.set(Some(intent.clone()));
+            }
         } else {
             channel_model_v2.clear();
             channel_model_v2.mark_hydrated();
@@ -1322,6 +1374,8 @@ fn ConversationSurface(
             work.on_changed.run(());
         }
     });
+    let has_server_pending =
+        Signal::derive(move || pending_items.with(|items| has_pending_server_input(items)));
     let busy = Signal::derive(move || state.get().active_run_id.is_some() || submitting.get());
     let can_stop_work = Signal::derive(move || {
         direct
@@ -1349,7 +1403,7 @@ fn ConversationSurface(
             trim_ecmascript(&draft.get()).is_empty(),
             resumable.get().is_some(),
         ) || submission_blocked.get()
-            || (direct && (submissions.has_barrier() || !direct_model.supports_explicit.get()))
+            || (direct && submissions.has_barrier())
             || (resumable.get().is_none()
                 && (skill_composer.invalid.get() || queue_skills_invalid.get()))
     });
@@ -1386,6 +1440,11 @@ fn ConversationSurface(
         let retry_unknown = resumable.get_untracked().is_some();
         submitting.set(true);
         send_notice.set(None);
+        if direct {
+            direct_notice.set(None);
+            accepted_input.set(None);
+            stop_receipt.set(None);
+        }
         if !retry_unknown {
             begin_unknown.set(false);
         }
@@ -1699,6 +1758,7 @@ fn ConversationSurface(
             return;
         }
         submitting.set(true);
+        send_notice.set(None);
         direct_notice.set(None);
         accepted_input.set(None);
         stop_receipt.set(None);
@@ -1712,11 +1772,11 @@ fn ConversationSurface(
         artifact_source.stage_begin(&attempt);
         #[cfg(target_arch = "wasm32")]
         leptos::task::spawn_local_scoped_with_cancellation(async move {
-            let recovery = RunRecovery {
-                source: SubmissionSource::Conversation,
-                intent: attempt.clone(),
-                channel: None,
-            };
+            let recovery = resolve_direct_submit_recovery(
+                retry_unknown,
+                resumable_recovery.get_untracked(),
+                &attempt,
+            );
             let result = submit_direct_input(
                 submissions,
                 &recovery,
@@ -1767,7 +1827,7 @@ fn ConversationSurface(
                         resumable_recovery.set(None);
                         begin_unknown.set(false);
                         // A refused selection may be stale: read the catalog again.
-                        direct_model.reload();
+                        channel_model_v2.reload();
                     }
                 }
                 DirectSubmissionOutcome::Blocked => {
@@ -1786,36 +1846,45 @@ fn ConversationSurface(
             direct_notice.set(Some(DirectNotice::Rejected));
         }
     });
-    // Retry an unconfirmed direct-Bot submission with the very same intent, so the Server
-    // replays it instead of creating a second input.
+    // Retry an unconfirmed direct-Bot submission with the very same intent, dispatching to
+    // `SubmitThreadInput` for explicit v2 selections and `BeginThreadRun(DirectBot)` otherwise.
     let retry_direct = UnsyncCallback::new(move |_| {
         let Some(attempt) = direct_retry.get_untracked() else {
             return;
         };
-        direct_submit.run((attempt, true));
+        match direct_retry_route(&attempt) {
+            DirectRetryRoute::SubmitThreadInput => direct_submit.run((attempt, true)),
+            DirectRetryRoute::BeginThreadRun => send_now.run(attempt),
+        }
     });
     let freeze_channel_model_for_send = move || -> Option<(Option<openmybot_contracts::model_connections::RunModelSelection>, Option<openmybot_contracts::versioned_model_selection::RunModelSelectionV2>)> {
+        let fail_send = |notice: SubmissionNotice| {
+            send_notice.set(Some(notice));
+            if direct {
+                direct_notice.set(None);
+            }
+        };
         let (model_selection, model_selection_v2) = if use_channel_v2.get_untracked() {
             if let Some(model_notice) = model_notice(channel_model_v2.selection_status()) {
-                send_notice.set(Some(model_notice));
+                fail_send(model_notice);
                 return None;
             }
             match channel_model_v2.freeze_channel() {
                 Ok(selection_v2) => (None, selection_v2),
                 Err(_) => {
-                    send_notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
+                    fail_send(SubmissionNotice::ModelSelectionUnavailable);
                     return None;
                 }
             }
         } else {
             if let Some(model_notice) = model_notice(model_composer.selection_status()) {
-                send_notice.set(Some(model_notice));
+                fail_send(model_notice);
                 return None;
             }
             match model_composer.freeze() {
                 Ok(selection) => (selection, None),
                 Err(_) => {
-                    send_notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
+                    fail_send(SubmissionNotice::ModelSelectionUnavailable);
                     return None;
                 }
             }
@@ -1832,7 +1901,7 @@ fn ConversationSurface(
                 model_selection.is_some() || model_selection_v2.is_some(),
             )
         {
-            send_notice.set(Some(SubmissionNotice::DefaultModelMissing));
+            fail_send(SubmissionNotice::DefaultModelMissing);
             return None;
         }
         Some((model_selection, model_selection_v2))
@@ -1840,25 +1909,6 @@ fn ConversationSurface(
     let ask_from_component =
         UnsyncCallback::new(move |(component_agent_id, message): (BotId, String)| {
             if component_ask_disabled.get_untracked() || trim_ecmascript(&message).is_empty() {
-                return;
-            }
-            if direct {
-                let Some(selection) = direct_model.freeze() else {
-                    direct_notice.set(Some(DirectNotice::ModelRequired));
-                    return;
-                };
-                let intent = RunIntent {
-                    thread_id: thread_id.get_untracked(),
-                    run_id: mint_run_id(),
-                    agent_id: component_agent_id,
-                    anchor: run_anchor.get_value(),
-                    message,
-                    selected_skill_slugs: Vec::new(),
-                    model_selection: None,
-                    model_selection_v2: Some(selection),
-                };
-                direct_local_item.set(Some(intent.clone()));
-                direct_submit.run((intent, false));
                 return;
             }
             let Some((model_selection, model_selection_v2)) = freeze_channel_model_for_send()
@@ -1869,9 +1919,12 @@ fn ConversationSurface(
                 && agent_id.get_value().as_ref() != Some(&component_agent_id)
             {
                 send_notice.set(Some(SubmissionNotice::ModelAgentConflict));
+                if direct {
+                    direct_notice.set(None);
+                }
                 return;
             }
-            send_now.run(RunIntent {
+            let intent = RunIntent {
                 thread_id: thread_id.get_untracked(),
                 run_id: mint_run_id(),
                 agent_id: component_agent_id,
@@ -1880,7 +1933,35 @@ fn ConversationSurface(
                 selected_skill_slugs: Vec::new(),
                 model_selection,
                 model_selection_v2,
-            });
+            };
+            if direct && intent.model_selection_v2.is_some() {
+                direct_local_item.set(Some(intent.clone()));
+                direct_submit.run((intent, false));
+                return;
+            }
+            let current = queued.get_untracked();
+            let transition = reduce_queue(
+                &current,
+                QueueAction::Submit {
+                    intent: &intent,
+                    busy: busy.get_untracked() || (direct && has_server_pending.get_untracked()),
+                },
+            );
+            let submitted_queued = transition.submitted_queued;
+            let next_queue = transition.queue.into_owned();
+            let run = transition.run.map(|run| run.into_owned());
+            queued.set(next_queue);
+            if submitted_queued {
+                send_notice.set(None);
+                if direct {
+                    direct_notice.set(None);
+                    accepted_input.set(None);
+                    stop_receipt.set(None);
+                }
+            }
+            if let Some(run) = run {
+                send_now.run(run);
+            }
         });
     let submit = UnsyncCallback::new(move |_| {
         if send_disabled.get_untracked() {
@@ -1897,31 +1978,6 @@ fn ConversationSurface(
         let Some(requested_agent) = agent_id.get_value() else {
             return;
         };
-        if direct {
-            // The direct assistant submits through `SubmitThreadInput`. Its body must carry the
-            // frozen v2 catalog selection, so the channel picker's v1 selection is not used here
-            // and no field is dropped, replaced, or downgraded. A remote assistant never gets
-            // here: its send control stays disabled next to the reason.
-            let Some(selection) = direct_model.freeze() else {
-                direct_notice.set(Some(DirectNotice::ModelRequired));
-                return;
-            };
-            let intent = RunIntent {
-                thread_id: thread_id.get_untracked(),
-                run_id: mint_run_id(),
-                agent_id: requested_agent,
-                anchor: run_anchor.get_value(),
-                message: composer_draft.text,
-                selected_skill_slugs: composer_draft.command_ids,
-                model_selection: None,
-                model_selection_v2: Some(selection),
-            };
-            // The local item appears before the acceptance receipt arrives. Its title stays
-            // "waiting to send" until the Server accepts the input.
-            direct_local_item.set(Some(intent.clone()));
-            direct_submit.run((intent, false));
-            return;
-        }
         let Some((model_selection, model_selection_v2)) = freeze_channel_model_for_send() else {
             return;
         };
@@ -1935,12 +1991,19 @@ fn ConversationSurface(
             model_selection,
             model_selection_v2,
         };
+        if direct && intent.model_selection_v2.is_some() {
+            // Explicit v2 on `/bot` submits through `SubmitThreadInput` (server-durable queue).
+            // The local item stays labeled "waiting to send" until the acceptance receipt arrives.
+            direct_local_item.set(Some(intent.clone()));
+            direct_submit.run((intent, false));
+            return;
+        }
         let current = queued.get_untracked();
         let transition = reduce_queue(
             &current,
             QueueAction::Submit {
                 intent: &intent,
-                busy: busy.get_untracked(),
+                busy: busy.get_untracked() || (direct && has_server_pending.get_untracked()),
             },
         );
         let submitted_queued = transition.submitted_queued;
@@ -1950,6 +2013,11 @@ fn ConversationSurface(
         if submitted_queued {
             skill_composer.clear();
             send_notice.set(None);
+            if direct {
+                direct_notice.set(None);
+                accepted_input.set(None);
+                stop_receipt.set(None);
+            }
         }
         if let Some(run) = run {
             send_now.run(run);
@@ -2119,17 +2187,17 @@ fn ConversationSurface(
     // 里执行：它活过每一次 Effect 运行，与用户点击 Send 走的是同一个 owner。
     // A strong capture would keep the keyed conversation owner alive after a thread switch.
     let composer_owner = Owner::current().map(|owner| owner.downgrade());
-    let was_active = RwSignal::new(false);
+    let was_blocking = RwSignal::new(false);
     let queue_drain_waiting = RwSignal::new(false);
     Effect::new(move |_| {
-        let active = state.get().active_run_id.is_some();
-        let previous = was_active.get_untracked();
-        was_active.set(active);
-        let pending = queue_drain_pending(previous, active, queue_drain_waiting.get_untracked());
+        let blocking = state.get().active_run_id.is_some() || (direct && has_server_pending.get());
+        let previous = was_blocking.get_untracked();
+        was_blocking.set(blocking);
+        let pending = queue_drain_pending(previous, blocking, queue_drain_waiting.get_untracked());
         queue_drain_waiting.set(pending);
         if !should_drain_queue(
             pending,
-            active || submitting.get(),
+            blocking || submitting.get(),
             loading.get() || snapshot_error.get(),
             channel_active,
             queued.get().is_empty(),
@@ -2164,14 +2232,10 @@ fn ConversationSurface(
         let sidebar = use_sidebar();
         UnsyncCallback::new(move |_| sidebar.show_history())
     };
-    let composer_model = if direct {
-        ComposerModel::Direct(direct_model)
-    } else {
-        ComposerModel::Channel {
-            v1: model_composer,
-            v2: channel_model_v2,
-            use_v2: use_channel_v2,
-        }
+    let composer_model = ComposerModel::Channel {
+        v1: model_composer,
+        v2: channel_model_v2,
+        use_v2: use_channel_v2,
     };
     let active_channel_model_status = Signal::derive(move || {
         if use_channel_v2.get() {
@@ -2313,7 +2377,7 @@ fn ConversationSurface(
         label: Signal::derive(move || {
             if begin_unknown.get() {
                 t_string!(i18n, common.retry).to_owned()
-            } else if busy.get() {
+            } else if busy.get() || (direct && has_server_pending.get()) {
                 t_string!(i18n, channels.composer_queue).to_owned()
             } else {
                 t_string!(i18n, channels.composer_send).to_owned()
@@ -4531,6 +4595,135 @@ mod tests {
             desktop_stream_finish_action(false),
             DesktopStreamFinishAction::ReconnectAfterDelay
         );
+    }
+
+    #[test]
+    fn held_server_pending_inputs_never_block_direct_fifo_or_drain() {
+        let held = PendingInput {
+            run_id: RunId::new("run-held"),
+            state: PendingInputState::Held,
+            held_reason: Some(openmybot_contracts::command::PendingInputHeldReason::StoppedByUser),
+            last_error: None,
+            submitted_at: time::OffsetDateTime::UNIX_EPOCH,
+            queued_at: time::OffsetDateTime::UNIX_EPOCH,
+            message: "paused".to_owned(),
+            selected_skill_slugs: Vec::new(),
+            model_selection:
+                openmybot_contracts::versioned_model_selection::RunModelSelectionV2::new(
+                    openmybot_contracts::versioned_model_selection::ModelSelectionIntentSource::Custom,
+                    "01991389-7380-7000-8000-000000000004".to_owned(),
+                    3,
+                    "custom:01991389-7380-7000-8000-000000000004".to_owned(),
+                    7,
+                )
+                .expect("valid v2 selection"),
+            artifact_refs: Vec::new(),
+        };
+        let mut pending = held.clone();
+        pending.run_id = RunId::new("run-pending");
+        pending.state = PendingInputState::Pending;
+        pending.held_reason = None;
+
+        assert!(!has_pending_server_input(&[]));
+        assert!(!has_pending_server_input(std::slice::from_ref(&held)));
+        assert!(has_pending_server_input(&[held, pending]));
+    }
+
+    #[test]
+    fn direct_retry_routes_explicit_v2_to_submit_and_non_v2_to_begin() {
+        let mut intent = RunIntent {
+            thread_id: Some(ThreadId::new("thread-1")),
+            run_id: RunId::new("run-1"),
+            agent_id: BotId::new("bot-1"),
+            anchor: ThreadRunAnchor::DirectBot,
+            message: "hi".to_owned(),
+            selected_skill_slugs: Vec::new(),
+            model_selection: None,
+            model_selection_v2: None,
+        };
+        assert_eq!(
+            direct_retry_route(&intent),
+            DirectRetryRoute::BeginThreadRun
+        );
+        intent.model_selection = Some(openmybot_contracts::model_connections::RunModelSelection {
+            connection_id: "01991389-7380-7000-8000-000000000001".to_owned(),
+            expected_revision: 1,
+        });
+        assert_eq!(
+            direct_retry_route(&intent),
+            DirectRetryRoute::BeginThreadRun
+        );
+        intent.model_selection = None;
+        intent.model_selection_v2 = Some(
+            openmybot_contracts::versioned_model_selection::RunModelSelectionV2::new(
+                openmybot_contracts::versioned_model_selection::ModelSelectionIntentSource::Custom,
+                "01991389-7380-7000-8000-000000000001".to_owned(),
+                1,
+                "custom:01991389-7380-7000-8000-000000000001".to_owned(),
+                1,
+            )
+            .expect("valid v2 selection"),
+        );
+        assert_eq!(
+            direct_retry_route(&intent),
+            DirectRetryRoute::SubmitThreadInput
+        );
+    }
+
+    #[test]
+    fn cross_route_home_v2_unknown_receipt_retries_cleanly_on_bot() {
+        Owner::new().with(|| {
+            let actions = RunSubmissionActions::new();
+            let intent = RunIntent {
+                thread_id: Some(ThreadId::new("thread-home")),
+                run_id: RunId::new("run-home"),
+                agent_id: BotId::new("bot-1"),
+                anchor: ThreadRunAnchor::DirectBot,
+                message: "hello from home".to_owned(),
+                selected_skill_slugs: Vec::new(),
+                model_selection: None,
+                model_selection_v2: Some(
+                    openmybot_contracts::versioned_model_selection::RunModelSelectionV2::new(
+                        openmybot_contracts::versioned_model_selection::ModelSelectionIntentSource::Custom,
+                        "01991389-7380-7000-8000-000000000001".to_owned(),
+                        1,
+                        "custom:01991389-7380-7000-8000-000000000001".to_owned(),
+                        1,
+                    )
+                    .expect("valid v2 selection"),
+                ),
+            };
+            let home_recovery = RunRecovery {
+                source: SubmissionSource::Home,
+                intent: intent.clone(),
+                channel: None,
+            };
+            let initial = actions
+                .start_run(&home_recovery, false)
+                .expect("home v2 starts");
+            initial.failed(crate::api::ApiError::Network);
+
+            // `/bot` adopts the Home-origin barrier by scope.
+            let adopted = actions
+                .run_unknown_for_scope(
+                    intent.thread_id.as_ref(),
+                    &ThreadRunAnchor::DirectBot,
+                    Some(&intent.agent_id),
+                )
+                .expect("bot scope adopts home unknown barrier");
+            assert_eq!(adopted.source, SubmissionSource::Home);
+
+            // Retrying from `/bot` preserves `SubmissionSource::Home` so `start_run(..., true)`
+            // admits the replay instead of deadlocking as `Blocked`.
+            let retry_recovery =
+                resolve_direct_submit_recovery(true, Some(adopted), &intent);
+            assert_eq!(retry_recovery, home_recovery);
+            let ticket = actions
+                .start_run(&retry_recovery, true)
+                .expect("cross-route v2 retry must be admitted");
+            ticket.accepted();
+            assert!(!actions.has_barrier());
+        });
     }
 }
 
