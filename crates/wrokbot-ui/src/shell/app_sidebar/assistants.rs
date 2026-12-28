@@ -1,5 +1,6 @@
-//! The assistant group: converged Bot tree expanding only the active Bot plus user-toggled Bots
-//! (mount-scoped state, never persisted) to avoid 4N concurrent fetches.
+//! The assistant group: converged Bot tree expanding only the active Bot, user-toggled Bots,
+//! and (on Desktop Local with no active `/bot` route) the first listed Bot (`O(1)` fetch, mount-
+//! scoped state, never persisted) to avoid 4N concurrent fetches.
 
 use std::collections::HashSet;
 
@@ -7,6 +8,7 @@ use leptos::prelude::*;
 use openmybot_contracts::agent::AgentProfile;
 use openmybot_contracts::ids::BotId;
 
+use crate::api::desktop_transport::is_tauri_host;
 use crate::features::agents::{use_agent_directory, use_new_bot_modal};
 use crate::features::bot_threads::{BotWorkList, use_bot_work};
 use crate::i18n::{t, t_string, use_i18n};
@@ -16,14 +18,55 @@ use crate::primitives::{
     SidebarGroup, SidebarGroupLabel, SidebarNavList, SidebarRow, bot_mascot_src,
 };
 
+fn default_expanded_assistant_id(
+    is_desktop: bool,
+    has_active_bot: bool,
+    default_dismissed: bool,
+    agents: &[AgentProfile],
+) -> Option<BotId> {
+    (is_desktop && !has_active_bot && !default_dismissed)
+        .then(|| agents.first().map(|agent| agent.id.clone()))
+        .flatten()
+}
+
+fn toggle_assistant_expanded(
+    expanded: &mut HashSet<BotId>,
+    default_dismissed: &mut bool,
+    id: &BotId,
+    was_default_expanded: bool,
+) {
+    if was_default_expanded {
+        *default_dismissed = true;
+        expanded.remove(id);
+    } else if !expanded.remove(id) {
+        expanded.insert(id.clone());
+    }
+}
+
+const fn parent_row_is_current(shown: bool, child_selected: bool) -> bool {
+    shown && !child_selected
+}
+
 /// Read only the authorized assistant directory, never selecting a fallback recipient.
 #[component]
-pub(super) fn SidebarAssistants() -> impl IntoView {
+pub(super) fn SidebarAssistants(search: RwSignal<String>) -> impl IntoView {
     let i18n = use_i18n();
     let directory = use_agent_directory();
     let new_bot_modal = use_new_bot_modal();
     let work = use_bot_work();
     let expanded = RwSignal::new(HashSet::<BotId>::new());
+    let default_dismissed = RwSignal::new(false);
+    let is_desktop = is_tauri_host();
+    let default_expanded_id = Memo::new(move |_| {
+        directory.agents.with(|agents| {
+            default_expanded_assistant_id(
+                is_desktop,
+                work.agent_id().is_some(),
+                default_dismissed.get(),
+                agents,
+            )
+        })
+    });
     let unlisted = Memo::new(move |_| {
         work.agent.get().filter(|agent| {
             directory
@@ -33,7 +76,7 @@ pub(super) fn SidebarAssistants() -> impl IntoView {
     });
     view! {
         <SidebarGroup>
-            <div class="ob-sidebar-group-heading">
+            <div id="sidebar-assistants" tabindex="-1" class="ob-sidebar-group-heading">
                 <SidebarGroupLabel>{move || t!(i18n, shell.nav_agents)}</SidebarGroupLabel>
                 <button
                     id="sidebar-new-bot"
@@ -60,27 +103,39 @@ pub(super) fn SidebarAssistants() -> impl IntoView {
             </Show>
             <SidebarNavList>
                 <For each=move || directory.agents.get() key=|agent| agent.id.clone() children=move |agent| {
-                    view! { <AssistantRow agent expanded /> }
+                    view! { <AssistantRow agent expanded default_dismissed default_expanded_id search /> }
                 } />
                 // An assistant opened by link that the directory does not list keeps its work list.
-                {move || unlisted.get().map(|agent| view! { <AssistantRow agent expanded /> })}
+                {move || unlisted.get().map(|agent| view! { <AssistantRow agent expanded default_dismissed default_expanded_id search /> })}
             </SidebarNavList>
         </SidebarGroup>
     }
 }
 
 /// One assistant row: the active Bot carries `+` (`work.start_new()`) and its expanded work list;
-/// non-active Bots stay compact single lines unless expanded via chevron.
+/// non-active Bots stay compact single lines unless expanded via chevron (or Desktop default-first).
 #[component]
-fn AssistantRow(agent: AgentProfile, expanded: RwSignal<HashSet<BotId>>) -> impl IntoView {
+fn AssistantRow(
+    agent: AgentProfile,
+    expanded: RwSignal<HashSet<BotId>>,
+    default_dismissed: RwSignal<bool>,
+    default_expanded_id: Memo<Option<BotId>>,
+    search: RwSignal<String>,
+) -> impl IntoView {
     let i18n = use_i18n();
     let work = use_bot_work();
     let href = crate::api::bot_chat_href(agent.id.as_str()).ok();
     let shown_id = agent.id.clone();
     let shown = Memo::new(move |_| work.agent_id().as_ref() == Some(&shown_id));
+    let default_id = agent.id.clone();
+    let is_default_expanded =
+        Memo::new(move |_| default_expanded_id.get().as_ref() == Some(&default_id));
     let expand_id = agent.id.clone();
-    let is_expanded =
-        Memo::new(move |_| shown.get() || expanded.with(|set| set.contains(&expand_id)));
+    let is_expanded = Memo::new(move |_| {
+        shown.get() || is_default_expanded.get() || expanded.with(|set| set.contains(&expand_id))
+    });
+    let child_selected = RwSignal::new(false);
+    let current = Memo::new(move |_| parent_row_is_current(shown.get(), child_selected.get()));
     let toggle_id = agent.id.clone();
     let remote = agent.endpoint.is_some();
     let list_agent = agent.id.clone();
@@ -92,7 +147,7 @@ fn AssistantRow(agent: AgentProfile, expanded: RwSignal<HashSet<BotId>>) -> impl
             avatar=agent.avatar_seed
             avatar_src=avatar_src
             label=agent.name
-            current=shown
+            current=current
             actions=move || {
                 let toggle_id = toggle_id.clone();
                 let chevron_label = chevron_label.clone();
@@ -116,11 +171,17 @@ fn AssistantRow(agent: AgentProfile, expanded: RwSignal<HashSet<BotId>>) -> impl
                                     aria-expanded=move || is_expanded.get().to_string()
                                     on:click=move |_| {
                                         let id = toggle_id.clone();
+                                        let was_default = is_default_expanded.get_untracked();
+                                        let mut dismissed = default_dismissed.get_untracked();
                                         expanded.update(|set| {
-                                            if !set.remove(&id) {
-                                                set.insert(id);
-                                            }
+                                            toggle_assistant_expanded(
+                                                set,
+                                                &mut dismissed,
+                                                &id,
+                                                was_default,
+                                            );
                                         });
+                                        default_dismissed.set(dismissed);
                                     }
                                 >
                                     <Show
@@ -150,10 +211,89 @@ fn AssistantRow(agent: AgentProfile, expanded: RwSignal<HashSet<BotId>>) -> impl
                 let list_agent = list_agent.clone();
                 view! {
                     <Show when=move || is_expanded.get()>
-                        <BotWorkList agent_id=list_agent.clone() />
+                        <BotWorkList
+                            agent_id=list_agent.clone()
+                            filter=Signal::derive(move || search.get())
+                            child_selected=child_selected
+                        />
                     </Show>
                 }
             }
         />
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openmybot_contracts::agent::AgentVisibility;
+
+    fn agent(id: &str) -> AgentProfile {
+        AgentProfile {
+            id: BotId::new(id),
+            name: id.to_owned(),
+            title: "Assistant".to_owned(),
+            role_description: "Role".to_owned(),
+            avatar_seed: id.to_owned(),
+            visibility: AgentVisibility::Private,
+            endpoint: None,
+            has_auth: false,
+            has_callback_token: false,
+            hidden: false,
+            system_owned: false,
+            can_manage: true,
+            mine: true,
+        }
+    }
+
+    #[test]
+    fn desktop_default_expands_only_first_assistant_when_no_bot_active_and_not_dismissed() {
+        let roster = [agent("first"), agent("second")];
+        assert_eq!(
+            default_expanded_assistant_id(true, false, false, &roster),
+            Some(BotId::new("first"))
+        );
+        assert_eq!(
+            default_expanded_assistant_id(false, false, false, &roster),
+            None
+        );
+        assert_eq!(
+            default_expanded_assistant_id(true, true, false, &roster),
+            None
+        );
+        assert_eq!(
+            default_expanded_assistant_id(true, false, true, &roster),
+            None
+        );
+        assert_eq!(default_expanded_assistant_id(true, false, false, &[]), None);
+    }
+
+    #[test]
+    fn toggling_default_expanded_assistant_dismisses_and_allows_explicit_reexpand() {
+        let first = BotId::new("first");
+        let mut expanded = HashSet::new();
+        let mut dismissed = false;
+
+        // First click collapses the Desktop default-expanded assistant.
+        toggle_assistant_expanded(&mut expanded, &mut dismissed, &first, true);
+        assert!(dismissed);
+        assert!(!expanded.contains(&first));
+
+        // Second click re-expands explicitly via `expanded`.
+        toggle_assistant_expanded(&mut expanded, &mut dismissed, &first, false);
+        assert!(dismissed);
+        assert!(expanded.contains(&first));
+
+        // Third click collapses again.
+        toggle_assistant_expanded(&mut expanded, &mut dismissed, &first, false);
+        assert!(!expanded.contains(&first));
+    }
+
+    #[test]
+    fn parent_row_is_current_only_when_shown_and_no_visible_child_is_selected() {
+        assert!(parent_row_is_current(true, false));
+        assert!(!parent_row_is_current(true, true));
+        assert!(!parent_row_is_current(false, false));
+        assert!(!parent_row_is_current(false, true));
+    }
 }

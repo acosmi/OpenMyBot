@@ -93,7 +93,8 @@ impl SidebarController {
         toggle_sidebar(self.context.clone());
     }
 
-    /// Open the navigation and focus its actual loaded-channel history region.
+    /// Open the navigation and focus its channel history region, falling back to the assistants
+    /// region when channels are not mounted (e.g. Desktop Local).
     pub fn show_history(&self) {
         if self.context.viewport.get_untracked() == SidebarViewport::Compact {
             self.context.mobile_open.set(true);
@@ -109,7 +110,11 @@ impl SidebarController {
             leptos::task::tick().await;
             if let Some(history) = web_sys::window()
                 .and_then(|window| window.document())
-                .and_then(|document| document.get_element_by_id("sidebar-history"))
+                .and_then(|document| {
+                    document
+                        .get_element_by_id("sidebar-history")
+                        .or_else(|| document.get_element_by_id("sidebar-assistants"))
+                })
                 .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok())
             {
                 _ = history.focus();

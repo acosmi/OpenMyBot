@@ -48,6 +48,11 @@ enum WorkNotice {
     },
 }
 
+/// Whether the currently visible work-list rows contain the open conversation.
+fn visible_rows_include_selected(rows: &[BotThreadSummary], selected: Option<&ThreadId>) -> bool {
+    selected.is_some_and(|open| rows.iter().any(|row| &row.thread_id == open))
+}
+
 /// The work list of one assistant beneath its sidebar row.
 #[component]
 pub fn BotWorkList(
@@ -56,6 +61,9 @@ pub fn BotWorkList(
     /// Optional case-insensitive title filter from the sidebar search field.
     #[prop(optional, into)]
     filter: MaybeProp<String>,
+    /// Optional signal synchronized with whether any currently visible row matches the open thread.
+    #[prop(optional)]
+    child_selected: Option<RwSignal<bool>>,
 ) -> impl IntoView {
     let i18n = use_i18n();
     let work = use_bot_work();
@@ -138,6 +146,17 @@ pub fn BotWorkList(
         let locale = i18n.get_locale();
         rows.with(|rows| filter_rows(rows, locale, &query))
     });
+    if let Some(child_selected) = child_selected {
+        Effect::new(move |_| {
+            let open = selected.get();
+            let matched =
+                visible_rows.with(|rows| visible_rows_include_selected(rows, open.as_ref()));
+            child_selected.set(matched);
+        });
+        on_cleanup(move || {
+            let _ = child_selected.try_set(false);
+        });
+    }
     let filter_active = Signal::derive(move || !filter.get().unwrap_or_default().trim().is_empty());
 
     let read_again = UnsyncCallback::new(move |_| {
@@ -698,5 +717,30 @@ mod tests {
         assert_valid_dom_id(&format!("{menu_id}-content"));
         assert_ne!(title_id, menu_id);
         assert_ne!(menu_id, bot_work_menu_dom_id("thread-other"));
+    }
+
+    #[test]
+    fn visible_rows_include_selected_tracks_filtered_and_missing_threads() {
+        let rows = vec![BotThreadSummary {
+            thread_id: ThreadId::new("t-1"),
+            title: Some("Alpha".to_owned()),
+            status: ThreadStatusFilter::Active,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+            foreground: None,
+            pending_inputs: 0,
+        }];
+        assert!(visible_rows_include_selected(
+            &rows,
+            Some(&ThreadId::new("t-1"))
+        ));
+        assert!(!visible_rows_include_selected(
+            &rows,
+            Some(&ThreadId::new("t-fresh"))
+        ));
+        assert!(!visible_rows_include_selected(&rows, None));
+        assert!(!visible_rows_include_selected(
+            &[],
+            Some(&ThreadId::new("t-1"))
+        ));
     }
 }
