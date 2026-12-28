@@ -529,16 +529,29 @@ pub fn HomePage() -> impl IntoView {
                     return;
                 }
                 if retry_unknown {
+                    if submissions
+                        .run_unknown_for_source(SubmissionSource::Home)
+                        .as_ref()
+                        != Some(&recovery)
+                    {
+                        submission_blocked.set(true);
+                        submitting.set(false);
+                        return;
+                    }
                     match load_thread_conversation(&attempt.thread_id).await {
                         Ok(snapshot) => match home_retry_read_fact(&snapshot, &attempt.run_id) {
                             HomeRetryReadFact::Original => {
-                                submissions.acknowledge_observed(
+                                if submissions.acknowledge_observed(
                                     &attempt.thread_id,
                                     &ThreadRunAnchor::DirectBot,
                                     &attempt.agent_id,
                                     &attempt.run_id,
-                                );
-                                complete_start(attempt);
+                                ) {
+                                    complete_start(attempt);
+                                } else {
+                                    submission_blocked.set(true);
+                                    submitting.set(false);
+                                }
                                 return;
                             }
                             HomeRetryReadFact::Other => {

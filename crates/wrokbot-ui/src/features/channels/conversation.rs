@@ -54,7 +54,7 @@ use crate::features::bot_threads::submit::{DirectSubmissionOutcome, submit_direc
 use crate::features::channels::composer::controls::{
     ComposerAction, ComposerControls, ComposerModel, choice_notices,
 };
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 use crate::features::channels::composer::model_intents::SubmissionSource;
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::features::channels::composer::model_intents::is_definite_rejection;
@@ -367,6 +367,28 @@ const fn direct_retry_route(intent: &RunIntent) -> DirectRetryRoute {
         DirectRetryRoute::SubmitThreadInput
     } else {
         DirectRetryRoute::BeginThreadRun
+    }
+}
+
+/// Preserve the retained `RunRecovery` (including `SubmissionSource::Home`) when retrying an
+/// adopted cross-route `DirectBot` unknown receipt on `/bot`, falling back to `Conversation` for
+/// fresh `/bot` submissions.
+#[cfg(any(target_arch = "wasm32", test))]
+fn resolve_direct_submit_recovery(
+    retry_unknown: bool,
+    retained: Option<RunRecovery>,
+    attempt: &RunIntent,
+) -> RunRecovery {
+    if retry_unknown
+        && let Some(recovery) = retained
+        && recovery.intent == *attempt
+    {
+        return recovery;
+    }
+    RunRecovery {
+        source: SubmissionSource::Conversation,
+        intent: attempt.clone(),
+        channel: None,
     }
 }
 
@@ -1750,11 +1772,11 @@ fn ConversationSurface(
         artifact_source.stage_begin(&attempt);
         #[cfg(target_arch = "wasm32")]
         leptos::task::spawn_local_scoped_with_cancellation(async move {
-            let recovery = RunRecovery {
-                source: SubmissionSource::Conversation,
-                intent: attempt.clone(),
-                channel: None,
-            };
+            let recovery = resolve_direct_submit_recovery(
+                retry_unknown,
+                resumable_recovery.get_untracked(),
+                &attempt,
+            );
             let result = submit_direct_input(
                 submissions,
                 &recovery,
@@ -1836,27 +1858,33 @@ fn ConversationSurface(
         }
     });
     let freeze_channel_model_for_send = move || -> Option<(Option<openmybot_contracts::model_connections::RunModelSelection>, Option<openmybot_contracts::versioned_model_selection::RunModelSelectionV2>)> {
+        let fail_send = |notice: SubmissionNotice| {
+            send_notice.set(Some(notice));
+            if direct {
+                direct_notice.set(None);
+            }
+        };
         let (model_selection, model_selection_v2) = if use_channel_v2.get_untracked() {
             if let Some(model_notice) = model_notice(channel_model_v2.selection_status()) {
-                send_notice.set(Some(model_notice));
+                fail_send(model_notice);
                 return None;
             }
             match channel_model_v2.freeze_channel() {
                 Ok(selection_v2) => (None, selection_v2),
                 Err(_) => {
-                    send_notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
+                    fail_send(SubmissionNotice::ModelSelectionUnavailable);
                     return None;
                 }
             }
         } else {
             if let Some(model_notice) = model_notice(model_composer.selection_status()) {
-                send_notice.set(Some(model_notice));
+                fail_send(model_notice);
                 return None;
             }
             match model_composer.freeze() {
                 Ok(selection) => (selection, None),
                 Err(_) => {
-                    send_notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
+                    fail_send(SubmissionNotice::ModelSelectionUnavailable);
                     return None;
                 }
             }
@@ -1873,7 +1901,7 @@ fn ConversationSurface(
                 model_selection.is_some() || model_selection_v2.is_some(),
             )
         {
-            send_notice.set(Some(SubmissionNotice::DefaultModelMissing));
+            fail_send(SubmissionNotice::DefaultModelMissing);
             return None;
         }
         Some((model_selection, model_selection_v2))
@@ -1891,6 +1919,9 @@ fn ConversationSurface(
                 && agent_id.get_value().as_ref() != Some(&component_agent_id)
             {
                 send_notice.set(Some(SubmissionNotice::ModelAgentConflict));
+                if direct {
+                    direct_notice.set(None);
+                }
                 return;
             }
             let intent = RunIntent {
@@ -1908,20 +1939,29 @@ fn ConversationSurface(
                 direct_submit.run((intent, false));
                 return;
             }
-            if direct && has_server_pending.get_untracked() {
-                let current = queued.get_untracked();
-                let transition = reduce_queue(
-                    &current,
-                    QueueAction::Submit {
-                        intent: &intent,
-                        busy: true,
-                    },
-                );
-                queued.set(transition.queue.into_owned());
+            let current = queued.get_untracked();
+            let transition = reduce_queue(
+                &current,
+                QueueAction::Submit {
+                    intent: &intent,
+                    busy: busy.get_untracked() || (direct && has_server_pending.get_untracked()),
+                },
+            );
+            let submitted_queued = transition.submitted_queued;
+            let next_queue = transition.queue.into_owned();
+            let run = transition.run.map(|run| run.into_owned());
+            queued.set(next_queue);
+            if submitted_queued {
                 send_notice.set(None);
-                return;
+                if direct {
+                    direct_notice.set(None);
+                    accepted_input.set(None);
+                    stop_receipt.set(None);
+                }
             }
-            send_now.run(intent);
+            if let Some(run) = run {
+                send_now.run(run);
+            }
         });
     let submit = UnsyncCallback::new(move |_| {
         if send_disabled.get_untracked() {
@@ -1973,6 +2013,11 @@ fn ConversationSurface(
         if submitted_queued {
             skill_composer.clear();
             send_notice.set(None);
+            if direct {
+                direct_notice.set(None);
+                accepted_input.set(None);
+                stop_receipt.set(None);
+            }
         }
         if let Some(run) = run {
             send_now.run(run);
@@ -4623,6 +4668,62 @@ mod tests {
             direct_retry_route(&intent),
             DirectRetryRoute::SubmitThreadInput
         );
+    }
+
+    #[test]
+    fn cross_route_home_v2_unknown_receipt_retries_cleanly_on_bot() {
+        Owner::new().with(|| {
+            let actions = RunSubmissionActions::new();
+            let intent = RunIntent {
+                thread_id: Some(ThreadId::new("thread-home")),
+                run_id: RunId::new("run-home"),
+                agent_id: BotId::new("bot-1"),
+                anchor: ThreadRunAnchor::DirectBot,
+                message: "hello from home".to_owned(),
+                selected_skill_slugs: Vec::new(),
+                model_selection: None,
+                model_selection_v2: Some(
+                    openmybot_contracts::versioned_model_selection::RunModelSelectionV2::new(
+                        openmybot_contracts::versioned_model_selection::ModelSelectionIntentSource::Custom,
+                        "01991389-7380-7000-8000-000000000001".to_owned(),
+                        1,
+                        "custom:01991389-7380-7000-8000-000000000001".to_owned(),
+                        1,
+                    )
+                    .expect("valid v2 selection"),
+                ),
+            };
+            let home_recovery = RunRecovery {
+                source: SubmissionSource::Home,
+                intent: intent.clone(),
+                channel: None,
+            };
+            let initial = actions
+                .start_run(&home_recovery, false)
+                .expect("home v2 starts");
+            initial.failed(crate::api::ApiError::Network);
+
+            // `/bot` adopts the Home-origin barrier by scope.
+            let adopted = actions
+                .run_unknown_for_scope(
+                    intent.thread_id.as_ref(),
+                    &ThreadRunAnchor::DirectBot,
+                    Some(&intent.agent_id),
+                )
+                .expect("bot scope adopts home unknown barrier");
+            assert_eq!(adopted.source, SubmissionSource::Home);
+
+            // Retrying from `/bot` preserves `SubmissionSource::Home` so `start_run(..., true)`
+            // admits the replay instead of deadlocking as `Blocked`.
+            let retry_recovery =
+                resolve_direct_submit_recovery(true, Some(adopted), &intent);
+            assert_eq!(retry_recovery, home_recovery);
+            let ticket = actions
+                .start_run(&retry_recovery, true)
+                .expect("cross-route v2 retry must be admitted");
+            ticket.accepted();
+            assert!(!actions.has_barrier());
+        });
     }
 }
 
