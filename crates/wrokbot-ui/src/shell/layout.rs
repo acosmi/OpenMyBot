@@ -680,6 +680,7 @@ fn IconRail() -> impl IntoView {
     let account = use_shell_account();
     let shortcuts = use_rail_shortcuts();
     let onboarding = use_onboarding();
+    let new_bot_modal = crate::features::agents::use_new_bot_modal();
     let is_desktop = is_tauri_host();
 
     let visible = Signal::derive(move || {
@@ -691,6 +692,7 @@ fn IconRail() -> impl IntoView {
     });
     let loc_chat = location.clone();
     let loc_gear = location.clone();
+    let is_rail = Signal::derive(move || sidebar.state() == "rail");
 
     view! {
         <nav
@@ -725,6 +727,36 @@ fn IconRail() -> impl IntoView {
                     }
                 }
             />
+            <Show when=move || is_rail.get()>
+                {if is_desktop {
+                    view! {
+                        <button
+                            id="rail-new-bot"
+                            type="button"
+                            class="ob-rail-control ob-rail-new-btn"
+                            aria-label=move || t_string!(i18n, shell.new_bot).to_owned()
+                            title=move || t_string!(i18n, shell.new_bot).to_owned()
+                            on:click=move |_| new_bot_modal.open()
+                        >
+                            <IconView icon=Icon::Plus size=IconSize::Navigation />
+                        </button>
+                    }
+                    .into_any()
+                } else {
+                    view! {
+                        <a
+                            id="rail-new-bot"
+                            class="ob-rail-control ob-rail-new-btn"
+                            href="/"
+                            aria-label=move || t_string!(i18n, shell.nav_chat).to_owned()
+                            title=move || t_string!(i18n, shell.nav_chat).to_owned()
+                        >
+                            <IconView icon=Icon::Plus size=IconSize::Navigation />
+                        </a>
+                    }
+                    .into_any()
+                }}
+            </Show>
             <div class="ob-rail-footer">
                 <button
                     id="rail-customize-trigger"
@@ -759,7 +791,7 @@ fn IconRail() -> impl IntoView {
                 >
                     <IconView icon=Icon::Settings size=IconSize::Navigation />
                 </a>
-                <Show when=move || sidebar.state() == "rail">
+                <Show when=move || is_rail.get()>
                     <AccountMenu compact_rail=true />
                 </Show>
             </div>

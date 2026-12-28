@@ -64,9 +64,6 @@ pub fn BotWorkList(
     /// Optional signal synchronized with whether any currently visible row matches the open thread.
     #[prop(optional)]
     child_selected: Option<RwSignal<bool>>,
-    /// Render flush-left as a top-level single-layer task list (Desktop single-assistant mode).
-    #[prop(optional)]
-    flat: bool,
 ) -> impl IntoView {
     let i18n = use_i18n();
     let work = use_bot_work();
@@ -182,7 +179,6 @@ pub fn BotWorkList(
     view! {
         <ul
             class="ob-sidebar-list ob-sidebar-work"
-            data-flat=flat.then_some("true")
             aria-label=move || t_string!(i18n, bot_work.list_label).to_owned()
         >
             // Every visible fact is part of the key, so a renamed, completed or newly busy
@@ -218,7 +214,7 @@ pub fn BotWorkList(
         <Show when=move || !loading.get() && !failed.get() && !rows.with(Vec::is_empty) && visible_rows.with(Vec::is_empty)>
             <p class="ob-sidebar-search-empty" role="status">{move || t!(i18n, common.no_results)}</p>
         </Show>
-        <div class="ob-sidebar-work-footer" data-flat=flat.then_some("true")>
+        <div class="ob-sidebar-work-footer">
             <Show when=move || next_cursor.get().is_some() && !filter_active.get()>
                 <Button variant=ButtonVariant::Ghost size=ButtonSize::Small on_activate=load_more>
                     {move || t!(i18n, bot_work.load_more)}
@@ -246,6 +242,8 @@ fn BotWorkRow(
 ) -> impl IntoView {
     let i18n = use_i18n();
     let work = use_bot_work();
+    #[cfg(target_arch = "wasm32")]
+    let row_owner = Owner::current();
     let deletion =
         crate::features::channels::thread_history_deletion::use_thread_history_deletion();
     let sidebar = use_sidebar();
@@ -298,21 +296,28 @@ fn BotWorkRow(
         busy.set(true);
         notice.set(None);
         #[cfg(target_arch = "wasm32")]
-        leptos::task::spawn_local_scoped_with_cancellation(async move {
-            let result = complete_thread(&thread.get_value()).await;
-            busy.set(false);
-            match result {
-                Ok(()) => on_changed.run(()),
-                Err(ApiError::ThreadNotIdle {
-                    foreground,
-                    pending_inputs,
-                }) => notice.set(Some(WorkNotice::NotIdle {
-                    foreground,
-                    pending_inputs,
-                })),
-                Err(_) => notice.set(Some(WorkNotice::Failed)),
+        {
+            let task = async move {
+                let result = complete_thread(&thread.get_value()).await;
+                busy.set(false);
+                match result {
+                    Ok(()) => on_changed.run(()),
+                    Err(ApiError::ThreadNotIdle {
+                        foreground,
+                        pending_inputs,
+                    }) => notice.set(Some(WorkNotice::NotIdle {
+                        foreground,
+                        pending_inputs,
+                    })),
+                    Err(_) => notice.set(Some(WorkNotice::Failed)),
+                }
+            };
+            if let Some(owner) = &row_owner {
+                owner.with(|| leptos::task::spawn_local_scoped_with_cancellation(task));
+            } else {
+                leptos::task::spawn_local(task);
             }
-        });
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = on_changed;

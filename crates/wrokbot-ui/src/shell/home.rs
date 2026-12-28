@@ -108,14 +108,7 @@ pub fn HomePage() -> impl IntoView {
     let i18n = use_i18n();
     let navigate = use_navigate();
     let directory = use_agent_directory();
-    let is_desktop = crate::api::desktop_transport::is_tauri_host();
-    set_shell_title(move || {
-        vec![if is_desktop {
-            t_string!(i18n, shell.new_bot).to_owned()
-        } else {
-            t_string!(i18n, shell.nav_chat).to_owned()
-        }]
-    });
+    set_shell_title(move || vec![t_string!(i18n, shell.nav_chat).to_owned()]);
     let AgentDirectory {
         agents,
         loading,

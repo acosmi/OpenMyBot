@@ -6,6 +6,8 @@
 
 use leptos::prelude::*;
 use openmybot_contracts::agent::AgentProfile;
+#[cfg(target_arch = "wasm32")]
+use openmybot_contracts::command::ThreadStatusFilter;
 use openmybot_contracts::ids::{BotId, ThreadId};
 
 #[cfg(target_arch = "wasm32")]
@@ -14,7 +16,7 @@ use super::remembered::{
     thread_to_use,
 };
 #[cfg(target_arch = "wasm32")]
-use crate::api::{load_thread_status, mint_thread_id};
+use crate::api::{list_bot_threads, load_thread_status, mint_thread_id};
 
 /// The conversation the canvas shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,9 +124,23 @@ impl BotWork {
                     (RememberedThreadDecision::Remembered, Some(thread)) => {
                         Ok((thread, false, check_unavailable))
                     }
-                    (RememberedThreadDecision::Fresh, _) => mint_and_remember(&resolving_for)
-                        .await
-                        .map(|thread| (thread, true, false)),
+                    (RememberedThreadDecision::Fresh, _) => {
+                        match list_bot_threads(&resolving_for, ThreadStatusFilter::Active, None)
+                            .await
+                        {
+                            Ok(page) => {
+                                if let Some(latest) = page.threads.into_iter().next() {
+                                    remember_thread(&resolving_for, &latest.thread_id);
+                                    Ok((latest.thread_id, false, false))
+                                } else {
+                                    mint_and_remember(&resolving_for)
+                                        .await
+                                        .map(|thread| (thread, true, false))
+                                }
+                            }
+                            Err(_) => Err(()),
+                        }
+                    }
                     _ => Err(()),
                 };
                 match resolved {
@@ -213,8 +229,18 @@ impl BotWork {
         }
     }
 
-    /// The open conversation changed its work: the list reads its first page again.
+    /// The open conversation changed its work: mark a fresh thread persisted and bump the list.
     pub(crate) fn work_changed(self) {
+        let was_fresh = self
+            .thread
+            .with_untracked(|slot| slot.as_ref().is_some_and(|open| open.fresh));
+        if was_fresh {
+            self.thread.update(|slot| {
+                if let Some(open) = slot.as_mut() {
+                    open.fresh = false;
+                }
+            });
+        }
         self.changes
             .update(|changes| *changes = changes.wrapping_add(1));
     }
