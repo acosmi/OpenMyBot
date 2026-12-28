@@ -50,6 +50,7 @@ pub fn AppSidebar() -> impl IntoView {
     let account = use_shell_account();
     let search_open = RwSignal::new(false);
     let search = RwSignal::new(String::new());
+    let show_channels = !is_tauri_host();
     let mode_location = location.clone();
     let mode = Memo::new(move |_| sidebar_mode(&mode_location.pathname.get()));
 
@@ -71,7 +72,7 @@ pub fn AppSidebar() -> impl IntoView {
         <div class="ob-sidebar-card">
             <SidebarContent>
                 // Keep Chat mode mounted (hidden on Settings/Admin mode) so the live channel socket
-                // and expanded Bot chevrons persist across route navigation.
+                // (on Server Web) and expanded Bot chevrons persist across route navigation.
                 <div class="ob-sidebar-group" hidden=move || mode.get() != SidebarMode::Chat>
                     <div class="ob-sidebar-top-actions">
                         <a class="ob-sidebar-new-btn" href="/">
@@ -97,8 +98,8 @@ pub fn AppSidebar() -> impl IntoView {
                             placeholder=move || t_string!(i18n, channels.search_placeholder)
                         />
                     </div>
-                    <SidebarAssistants />
-                    <SidebarChannels search />
+                    <SidebarAssistants search />
+                    {show_channels.then(|| view! { <SidebarChannels search /> })}
                 </div>
 
                 <Show when=move || mode.get() == SidebarMode::SettingsAdmin>
