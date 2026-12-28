@@ -1,7 +1,7 @@
 //! First-party Wrok Bot brand mark and inline geometric wordmark.
 use leptos::prelude::*;
 
-/// Static obsidian squircle twin-bubble brand mark.
+/// Static white-ceramic squircle twin-bubble brand mark.
 #[component]
 pub(crate) fn BrandMark(#[prop(optional)] sign_in: bool) -> impl IntoView {
     if sign_in {

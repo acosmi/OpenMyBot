@@ -10,10 +10,10 @@
       "sha256": "f46144a1d90f176785620a6c7945365760bccf00bdf712a7bc614b341f454d7e"
     },
     {
-      "source": "Official 2026-12-28 Wrok Bot brand icon static squircle export (512x512 RGBA)",
+      "source": "Official 2026-12-28 Wrok Bot white-background brand icon static squircle export (512x512 RGBA)",
       "file": "wrok-bot-motion-still.png",
-      "bytes": 184777,
-      "sha256": "1ed05c99cae62883e2d4630c14a60e8711f6142d1ff7a2320f2b5cc1cf67cc93"
+      "bytes": 159201,
+      "sha256": "77dc88aaa459fbd6d29d648a09d98bf40910df29bfe5a211b716f604327d0759"
     }
   ]
 }
