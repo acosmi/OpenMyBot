@@ -42,8 +42,12 @@ pub enum DurableHumanDecision {
         /// Inclusive expiry boundary.
         expires_at: OffsetDateTime,
     },
-    /// Human denial, expiry, cancellation or invalid scope. No effect may start.
+    /// Explicit human denial or invalid scope. No effect may start.
     Denied,
+    /// Approval timed out before a human decision arrived. No effect may start.
+    Expired,
+    /// Approval request was cancelled before a decision arrived. No effect may start.
+    Cancelled,
 }
 
 /// Multi-replica approval coordinator. Cleartext argument summaries exist only while pending.
@@ -95,9 +99,9 @@ impl PostgresToolApprovalCoordinator {
                     expires_at: start.expires_at,
                 });
             }
-            StoredApprovalState::Denied
-            | StoredApprovalState::Expired
-            | StoredApprovalState::Cancelled => return Ok(DurableHumanDecision::Denied),
+            StoredApprovalState::Denied => return Ok(DurableHumanDecision::Denied),
+            StoredApprovalState::Expired => return Ok(DurableHumanDecision::Expired),
+            StoredApprovalState::Cancelled => return Ok(DurableHumanDecision::Cancelled),
             StoredApprovalState::Pending => {}
         }
 
@@ -113,9 +117,9 @@ impl PostgresToolApprovalCoordinator {
                         expires_at,
                     });
                 }
-                StoredApprovalState::Denied
-                | StoredApprovalState::Expired
-                | StoredApprovalState::Cancelled => return Ok(DurableHumanDecision::Denied),
+                StoredApprovalState::Denied => return Ok(DurableHumanDecision::Denied),
+                StoredApprovalState::Expired => return Ok(DurableHumanDecision::Expired),
+                StoredApprovalState::Cancelled => return Ok(DurableHumanDecision::Cancelled),
                 StoredApprovalState::Pending => {
                     tokio::select! {
                         () = self.wake.notified() => {}

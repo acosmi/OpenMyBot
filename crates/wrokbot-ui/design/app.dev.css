@@ -1,0 +1,123 @@
+/* Development stylesheet including `/_design` gallery styles (loaded when WROKBOT_DESIGN_GALLERY=1). */
+@import "./app.css";
+
+.ob-eyebrow { margin: 0 0 .25rem; color: var(--fm); font-size: var(--tx); font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+.ob-account-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#design-button-count, #design-item-count { display: block; margin-top: .75rem; color: var(--fm); font-variant-numeric: tabular-nums; }
+
+.ob-design-grid,
+.ob-design-stack {
+  display: grid;
+}
+
+.ob-design-stack {
+  gap: 0.75rem;
+}
+
+.ob-design-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.ob-design-scroller-row p {
+  margin: 0.5rem 0 0;
+}
+
+.ob-design-computer-art {
+  width: 100%;
+  aspect-ratio: 3 / 2;
+  overflow: hidden;
+  border: var(--bd);
+  border-radius: var(--radius-lg);
+  background: var(--bs);
+}
+
+.ob-design-sidebar-shell {
+  display: flex;
+  width: 100%;
+  height: var(--size-sidebar-preview);
+  min-width: 0;
+  overflow: hidden;
+  border-radius: var(--radius-lg);
+  background: var(--bg);
+}
+
+.ob-design-sidebar-main {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 1rem;
+}
+
+.ob-design-layout-preview {
+  width: 100%;
+  height: var(--size-sidebar-preview);
+  overflow: hidden;
+  border: var(--bd);
+  border-radius: var(--radius-lg);
+  background: var(--bg);
+}
+
+.ob-design-presence-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.ob-design-computer-examples {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.ob-design-gallery {
+  width: min(100%, var(--size-content-max-table));
+}
+
+.ob-design-grid {
+  grid-template-columns: repeat(
+    auto-fit,
+    minmax(min(100%, calc(var(--size-sidebar) + var(--size-detail-panel))), 1fr)
+  );
+  align-items: start;
+  gap: 1.25rem;
+}
+
+.ob-design-section {
+  min-width: 0;
+  padding: 1.25rem;
+  border: 0;
+  border-radius: var(--radius-lg);
+  background: var(--bs);
+}
+
+.ob-design-section h2 {
+  margin: 0 0 1rem;
+  font-size: var(--text-lg);
+  font-weight: 600;
+}
+
+.ob-design-message-scroller {
+  width: 100%;
+  height: var(--size-message-scroller-preview);
+  border-radius: var(--radius-lg);
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.ob-design-scroller-row {
+  min-height: var(--cl);
+  padding: 0.75rem;
+  border-radius: var(--rm);
+  color: var(--fs);
+  background: var(--bs);
+}
+
+.ob-design-scroller-row[data-anchor="true"] {
+  color: var(--fg);
+  background: var(--bg-chip);
+}

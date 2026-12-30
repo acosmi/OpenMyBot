@@ -44,6 +44,9 @@ pub fn Select(
 pub fn SelectTrigger(
     #[prop(into)] aria_label: TextProp,
     #[prop(into)] placeholder: TextProp,
+    #[prop(optional)] leading: Option<AnyView>,
+    #[prop(optional)] suffix: Option<AnyView>,
+    #[prop(optional)] chevron_down: bool,
 ) -> impl IntoView {
     let context = use_listbox_context();
     assert!(
@@ -93,14 +96,19 @@ pub fn SelectTrigger(
                 handle_select_key(event, key_context.clone());
             }
         >
+            {leading}
             <span
                 class="ob-select-value"
                 data-placeholder=move || explicit_bool(placeholder_context.committed_label.get().is_none())
             >
                 {move || value_context.committed_label.get().unwrap_or_else(|| placeholder.get().to_string())}
             </span>
+            {suffix}
             <span class="ob-select-icon" aria-hidden="true">
-                <IconView icon=Icon::ChevronsUpDown size=IconSize::Inline />
+                <IconView
+                    icon=if chevron_down { Icon::ChevronDown } else { Icon::ChevronsUpDown }
+                    size=IconSize::Inline
+                />
             </span>
         </button>
     }
@@ -114,10 +122,11 @@ pub fn SelectTrigger(
 pub fn SelectContent(
     #[prop(optional)] header: Option<AnyView>,
     #[prop(optional)] footer: Option<AnyView>,
+    #[prop(optional)] side: Option<AnyView>,
     children: Children,
 ) -> impl IntoView {
-    if header.is_some() || footer.is_some() {
-        listbox_popup_framed(header, footer, children).into_any()
+    if header.is_some() || footer.is_some() || side.is_some() {
+        listbox_popup_framed(header, footer, side, children).into_any()
     } else {
         listbox_popup(children).into_any()
     }

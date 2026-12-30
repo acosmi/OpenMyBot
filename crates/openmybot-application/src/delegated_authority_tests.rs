@@ -157,7 +157,7 @@ fn subscriptions() -> [SubscriptionRequest; 4] {
 }
 
 // Fixed independent expected inventory; no wildcard in the typed projection below.
-const EXPECTED_COMMANDS: [&str; 145] = [
+const EXPECTED_COMMANDS: [&str; 146] = [
     "GetRuntimeCapabilities",
     "SaveRunMessageTextArtifact",
     "GetArtifactMetadata",
@@ -197,6 +197,7 @@ const EXPECTED_COMMANDS: [&str; 145] = [
     "CreateModelConnection",
     "UpdateModelConnection",
     "DeleteModelConnection",
+    "TestModelConnection",
     "ListVisibleChannels",
     "GetVisibleChannel",
     "CreateChannel",
@@ -348,6 +349,7 @@ fn variant_name(command: &AppCommand) -> &'static str {
         AppCommand::CreateModelConnection(..) => "CreateModelConnection",
         AppCommand::UpdateModelConnection { .. } => "UpdateModelConnection",
         AppCommand::DeleteModelConnection { .. } => "DeleteModelConnection",
+        AppCommand::TestModelConnection { .. } => "TestModelConnection",
         AppCommand::ListVisibleChannels { .. } => "ListVisibleChannels",
         AppCommand::GetVisibleChannel { .. } => "GetVisibleChannel",
         AppCommand::CreateChannel { .. } => "CreateChannel",
@@ -618,6 +620,12 @@ fn commands() -> Vec<AppCommand> {
         AppCommand::DeleteModelConnection {
             connection_id: String::new(),
             input: DeleteModelConnection {
+                expected_revision: -1,
+            },
+        },
+        AppCommand::TestModelConnection {
+            connection_id: String::new(),
+            input: openmybot_contracts::model_connections::TestModelConnection {
                 expected_revision: -1,
             },
         },
@@ -1562,7 +1570,7 @@ fn assert_untouched(app: &Guarded, poison: &Poison) {
 async fn every_command_variant_refuses_unbound_delegation_before_dispatch() {
     let (app, poison) = guarded();
     let inventory = commands();
-    assert_eq!(inventory.len(), 145);
+    assert_eq!(inventory.len(), 146);
     assert_eq!(
         inventory.iter().map(variant_name).collect::<Vec<_>>(),
         EXPECTED_COMMANDS
@@ -1633,6 +1641,7 @@ async fn delegated_approval_and_sensitive_requests_refuse_before_validation() {
         "CreateModelConnection",
         "UpdateModelConnection",
         "DeleteModelConnection",
+    "TestModelConnection",
         "BeginMcpOAuth",
         "RegisterMcpOAuthClient",
         "AddCustomMcpServer",

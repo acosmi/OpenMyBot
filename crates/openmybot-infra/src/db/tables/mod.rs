@@ -260,6 +260,11 @@ pub const SECRET_SCAN_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "SHA-256 导入完整性摘要，不是 secret 或可用认证物",
     ),
     (
+        "model_connection_probes",
+        "config_fingerprint",
+        "text：非凭据配置摘要 SHA-256（协议/端点/模型/凭据代次规范化散列），不含凭据字节",
+    ),
+    (
         "model_connections",
         "current_secret_id",
         "uuid：私有复合外键指针，不含凭据；密文位于model_connection_secrets.encrypted_value，引用不进入读DTO",
@@ -728,6 +733,7 @@ pub mod account_bridge_operations;
 pub mod account_bridge_secrets;
 pub mod custom_model_catalogs;
 pub mod gateway_authorization_attempts;
+pub mod model_connection_probes;
 pub mod model_connection_secrets;
 pub mod model_connections;
 pub mod oauth_refresh_operations;
@@ -901,6 +907,13 @@ pub const NATIVE_0057_TABLES: &[TableSpec] = &[
     },
 ];
 
+/// Native0060 personal custom model probe status side table.
+pub const NATIVE_0060_TABLES: &[TableSpec] = &[TableSpec {
+    name: model_connection_probes::TABLE_NAME,
+    columns: model_connection_probes::COLUMNS,
+    column_specs: model_connection_probes::COLUMN_SPECS,
+}];
+
 /// Complete current public-table registry: fixed upstream 0012 plus every Rust-owned native table.
 /// Historical callers that specifically compare the upstream boundary must continue using
 /// [`ALL_TABLES`] instead.
@@ -934,6 +947,7 @@ pub fn current_table_specs() -> impl Iterator<Item = &'static TableSpec> {
         .chain(NATIVE_0046_TABLES.iter())
         .chain(NATIVE_0056_TABLES.iter())
         .chain(NATIVE_0057_TABLES.iter())
+        .chain(NATIVE_0060_TABLES.iter())
 }
 
 #[cfg(test)]
@@ -1334,7 +1348,7 @@ mod tests {
             .count();
         assert_eq!(hits, registered_root_hits + exemption_root_hits);
         assert_eq!(SECRET_COLUMNS.len(), 40);
-        assert_eq!(SECRET_SCAN_EXEMPTIONS.len(), 35);
+        assert_eq!(SECRET_SCAN_EXEMPTIONS.len(), 36);
     }
 
     /// 两张名单都必须指向真实存在的 `(表, 列)`，且互不重叠。

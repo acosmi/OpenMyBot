@@ -1,6 +1,6 @@
-//! Zone 2 context-aware sidebar: static brand header + single collapse trigger, switching
-//! across 2 stable route-driven modes (Chat / unified Settings+Admin), with a mobile Sheet
-//! footer synchronized with the customizable Tool Rail (`UI spec v5.3`).
+//! Zone 2 persistent Bot/Chat sidebar: text-only brand wordmark + sleek collapse trigger,
+//! live Bot roster (and Channels on Server Web only; zero channels on Desktop), and bottom
+//! Account Card (`D6`, `D8`, `D9`). Settings & Admin navigation lives inside the D8 modal dialog.
 
 pub(crate) mod account;
 mod assistants;
@@ -10,53 +10,36 @@ use leptos::prelude::*;
 use leptos_router::hooks::use_location;
 
 use crate::api::desktop_transport::is_tauri_host;
-use crate::features::admin::server_only_admin_surfaces_visible;
 use crate::features::agents::use_new_bot_modal;
 use crate::features::computer::workspace::is_workbench_route;
-use crate::features::layout::tab_current;
 use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;
 use crate::primitives::{
-    BrandMark, BrandWordmark, IconSize, IconView, Input, InputType, SidebarContent, SidebarFooter,
-    SidebarGroup, SidebarGroupLabel, SidebarHeader, SidebarNavList, SidebarRow, SidebarTrigger,
-    SidebarViewport, use_sidebar,
+    BrandWordmark, IconSize, IconView, Input, InputType, SidebarContent, SidebarFooter,
+    SidebarHeader, SidebarNavList, SidebarRow, SidebarTrigger, SidebarViewport, use_sidebar,
 };
 use crate::shell::layout::{rail_gear_is_current, use_rail_shortcuts, visible_rail_shortcuts};
 
 pub(crate) use self::account::{AccountMenu, ShellAccount, use_shell_account};
+#[cfg_attr(not(target_arch = "wasm32"), allow(unused_imports))]
+pub(crate) use self::account::{
+    QuotaRing, gateway_connection_operable, primary_gateway_connection,
+};
 use self::assistants::SidebarAssistants;
 use self::channels::SidebarChannels;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SidebarMode {
-    Chat,
-    SettingsAdmin,
-}
-
-fn sidebar_mode(pathname: &str) -> SidebarMode {
-    if tab_current(pathname, "/settings", true) || tab_current(pathname, "/admin", true) {
-        SidebarMode::SettingsAdmin
-    } else {
-        SidebarMode::Chat
-    }
-}
-
-/// Production Zone 2 sidebar composition.
+/// Production Zone 2 sidebar composition (always mounted in Chat/Bot mode; never replaced by Settings).
 #[component]
 pub fn AppSidebar() -> impl IntoView {
     let i18n = use_i18n();
-    let location = use_location();
     let sidebar = use_sidebar();
     let is_compact = Signal::derive(move || sidebar.viewport() == SidebarViewport::Compact);
-    let account = use_shell_account();
     let new_bot_modal = use_new_bot_modal();
     let search_open = RwSignal::new(false);
     let search = RwSignal::new(String::new());
     let show_archived = RwSignal::new(false);
     let is_desktop = is_tauri_host();
     let show_channels = !is_desktop;
-    let mode_location = location.clone();
-    let mode = Memo::new(move |_| sidebar_mode(&mode_location.pathname.get()));
 
     view! {
         <SidebarHeader>
@@ -65,7 +48,6 @@ pub fn AppSidebar() -> impl IntoView {
                 href="/"
                 aria-label=move || t_string!(i18n, common.app_name).to_owned()
             >
-                <BrandMark />
                 <BrandWordmark />
             </a>
             <SidebarTrigger
@@ -75,9 +57,7 @@ pub fn AppSidebar() -> impl IntoView {
         </SidebarHeader>
         <div class="ob-sidebar-card">
             <SidebarContent>
-                // Keep Chat mode mounted (hidden on Settings/Admin mode) so the live channel socket
-                // (on Server Web) and expanded Bot chevrons persist across route navigation.
-                <div class="ob-sidebar-group" hidden=move || mode.get() != SidebarMode::Chat>
+                <div class="ob-sidebar-group">
                     <div class="ob-sidebar-top-actions">
                         {if is_desktop {
                             view! {
@@ -144,13 +124,6 @@ pub fn AppSidebar() -> impl IntoView {
                     <SidebarAssistants search show_archived />
                     {show_channels.then(|| view! { <SidebarChannels search /> })}
                 </div>
-
-                <Show when=move || mode.get() == SidebarMode::SettingsAdmin>
-                    <SettingsNav />
-                    <Show when=move || account.admin_visible.get()>
-                        <AdminNav />
-                    </Show>
-                </Show>
             </SidebarContent>
             <SidebarFooter>
                 <Show when=move || is_compact.get()>
@@ -165,141 +138,6 @@ pub fn AppSidebar() -> impl IntoView {
                 aria_label=move || t_string!(i18n, shell.resize_sidebar).to_owned()
             />
         </Show>
-    }
-}
-
-#[component]
-fn SettingsNav() -> impl IntoView {
-    let i18n = use_i18n();
-    let location = use_location();
-    let nav_current = move |href: &'static str, nested: bool| {
-        let location = location.clone();
-        Signal::derive(move || tab_current(&location.pathname.get(), href, nested))
-    };
-    view! {
-        <SidebarGroup>
-            <SidebarGroupLabel>{move || t!(i18n, settings.title)}</SidebarGroupLabel>
-            <SidebarNavList>
-                <SidebarRow
-                    href="/settings"
-                    icon=Icon::Settings
-                    label=move || t_string!(i18n, settings.nav_general).to_owned()
-                    current=nav_current("/settings", false)
-                />
-                <SidebarRow
-                    href="/settings/models"
-                    icon=Icon::Box
-                    label=move || t_string!(i18n, models.title).to_owned()
-                    current=nav_current("/settings/models", false)
-                />
-                <SidebarRow
-                    href="/settings/connected-accounts"
-                    icon=Icon::Plug
-                    label=move || t_string!(i18n, settings.nav_connected_accounts).to_owned()
-                    current=nav_current("/settings/connected-accounts", true)
-                />
-                <SidebarRow
-                    href="/settings/memory"
-                    icon=Icon::Brain
-                    label=move || t_string!(i18n, shell.nav_memory).to_owned()
-                    current=nav_current("/settings/memory", false)
-                />
-                <SidebarRow
-                    href="/settings/components-gallery"
-                    icon=Icon::LayoutGrid
-                    label=move || t_string!(i18n, settings.nav_gallery).to_owned()
-                    current=nav_current("/settings/components-gallery", true)
-                />
-            </SidebarNavList>
-        </SidebarGroup>
-    }
-}
-
-#[component]
-fn AdminNav() -> impl IntoView {
-    let i18n = use_i18n();
-    let location = use_location();
-    let show_server_only = server_only_admin_surfaces_visible(is_tauri_host());
-    let nav_current = move |href: &'static str, nested: bool| {
-        let location = location.clone();
-        Signal::derive(move || tab_current(&location.pathname.get(), href, nested))
-    };
-    view! {
-        <SidebarGroup>
-            <SidebarGroupLabel>{move || t!(i18n, admin.title)}</SidebarGroupLabel>
-            <SidebarNavList>
-                <SidebarRow
-                    href="/admin"
-                    icon=Icon::LayoutDashboard
-                    label=move || t_string!(i18n, admin.nav_overview).to_owned()
-                    current=nav_current("/admin", false)
-                />
-                {show_server_only.then(|| view! {
-                    <SidebarRow
-                        href="/admin/people"
-                        icon=Icon::Users
-                        label=move || t_string!(i18n, admin.nav_people).to_owned()
-                        current=nav_current("/admin/people", false)
-                    />
-                })}
-                <SidebarRow
-                    href="/admin/boundaries"
-                    icon=Icon::Shield
-                    label=move || t_string!(i18n, boundaries.title).to_owned()
-                    current=nav_current("/admin/boundaries", false)
-                />
-                <SidebarRow
-                    href="/admin/credentials"
-                    icon=Icon::Key
-                    label=move || t_string!(i18n, credentials.title).to_owned()
-                    current=nav_current("/admin/credentials", false)
-                />
-                <SidebarRow
-                    href="/admin/plugins"
-                    icon=Icon::Plug
-                    label=move || t_string!(i18n, plugins.title).to_owned()
-                    current=nav_current("/admin/plugins", true)
-                />
-                <SidebarRow
-                    href="/admin/skills"
-                    icon=Icon::FileText
-                    label=move || t_string!(i18n, skills.deployment_title).to_owned()
-                    current=nav_current("/admin/skills", false)
-                />
-                <SidebarRow
-                    href="/admin/computers"
-                    icon=Icon::Monitor
-                    label=move || t_string!(i18n, computer.admin_title).to_owned()
-                    current=nav_current("/admin/computers", false)
-                />
-                <SidebarRow
-                    href="/admin/components"
-                    icon=Icon::LayoutGrid
-                    label=move || t_string!(i18n, admin.nav_components).to_owned()
-                    current=nav_current("/admin/components", true)
-                />
-                {show_server_only.then(|| view! {
-                    <SidebarRow
-                        href="/admin/identity-providers"
-                        icon=Icon::Landmark
-                        label=move || t_string!(i18n, admin.nav_identity_providers).to_owned()
-                        current=nav_current("/admin/identity-providers", false)
-                    />
-                    <SidebarRow
-                        href="/admin/audit"
-                        icon=Icon::ScrollText
-                        label=move || t_string!(i18n, admin.nav_audit).to_owned()
-                        current=nav_current("/admin/audit", false)
-                    />
-                })}
-                <SidebarRow
-                    href="/admin/playground"
-                    icon=Icon::Code
-                    label=move || t_string!(i18n, admin.playground_title).to_owned()
-                    current=nav_current("/admin/playground", false)
-                />
-            </SidebarNavList>
-        </SidebarGroup>
     }
 }
 
@@ -351,37 +189,5 @@ fn MobilePrimaryNav() -> impl IntoView {
                 })
             />
         </SidebarNavList>
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sidebar_mode_routes_two_stable_families() {
-        assert_eq!(sidebar_mode("/"), SidebarMode::Chat);
-        assert_eq!(sidebar_mode("/bot"), SidebarMode::Chat);
-        assert_eq!(sidebar_mode("/channel/new"), SidebarMode::Chat);
-        assert_eq!(sidebar_mode("/channel/c1"), SidebarMode::Chat);
-        assert_eq!(sidebar_mode("/approvals"), SidebarMode::Chat);
-        assert_eq!(sidebar_mode("/agents"), SidebarMode::Chat);
-        assert_eq!(sidebar_mode("/skills"), SidebarMode::Chat);
-        assert_eq!(sidebar_mode("/settings"), SidebarMode::SettingsAdmin);
-        assert_eq!(sidebar_mode("/settings/models"), SidebarMode::SettingsAdmin);
-        assert_eq!(sidebar_mode("/settings/memory"), SidebarMode::SettingsAdmin);
-        assert_eq!(
-            sidebar_mode("/settings/connected-accounts"),
-            SidebarMode::SettingsAdmin
-        );
-        assert_eq!(
-            sidebar_mode("/settings/connected-accounts/github"),
-            SidebarMode::SettingsAdmin
-        );
-        assert_eq!(sidebar_mode("/admin"), SidebarMode::SettingsAdmin);
-        assert_eq!(
-            sidebar_mode("/admin/plugins/a/tools/b"),
-            SidebarMode::SettingsAdmin
-        );
     }
 }

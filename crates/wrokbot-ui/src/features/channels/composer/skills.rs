@@ -3,9 +3,7 @@ use super::draft::ComposerDraft;
 use crate::api::skills::SkillChoice;
 use crate::features::admin::plugins::PluginActions;
 use crate::i18n::{t, t_string, use_i18n};
-use crate::primitives::{
-    Button, ButtonSize, ButtonVariant, Notice, NoticePresentation, NoticeTone,
-};
+use crate::primitives::{Notice, NoticePresentation, NoticeTone};
 use leptos::{ev::KeyboardEvent, prelude::*};
 use openmybot_contracts::command::{MAX_SELECTED_SKILLS, valid_selected_skill_slugs};
 use openmybot_contracts::ids::BotId;
@@ -239,23 +237,30 @@ impl SkillComposer {
 #[component]
 pub(crate) fn SkillPicker(state: SkillComposer, disabled: Signal<bool>) -> impl IntoView {
     let i18n = use_i18n();
+    // D7: Remove the manual `Skills /` toolbar button; skills are invoked inline via `/`
+    // and displayed as highlighted neutral chips (`--bg-chip` surface + `--info` text).
     view! {
         <div class="ob-skill-picker">
-            <div class="ob-skill-chips">
-                <Button variant=ButtonVariant::Ghost size=ButtonSize::Small disabled=disabled
-                    on_activate=move |_| { if state.open.get_untracked() { state.close(); } else { state.manual_open.set(true); state.active.set(0); state.reload(); } }>
-                    {move || t!(i18n, skills.choose)}
-                </Button>
-                <For each=move || state.selected.get() key=Clone::clone children=move |slug| {
-                    let remove = slug.clone();
-                    let label = slug.clone();
-                    view! { <Button variant=ButtonVariant::Chip size=ButtonSize::Small disabled=disabled
-                        aria_label=move || format!("{} /{}", t_string!(i18n, skills.remove_selection), label)
-                        on_activate=move |_| state.selected.update(|chosen| chosen.retain(|s| s != &remove))>
-                        {format!("/{slug} ×")}
-                    </Button> }
-                }/>
-            </div>
+            <Show when=move || !state.selected.with(Vec::is_empty)>
+                <div class="ob-skill-chips">
+                    <For each=move || state.selected.get() key=Clone::clone children=move |slug| {
+                        let remove = slug.clone();
+                        let label = slug.clone();
+                        view! {
+                            <button
+                                type="button"
+                                class="ob-inline-skill-chip"
+                                disabled=move || disabled.get()
+                                aria-label=move || format!("{} /{}", t_string!(i18n, skills.remove_selection), label)
+                                on:click=move |_| state.selected.update(|chosen| chosen.retain(|s| s != &remove))
+                            >
+                                <span>{format!("/{slug}")}</span>
+                                <span aria-hidden="true">"×"</span>
+                            </button>
+                        }
+                    }/>
+                </div>
+            </Show>
             <Show when=move || state.open.get() && !disabled.get()>
                 <div class="ob-home-mention-results" id="channel-skill-results" role="listbox" aria-label=move || t_string!(i18n, skills.choose).to_owned()>
                     <For each=move || { state.matches.get().into_iter().enumerate().collect::<Vec<_>>() } key=|(index, s)| (*index, s.slug.clone(), s.title.clone()) children=move |(index, skill)| {
@@ -264,7 +269,7 @@ pub(crate) fn SkillPicker(state: SkillComposer, disabled: Signal<bool>) -> impl 
                             aria-selected=move || state.active.get().min(state.matches.get().len().saturating_sub(1)) == index
                             disabled=move || { state.loading.get() || state.selected.get().len() >= MAX_SELECTED_SKILLS }
                             on:click=move |_| state.choose(slug.clone())>
-                            <span>{format!("/{}", skill.slug)}</span><span><strong>{skill.title}</strong><small>{skill.summary}</small></span>
+                            <span class="ob-inline-skill-tag">{format!("/{}", skill.slug)}</span><span><strong>{skill.title}</strong><small>{skill.summary}</small></span>
                         </button> }
                     }/>
                     <Show when=move || state.loading.get()><p role="status">{move || t!(i18n, common.loading)}</p></Show>

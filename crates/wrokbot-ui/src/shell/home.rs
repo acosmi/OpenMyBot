@@ -805,7 +805,7 @@ pub fn HomePage() -> impl IntoView {
                     </Show>
                     <ComposerControls model skills=skill_composer disabled=inputs_locked send=send_action>
                         <Select id="home-agent-picker" open=agent_picker_open value=assistant_picker_value disabled=inputs_locked on_value_change=choose_assistant>
-                            <SelectTrigger aria_label=move || t_string!(i18n, home.choose_agent).to_owned() placeholder=move || t_string!(i18n, home.auto_assistant).to_owned()/>
+                            <SelectTrigger aria_label=move || t_string!(i18n, home.choose_agent).to_owned() placeholder=move || t_string!(i18n, home.choose_agent).to_owned()/>
                             <SelectContent>
                                 <For each=move || { agents.get().into_iter().filter(valid_home_agent).collect::<Vec<_>>() } key=|agent| agent.id.clone() children=move |agent| {
                                     let option_id = home_assistant_option_id(agent.id.as_str());
@@ -822,15 +822,7 @@ pub fn HomePage() -> impl IntoView {
                     </ComposerControls>
                 </ComposerFrame>
                 {move || match caps.map_or(HomeModelReadiness::Hidden, RuntimeCapabilitiesDirectory::home_readiness) {
-                    HomeModelReadiness::Hidden => ().into_any(),
-                    HomeModelReadiness::Ready => view! {
-                        <div class="ob-home-status-row">
-                            <a class="ob-status-pill" data-state="ready" href="/settings/models">
-                                <span class="ob-status-dot" aria-hidden="true" />
-                                <span>{move || t!(i18n, home.status_connected)}</span>
-                            </a>
-                        </div>
-                    }.into_any(),
+                    HomeModelReadiness::Hidden | HomeModelReadiness::Ready => ().into_any(),
                     HomeModelReadiness::Unconfigured => view! {
                         <div class="ob-home-status-row">
                             <a class="ob-status-pill" data-state="unconfigured" href="/settings/models">

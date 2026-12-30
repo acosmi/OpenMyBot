@@ -90,7 +90,12 @@ pub fn Textarea(
             }
             role=move || is_combobox.get().then_some("combobox")
             aria-autocomplete=move || is_combobox.get().then_some("list")
-            aria-controls=move || combobox_controls.get().inspect(|id| assert_combobox_controls(id))
+            aria-controls=move || {
+                (is_combobox.get() && combobox_open.get())
+                    .then(|| combobox_controls.get())
+                    .flatten()
+                    .inspect(|id| assert_combobox_controls(id))
+            }
             aria-expanded=move || is_combobox.get().then(|| {
                 if combobox_open.get() { "true" } else { "false" }
             })

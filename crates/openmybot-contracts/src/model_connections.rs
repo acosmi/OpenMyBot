@@ -188,6 +188,113 @@ pub struct DeleteModelConnection {
     pub expected_revision: i64,
 }
 
+/// Explicit streaming connectivity probe bound to the caller's observed revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TestModelConnection {
+    /// Current owner-visible revision; prevents probing stale configuration.
+    pub expected_revision: i64,
+}
+
+/// Closed streaming probe classification; raw upstream bodies never cross this boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelConnectionProbeOutcome {
+    /// Provider accepted request and emitted at least one valid streaming event.
+    Reachable,
+    /// Upstream returned 401/403 or authentication error.
+    AuthFailed,
+    /// Upstream returned 429 rate-limited response.
+    RateLimited,
+    /// Upstream reported that the configured model identifier does not exist.
+    ModelNotFound,
+    /// Upstream returned 404 for the configured endpoint path.
+    EndpointNotFound,
+    /// TLS handshake or certificate verification failed.
+    TlsError,
+    /// Connect or stream response timed out.
+    Timeout,
+    /// Egress policy or redirect safety blocked the destination.
+    NetworkBlocked,
+    /// Upstream returned another 4xx/5xx or transport failure.
+    UpstreamError,
+    /// Upstream responded with non-SSE or malformed stream payload.
+    InvalidResponse,
+}
+
+impl ModelConnectionProbeOutcome {
+    /// Stable database/wire spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reachable => "reachable",
+            Self::AuthFailed => "auth_failed",
+            Self::RateLimited => "rate_limited",
+            Self::ModelNotFound => "model_not_found",
+            Self::EndpointNotFound => "endpoint_not_found",
+            Self::TlsError => "tls_error",
+            Self::Timeout => "timeout",
+            Self::NetworkBlocked => "network_blocked",
+            Self::UpstreamError => "upstream_error",
+            Self::InvalidResponse => "invalid_response",
+        }
+    }
+
+    /// Parse from exact database spelling.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "reachable" => Some(Self::Reachable),
+            "auth_failed" => Some(Self::AuthFailed),
+            "rate_limited" => Some(Self::RateLimited),
+            "model_not_found" => Some(Self::ModelNotFound),
+            "endpoint_not_found" => Some(Self::EndpointNotFound),
+            "tls_error" => Some(Self::TlsError),
+            "timeout" => Some(Self::Timeout),
+            "network_blocked" => Some(Self::NetworkBlocked),
+            "upstream_error" => Some(Self::UpstreamError),
+            "invalid_response" => Some(Self::InvalidResponse),
+            _ => None,
+        }
+    }
+}
+
+/// Latest persisted probe summary projected onto [`ModelConnection`] when its configuration fingerprint matches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelConnectionProbeSummary {
+    /// Closed probe classification.
+    pub outcome: ModelConnectionProbeOutcome,
+    /// Optional upstream HTTP status code when an HTTP response was received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    /// Measured end-to-end probe latency in milliseconds.
+    pub latency_ms: u32,
+    /// Server timestamp when the probe completed.
+    #[serde(with = "time::serde::rfc3339")]
+    pub tested_at: OffsetDateTime,
+}
+
+/// Result returned by `POST /api/me/model-connections/{connection_id}/test`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelConnectionProbeResult {
+    /// Probed connection identifier.
+    pub id: String,
+    /// Connection revision at probe time (never incremented by probing).
+    pub revision: i64,
+    /// Closed probe classification.
+    pub outcome: ModelConnectionProbeOutcome,
+    /// Optional upstream HTTP status code when an HTTP response was received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    /// Measured end-to-end probe latency in milliseconds.
+    pub latency_ms: u32,
+    /// Server timestamp when the probe completed.
+    #[serde(with = "time::serde::rfc3339")]
+    pub tested_at: OffsetDateTime,
+}
+
 /// Cursor is an ordering position, never an authority token.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -225,6 +332,9 @@ pub struct ModelConnection {
     /// Server last mutation time.
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
+    /// Latest probe result matching the current configuration fingerprint, if tested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_probe: Option<ModelConnectionProbeSummary>,
 }
 
 impl<'de> Deserialize<'de> for ModelConnection {
@@ -245,6 +355,8 @@ impl<'de> Deserialize<'de> for ModelConnection {
             created_at: OffsetDateTime,
             #[serde(with = "time::serde::rfc3339")]
             updated_at: OffsetDateTime,
+            #[serde(default)]
+            last_probe: Option<ModelConnectionProbeSummary>,
         }
         let wire = Wire::deserialize(deserializer)?;
         if wire.source != ModelConnectionSource::Custom {
@@ -262,6 +374,7 @@ impl<'de> Deserialize<'de> for ModelConnection {
             has_credential: wire.has_credential,
             created_at: wire.created_at,
             updated_at: wire.updated_at,
+            last_probe: wire.last_probe,
         })
     }
 }
@@ -410,5 +523,39 @@ mod tests {
         let mut extra = valid;
         extra["unexpected"] = json!(true);
         assert!(serde_json::from_value::<ModelConnection>(extra).is_err());
+    }
+
+    #[test]
+    fn test_model_connection_and_probe_result_are_closed_and_roundtrip() {
+        let req = json!({"expectedRevision": 3});
+        let parsed_req: TestModelConnection = serde_json::from_value(req.clone()).unwrap();
+        assert_eq!(parsed_req.expected_revision, 3);
+        assert_eq!(serde_json::to_value(&parsed_req).unwrap(), req);
+        assert!(
+            serde_json::from_value::<TestModelConnection>(
+                json!({"expectedRevision": 3, "extra": true})
+            )
+            .is_err()
+        );
+
+        let result = json!({
+            "id": "01234567-89ab-4def-8123-456789abcdef",
+            "revision": 3,
+            "outcome": "reachable",
+            "httpStatus": 200,
+            "latencyMs": 142,
+            "testedAt": "2026-12-29T12:00:00Z"
+        });
+        let parsed_res: ModelConnectionProbeResult =
+            serde_json::from_value(result.clone()).unwrap();
+        assert_eq!(parsed_res.outcome, ModelConnectionProbeOutcome::Reachable);
+        assert_eq!(parsed_res.http_status, Some(200));
+        assert_eq!(serde_json::to_value(&parsed_res).unwrap(), result);
+        assert!(
+            serde_json::from_value::<ModelConnectionProbeResult>(
+                json!({"id":"x","revision":1,"outcome":"unknown_status","latencyMs":1,"testedAt":"2026-12-29T12:00:00Z"})
+            )
+            .is_err()
+        );
     }
 }

@@ -356,6 +356,13 @@ pub enum AppCommand {
         /// Required concurrency revision.
         input: crate::model_connections::DeleteModelConnection,
     },
+    /// Probe connectivity of an actor-owned custom model connection without incrementing revision.
+    TestModelConnection {
+        /// Opaque actor-owned connection identifier.
+        connection_id: String,
+        /// Required concurrency revision.
+        input: crate::model_connections::TestModelConnection,
+    },
 
     /// 列出**当前 actor 可见的** channel。
     ///
@@ -1065,6 +1072,8 @@ pub enum AppReply {
     ModelConnection(crate::model_connections::ModelConnection),
     /// Confirmed local connection retirement.
     ModelConnectionDeleted(crate::model_connections::ModelConnectionDeleted),
+    /// Result of streaming connectivity probe for one custom model connection.
+    ModelConnectionProbe(crate::model_connections::ModelConnectionProbeResult),
     /// [`AppCommand::CreateCredential`] / [`AppCommand::RotateCredential`] receipt.
     CredentialWritten(crate::credential_admin::CredentialWritten),
     /// [`AppCommand::RevokeCredential`] local retirement receipt.

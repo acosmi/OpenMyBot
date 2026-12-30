@@ -5,11 +5,10 @@
 
 mod harness;
 
-use openmybot_infra::db::fresh::FreshApplyOutcome;
 use openmybot_infra::db::native::{self, ApplyOutcome};
 use openmybot_infra::db::schema_facts::SchemaFacts;
 use openmybot_infra::db::{
-    baseline, custom_model_v2_schema, desktop_vault_canary, fresh, pool, schema_facts,
+    baseline, custom_model_v2_schema, desktop_vault_canary, pool, schema_facts,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -113,13 +112,13 @@ async fn native_0059_upgrades_from_0058_preserves_catalog_rows_as_null_and_match
 
         let mut client = pool.get().await.map_err(|e| e.to_string())?;
         assert_eq!(
-            native::apply(&mut client)
+            native::apply_through(&mut client, native::NATIVE_0059_VERSION)
                 .await
                 .map_err(|e| e.to_string())?,
             ApplyOutcome::Applied
         );
         assert_eq!(
-            native::apply(&mut client)
+            native::apply_through(&mut client, native::NATIVE_0059_VERSION)
                 .await
                 .map_err(|e| e.to_string())?,
             ApplyOutcome::AlreadyApplied
@@ -137,7 +136,7 @@ async fn native_0059_upgrades_from_0058_preserves_catalog_rows_as_null_and_match
             .into_iter()
             .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
             .collect();
-        assert_eq!(ledger_after.len(), native::NATIVE_MIGRATION_COUNT);
+        assert_eq!(ledger_after.len(), 47);
         assert_eq!(&ledger_after[..ledger_before.len()], ledger_before.as_slice());
         let last = ledger_after.last().expect("0059 row must exist");
         assert_eq!(last.0, native::NATIVE_0059_VERSION);
@@ -196,25 +195,31 @@ async fn native_0059_upgrades_from_0058_preserves_catalog_rows_as_null_and_match
         );
 
         drop(client);
-        desktop_vault_canary::verify_current_layout(&pool)
+        let post59 = desktop_vault_canary::verify_pre_upgrade_layout(&pool)
             .await
             .map_err(|e| e.to_string())?;
+        assert_eq!(post59.native_version(), native::NATIVE_0059_VERSION);
         pool.close();
         Ok(())
     })
     .await;
 
-    // Fresh install at 0059 matches identical frozen oracles.
+    // Fresh install through 0059 matches identical frozen oracles.
     harness::with_temp_database(&admin, "sdk59fresh", |config| async move {
         let pool = pool::connect(&config).await.map_err(|e| e.to_string())?;
         let mut client = pool.get().await.map_err(|e| e.to_string())?;
+        baseline::apply(&client).await.map_err(|e| e.to_string())?;
         assert_eq!(
-            fresh::apply(&mut client).await.map_err(|e| e.to_string())?,
-            FreshApplyOutcome::Applied(ApplyOutcome::Applied)
+            native::apply_through(&mut client, native::NATIVE_0059_VERSION)
+                .await
+                .map_err(|e| e.to_string())?,
+            ApplyOutcome::Applied
         );
         assert_eq!(
-            fresh::apply(&mut client).await.map_err(|e| e.to_string())?,
-            FreshApplyOutcome::AlreadyInitialized
+            native::apply_through(&mut client, native::NATIVE_0059_VERSION)
+                .await
+                .map_err(|e| e.to_string())?,
+            ApplyOutcome::AlreadyApplied
         );
         assert_eq!(
             schema_facts::fetch(&client)
@@ -232,9 +237,10 @@ async fn native_0059_upgrades_from_0058_preserves_catalog_rows_as_null_and_match
             expected_snapshot_fresh["schema"]
         );
         drop(client);
-        desktop_vault_canary::verify_current_layout(&pool)
+        let fresh59 = desktop_vault_canary::verify_pre_upgrade_layout(&pool)
             .await
             .map_err(|e| e.to_string())?;
+        assert_eq!(fresh59.native_version(), native::NATIVE_0059_VERSION);
         pool.close();
         Ok(())
     })

@@ -2,7 +2,8 @@
 
 use openmybot_application::model_connections::require_model_connection_actor;
 use openmybot_contracts::model_connections::{
-    CreateModelConnection, DeleteModelConnection, ModelConnectionPageRequest, UpdateModelConnection,
+    CreateModelConnection, DeleteModelConnection, ModelConnectionPageRequest, TestModelConnection,
+    UpdateModelConnection,
 };
 
 use super::{
@@ -22,6 +23,7 @@ enum ReplyKind {
     Page,
     Connection(StatusCode),
     Deleted,
+    Probe,
 }
 
 impl DesktopTauriProtocol {
@@ -41,13 +43,23 @@ impl DesktopTauriProtocol {
         }
         let path = request.uri().path();
         let collection = path == COLLECTION;
-        let raw_id = path.strip_prefix("/api/me/model-connections/");
+        let rest = path.strip_prefix("/api/me/model-connections/");
+        let (raw_id, is_test_action) = match rest {
+            Some(tail) if tail.ends_with("/test") => {
+                let id = tail.strip_suffix("/test").unwrap_or_default();
+                (Some(id), true)
+            }
+            Some(tail) => (Some(tail), false),
+            None => (None, false),
+        };
         if !collection && !raw_id.is_some_and(|id| !id.is_empty() && !id.contains('/')) {
             request.body_mut().fill(0);
             return empty_response(StatusCode::NOT_FOUND);
         }
         let allowed = if collection {
             request.method() == Method::GET || request.method() == Method::POST
+        } else if is_test_action {
+            request.method() == Method::POST
         } else {
             matches!(
                 *request.method(),
@@ -110,6 +122,24 @@ impl DesktopTauriProtocol {
             (
                 AppCommand::CreateModelConnection(input),
                 ReplyKind::Connection(StatusCode::CREATED),
+            )
+        } else if is_test_action {
+            let Some(connection_id) = connection_id else {
+                return dependency_response();
+            };
+            let input = match parse_sensitive_body::<TestModelConnection>(
+                &mut request,
+                MODEL_CONNECTION_BODY_MAX_BYTES,
+            ) {
+                Ok(input) => input,
+                Err(error) => return sensitive_body_error_response(error),
+            };
+            (
+                AppCommand::TestModelConnection {
+                    connection_id,
+                    input,
+                },
+                ReplyKind::Probe,
             )
         } else {
             let Some(connection_id) = connection_id else {
@@ -187,6 +217,9 @@ impl DesktopTauriProtocol {
                 json_response_with_status(&row, status)
             }
             (ReplyKind::Deleted, Ok(AppReply::ModelConnectionDeleted(row))) => json_response(&row),
+            (ReplyKind::Probe, Ok(AppReply::ModelConnectionProbe(result))) => {
+                json_response(&result)
+            }
             (_, Err(error)) => error_response(error),
             (_, Ok(_)) => dependency_response(),
         }

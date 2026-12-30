@@ -5,6 +5,38 @@ use toml::Value;
 use crate::icons::Icon;
 
 #[test]
+fn z_index_ladder_places_login_gate_strictly_above_toast_and_dialogs() {
+    let tokens = tokens();
+    let z = table(&tokens, "z_index");
+    let ordered = [
+        "raise",
+        "sticky",
+        "detail_panel",
+        "sheet",
+        "sidebar",
+        "combobox",
+        "menu",
+        "tooltip",
+        "skip_link",
+        "resize_backdrop",
+        "dialog",
+        "sub_dialog",
+        "toast",
+        "login_gate",
+    ];
+    for pair in ordered.windows(2) {
+        let low = integer(z, pair[0]);
+        let high = integer(z, pair[1]);
+        assert!(
+            low < high,
+            "z-index order violation: {} ({low}) must be < {} ({high})",
+            pair[0],
+            pair[1]
+        );
+    }
+}
+
+#[test]
 fn token_contrast_wcag_aa_covers_all_84_required_pairs() {
     let tokens = tokens();
     let color = table(&tokens, "color");
@@ -41,6 +73,10 @@ fn compact_visual_roles_keep_aa_on_their_declared_surfaces() {
             ("fg_weak", "bg"),
             ("fg_weak", "bg_sidebar"),
             ("fg_weak", "bg_pane"),
+            ("fg_weak", "bg_agent_selected"),
+            ("fg_weak", "bg_user_bubble"),
+            ("fg_weak", "bg_chip"),
+            ("fg_weak", "bg_row_hover"),
             ("fg_nav_group", "bg_sidebar"),
             ("fg_agent_row", "bg_sidebar"),
             ("fg_agent_row", "bg_agent_selected"),

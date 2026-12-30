@@ -5,8 +5,10 @@ use core::time::Duration;
 use http::HeaderValue;
 use http::header::RETRY_AFTER;
 use openmybot_application::{
-    ProviderEvent, ProviderMessageRole, ProviderPortError, ProviderRequest, ProviderSession,
+    ProviderEvent, ProviderFailure, ProviderMessageRole, ProviderPortError, ProviderRequest,
+    ProviderSession,
 };
+use openmybot_contracts::model_connections::ModelConnectionProbeOutcome;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
@@ -148,6 +150,169 @@ pub(crate) fn map_start_error(error: SafeHttpError) -> ProviderPortError {
     }
 }
 
+/// Normalized low-level outcome produced by streaming custom-model probes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RawProbeOutcome {
+    pub(crate) outcome: ModelConnectionProbeOutcome,
+    pub(crate) http_status: Option<u16>,
+}
+
+pub(crate) fn classify_safe_http_error(error: SafeHttpError) -> RawProbeOutcome {
+    let outcome = match error {
+        SafeHttpError::TlsFailed => ModelConnectionProbeOutcome::TlsError,
+        SafeHttpError::DeadlineExceeded | SafeHttpError::StreamStalled => {
+            ModelConnectionProbeOutcome::Timeout
+        }
+        SafeHttpError::DestinationDenied
+        | SafeHttpError::SchemeRejected
+        | SafeHttpError::InvalidAllowlist
+        | SafeHttpError::PeerMismatch
+        | SafeHttpError::RedirectInvalid
+        | SafeHttpError::RedirectLimit
+        | SafeHttpError::RedirectMethodRejected
+        | SafeHttpError::SensitiveRedirectRejected => ModelConnectionProbeOutcome::NetworkBlocked,
+        SafeHttpError::ResponseTooLarge | SafeHttpError::ProtocolFailed => {
+            ModelConnectionProbeOutcome::InvalidResponse
+        }
+        SafeHttpError::DnsUnavailable
+        | SafeHttpError::ConnectFailed
+        | SafeHttpError::InvalidUrl
+        | SafeHttpError::InvalidBudget
+        | SafeHttpError::InvalidHeader => ModelConnectionProbeOutcome::UpstreamError,
+    };
+    RawProbeOutcome {
+        outcome,
+        http_status: None,
+    }
+}
+
+pub(crate) async fn classify_non_success_response(
+    mut response: SafeHttpStreamResponse,
+) -> RawProbeOutcome {
+    let status = response.status();
+    let code = Some(status.as_u16());
+    match status.as_u16() {
+        401 | 403 => RawProbeOutcome {
+            outcome: ModelConnectionProbeOutcome::AuthFailed,
+            http_status: code,
+        },
+        429 => RawProbeOutcome {
+            outcome: ModelConnectionProbeOutcome::RateLimited,
+            http_status: code,
+        },
+        400 | 404 | 422 => {
+            let mut body = Vec::new();
+            while body.len() < 8 * 1024 {
+                match response.next_chunk(Some(Duration::from_secs(2))).await {
+                    Ok(Some(chunk)) => {
+                        let remaining = (8 * 1024usize).saturating_sub(body.len());
+                        body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                    }
+                    _ => break,
+                }
+            }
+            let model_missing = is_model_not_found_body(&body);
+            let outcome = if model_missing {
+                ModelConnectionProbeOutcome::ModelNotFound
+            } else if status.as_u16() == 404 {
+                ModelConnectionProbeOutcome::EndpointNotFound
+            } else {
+                ModelConnectionProbeOutcome::UpstreamError
+            };
+            RawProbeOutcome {
+                outcome,
+                http_status: code,
+            }
+        }
+        _ => RawProbeOutcome {
+            outcome: ModelConnectionProbeOutcome::UpstreamError,
+            http_status: code,
+        },
+    }
+}
+
+fn is_model_not_found_body(body: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let err = value.get("error").unwrap_or(&value);
+    let code = err.get("code").and_then(|v| v.as_str()).unwrap_or_default();
+    let kind = err.get("type").and_then(|v| v.as_str()).unwrap_or_default();
+    let msg = err
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    code.eq_ignore_ascii_case("model_not_found")
+        || (kind.eq_ignore_ascii_case("not_found_error") && msg.contains("model"))
+        || (kind.eq_ignore_ascii_case("invalid_request_error")
+            && msg.contains("model")
+            && (msg.contains("not found")
+                || msg.contains("does not exist")
+                || msg.contains("not exist")))
+}
+
+pub(crate) async fn classify_stream_session(
+    status: http::StatusCode,
+    mut session: Box<dyn ProviderSession>,
+) -> RawProbeOutcome {
+    let code = Some(status.as_u16());
+    for _ in 0..16 {
+        match session.next_event().await {
+            Ok(Some(ProviderEvent::Failed(failure))) => {
+                let outcome = match failure {
+                    ProviderFailure::Authentication => ModelConnectionProbeOutcome::AuthFailed,
+                    ProviderFailure::RateLimited { .. } => ModelConnectionProbeOutcome::RateLimited,
+                    ProviderFailure::StreamStalled => ModelConnectionProbeOutcome::Timeout,
+                    ProviderFailure::InvalidResponse => {
+                        ModelConnectionProbeOutcome::InvalidResponse
+                    }
+                    ProviderFailure::ServerUnavailable { .. }
+                    | ProviderFailure::Transport
+                    | ProviderFailure::GenerationFailed => {
+                        ModelConnectionProbeOutcome::UpstreamError
+                    }
+                };
+                return RawProbeOutcome {
+                    outcome,
+                    http_status: code,
+                };
+            }
+            Ok(Some(_valid_event)) => {
+                // Short-circuit immediately on the first valid stream event and drop the session
+                // so we never drain the full completion or trip Anthropic max_tokens termination.
+                drop(session);
+                return RawProbeOutcome {
+                    outcome: ModelConnectionProbeOutcome::Reachable,
+                    http_status: code,
+                };
+            }
+            Ok(None) => {
+                return RawProbeOutcome {
+                    outcome: ModelConnectionProbeOutcome::InvalidResponse,
+                    http_status: code,
+                };
+            }
+            Err(ProviderPortError::CommitUnknown) => {
+                return RawProbeOutcome {
+                    outcome: ModelConnectionProbeOutcome::Timeout,
+                    http_status: code,
+                };
+            }
+            Err(_) => {
+                return RawProbeOutcome {
+                    outcome: ModelConnectionProbeOutcome::InvalidResponse,
+                    http_status: code,
+                };
+            }
+        }
+    }
+    RawProbeOutcome {
+        outcome: ModelConnectionProbeOutcome::InvalidResponse,
+        http_status: code,
+    }
+}
+
 pub(crate) fn response_retry_after(response: &SafeHttpStreamResponse) -> Option<Duration> {
     response
         .header(&RETRY_AFTER)
@@ -238,5 +403,59 @@ mod tests {
         let mut unfinished = request;
         unfinished.messages.pop();
         assert!(validate_request(&unfinished).is_err());
+    }
+
+    #[test]
+    fn probe_error_and_body_classifiers_preserve_distinct_outcomes() {
+        assert_eq!(
+            classify_safe_http_error(SafeHttpError::TlsFailed).outcome,
+            ModelConnectionProbeOutcome::TlsError
+        );
+        assert_eq!(
+            classify_safe_http_error(SafeHttpError::DestinationDenied).outcome,
+            ModelConnectionProbeOutcome::NetworkBlocked
+        );
+        assert_eq!(
+            classify_safe_http_error(SafeHttpError::DeadlineExceeded).outcome,
+            ModelConnectionProbeOutcome::Timeout
+        );
+        assert!(is_model_not_found_body(
+            br#"{"error":{"code":"model_not_found","message":"The model does not exist"}}"#
+        ));
+        assert!(is_model_not_found_body(
+            br#"{"type":"error","error":{"type":"not_found_error","message":"model: claude-missing"}}"#
+        ));
+        assert!(!is_model_not_found_body(
+            br#"{"error":{"code":"not_found","message":"route not found"}}"#
+        ));
+    }
+
+    #[tokio::test]
+    async fn probe_stream_short_circuits_on_first_valid_event_before_max_tokens_failure() {
+        struct SequenceSession(std::collections::VecDeque<ProviderEvent>);
+        #[async_trait]
+        impl ProviderSession for SequenceSession {
+            async fn next_event(&mut self) -> Result<Option<ProviderEvent>, ProviderPortError> {
+                Ok(self.0.pop_front())
+            }
+        }
+        // Simulates Anthropic emitting message_start / text delta then ending with max_tokens GenerationFailed.
+        let session = Box::new(SequenceSession(std::collections::VecDeque::from([
+            ProviderEvent::ResponseStarted {
+                response_id: "msg_01".to_owned(),
+            },
+            ProviderEvent::Failed(ProviderFailure::GenerationFailed),
+        ])));
+        let result = classify_stream_session(http::StatusCode::OK, session).await;
+        assert_eq!(result.outcome, ModelConnectionProbeOutcome::Reachable);
+        assert_eq!(result.http_status, Some(200));
+
+        // Immediate SSE error event without any prior valid event still reports failure.
+        let failed = Box::new(SequenceSession(std::collections::VecDeque::from([
+            ProviderEvent::Failed(ProviderFailure::Authentication),
+        ])));
+        let result = classify_stream_session(http::StatusCode::OK, failed).await;
+        assert_eq!(result.outcome, ModelConnectionProbeOutcome::AuthFailed);
+        assert_eq!(result.http_status, Some(200));
     }
 }

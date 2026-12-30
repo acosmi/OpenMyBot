@@ -1,12 +1,15 @@
 //! Distinct authenticated decision owners shared by the current-actor and inline views.
-use crate::api::ApiError;
+use crate::api::{ApiError, bot_chat_href};
 use crate::features::gallery::HumanDecisionCard;
 use crate::i18n::{t, t_string, use_i18n};
+use crate::icons::Icon;
 use crate::primitives::{
-    Button, ButtonSize, ButtonVariant, Notice, NoticePresentation, NoticeTone, TechnicalDetails,
-    Textarea, Timestamp,
+    Button, ButtonSize, ButtonVariant, IconSize, IconView, Notice, NoticePresentation, NoticeTone,
+    TechnicalDetails, Textarea, Timestamp,
 };
+use crate::shell::layout::ComposerPrefillControl;
 use leptos::prelude::*;
+use leptos_router::hooks::use_navigate;
 use openmybot_contracts::components::{
     ComponentHumanDecisionAnswer, ComponentHumanDecisionResolved, PendingComponentHumanDecision,
     validate_component_human_decision_answer,
@@ -16,7 +19,7 @@ use openmybot_contracts::remote_interrupt::{
     PendingRemoteInterrupt, RemoteInterruptAnswer, RemoteInterruptAnswerStatus,
     RemoteInterruptResolved,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -56,6 +59,7 @@ struct RemoteObservation {
 pub(crate) struct ComponentDecisionActions {
     pending: RwSignal<Vec<PendingComponentHumanDecision>>,
     observations: RwSignal<BTreeMap<String, ComponentObservation>>,
+    dismissed_expired: RwSignal<BTreeSet<String>>,
     error: RwSignal<Option<ApiError>>,
     now: RwSignal<i64>,
     epoch: RwSignal<u64>,
@@ -79,6 +83,7 @@ impl ComponentDecisionActions {
         let actions = Self {
             pending: RwSignal::new(Vec::new()),
             observations: RwSignal::new(BTreeMap::new()),
+            dismissed_expired: RwSignal::new(BTreeSet::new()),
             error: RwSignal::new(None),
             now: RwSignal::new(now_ms()),
             epoch: RwSignal::new(0),
@@ -197,6 +202,22 @@ impl ComponentDecisionActions {
         });
     }
 
+    fn dismiss_expired(self, id: &str) {
+        let _ = self.dismissed_expired.try_update(|set| {
+            set.insert(id.to_owned());
+        });
+    }
+
+    fn is_expired_dismissed(self, card: &PendingComponentHumanDecision) -> bool {
+        self.now.get() >= milliseconds(card.expires_at)
+            && !self
+                .observations
+                .with(|rows| rows.contains_key(&card.decision_id))
+            && self
+                .dismissed_expired
+                .with(|set| set.contains(&card.decision_id))
+    }
+
     fn answer(self, card: PendingComponentHumanDecision, answer: ComponentHumanDecisionAnswer) {
         if !self.begin(&card, &answer) {
             return;
@@ -226,6 +247,7 @@ impl ComponentDecisionActions {
 pub(crate) struct RemoteInterruptActions {
     pending: RwSignal<Vec<PendingRemoteInterrupt>>,
     observations: RwSignal<BTreeMap<String, RemoteObservation>>,
+    dismissed_expired: RwSignal<BTreeSet<String>>,
     error: RwSignal<Option<ApiError>>,
     now: RwSignal<i64>,
     epoch: RwSignal<u64>,
@@ -249,6 +271,7 @@ impl RemoteInterruptActions {
         let actions = Self {
             pending: RwSignal::new(Vec::new()),
             observations: RwSignal::new(BTreeMap::new()),
+            dismissed_expired: RwSignal::new(BTreeSet::new()),
             error: RwSignal::new(None),
             now: RwSignal::new(now_ms()),
             epoch: RwSignal::new(0),
@@ -353,6 +376,22 @@ impl RemoteInterruptActions {
         });
     }
 
+    fn dismiss_expired(self, id: &str) {
+        let _ = self.dismissed_expired.try_update(|set| {
+            set.insert(id.to_owned());
+        });
+    }
+
+    fn is_expired_dismissed(self, card: &PendingRemoteInterrupt) -> bool {
+        self.now.get() >= card.expires_at_ms
+            && !self
+                .observations
+                .with(|rows| rows.contains_key(&card.request_id))
+            && self
+                .dismissed_expired
+                .with(|set| set.contains(&card.request_id))
+    }
+
     fn answer(self, card: PendingRemoteInterrupt, answer: RemoteInterruptAnswer) {
         if !self.begin(&card, &answer) {
             return;
@@ -399,17 +438,17 @@ pub(crate) fn DecisionAttention(
     view! {
         <section class="ob-attention-family" data-attention-family="component">
             <Show when=move || component.error.get().is_some()><Notice tone=NoticeTone::Caution>{move || t!(i18n, gallery.decision_load_error)}</Notice></Show>
-            <For each=move || if inaccessible(component.error.get()) || (inline && run.get().is_none()) { Vec::new() } else { component.pending.get().into_iter().filter(|card| matches_run(run.get(), card.run_id.as_str())).collect() }
+            <For each=move || if inaccessible(component.error.get()) || (inline && run.get().is_none()) { Vec::new() } else { component.pending.get().into_iter().filter(|card| matches_run(run.get(), card.run_id.as_str()) && !component.is_expired_dismissed(card)).collect() }
                 key=|card| (card.decision_id.clone(), binding(card))
-                children=move |card| view! { <ComponentAttentionCard card actions=component/> }/>
+                children=move |card| view! { <ComponentAttentionCard card actions=component inline/> }/>
             <For each=move || if inaccessible(component.error.get()) || (inline && run.get().is_none()) { Vec::new() } else { component.observations.get().into_values().filter(|row| matches_run(run.get(), &row.source.run) && !component.pending.with(|cards| cards.iter().any(|card| card.decision_id == row.source.id))).collect() }
                 key=|row| row.source.id.clone() children=move |row| { let id = row.source.id.clone(); view! { <DecisionReference source=row.source phase=Signal::derive(move || component.observations.get().get(&id).map(|row| row.phase))/> } }/>
         </section>
         <section class="ob-attention-family" data-attention-family="remote">
             <Show when=move || remote.error.get().is_some()><Notice tone=NoticeTone::Caution>{move || t!(i18n, channels.remote_interrupt_load_error)}</Notice></Show>
-            <For each=move || if inaccessible(remote.error.get()) || (inline && run.get().is_none()) { Vec::new() } else { remote.pending.get().into_iter().filter(|card| matches_run(run.get(), &card.run_id)).collect() }
+            <For each=move || if inaccessible(remote.error.get()) || (inline && run.get().is_none()) { Vec::new() } else { remote.pending.get().into_iter().filter(|card| matches_run(run.get(), &card.run_id) && !remote.is_expired_dismissed(card)).collect() }
                 key=|card| (card.request_id.clone(), binding(card))
-                children=move |card| view! { <RemoteAttentionCard card actions=remote/> }/>
+                children=move |card| view! { <RemoteAttentionCard card actions=remote inline/> }/>
             <For each=move || if inaccessible(remote.error.get()) || (inline && run.get().is_none()) { Vec::new() } else { remote.observations.get().into_values().filter(|row| matches_run(run.get(), &row.source.run) && !remote.pending.with(|cards| cards.iter().any(|card| card.request_id == row.source.id))).collect() }
                 key=|row| row.source.id.clone() children=move |row| { let id = row.source.id.clone(); view! { <DecisionReference source=row.source phase=Signal::derive(move || remote.observations.get().get(&id).map(|row| row.phase))/> } }/>
         </section>
@@ -420,12 +459,19 @@ pub(crate) fn DecisionAttention(
 fn ComponentAttentionCard(
     card: PendingComponentHumanDecision,
     actions: ComponentDecisionActions,
+    #[prop(optional)] inline: bool,
 ) -> impl IntoView {
+    let i18n = use_i18n();
+    let navigate = StoredValue::new_local(use_navigate());
+    let prefill = use_context::<ComposerPrefillControl>();
     let current_binding = binding(&card);
     let id = card.decision_id.clone();
     let answer_id = id.clone();
     let phase_id = id.clone();
     let blocked_id = id.clone();
+    let dismiss_id = StoredValue::new(id.clone());
+    let rerequest_bot_id = StoredValue::new(card.agent_id.as_str().to_owned());
+    let rerequest_action = StoredValue::new(card.component_name.clone());
     let phase = Signal::derive(move || {
         actions.observations.get().get(&phase_id).map(|row| {
             if row.binding == current_binding {
@@ -444,11 +490,30 @@ fn ComponentAttentionCard(
             .map(|row| row.answer.clone())
     });
     let expires = milliseconds(card.expires_at);
+    let is_expired = Signal::derive(move || actions.now.get() >= expires);
     let blocked = Signal::derive(move || {
-        actions.now.get() >= expires
+        is_expired.get()
             || actions.error.get().is_some()
             || actions.observations.get().contains_key(&blocked_id)
     });
+    let dismiss_expired = move |_| {
+        if let Some(id) = dismiss_id.try_get_value() {
+            actions.dismiss_expired(&id);
+        }
+    };
+    let rerequest = move |_| {
+        let Some(bot_id) = rerequest_bot_id.try_get_value() else {
+            return;
+        };
+        let action = rerequest_action.try_get_value().unwrap_or_default();
+        let prompt = t_string!(i18n, admin.approval_rerequest_prefill, action = action);
+        if let Some(control) = prefill {
+            control.request(bot_id.clone(), prompt);
+        }
+        if !inline && let Ok(href) = bot_chat_href(&bot_id) {
+            navigate.with_value(|nav| nav(&href, Default::default()));
+        }
+    };
     let callback_card = card.clone();
     view! { <article class="ob-review-card" data-component-decision=id>
         <div class="ob-approval-source"><TechnicalDetails copy=format!("{}\n{}\n{}", card.agent_id.as_str(), card.run_id.as_str(), card.provider_call_id)><code>{card.agent_id.as_str().to_owned()}</code><code>{card.run_id.as_str().to_owned()}</code><code>{card.provider_call_id.clone()}</code></TechnicalDetails></div>
@@ -458,6 +523,22 @@ fn ComponentAttentionCard(
             submitting=Signal::derive(move || phase.get() == Some(Phase::Submitting))
             error=Signal::derive(move || phase.get() == Some(Phase::Unknown))
             on_answer=UnsyncCallback::new(move |answer| actions.answer(callback_card.clone(), answer))/>
+        <Show when=move || is_expired.get() && phase.get().is_none()>
+            <div class="ob-expired-banner" role="status">
+                <div class="ob-expired-banner-copy">
+                    <IconView icon=Icon::CircleAlert size=IconSize::Inline />
+                    <span>{move || t!(i18n, admin.approval_expired_banner)}</span>
+                </div>
+                <div class="ob-expired-banner-actions">
+                    <Button variant=ButtonVariant::Ghost size=ButtonSize::Small on_activate=dismiss_expired>
+                        {move || t!(i18n, admin.approval_expired_dismiss)}
+                    </Button>
+                    <Button variant=ButtonVariant::Chip size=ButtonSize::Small on_activate=rerequest>
+                        {move || t!(i18n, admin.approval_expired_rerequest)}
+                    </Button>
+                </div>
+            </div>
+        </Show>
     </article> }
 }
 
@@ -465,12 +546,18 @@ fn ComponentAttentionCard(
 fn RemoteAttentionCard(
     card: PendingRemoteInterrupt,
     actions: RemoteInterruptActions,
+    #[prop(optional)] inline: bool,
 ) -> impl IntoView {
     let i18n = use_i18n();
+    let navigate = StoredValue::new_local(use_navigate());
+    let prefill = use_context::<ComposerPrefillControl>();
     let current_binding = binding(&card);
     let id = card.request_id.clone();
     let phase_id = id.clone();
     let blocked_id = id.clone();
+    let dismiss_id = StoredValue::new(id.clone());
+    let rerequest_bot_id = StoredValue::new(card.agent_id.clone());
+    let rerequest_action = StoredValue::new(card.untrusted_reason.clone());
     let phase = Signal::derive(move || {
         actions.observations.get().get(&phase_id).map(|row| {
             if row.binding == current_binding {
@@ -481,11 +568,30 @@ fn RemoteAttentionCard(
         })
     });
     let expires = card.expires_at_ms;
+    let is_expired = Signal::derive(move || actions.now.get() >= expires);
     let blocked = Signal::derive(move || {
-        actions.now.get() >= expires
+        is_expired.get()
             || actions.error.get().is_some()
             || actions.observations.get().contains_key(&blocked_id)
     });
+    let dismiss_expired = move |_| {
+        if let Some(id) = dismiss_id.try_get_value() {
+            actions.dismiss_expired(&id);
+        }
+    };
+    let rerequest = move |_| {
+        let Some(bot_id) = rerequest_bot_id.try_get_value() else {
+            return;
+        };
+        let action = rerequest_action.try_get_value().unwrap_or_default();
+        let prompt = t_string!(i18n, admin.approval_rerequest_prefill, action = action);
+        if let Some(control) = prefill {
+            control.request(bot_id.clone(), prompt);
+        }
+        if !inline && let Ok(href) = bot_chat_href(&bot_id) {
+            navigate.with_value(|nav| nav(&href, Default::default()));
+        }
+    };
     let payload = RwSignal::new("{}".to_owned());
     let invalid = RwSignal::new(false);
     let resolve_card = card.clone();
@@ -498,6 +604,22 @@ fn RemoteAttentionCard(
             <p class="ob-page-intro">{move || t!(i18n, channels.remote_interrupt_caption)}</p></div>
         <Textarea value=payload aria_label=move || t_string!(i18n, channels.remote_interrupt_payload_label).to_owned() disabled=blocked invalid/>
         <Show when=move || invalid.get()><Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>{move || t!(i18n, channels.remote_interrupt_payload_invalid)}</Notice></Show>
+        <Show when=move || is_expired.get() && phase.get().is_none()>
+            <div class="ob-expired-banner" role="status">
+                <div class="ob-expired-banner-copy">
+                    <IconView icon=Icon::CircleAlert size=IconSize::Inline />
+                    <span>{move || t!(i18n, admin.approval_expired_banner)}</span>
+                </div>
+                <div class="ob-expired-banner-actions">
+                    <Button variant=ButtonVariant::Ghost size=ButtonSize::Small on_activate=dismiss_expired>
+                        {move || t!(i18n, admin.approval_expired_dismiss)}
+                    </Button>
+                    <Button variant=ButtonVariant::Chip size=ButtonSize::Small on_activate=rerequest>
+                        {move || t!(i18n, admin.approval_expired_rerequest)}
+                    </Button>
+                </div>
+            </div>
+        </Show>
         <footer class="ob-approval-actions">
             <Button variant=ButtonVariant::Primary size=ButtonSize::Small disabled=blocked on_activate=move |_| {
                 if blocked.get_untracked() { return; }
@@ -533,7 +655,18 @@ fn DecisionStatus(phase: Signal<Option<Phase>>) -> impl IntoView {
 #[component]
 fn DecisionExpiry(requested: i64, expires: i64, now: RwSignal<i64>) -> impl IntoView {
     let i18n = use_i18n();
-    view! { <p class="ob-page-intro">{time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(requested) * 1_000_000).ok().map(|at| view! { <Timestamp at /> " · " })}{move || if now.get() >= expires { t_string!(i18n, admin.approval_expired).to_owned() } else { t_string!(i18n, admin.approval_expires, seconds=(expires.saturating_sub(now.get())/1000)).to_owned() }}</p> }
+    view! {
+        <p class="ob-page-intro ob-expiry-line">
+            {time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(requested) * 1_000_000).ok().map(|at| view! { <Timestamp at /> " · " })}
+            <span class="ob-expiry-label">
+                <IconView icon=Icon::Clock size=IconSize::Inline />
+                <span>{move || t!(i18n, admin.approval_expiry)}</span>
+                <span>":"</span>
+            </span>
+            " "
+            <span>{move || if now.get() >= expires { t_string!(i18n, admin.approval_expired).to_owned() } else { t_string!(i18n, admin.approval_expires, seconds=(expires.saturating_sub(now.get())/1000)).to_owned() }}</span>
+        </p>
+    }
 }
 fn milliseconds(time: time::OffsetDateTime) -> i64 {
     i64::try_from(time.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX)

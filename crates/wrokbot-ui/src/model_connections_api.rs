@@ -236,6 +236,58 @@ pub(crate) async fn write_metadata(
     }
 }
 
+/// Explicitly probe a personal custom model connection without changing its revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeError {
+    InvalidInput,
+    RateLimited,
+    Rejected(ApiError),
+    Unknown,
+}
+
+pub(crate) async fn test_connection(
+    id: &str,
+    expected_revision: i64,
+) -> Result<ModelConnectionProbeResult, ProbeError> {
+    if expected_revision <= 0 {
+        return Err(ProbeError::InvalidInput);
+    }
+    let route = format!("{}/test", path(id).map_err(|_| ProbeError::InvalidInput)?);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let input = TestModelConnection { expected_revision };
+        let outgoing = super::secret_json(builder(&route, "POST"), &input)
+            .map_err(|_| ProbeError::InvalidInput)?;
+        let response = crate::api::request::Request::send(outgoing)
+            .await
+            .map_err(|_| ProbeError::Unknown)?;
+        if response.status() != 200 {
+            if response.status() == 429 {
+                return Err(ProbeError::RateLimited);
+            }
+            if response.status() == 401 {
+                return Err(ProbeError::Rejected(super::response_error(&response).await));
+            }
+            return Err(match write_failure(response.status(), "") {
+                WriteError::InvalidInput => ProbeError::InvalidInput,
+                WriteError::Rejected(err) => ProbeError::Rejected(err),
+                WriteError::Unknown => ProbeError::Unknown,
+            });
+        }
+        let result: ModelConnectionProbeResult =
+            decode(response).await.map_err(|_| ProbeError::Unknown)?;
+        if result.id != id || result.revision != expected_revision {
+            return Err(ProbeError::Unknown);
+        }
+        Ok(result)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = route;
+        Err(ProbeError::Rejected(ApiError::Unavailable))
+    }
+}
+
 /// No input payload is retained by the caller after this operation is dispatched.
 pub(crate) enum Write {
     Create(CreateModelConnection),
@@ -388,6 +440,7 @@ mod tests {
             has_credential: true,
             created_at: time::OffsetDateTime::UNIX_EPOCH,
             updated_at: time::OffsetDateTime::UNIX_EPOCH,
+            last_probe: None,
         }
     }
 

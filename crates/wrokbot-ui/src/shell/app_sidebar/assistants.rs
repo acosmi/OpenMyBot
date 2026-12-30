@@ -24,6 +24,7 @@ use crate::features::bot_threads::{BotWorkList, use_bot_work};
 use crate::features::channels::thread_history_deletion::use_thread_history_deletion;
 use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;
+use crate::locale_policy::detect_cjk_lang;
 use crate::primitives::{
     Button, ButtonSize, ButtonVariant, IconSize, IconView, Menu, MenuAlign, MenuContent, MenuItem,
     MenuTrigger, Notice, NoticePresentation, NoticeTone, SidebarGroupLabel, SidebarNavList,
@@ -234,6 +235,10 @@ fn desktop_bot_list(search: RwSignal<String>, show_archived: RwSignal<bool>) -> 
                     />
                 </ul>
             </Show>
+            <a class="ob-sidebar-manage-link" href="/agents">
+                <span>{move || t!(i18n, shell.manage_all_bots)}</span>
+                <IconView icon=Icon::ChevronRight size=IconSize::Inline />
+            </a>
         </div>
     }
     .into_any()
@@ -259,6 +264,12 @@ fn desktop_bot_row(
     let subtitle = desktop_bot_subtitle(&agent);
     let agent_id = agent.id.clone();
     let agent_name = agent.name.clone();
+    let lang_sample = format!(
+        "{} {}",
+        agent.name,
+        subtitle.as_deref().unwrap_or_default()
+    );
+    let row_lang = Memo::new(move |_| detect_cjk_lang(&lang_sample, i18n.get_locale()));
     let remote = agent.endpoint.is_some();
 
     view! {
@@ -270,6 +281,7 @@ fn desktop_bot_row(
             secondary=subtitle
             current=shown
             hover_actions=!archived
+            lang=row_lang
             actions=move || {
                 if archived {
                     let restore_id = agent_id.clone();
@@ -462,6 +474,8 @@ fn AssistantRow(
     let list_agent = agent.id.clone();
     let chevron_label = agent.name.clone();
     let avatar_src = bot_mascot_src(&agent.avatar_seed, Some(&agent.name));
+    let lang_name = agent.name.clone();
+    let row_lang = Memo::new(move |_| detect_cjk_lang(&lang_name, i18n.get_locale()));
     href.map(move |href| view! {
         <SidebarRow
             href
@@ -469,6 +483,7 @@ fn AssistantRow(
             avatar_src=avatar_src
             label=agent.name
             current=current
+            lang=row_lang
             actions=move || {
                 let toggle_id = toggle_id.clone();
                 let chevron_label = chevron_label.clone();

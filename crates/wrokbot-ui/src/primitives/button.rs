@@ -140,9 +140,8 @@ pub fn Button(
                 }
             }
             on:keydown=move |event: KeyboardEvent| {
-                if matches!(event.key().as_str(), "Enter" | " ") && !unavailable.get() {
+                if event.repeat() && matches!(event.key().as_str(), "Enter" | " ") {
                     event.prevent_default();
-                    on_activate.run(());
                 }
             }
         >

@@ -1133,6 +1133,27 @@ fn ConversationSurface(
         }
     });
     let draft = RwSignal::new(String::new());
+    let composer_prefill = use_context::<crate::shell::layout::ComposerPrefillControl>();
+    Effect::new(move |_| {
+        let Some(prefill) = composer_prefill else {
+            return;
+        };
+        let Some(bot) = agent_id.get_value() else {
+            return;
+        };
+        if prefill.has_for(bot.as_str())
+            && let Some(text) = prefill.take_for(bot.as_str())
+        {
+            if draft.get_untracked().trim().is_empty() {
+                draft.set(text);
+            } else {
+                draft.update(|existing| {
+                    existing.push('\n');
+                    existing.push_str(&text);
+                });
+            }
+        }
+    });
     let skill_composer = SkillComposer::new(
         draft,
         Signal::derive(move || agent_id.get_value()),

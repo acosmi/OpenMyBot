@@ -51,9 +51,8 @@ pub fn Switch(
                 }
             }
             on:keydown=move |event: KeyboardEvent| {
-                if event.key() == " " && !is_disabled.get() {
+                if event.repeat() && matches!(event.key().as_str(), "Enter" | " ") {
                     event.prevent_default();
-                    toggle(checked, on_change);
                 }
             }
         >

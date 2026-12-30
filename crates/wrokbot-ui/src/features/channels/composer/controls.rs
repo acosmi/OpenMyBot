@@ -9,7 +9,7 @@ use super::models::{ModelComposer, ModelPicker};
 use super::skills::{SkillComposer, SkillPicker};
 use super::status::SlotNotice;
 use crate::features::bot_threads::model::{ModelComposerV2, ModelPickerV2};
-use crate::i18n::{Locale, t_string};
+use crate::i18n::{Locale, t_string, use_i18n};
 use crate::icons::Icon;
 use crate::primitives::{Button, ButtonSize, ButtonVariant, IconSize, IconView, NoticeTone};
 
@@ -80,6 +80,7 @@ pub(crate) fn ComposerControls(
     take_over: Option<(Signal<bool>, ComposerAction)>,
     #[prop(optional)] children: Option<Children>,
 ) -> impl IntoView {
+    let i18n = use_i18n();
     let send_button = move || {
         view! {
             <Button
@@ -145,7 +146,41 @@ pub(crate) fn ComposerControls(
                     </span>
                 </Show>
             })}
-            <span class="ob-chat-send">{action}</span>
+            <span class="ob-chat-end-actions">
+                <button
+                    type="button"
+                    class="ob-chat-voice-btn"
+                    disabled=true
+                    aria-label=move || t_string!(i18n, shell.voice_input).to_owned()
+                    title=move || t_string!(i18n, shell.voice_input).to_owned()
+                >
+                    <svg
+                        width="16"
+                        height="16"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        aria-hidden="true"
+                    >
+                        <rect
+                            x="5.75"
+                            y="1.75"
+                            width="4.5"
+                            height="7.5"
+                            rx="2.25"
+                            stroke="currentColor"
+                            stroke-width="1.5"
+                        />
+                        <path
+                            d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.25M5.75 14.25h4.5"
+                            stroke="currentColor"
+                            stroke-width="1.5"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                        />
+                    </svg>
+                </button>
+                <span class="ob-chat-send">{action}</span>
+            </span>
         </div>
     }
 }

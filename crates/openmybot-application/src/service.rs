@@ -294,6 +294,7 @@ pub const fn command_kind(command: &AppCommand) -> &'static str {
         AppCommand::CreateModelConnection(_) => "create_model_connection",
         AppCommand::UpdateModelConnection { .. } => "update_model_connection",
         AppCommand::DeleteModelConnection { .. } => "delete_model_connection",
+        AppCommand::TestModelConnection { .. } => "test_model_connection",
         AppCommand::ListCredentials(_) => "list_credentials",
         AppCommand::CreateCredential(_) => "create_credential",
         AppCommand::RotateCredential { .. } => "rotate_credential",

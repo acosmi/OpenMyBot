@@ -309,6 +309,100 @@ fn remove_storage_raw() {
 #[cfg(not(target_arch = "wasm32"))]
 fn remove_storage_raw() {}
 
+/// Client-persisted reasoning / thinking effort preference per model (`D7`).
+/// Stored locally until the backend adds `RunModelSelectionV2.thinking_effort` pass-through.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) const THINKING_EFFORT_STORAGE_KEY: &str = "wrokbot.ui.thinking_effort.v1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ThinkingEffort {
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+impl ThinkingEffort {
+    pub(crate) const ALL: [Self; 4] = [Self::Low, Self::Medium, Self::High, Self::Max];
+
+    #[must_use]
+    pub(crate) fn default_for_model(model: &str, name: &str) -> Self {
+        let hay = format!("{} {}", model.to_ascii_lowercase(), name.to_ascii_lowercase());
+        if hay.contains("opus") || hay.contains("o3") || hay.contains("o4") || hay.contains("r1") {
+            Self::High
+        } else {
+            Self::Medium
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn label(self, locale: crate::i18n::Locale) -> &'static str {
+        match self {
+            Self::Low => crate::i18n::td_string!(locale, models.picker_effort_low),
+            Self::Medium => crate::i18n::td_string!(locale, models.picker_effort_medium),
+            Self::High => crate::i18n::td_string!(locale, models.picker_effort_high),
+            Self::Max => crate::i18n::td_string!(locale, models.picker_effort_max),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ThinkingEffortControl {
+    efforts: RwSignal<std::collections::BTreeMap<String, ThinkingEffort>>,
+}
+
+impl ThinkingEffortControl {
+    pub(crate) fn provide() -> Self {
+        let initial = read_effort_map();
+        let control = Self {
+            efforts: RwSignal::new(initial),
+        };
+        provide_context(control);
+        control
+    }
+
+    #[must_use]
+    pub(crate) fn get(self, key: &str, model: &str, name: &str) -> ThinkingEffort {
+        self.efforts
+            .with(|map| map.get(key).copied())
+            .unwrap_or_else(|| ThinkingEffort::default_for_model(model, name))
+    }
+
+    pub(crate) fn set(self, key: String, effort: ThinkingEffort) {
+        self.efforts.update(|map| {
+            map.insert(key, effort);
+            write_effort_map(map);
+        });
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_effort_map() -> std::collections::BTreeMap<String, ThinkingEffort> {
+    web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|s| s.get_item(THINKING_EFFORT_STORAGE_KEY).ok().flatten())
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_effort_map() -> std::collections::BTreeMap<String, ThinkingEffort> {
+    std::collections::BTreeMap::new()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn write_effort_map(map: &std::collections::BTreeMap<String, ThinkingEffort>) {
+    if let Ok(raw) = serde_json::to_string(map)
+        && let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+    {
+        _ = storage.set_item(THINKING_EFFORT_STORAGE_KEY, &raw);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_effort_map(_map: &std::collections::BTreeMap<String, ThinkingEffort>) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3875,7 +3875,11 @@ async fn assemble_approval_fixture(
                 println!("OPENBOT_UI_APPROVAL_WAITER=granted");
                 1
             }
-            Ok(DurableHumanDecision::Denied) => {
+            Ok(
+                DurableHumanDecision::Denied
+                | DurableHumanDecision::Expired
+                | DurableHumanDecision::Cancelled,
+            ) => {
                 println!("OPENBOT_UI_APPROVAL_WAITER=denied");
                 2
             }

@@ -22,6 +22,7 @@ use crate::api::list_channels;
 use crate::features::channels::thread_history_deletion::use_thread_history_deletion;
 use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;
+use crate::locale_policy::detect_cjk_lang;
 use crate::primitives::{
     Button, ButtonSize, ButtonVariant, IconSize, IconView, Menu, MenuAlign, MenuContent, MenuItem,
     MenuTrigger, Notice, NoticePresentation, NoticeTone, SidebarGroup, SidebarGroupLabel,
@@ -138,6 +139,8 @@ pub(super) fn SidebarChannels(search: RwSignal<String>) -> impl IntoView {
                         let row_location = location.clone();
                         let current_href = href.clone();
                         let current = Signal::derive(move || row_location.pathname.get() == current_href);
+                        let lang_name = channel.name.clone();
+                        let row_lang = Memo::new(move |_| detect_cjk_lang(&lang_name, i18n.get_locale()));
                         if let Some(thread_id) = channel.thread_id {
                             let channel_id = channel.id.clone();
                             let channel_name = channel.name.clone();
@@ -151,6 +154,7 @@ pub(super) fn SidebarChannels(search: RwSignal<String>) -> impl IntoView {
                                     time=channel.last_message_at
                                     current
                                     hover_actions=true
+                                    lang=row_lang
                                     actions=move || {
                                         let channel_id = channel_id.clone();
                                         let thread_id = thread_id.clone();
@@ -186,6 +190,7 @@ pub(super) fn SidebarChannels(search: RwSignal<String>) -> impl IntoView {
                                     label=channel.name
                                     time=channel.last_message_at
                                     current
+                                    lang=row_lang
                                 />
                             }
                             .into_any()

@@ -55,6 +55,7 @@ fn row() -> ModelConnection {
         has_credential: true,
         created_at: OffsetDateTime::UNIX_EPOCH,
         updated_at: OffsetDateTime::UNIX_EPOCH,
+        last_probe: None,
     }
 }
 #[async_trait]

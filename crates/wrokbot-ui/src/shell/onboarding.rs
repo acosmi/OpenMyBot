@@ -150,7 +150,6 @@ pub(crate) enum WorkspaceLoginGateState {
 
 impl WorkspaceLoginGateState {
     /// True while the full-screen opaque gate blocks the underlying shell.
-    #[cfg(any(target_arch = "wasm32", test))]
     #[must_use]
     pub(crate) const fn is_blocking(self) -> bool {
         matches!(

@@ -433,6 +433,7 @@ impl AgentToolGateway {
                 | AppReply::NativeOsPermissions(_)
                 | AppReply::ModelConnection(_)
                 | AppReply::ModelConnectionDeleted(_)
+                | AppReply::ModelConnectionProbe(_)
                 | AppReply::CredentialWritten(_)
                 | AppReply::CredentialRevoked(_)
                 | AppReply::McpAdminPage(_)
@@ -660,6 +661,7 @@ impl AuthorizedAgentToolGateway {
                 | AppError::AutomationCapacityExceeded
                 | AppError::AutomationReceiverFull
                 | AppError::AutomationRateLimited
+                | AppError::ModelConnectionRateLimited
                 | AppError::Unauthenticated
                 | AppError::AnchorUnsupported
                 | AppError::PendingInputLimit
@@ -764,6 +766,7 @@ impl AuthorizedAgentToolGateway {
                 | AppError::AutomationCapacityExceeded
                 | AppError::AutomationReceiverFull
                 | AppError::AutomationRateLimited
+                | AppError::ModelConnectionRateLimited
                 | AppError::Unauthenticated
                 | AppError::AnchorUnsupported
                 | AppError::PendingInputLimit
@@ -852,6 +855,7 @@ impl AuthorizedAgentToolGateway {
                 | AppError::AutomationCapacityExceeded
                 | AppError::AutomationReceiverFull
                 | AppError::AutomationRateLimited
+                | AppError::ModelConnectionRateLimited
                 | AppError::Unauthenticated
                 | AppError::AnchorUnsupported
                 | AppError::PendingInputLimit
@@ -960,6 +964,13 @@ fn map_application_reply(
         Err(AppError::PolicyRefused { rule, .. }) if rule == "delegation_not_current" => {
             Err(AgentToolInvokeError::DelegationNotCurrent)
         }
+        Err(AppError::PolicyRefused { rule, .. }) if rule == "approval.expired" => {
+            Ok(normalized_error_reply(
+                call_id,
+                "approval_expired",
+                "Approval timed out before a decision was made. No action was taken. Ask the user whether to retry.",
+            ))
+        }
         Err(AppError::PolicyRefused { .. }) => Ok(normalized_error_reply(
             call_id,
             "policy_refused",
@@ -996,6 +1007,7 @@ fn map_application_reply(
             | AppError::AutomationCapacityExceeded
             | AppError::AutomationReceiverFull
             | AppError::AutomationRateLimited
+            | AppError::ModelConnectionRateLimited
             | AppError::Unauthenticated
             | AppError::AnchorUnsupported
             | AppError::PendingInputLimit

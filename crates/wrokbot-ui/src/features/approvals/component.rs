@@ -1,9 +1,10 @@
 //! Interactive current-actor approval page.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::shell::layout::set_shell_title;
+use crate::shell::layout::{ComposerPrefillControl, set_shell_title};
 use leptos::prelude::*;
+use leptos_router::hooks::use_navigate;
 #[cfg(target_arch = "wasm32")]
 use openmybot_contracts::command::{AppEvent, SubscriptionRequest};
 #[cfg(target_arch = "wasm32")]
@@ -14,7 +15,7 @@ use openmybot_contracts::tool::{
 use time::format_description::well_known::Rfc3339;
 
 use super::{ApprovalCardView, NativeApprovalActionKind};
-use crate::api::ApiError;
+use crate::api::{ApiError, bot_chat_href};
 #[cfg(target_arch = "wasm32")]
 use crate::api::decide_tool_approval;
 #[cfg(target_arch = "wasm32")]
@@ -23,7 +24,7 @@ use crate::api::desktop_transport::{
 };
 #[cfg(target_arch = "wasm32")]
 use crate::api::list_pending_tool_approvals;
-use crate::features::layout::{PageActions, PageHeader, PageShell, PageWidth};
+use crate::features::layout::{PageHeader, PageShell, PageWidth};
 use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;
 use crate::primitives::{
@@ -102,6 +103,7 @@ pub(crate) struct ToolApprovalActions {
     now: RwSignal<i64>,
     decisions: RwSignal<BTreeMap<String, DecisionObservation>>,
     retained: RwSignal<BTreeMap<String, ApprovalCardView>>,
+    dismissed_expired: RwSignal<BTreeSet<String>>,
     local_confirmation: Option<crate::local_confirmation::LocalConfirmationControl>,
 }
 
@@ -123,11 +125,35 @@ impl ToolApprovalActions {
             now: RwSignal::new(now_epoch_seconds()),
             decisions: RwSignal::new(BTreeMap::new()),
             retained: RwSignal::new(BTreeMap::new()),
+            dismissed_expired: RwSignal::new(BTreeSet::new()),
             local_confirmation: use_context::<crate::local_confirmation::LocalConfirmationControl>(
             ),
         };
         start_realtime(refresh, actions.now);
         actions
+    }
+
+    fn dismiss_expired(self, id: &str) {
+        let _ = self.dismissed_expired.try_update(|set| {
+            set.insert(id.to_owned());
+        });
+    }
+
+    fn is_expired_dismissed(self, card: &ApprovalCardView) -> bool {
+        remaining_seconds(card.expires_at.unix_timestamp(), self.now.get()) == 0
+            && !self
+                .decisions
+                .with(|entries| entries.contains_key(&card.approval_id))
+            && self
+                .dismissed_expired
+                .with(|set| set.contains(&card.approval_id))
+    }
+
+    fn visible_cards(self) -> Vec<ApprovalCardView> {
+        self.cards()
+            .into_iter()
+            .filter(|card| !self.is_expired_dismissed(card))
+            .collect()
     }
 
     fn cards(self) -> Vec<ApprovalCardView> {
@@ -303,7 +329,12 @@ pub fn ApprovalPage() -> impl IntoView {
 
     view! {
         <PageShell width=PageWidth::Content>
-            <PageActions>
+            <div class="ob-agent-roster-toolbar">
+                <PageHeader
+                    heading_id="approvals-title"
+                    title=move || t_string!(i18n, admin.nav_approvals).to_owned()
+                    description=move || t_string!(i18n, admin.approvals_intro).to_owned()
+                />
                 <Button
                     variant=ButtonVariant::Chip
                     size=ButtonSize::Small
@@ -314,13 +345,7 @@ pub fn ApprovalPage() -> impl IntoView {
                     <IconView icon=Icon::RefreshCw size=IconSize::Inline />
                     {move || t!(i18n, common.refresh)}
                 </Button>
-            </PageActions>
-            <PageHeader
-                heading_id="approvals-title"
-                title=move || t_string!(i18n, admin.nav_approvals).to_owned()
-                title_in_top_bar=true
-                description=move || t_string!(i18n, admin.approvals_intro).to_owned()
-            />
+            </div>
 
             <super::attention::DecisionAttention/>
 
@@ -331,7 +356,8 @@ pub fn ApprovalPage() -> impl IntoView {
             </Show>
 
             {move || {
-                if loading.get() && actions.cards().is_empty() {
+                let cards = actions.visible_cards();
+                if loading.get() && cards.is_empty() {
                     view! {
                         <div class="ob-loading" role="status">
                             <IconView icon=Icon::LoaderCircle size=IconSize::Navigation />
@@ -339,9 +365,9 @@ pub fn ApprovalPage() -> impl IntoView {
                         </div>
                     }
                     .into_any()
-                } else if load_error.get().is_some() && actions.cards().is_empty() {
+                } else if load_error.get().is_some() && cards.is_empty() {
                     ().into_any()
-                } else if actions.cards().is_empty() {
+                } else if cards.is_empty() {
                     view! {
                         <EmptyState
                             heading_id="approval-empty-title"
@@ -355,7 +381,7 @@ pub fn ApprovalPage() -> impl IntoView {
                     view! {
                         <div class="ob-approval-list">
                             <For
-                                each=move || actions.cards()
+                                each=move || actions.visible_cards()
                                 key=|card| (card.approval_id.clone(), super::attention::binding(card))
                                 children=move |card| {
                                     view! {
@@ -384,7 +410,7 @@ pub(crate) fn InlineToolApprovals(
     view! {
         <div class="ob-inline-approvals">
             <For
-                each={move || actions.cards().into_iter().filter(|card| run.get().as_ref() == Some(&card.run_id)).collect::<Vec<_>>()}
+                each={move || actions.visible_cards().into_iter().filter(|card| run.get().as_ref() == Some(&card.run_id)).collect::<Vec<_>>()}
                 key=|card| (card.approval_id.clone(), super::attention::binding(card))
                 children=move |card| view! { <ApprovalCard card actions inline=true /> }
             />
@@ -399,6 +425,8 @@ fn ApprovalCard(
     #[prop(optional)] inline: bool,
 ) -> impl IntoView {
     let i18n = use_i18n();
+    let navigate = StoredValue::new_local(use_navigate());
+    let prefill = use_context::<ComposerPrefillControl>();
     let current_binding = super::attention::binding(&card);
     let current_details = !card.arguments.is_empty();
     let heading_id = approval_heading_id(&card.approval_id);
@@ -409,6 +437,13 @@ fn ApprovalCard(
     let grant_card = card.clone();
     let deny_card = card.clone();
     let dismiss_id = StoredValue::new(approval_id.clone());
+    let expired_dismiss_id = StoredValue::new(approval_id.clone());
+    let rerequest_bot_id = StoredValue::new(card.bot_id.as_str().to_owned());
+    let rerequest_action = StoredValue::new(if card.is_native_window_action {
+        t_string!(i18n, admin.approval_native_perform_action).to_owned()
+    } else {
+        card.tool_title.clone()
+    });
     let expires_at = card.expires_at;
     let expires_datetime = card
         .expires_at
@@ -451,6 +486,24 @@ fn ApprovalCard(
             actions.dismiss_notice(&id, current_binding);
         }
     };
+    let dismiss_expired = move |_| {
+        if let Some(id) = expired_dismiss_id.try_get_value() {
+            actions.dismiss_expired(&id);
+        }
+    };
+    let rerequest = move |_| {
+        let Some(bot_id) = rerequest_bot_id.try_get_value() else {
+            return;
+        };
+        let action = rerequest_action.try_get_value().unwrap_or_default();
+        let prompt = t_string!(i18n, admin.approval_rerequest_prefill, action = action);
+        if let Some(control) = prefill {
+            control.request(bot_id.clone(), prompt);
+        }
+        if !inline && let Ok(href) = bot_chat_href(&bot_id) {
+            navigate.with_value(|nav| nav(&href, Default::default()));
+        }
+    };
     let effect = card.effect;
     let approval_class = card.approval_class;
     let server = card.server.clone();
@@ -461,6 +514,7 @@ fn ApprovalCard(
     let target_id = card.target_id.clone();
     let native_window = card.native_window.clone();
     let arguments = card.arguments.clone();
+    let arguments_redacted = arguments.contains("[redacted]");
     view! {
         <article class="ob-approval-card" aria-labelledby=article_heading_id data-approval-id=approval_id>
             <header class="flex items-start justify-between gap-3 px-4 pt-3 pb-2">
@@ -552,9 +606,9 @@ fn ApprovalCard(
                     <dd>{move || approval_class_label(i18n, approval_class)}</dd>
                 </div>
                 <div class="ob-approval-fact">
-                    <dt>
+                    <dt class="ob-approval-expiry-dt">
                         <IconView icon=Icon::Clock size=IconSize::Inline />
-                        <span class="ob-visually-hidden">{move || t!(i18n, admin.approval_expiry)}</span>
+                        <span>{move || t!(i18n, admin.approval_expiry)}</span>
                     </dt>
                     <dd>
                         <time datetime=expires_datetime>
@@ -567,6 +621,8 @@ fn ApprovalCard(
                                 }
                             }}
                         </time>
+                        <span class="text-fg-muted">"·"</span>
+                        <Timestamp at=expires_at />
                     </dd>
                 </div>
                 {native_window.as_ref().map(|native| {
@@ -619,20 +675,71 @@ fn ApprovalCard(
                 }).into_any(),
                 None => view! {
                     <section class="ob-approval-payload" aria-labelledby=payload_heading_id>
-                        <h3 id=arguments_id>
-                            {move || t!(i18n, admin.approval_arguments)}
+                        <h3 id=arguments_id class="ob-approval-payload-heading">
+                            <span>{move || t!(i18n, admin.approval_arguments)}</span>
+                            {arguments_redacted.then(|| view! {
+                                <span class="ob-redacted-badge">{move || t!(i18n, admin.approval_redacted_badge)}</span>
+                            })}
                         </h3>
                         <pre><code>{arguments}</code></pre>
                     </section>
                 }.into_any(),
             }}
-            {change.map(|change| view! {
-                <section class="ob-approval-payload">
-                    <h3>{move || t!(i18n, admin.approval_change)}</h3>
-                    <pre><code>{change}</code></pre>
-                </section>
+            {change.map(|change| {
+                let rows = parse_change_rows(&change);
+                view! {
+                    <section class="ob-approval-payload">
+                        <h3 class="ob-approval-payload-heading">
+                            <span>{move || t!(i18n, admin.approval_change_summary)}</span>
+                        </h3>
+                        {match rows {
+                            Some(rows) => view! {
+                                <dl class="ob-change-kv">
+                                    {rows.into_iter().map(|(key, val, redacted)| view! {
+                                        <div class="ob-change-kv-row">
+                                            <dt>{key}</dt>
+                                            <dd>
+                                                {if redacted {
+                                                    view! { <span class="ob-redacted-badge">{move || t!(i18n, admin.approval_redacted_badge)}</span> }.into_any()
+                                                } else {
+                                                    view! { <code>{val}</code> }.into_any()
+                                                }}
+                                            </dd>
+                                        </div>
+                                    }).collect_view()}
+                                </dl>
+                            }.into_any(),
+                            None => view! { <pre><code>{change}</code></pre> }.into_any(),
+                        }}
+                    </section>
+                }
             })}
             })}
+
+            <Show when=move || is_expired.get() && observation.get().is_none()>
+                <div class="ob-expired-banner" role="status">
+                    <div class="ob-expired-banner-copy">
+                        <IconView icon=Icon::CircleAlert size=IconSize::Inline />
+                        <span>{move || t!(i18n, admin.approval_expired_banner)}</span>
+                    </div>
+                    <div class="ob-expired-banner-actions">
+                        <Button
+                            variant=ButtonVariant::Ghost
+                            size=ButtonSize::Small
+                            on_activate=dismiss_expired
+                        >
+                            {move || t!(i18n, admin.approval_expired_dismiss)}
+                        </Button>
+                        <Button
+                            variant=ButtonVariant::Chip
+                            size=ButtonSize::Small
+                            on_activate=rerequest
+                        >
+                            {move || t!(i18n, admin.approval_expired_rerequest)}
+                        </Button>
+                    </div>
+                </div>
+            </Show>
 
             <footer class="ob-approval-actions">
                 <Button
@@ -881,6 +988,25 @@ fn approval_class_label(
 
 fn remaining_seconds(expires_at: i64, now: i64) -> i64 {
     expires_at.saturating_sub(now).max(0)
+}
+
+fn parse_change_rows(raw: &str) -> Option<Vec<(String, String, bool)>> {
+    let serde_json::Value::Object(map) = serde_json::from_str::<serde_json::Value>(raw).ok()? else {
+        return None;
+    };
+    if map.is_empty() {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(map.len());
+    for (key, value) in map {
+        let (display, redacted) = match value {
+            serde_json::Value::String(s) if s == "[redacted]" => (s, true),
+            serde_json::Value::String(s) => (s, false),
+            other => (other.to_string(), false),
+        };
+        rows.push((key, display, redacted));
+    }
+    Some(rows)
 }
 
 fn approval_heading_id(approval_id: &str) -> String {
@@ -1193,6 +1319,25 @@ mod tests {
             assert!(retained.native_window.is_none());
             assert!(retained.target_kind.is_empty());
             assert!(retained.target_id.is_empty());
+        });
+    }
+
+    #[test]
+    fn dismiss_expired_hides_only_undecided_expired_cards_client_side() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let actions = ToolApprovalActions::new();
+            let mut expired = card();
+            expired.expires_at = time::OffsetDateTime::now_utc() - time::Duration::seconds(5);
+            actions.refresh.install(
+                actions.refresh.epoch.get_untracked(),
+                Ok(vec![expired.clone()]),
+            );
+            assert_eq!(actions.visible_cards().len(), 1);
+            actions.dismiss_expired(&expired.approval_id);
+            assert!(actions.visible_cards().is_empty());
+            assert_eq!(actions.cards().len(), 1);
+            assert!(actions.decisions.get_untracked().is_empty());
         });
     }
 }

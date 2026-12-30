@@ -106,6 +106,7 @@ fn row() -> ModelConnection {
         has_credential: true,
         created_at: time::OffsetDateTime::UNIX_EPOCH,
         updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        last_probe: None,
     }
 }
 

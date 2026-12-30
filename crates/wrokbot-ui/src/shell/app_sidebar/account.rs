@@ -34,12 +34,12 @@ use crate::features::settings::models::sdk_gateway::{
 use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;
 use crate::local_confirmation::{LocalConfirmationControl, account_menu_shows_local_confirmation};
-use crate::preferences::PreferenceSaveStatus;
+use crate::preferences::{PreferenceSaveStatus, use_ui_preferences};
 #[cfg(target_arch = "wasm32")]
 use crate::primitives::timing::schedule_timeout;
 use crate::primitives::{
-    Avatar, AvatarSize, Button, ButtonSize, ButtonVariant, IconSize, IconView, LocaleSwitch,
-    Notice, NoticePresentation, NoticeTone, ThemeToggle,
+    Avatar, AvatarSize, Button, ButtonSize, ButtonVariant, IconSize, IconView, Notice,
+    NoticePresentation, NoticeTone, Theme,
 };
 use crate::runtime_capabilities::RuntimeCapabilitiesDirectory;
 #[cfg(target_arch = "wasm32")]
@@ -281,6 +281,47 @@ pub(crate) fn reconcile_toggle_unconfirmed(
     )
 }
 
+/// Reusable emerald circular progress ring shared by Account Popover v2 (`D9`) and
+/// Model Picker Usage Flyout (`D7`).
+#[component]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code, unused_variables))]
+pub(crate) fn QuotaRing(percent: u32) -> impl IntoView {
+    let clamped = percent.min(100);
+    // Circle r=6 => circumference ≈ 37.699
+    let circumference = 37.7_f64;
+    let dash_offset = circumference * (1.0 - f64::from(clamped) / 100.0);
+    let offset_str = format!("{dash_offset:.2}");
+    view! {
+        <svg
+            class="ob-quota-ring"
+            width="16"
+            height="16"
+            viewBox="0 0 16 16"
+            fill="none"
+            aria-hidden="true"
+        >
+            <circle
+                class="ob-quota-ring-track"
+                cx="8"
+                cy="8"
+                r="6"
+                stroke-width="2"
+            />
+            <circle
+                class="ob-quota-ring-fill"
+                cx="8"
+                cy="8"
+                r="6"
+                stroke-width="2"
+                stroke-dasharray="37.7"
+                stroke-dashoffset=offset_str
+                stroke-linecap="round"
+                transform="rotate(-90 8 8)"
+            />
+        </svg>
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -338,16 +379,17 @@ fn render_compact_account_quota(
         .into_iter()
         .map(|(label, remaining, reset)| {
             let pct_text = remaining.map(|pct| format!("{pct}%"));
-            let meter_val = remaining.unwrap_or(0).to_string();
             view! {
-                <div class="ob-qr">
-                    <div class="ob-qr-m">
-                        <span>{label}</span>
-                        {pct_text.map(|pct| view! { <span>{pct}</span> })}
-                        {reset.map(|ts| view! { <span>{ts}</span> })}
+                <div class="ob-qr-ring-row">
+                    <div class="ob-qr-ring-copy">
+                        <span class="ob-qr-ring-label">{label}</span>
+                        {reset.map(|ts| view! { <span class="ob-qr-ring-reset">{ts}</span> })}
                     </div>
-                    {remaining.is_some().then(|| view! {
-                        <progress class="ob-quota-meter" max="100" value=meter_val />
+                    {remaining.map(|pct| view! {
+                        <div class="ob-qr-ring-val">
+                            <span>{pct_text.unwrap_or_default()}</span>
+                            <QuotaRing percent=pct />
+                        </div>
                     })}
                 </div>
             }
@@ -376,16 +418,8 @@ fn render_compact_account_quota(
     });
     view! {
         <div class="ob-quota-compact">
-            <span>{move || t!(i18n, models.quota_compact_title)}</span>
-            {has_rows.then_some(rows_view)}
-            {toggle_view}
-            <Show when=move || toggle_unconfirmed.get()>
-                <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
-                    {move || t!(i18n, models.quota_compact_toggle_unconfirmed)}
-                </Notice>
-            </Show>
             <div class="ob-qf">
-                <span>{move || t!(i18n, models.quota_compact_data_label)}</span>
+                <span class="ob-qf-title">{move || t!(i18n, models.quota_compact_title)}</span>
                 <span>
                     {move || format!("{} {updated_hms}", t_string!(i18n, models.quota_compact_updated_at))}
                 </span>
@@ -400,6 +434,13 @@ fn render_compact_account_quota(
                     <IconView icon=Icon::RefreshCw size=IconSize::Inline />
                 </button>
             </div>
+            {has_rows.then_some(rows_view)}
+            {toggle_view}
+            <Show when=move || toggle_unconfirmed.get()>
+                <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
+                    {move || t!(i18n, models.quota_compact_toggle_unconfirmed)}
+                </Notice>
+            </Show>
         </div>
     }
     .into_any()
@@ -468,16 +509,12 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
             caps.and_then(|dir| dir.entry(RuntimeCapabilityId::LocalConfirmation)),
         )
     });
-    let locale_id = if compact_rail {
-        "rail-locale-switch"
-    } else {
-        "sidebar-locale-switch"
-    };
     let pref_prefix = if compact_rail {
         "rail-preferences-editor"
     } else {
         "sidebar-preferences-editor"
     };
+    let preferences = use_ui_preferences();
 
     #[cfg(target_arch = "wasm32")]
     let gateway_connections = RwSignal::new(Vec::<SdkGatewayConnectionSummary>::new());
@@ -1106,117 +1143,234 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
     let render_panel_body = move || {
         view! {
             <div class="ob-account-panel">
-                {#[cfg(target_arch = "wasm32")]
-                {
-                    move || {
-                        if !desktop {
-                            return ().into_any();
-                        }
-                        let Some(conn) = gateway_connections
+                // Tier 1: Identity header (Desktop Acosmi OR Server Web member — 1:1 Stitch v2-account-popover)
+                {move || {
+                    #[cfg(target_arch = "wasm32")]
+                    if desktop
+                        && let Some(conn) = gateway_connections
                             .with(|rows| primary_gateway_connection(rows).cloned())
-                        else {
-                            return ().into_any();
-                        };
+                    {
                         let (primary_name, secondary_opt) = split_profile_summary(&conn.name);
                         let primary_name = primary_name.to_owned();
                         let secondary_text = secondary_opt.map(str::to_owned);
+                        let online = gateway_connection_operable(&conn);
+                        return view! {
+                            <div class="ob-account-header">
+                                <span class="ob-avatar-dot-wrap">
+                                    <Avatar
+                                        principal_id=conn.connection_id.clone()
+                                        name=primary_name.clone()
+                                        size=AvatarSize::Small
+                                    />
+                                    {online.then(|| view! { <span class="ob-online-dot" aria-hidden="true" /> })}
+                                </span>
+                                <div class="ob-account-copy">
+                                    <strong class="ob-account-primary">{primary_name}</strong>
+                                    {secondary_text.map(|sub| view! {
+                                        <span class="ob-account-secondary">{sub}</span>
+                                    })}
+                                </div>
+                                <span class="ob-account-tag">"Acosmi"</span>
+                            </div>
+                        }
+                        .into_any();
+                    }
+                    if let Some(user) = account.current_user.get() {
+                        let primary = user.name.clone().unwrap_or_else(|| user.email.clone());
+                        let secondary = user.name.as_ref().map(|_| user.email.clone());
+                        let is_admin = user.role == openmybot_contracts::auth::Role::Admin;
                         view! {
-                            <div class="ob-account-quota">
-                                <strong class="text-sm font-semibold text-fg truncate">{primary_name}</strong>
-                                {secondary_text.map(|sub| view! {
-                                    <span class="text-xs text-fg-muted truncate">{sub}</span>
-                                })}
-                                {move || match quota_state.get() {
-                                    CardQuotaState::Idle => ().into_any(),
-                                    CardQuotaState::Loading => view! {
-                                        <p class="text-xs text-fg-muted m-0" role="status">
-                                            {move || t!(i18n, common.loading)}
-                                        </p>
-                                    }.into_any(),
-                                    CardQuotaState::Failed => view! {
-                                        <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
-                                            {move || t!(i18n, models.gateway_quota_load_failed)}
-                                        </Notice>
-                                    }.into_any(),
-                                    CardQuotaState::Ready {
-                                        summary,
-                                        fetched_at_ms,
-                                        refreshing,
-                                        stale,
-                                        refresh_failed,
-                                        ..
-                                    } => view! {
-                                        {render_compact_account_quota(
-                                            i18n,
-                                            &summary,
-                                            fetched_at_ms,
-                                            toggle_busy,
-                                            toggle_unconfirmed,
-                                            refreshing,
-                                            toggle_five_hour_continue,
-                                            refresh_quota_now,
-                                        )}
-                                        {(stale && refreshing).then(|| view! {
-                                            <p class="text-xs text-fg-muted m-0" role="status">
-                                                {move || t!(i18n, models.gateway_quota_stale_updating)}
-                                            </p>
-                                        })}
-                                        {(stale && refresh_failed).then(|| view! {
-                                            <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
-                                                {move || t!(i18n, models.gateway_quota_stale_refresh_failed)}
-                                            </Notice>
-                                        })}
-                                    }
-                                    .into_any(),
-                                }}
+                            <div class="ob-account-header">
+                                <span class="ob-avatar-dot-wrap">
+                                    <Avatar
+                                        principal_id=user.id.as_str().to_owned()
+                                        name=primary.clone()
+                                        size=AvatarSize::Small
+                                    />
+                                    <span class="ob-online-dot" aria-hidden="true" />
+                                </span>
+                                <div class="ob-account-copy">
+                                    <strong class="ob-account-primary">{primary}</strong>
+                                    {secondary.map(|email| view! {
+                                        <span class="ob-account-secondary">{email}</span>
+                                    })}
+                                </div>
+                                <span class="ob-account-tag">
+                                    {move || if is_admin {
+                                        t_string!(i18n, account.role_admin).to_owned()
+                                    } else {
+                                        t_string!(i18n, account.role_member).to_owned()
+                                    }}
+                                </span>
                             </div>
                         }
                         .into_any()
+                    } else {
+                        ().into_any()
                     }
                 }}
-                <a class="ob-account-link" href="/settings/models">
-                    <IconView icon=Icon::Box size=IconSize::Inline />
-                    <span>{move || t!(i18n, shell.manage_models)}</span>
-                </a>
-                <div class="ob-sidebar-preferences">
-                    <ThemeToggle />
-                    <LocaleSwitch id=locale_id />
+                // Tier 2: Emerald circular quota cards (Desktop Acosmi connected only)
+                {#[cfg(target_arch = "wasm32")]
+                {
+                    move || {
+                        if !desktop
+                            || gateway_connections
+                                .with(|rows| primary_gateway_connection(rows).is_none())
+                        {
+                            return ().into_any();
+                        }
+                        match quota_state.get() {
+                            CardQuotaState::Idle => ().into_any(),
+                            CardQuotaState::Loading => view! {
+                                <div class="ob-account-quota">
+                                    <p class="text-xs text-fg-muted m-0" role="status">
+                                        {move || t!(i18n, common.loading)}
+                                    </p>
+                                </div>
+                            }.into_any(),
+                            CardQuotaState::Failed => view! {
+                                <div class="ob-account-quota">
+                                    <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
+                                        {move || t!(i18n, models.gateway_quota_load_failed)}
+                                    </Notice>
+                                </div>
+                            }.into_any(),
+                            CardQuotaState::Ready {
+                                summary,
+                                fetched_at_ms,
+                                refreshing,
+                                stale,
+                                refresh_failed,
+                                ..
+                            } => view! {
+                                <div class="ob-account-quota">
+                                    {render_compact_account_quota(
+                                        i18n,
+                                        &summary,
+                                        fetched_at_ms,
+                                        toggle_busy,
+                                        toggle_unconfirmed,
+                                        refreshing,
+                                        toggle_five_hour_continue,
+                                        refresh_quota_now,
+                                    )}
+                                    {(stale && refreshing).then(|| view! {
+                                        <p class="text-xs text-fg-muted m-0" role="status">
+                                            {move || t!(i18n, models.gateway_quota_stale_updating)}
+                                        </p>
+                                    })}
+                                    {(stale && refresh_failed).then(|| view! {
+                                        <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
+                                            {move || t!(i18n, models.gateway_quota_stale_refresh_failed)}
+                                        </Notice>
+                                    })}
+                                </div>
+                            }
+                            .into_any(),
+                        }
+                    }
+                }}
+                // Tier 3: Compact single-line 3-icon theme switcher (no locale form in popover)
+                <div class="ob-account-theme-row">
+                    <span class="ob-account-theme-label">
+                        <IconView icon=Icon::SunMoon size=IconSize::Inline />
+                        <span>{move || t!(i18n, shell.account_theme)}</span>
+                    </span>
+                    <div
+                        class="ob-account-theme-group"
+                        role="radiogroup"
+                        aria-label=move || t_string!(i18n, shell.theme_label).to_owned()
+                    >
+                        <button
+                            type="button"
+                            class="ob-account-theme-btn"
+                            role="radio"
+                            aria-checked=move || if preferences.theme() == Theme::Light { "true" } else { "false" }
+                            aria-label=move || t_string!(i18n, shell.theme_light).to_owned()
+                            title=move || t_string!(i18n, shell.theme_light).to_owned()
+                            on:click=move |_| preferences.select_theme(Theme::Light)
+                        >
+                            <IconView icon=Icon::Sun size=IconSize::Inline />
+                        </button>
+                        <button
+                            type="button"
+                            class="ob-account-theme-btn"
+                            role="radio"
+                            aria-checked=move || if preferences.theme() == Theme::Dark { "true" } else { "false" }
+                            aria-label=move || t_string!(i18n, shell.theme_dark).to_owned()
+                            title=move || t_string!(i18n, shell.theme_dark).to_owned()
+                            on:click=move |_| preferences.select_theme(Theme::Dark)
+                        >
+                            <IconView icon=Icon::Moon size=IconSize::Inline />
+                        </button>
+                        <button
+                            type="button"
+                            class="ob-account-theme-btn"
+                            role="radio"
+                            aria-checked=move || if preferences.theme() == Theme::System { "true" } else { "false" }
+                            aria-label=move || t_string!(i18n, shell.theme_system).to_owned()
+                            title=move || t_string!(i18n, shell.theme_system).to_owned()
+                            on:click=move |_| preferences.select_theme(Theme::System)
+                        >
+                            <IconView icon=Icon::Monitor size=IconSize::Inline />
+                        </button>
+                    </div>
+                </div>
+                <div class="ob-account-pref-status">
                     <PreferenceSaveStatus id_prefix=pref_prefix />
                 </div>
-                <Show when=move || show_local_confirmation.get()>
-                    <Button
-                        variant=ButtonVariant::Chip
-                        size=ButtonSize::Medium
-                        on_activate=move |_| {
-                            if let Some(control) = local_confirmation {
-                                control.prompt();
+                // Tier 4: Direct D8 Settings Modal links
+                <div class="ob-account-menu-group">
+                    <a class="ob-account-link" href="/settings">
+                        <IconView icon=Icon::Settings size=IconSize::Inline />
+                        <span>{move || t!(i18n, shell.account_settings)}</span>
+                        <kbd class="ob-account-kbd">"⌘,"</kbd>
+                    </a>
+                    <a class="ob-account-link" href="/settings/models">
+                        <IconView icon=Icon::Box size=IconSize::Inline />
+                        <span>{move || t!(i18n, shell.manage_models)}</span>
+                    </a>
+                    <Show when=move || show_local_confirmation.get()>
+                        <Button
+                            variant=ButtonVariant::Ghost
+                            size=ButtonSize::Small
+                            on_activate=move |_| {
+                                if let Some(control) = local_confirmation {
+                                    control.prompt();
+                                }
                             }
-                        }
-                    >
-                        <IconView icon=Icon::ShieldCheck size=IconSize::Inline />
-                        <span>{move || t!(i18n, local_confirmation.account_action)}</span>
-                    </Button>
-                </Show>
+                        >
+                            <IconView icon=Icon::ShieldCheck size=IconSize::Inline />
+                            <span>{move || t!(i18n, local_confirmation.account_action)}</span>
+                        </Button>
+                    </Show>
+                </div>
                 <Show when=move || account.revocable.get()>
-                    <Button
-                        variant=ButtonVariant::DangerText
-                        size=ButtonSize::Medium
-                        loading=account.sign_out_pending
-                        on_activate=move |_| account.sign_out()
-                    >
-                        <IconView icon=Icon::LogOut size=IconSize::Inline />
-                        <span>{move || t!(i18n, auth.sign_out)}</span>
-                    </Button>
+                    <div class="ob-account-footer">
+                        <Button
+                            variant=ButtonVariant::DangerText
+                            size=ButtonSize::Small
+                            loading=account.sign_out_pending
+                            on_activate=move |_| account.sign_out()
+                        >
+                            <IconView icon=Icon::LogOut size=IconSize::Inline />
+                            <span>{move || t!(i18n, auth.sign_out)}</span>
+                        </Button>
+                    </div>
                 </Show>
                 <Show when=move || account.sign_out_error.get()>
-                    <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>
-                        {move || t!(i18n, auth.sign_out_error)}
-                    </Notice>
+                    <div class="ob-account-menu-group">
+                        <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>
+                            {move || t!(i18n, auth.sign_out_error)}
+                        </Notice>
+                    </div>
                 </Show>
                 <Show when=move || account.account_error.get()>
-                    <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>
-                        {move || t!(i18n, account.load_failed)}
-                    </Notice>
+                    <div class="ob-account-menu-group">
+                        <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>
+                            {move || t!(i18n, account.load_failed)}
+                        </Notice>
+                    </div>
                 </Show>
             </div>
         }

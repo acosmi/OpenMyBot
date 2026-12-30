@@ -1659,6 +1659,23 @@ where
                         .map_err(crate::model_connections::ModelConnectionError::into_app_error)?,
                 ))
             }
+            AppCommand::TestModelConnection {
+                connection_id,
+                input,
+            } => {
+                crate::model_connections::require_model_connection_actor(auth)?;
+                if input.expected_revision <= 0 {
+                    return Err(AppError::MalformedPayload {
+                        field: "expectedRevision",
+                    });
+                }
+                Ok(AppReply::ModelConnectionProbe(
+                    self.model_connections
+                        .test_connection(auth, &connection_id, &input)
+                        .await
+                        .map_err(crate::model_connections::ModelConnectionError::into_app_error)?,
+                ))
+            }
             AppCommand::ListCredentials(request) => Ok(AppReply::Credentials(
                 crate::credential_admin::list_credentials(
                     self.credentials.as_ref(),

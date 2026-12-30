@@ -21,10 +21,21 @@ pub(crate) fn run(root: &Path) -> Result<()> {
 
     let tailwind = tools::verified_tailwindcss(root)?;
     fs::create_dir_all(manifest.join("design/generated"))?;
+    let include_gallery = matches!(
+        std::env::var("WROKBOT_DESIGN_GALLERY")
+            .or_else(|_| std::env::var("OPENMYBOT_DESIGN_GALLERY"))
+            .as_deref(),
+        Ok("1" | "true" | "TRUE")
+    );
+    let input_css = if include_gallery {
+        "design/app.dev.css"
+    } else {
+        "design/app.css"
+    };
     let mut command = Command::new(&tailwind);
     command.current_dir(&manifest).stdin(Stdio::null()).args([
         "--input",
-        "design/app.css",
+        input_css,
         "--output",
         "design/generated/app.css",
     ]);

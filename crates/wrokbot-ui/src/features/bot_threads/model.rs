@@ -16,21 +16,30 @@ use openmybot_contracts::versioned_model_selection::{
 use crate::api::ApiError;
 #[cfg(target_arch = "wasm32")]
 use crate::api::{
-    list_all_account_bridge_model_catalog, list_all_custom_model_catalog,
-    list_all_sdk_gateway_model_catalog,
+    get_sdk_gateway_quota_summary, list_all_account_bridge_model_catalog,
+    list_all_custom_model_catalog, list_all_sdk_gateway_model_catalog,
+    list_sdk_gateway_connections,
 };
 use crate::dom_id::bounded_dom_token;
 use crate::features::channels::composer::model_preference::{
-    ModelPreferenceControl, PreferredModel,
+    ModelPreferenceControl, PreferredModel, ThinkingEffort, ThinkingEffortControl,
 };
 use crate::features::channels::composer::models::ModelSelectionStatus;
 use crate::features::channels::composer::status::SlotNotice;
+#[cfg(target_arch = "wasm32")]
+use crate::features::settings::models::sdk_gateway::{
+    format_short_reset_time, quota_remaining_percent,
+};
 use crate::i18n::{Locale, t, t_string, td_string, use_i18n};
 use crate::icons::Icon;
 use crate::primitives::{
     IconSize, IconView, Notice, NoticePresentation, NoticeTone, Select, SelectContent, SelectItem,
-    SelectTrigger,
+    SelectTrigger, VendorBrandLogo,
 };
+#[cfg(target_arch = "wasm32")]
+use crate::shell::app_sidebar::{QuotaRing, gateway_connection_operable, primary_gateway_connection};
+#[cfg(target_arch = "wasm32")]
+use openmybot_contracts::sdk_gateway_model_catalog::SdkGatewayQuotaSummaryResponse;
 use crate::runtime_capabilities::RuntimeCapabilitiesDirectory;
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::runtime_capabilities::{allow_catalog_in_picker, is_account_bridge_source_unproven};
@@ -97,6 +106,12 @@ pub(crate) struct CatalogChoice {
     /// True when the entry comes from an Account Bridge in `AccountBridgeSourceUnproven`
     /// candidate mode (`V53-12` / `R494`), requiring an explicit "Unproven candidate" badge.
     pub(crate) candidate_unproven: bool,
+    /// Optional thinking effort levels supplied by future backend metadata (`None` hides submenu).
+    pub(crate) thinking_efforts: Option<Vec<&'static str>>,
+    /// Optional promotional discount capsule (`None` hides capsule; Plan Appendix A).
+    pub(crate) promo_badge: Option<String>,
+    /// Optional billing multiplier label e.g. `0.5x` (`None` hides multiplier; Plan Appendix A).
+    pub(crate) billing_multiplier: Option<String>,
     /// The exact v2 selection this entry produces; `None` exactly for a disabled entry, which is
     /// shown but can never be chosen.
     pub(crate) selection: Option<RunModelSelectionV2>,
@@ -164,6 +179,9 @@ pub(crate) fn choice_from_custom(entry: &CustomModelCatalogEntry) -> CatalogChoi
         free_pool_eligible: None,
         unpriced: false,
         candidate_unproven: false,
+        thinking_efforts: None,
+        promo_badge: None,
+        billing_multiplier: None,
         selection: selection_v2(entry),
     }
 }
@@ -180,6 +198,9 @@ pub(crate) fn choice_from_sdk_gateway(entry: &SdkGatewayModelCatalogEntry) -> Ca
         free_pool_eligible: entry.free_pool_eligible,
         unpriced: true,
         candidate_unproven: false,
+        thinking_efforts: None,
+        promo_badge: None,
+        billing_multiplier: None,
         selection: selection_v2_sdk_gateway(entry),
     }
 }
@@ -206,6 +227,9 @@ pub(crate) fn choice_from_account_bridge_with_status(
         free_pool_eligible: None,
         unpriced: true,
         candidate_unproven,
+        thinking_efforts: None,
+        promo_badge: None,
+        billing_multiplier: None,
         selection: selection_v2_account_bridge(entry),
     }
 }
@@ -810,31 +834,439 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
     let select_id = "run-model-picker-v2";
     let item_prefix = "run-model-v2";
 
+    // D7: 1:1 Stitch v2-model-picker — 3-source segmented control, All/Vision/Text micro-filter,
+    // per-row Thinking Effort flyout, and Gauge Usage flyout.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PickerSourceTab {
+        SdkGateway,
+        AccountBridge,
+        Custom,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PickerModalityTab {
+        All,
+        Vision,
+        Text,
+    }
+    #[derive(Clone, PartialEq, Eq)]
+    struct HoveredModel {
+        value: String,
+        effort_key: String,
+        model: String,
+        name: String,
+    }
+    let effort_control = use_context::<ThinkingEffortControl>();
+    let source_tab = RwSignal::new(PickerSourceTab::SdkGateway);
+    let modality_tab = RwSignal::new(PickerModalityTab::All);
+    let usage_open = RwSignal::new(false);
+    let hovered_model = RwSignal::new(None::<HoveredModel>);
+    #[cfg(target_arch = "wasm32")]
+    let usage_loading = RwSignal::new(false);
+    #[cfg(target_arch = "wasm32")]
+    let usage_error = RwSignal::new(false);
+    #[cfg(target_arch = "wasm32")]
+    let usage_summary = RwSignal::new(None::<SdkGatewayQuotaSummaryResponse>);
+
+    // Reset transient flyouts on close; auto-pick active source tab on open.
+    Effect::new(move |was_open: Option<bool>| {
+        let is_open = state.open.get();
+        if !is_open {
+            usage_open.set(false);
+            hovered_model.set(None);
+        } else if was_open != Some(true) {
+            if let Some(sel) = state.selected.get_untracked() {
+                source_tab.set(match sel.source() {
+                    ModelSelectionIntentSource::SdkGateway => PickerSourceTab::SdkGateway,
+                    ModelSelectionIntentSource::AccountBridge => PickerSourceTab::AccountBridge,
+                    ModelSelectionIntentSource::Custom => PickerSourceTab::Custom,
+                });
+            } else {
+                state.choices.with_untracked(|rows| {
+                    let next = if rows.iter().any(|c| c.source == ModelSelectionIntentSource::SdkGateway) {
+                        PickerSourceTab::SdkGateway
+                    } else if rows.iter().any(|c| c.source == ModelSelectionIntentSource::AccountBridge) {
+                        PickerSourceTab::AccountBridge
+                    } else if rows.iter().any(|c| c.source == ModelSelectionIntentSource::Custom) {
+                        PickerSourceTab::Custom
+                    } else {
+                        PickerSourceTab::SdkGateway
+                    };
+                    source_tab.set(next);
+                });
+            }
+        }
+        is_open
+    });
+
+    let load_picker_usage = move || {
+        #[cfg(target_arch = "wasm32")]
+        {
+            if usage_loading.get_untracked() {
+                return;
+            }
+            usage_loading.set(true);
+            usage_error.set(false);
+            leptos::task::spawn_local_scoped_with_cancellation(async move {
+                let conn_id = list_sdk_gateway_connections()
+                    .await
+                    .ok()
+                    .and_then(|list| {
+                        primary_gateway_connection(&list.connections)
+                            .filter(|row| gateway_connection_operable(row))
+                            .map(|row| row.connection_id.clone())
+                    });
+                match conn_id {
+                    Some(id) => match get_sdk_gateway_quota_summary(&id).await {
+                        Ok(summary) => usage_summary.set(Some(summary)),
+                        Err(_) => usage_error.set(true),
+                    },
+                    None => usage_summary.set(None),
+                }
+                usage_loading.set(false);
+            });
+        }
+    };
+
+    let selected_choice = Memo::new(move |_| {
+        if state.selection_status() != ModelSelectionStatus::Ready {
+            return None;
+        }
+        let key = picker_value.get()?;
+        state
+            .choices
+            .get()
+            .into_iter()
+            .find(|choice| choice.selection.as_ref().map(selection_key).as_deref() == Some(key.as_str()))
+    });
+
+    let filtered_choices = Memo::new(move |_| {
+        let src = source_tab.get();
+        let modality = modality_tab.get();
+        state
+            .choices
+            .get()
+            .into_iter()
+            .filter(|choice| {
+                let src_ok = match src {
+                    PickerSourceTab::SdkGateway => {
+                        choice.source == ModelSelectionIntentSource::SdkGateway
+                    }
+                    PickerSourceTab::AccountBridge => {
+                        choice.source == ModelSelectionIntentSource::AccountBridge
+                    }
+                    PickerSourceTab::Custom => choice.source == ModelSelectionIntentSource::Custom,
+                };
+                let mod_ok = match modality {
+                    PickerModalityTab::All => true,
+                    PickerModalityTab::Vision => choice.image_input == Some(true),
+                    PickerModalityTab::Text => choice.image_input == Some(false),
+                };
+                src_ok && mod_ok
+            })
+            .collect::<Vec<_>>()
+    });
+
     let picker_header = view! {
-        <div class="ob-picker-header">
-            <span>{move || t!(i18n, models.picker_heading)}</span>
-            <button
-                type="button"
-                class="ob-picker-refresh"
-                aria-label=move || t_string!(i18n, models.picker_refresh).to_owned()
-                title=move || t_string!(i18n, models.picker_refresh).to_owned()
-                on:click=move |_| state.reload()
-            >
-                <IconView icon=Icon::RefreshCw size=IconSize::Inline />
-            </button>
+        <div class="ob-picker-header-stack">
+            <div class="ob-picker-header">
+                <span class="ob-picker-title">{move || t!(i18n, models.picker_heading)}</span>
+                <button
+                    type="button"
+                    class="ob-picker-refresh"
+                    aria-label=move || t_string!(i18n, models.picker_refresh).to_owned()
+                    title=move || t_string!(i18n, models.picker_refresh).to_owned()
+                    on:click=move |_| state.reload()
+                >
+                    <IconView icon=Icon::RefreshCw size=IconSize::Inline />
+                </button>
+            </div>
+            <div class="ob-picker-seg" role="tablist" aria-label=move || t_string!(i18n, models.filter_label).to_owned()>
+                <button
+                    type="button"
+                    role="tab"
+                    class="ob-picker-tab"
+                    aria-selected=move || (source_tab.get() == PickerSourceTab::SdkGateway).to_string()
+                    on:click=move |_| {
+                        source_tab.set(PickerSourceTab::SdkGateway);
+                        hovered_model.set(None);
+                    }
+                >
+                    {move || t!(i18n, models.sdk_gateway_source)}
+                </button>
+                <button
+                    type="button"
+                    role="tab"
+                    class="ob-picker-tab"
+                    aria-selected=move || (source_tab.get() == PickerSourceTab::AccountBridge).to_string()
+                    on:click=move |_| {
+                        source_tab.set(PickerSourceTab::AccountBridge);
+                        hovered_model.set(None);
+                    }
+                >
+                    {move || t!(i18n, models.account_bridge_source)}
+                </button>
+                <button
+                    type="button"
+                    role="tab"
+                    class="ob-picker-tab"
+                    aria-selected=move || (source_tab.get() == PickerSourceTab::Custom).to_string()
+                    on:click=move |_| {
+                        source_tab.set(PickerSourceTab::Custom);
+                        hovered_model.set(None);
+                        usage_open.set(false);
+                    }
+                >
+                    {move || t!(i18n, models.custom_source)}
+                </button>
+            </div>
+            <div class="ob-picker-modality">
+                <button
+                    type="button"
+                    class="ob-picker-pill"
+                    aria-pressed=move || (modality_tab.get() == PickerModalityTab::All).to_string()
+                    on:click=move |_| modality_tab.set(PickerModalityTab::All)
+                >
+                    {move || t!(i18n, models.picker_tab_all)}
+                </button>
+                <button
+                    type="button"
+                    class="ob-picker-pill"
+                    aria-pressed=move || (modality_tab.get() == PickerModalityTab::Vision).to_string()
+                    on:click=move |_| modality_tab.set(PickerModalityTab::Vision)
+                >
+                    <svg class="ob-picker-micro-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                        <path d="M1.5 8s2.5-4 6.5-4 6.5 4 6.5 4-2.5 4-6.5 4-6.5-4-6.5-4Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+                        <circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.4"/>
+                    </svg>
+                    <span>{move || t!(i18n, models.picker_tab_vision)}</span>
+                </button>
+                <button
+                    type="button"
+                    class="ob-picker-pill"
+                    aria-pressed=move || (modality_tab.get() == PickerModalityTab::Text).to_string()
+                    on:click=move |_| modality_tab.set(PickerModalityTab::Text)
+                >
+                    <span class="ob-picker-glyph-t" aria-hidden="true">"T"</span>
+                    <span>{move || t!(i18n, models.picker_tab_text)}</span>
+                </button>
+            </div>
         </div>
     }
     .into_any();
+
+    let picker_side = view! {
+        <Show when=move || !usage_open.get() && hovered_model.get().is_some()>
+            {move || {
+                let target = hovered_model.get()?;
+                let current_effort = effort_control
+                    .map(|ctrl| ctrl.get(&target.effort_key, &target.model, &target.name))
+                    .unwrap_or_else(|| ThinkingEffort::default_for_model(&target.model, &target.name));
+                Some(view! {
+                    <div
+                        class="ob-picker-effort-flyout"
+                        role="menu"
+                        aria-label=move || t_string!(i18n, models.picker_thinking_effort).to_owned()
+                    >
+                        <div class="ob-picker-flyout-head">
+                            <span>{move || t!(i18n, models.picker_thinking_effort)}</span>
+                            <span
+                                class="ob-picker-flyout-info"
+                                title=move || t_string!(i18n, models.picker_effort_hint).to_owned()
+                            >
+                                <IconView icon=Icon::Info size=IconSize::Inline />
+                            </span>
+                        </div>
+                        {ThinkingEffort::ALL.into_iter().map(|level| {
+                            let is_active = current_effort == level;
+                            let effort_key = target.effort_key.clone();
+                            let pick_val = target.value.clone();
+                            view! {
+                                <button
+                                    type="button"
+                                    role="menuitemradio"
+                                    class="ob-picker-effort-opt"
+                                    aria-checked=is_active.to_string()
+                                    on:click=move |ev| {
+                                        ev.stop_propagation();
+                                        if let Some(ctrl) = effort_control {
+                                            ctrl.set(effort_key.clone(), level);
+                                        }
+                                        if !disabled.get_untracked() {
+                                            state.choose(&pick_val);
+                                        }
+                                        hovered_model.set(None);
+                                        state.open.set(false);
+                                    }
+                                >
+                                    <span>{move || level.label(i18n.get_locale())}</span>
+                                    {is_active.then(|| view! {
+                                        <IconView icon=Icon::Check size=IconSize::Inline />
+                                    })}
+                                </button>
+                            }
+                        }).collect_view()}
+                    </div>
+                })
+            }}
+        </Show>
+    }
+    .into_any();
+
     let picker_footer = view! {
-        <a
-            class="ob-picker-footer"
-            href="/settings/models"
-            on:click=move |_| state.open.set(false)
-        >
-            <IconView icon=Icon::Box size=IconSize::Inline />
-            <span>{move || t!(i18n, models.picker_manage_usage)}</span>
-            <IconView icon=Icon::ChevronRight size=IconSize::Inline />
-        </a>
+        <div class="ob-picker-footer-wrap">
+            <Show
+                when=move || source_tab.get() != PickerSourceTab::Custom
+                fallback=move || view! {
+                    <a
+                        class="ob-picker-footer"
+                        href="/settings/models"
+                        on:click=move |_| state.open.set(false)
+                    >
+                        <IconView icon=Icon::Plus size=IconSize::Inline />
+                        <span>{move || t!(i18n, models.picker_manage_custom)}</span>
+                        <IconView icon=Icon::ChevronRight size=IconSize::Inline />
+                    </a>
+                }
+            >
+                <button
+                    type="button"
+                    class="ob-picker-footer"
+                    aria-expanded=move || usage_open.get().to_string()
+                    on:mouseenter=move |_| hovered_model.set(None)
+                    on:click=move |_| {
+                        let next = !usage_open.get_untracked();
+                        hovered_model.set(None);
+                        usage_open.set(next);
+                        if next {
+                            load_picker_usage();
+                        }
+                    }
+                >
+                    <svg class="ob-picker-micro-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                        <path d="M2.5 11.5a6 6 0 1 1 11 0" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+                        <path d="M8 9.5l2.6-3.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+                        <circle cx="8" cy="10.2" r="1.2" fill="currentColor"/>
+                    </svg>
+                    <span>{move || t!(i18n, models.picker_check_usage)}</span>
+                    <IconView icon=Icon::ChevronRight size=IconSize::Inline />
+                </button>
+                <Show when=move || usage_open.get()>
+                    <div class="ob-picker-usage-flyout" role="region" aria-label=move || t_string!(i18n, models.picker_usage_title).to_owned()>
+                        <div class="ob-picker-usage-head">
+                            <span>{move || t!(i18n, models.picker_usage_title)}</span>
+                        </div>
+                        {#[cfg(target_arch = "wasm32")]
+                        {
+                            move || {
+                                if usage_loading.get() {
+                                    return view! { <p class="ob-picker-empty" role="status">{move || t!(i18n, common.loading)}</p> }.into_any();
+                                }
+                                if usage_error.get() {
+                                    return view! {
+                                        <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
+                                            {move || t!(i18n, models.gateway_quota_load_failed)}
+                                        </Notice>
+                                    }.into_any();
+                                }
+                                let Some(summary) = usage_summary.get() else {
+                                    return view! { <p class="ob-picker-empty">{move || t!(i18n, models.gateway_empty)}</p> }.into_any();
+                                };
+                                let locale = i18n.get_locale();
+                                let now_ms = js_sys::Date::now();
+                                let mut rows = Vec::<(String, Option<u32>, Option<String>)>::new();
+                                if let Some(limits) = &summary.window_limits {
+                                    for limit in limits {
+                                        let label = match limit.kind.as_str() {
+                                            "FIVE_HOUR" => td_string!(locale, models.quota_compact_five_hour).to_owned(),
+                                            "WEEKLY" => td_string!(locale, models.quota_compact_weekly).to_owned(),
+                                            other => other.to_owned(),
+                                        };
+                                        let reset = limit
+                                            .reset_at
+                                            .as_deref()
+                                            .and_then(|ts| format_short_reset_time(locale, ts, now_ms));
+                                        rows.push((label, quota_remaining_percent(limit.used_credits, limit.limit_credits), reset));
+                                    }
+                                }
+                                if let Some(pool) = &summary.subscription_pool {
+                                    rows.push((
+                                        td_string!(locale, models.quota_compact_pool).to_owned(),
+                                        quota_remaining_percent(pool.used, pool.quota),
+                                        None,
+                                    ));
+                                }
+                                if let Some(pool) = &summary.free_pool {
+                                    rows.push((
+                                        td_string!(locale, models.gateway_quota_free_pool).to_owned(),
+                                        quota_remaining_percent(pool.used, pool.quota),
+                                        None,
+                                    ));
+                                }
+                                view! {
+                                    <div class="ob-picker-usage-list">
+                                        {rows.into_iter().map(|(label, remaining, reset)| {
+                                            view! {
+                                                <div class="ob-qr-ring-row">
+                                                    <div class="ob-qr-ring-copy">
+                                                        <span class="ob-qr-ring-label">{label}</span>
+                                                        {reset.map(|ts| view! { <span class="ob-qr-ring-reset">{ts}</span> })}
+                                                    </div>
+                                                    {remaining.map(|pct| view! {
+                                                        <div class="ob-qr-ring-val">
+                                                            <span>{move || t!(i18n, models.picker_remaining_pct, pct = pct)}</span>
+                                                            <QuotaRing percent=pct />
+                                                        </div>
+                                                    })}
+                                                </div>
+                                            }
+                                        }).collect_view()}
+                                    </div>
+                                }.into_any()
+                            }
+                        }}
+                        {#[cfg(not(target_arch = "wasm32"))]
+                        {
+                            view! { <p class="ob-picker-empty">{move || t!(i18n, models.gateway_empty)}</p> }
+                        }}
+                        <div class="ob-picker-usage-foot">
+                            <a
+                                class="ob-picker-footer"
+                                href="/settings/models"
+                                on:click=move |_| state.open.set(false)
+                            >
+                                <span>{move || t!(i18n, models.picker_usage_manage_short)}</span>
+                                <IconView icon=Icon::ChevronRight size=IconSize::Inline />
+                            </a>
+                        </div>
+                    </div>
+                </Show>
+            </Show>
+        </div>
+    }
+    .into_any();
+
+    let trigger_leading = view! {
+        {move || match selected_choice.get() {
+            Some(choice) => view! {
+                <VendorBrandLogo model=choice.model name=choice.name />
+            }.into_any(),
+            None => view! {
+                <IconView icon=Icon::Bot size=IconSize::Inline />
+            }.into_any(),
+        }}
+    }
+    .into_any();
+
+    let trigger_suffix = view! {
+        {move || {
+            let choice = selected_choice.get()?;
+            let effort = effort_control
+                .map(|ctrl| ctrl.get(&choice.model_id, &choice.model, &choice.name))
+                .unwrap_or_else(|| ThinkingEffort::default_for_model(&choice.model, &choice.name));
+            Some(view! {
+                <span class="ob-picker-trigger-effort">{move || effort.label(i18n.get_locale())}</span>
+            })
+        }}
     }
     .into_any();
 
@@ -849,17 +1281,16 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
             >
                 <SelectTrigger
                     aria_label=move || t_string!(i18n, models.choose_for_next).to_owned()
+                    leading=trigger_leading
+                    suffix=trigger_suffix
+                    chevron_down=true
                     placeholder=move || match state.selection_status() {
                         ModelSelectionStatus::AgentDefault => {
                             t_string!(i18n, models.use_agent_default).to_owned()
                         }
                         ModelSelectionStatus::Ready => {
-                            let key = picker_value.get();
-                            state
-                                .choices
+                            selected_choice
                                 .get()
-                                .into_iter()
-                                .find(|choice| choice.selection.as_ref().map(selection_key) == key)
                                 .map_or_else(
                                     || t_string!(i18n, models.use_agent_default).to_owned(),
                                     |choice| choice.name,
@@ -875,19 +1306,25 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
                         }
                     }
                 />
-                <SelectContent header=picker_header footer=picker_footer>
-                    <SelectItem
-                        id="run-model-v2-agent-default"
-                        value=AGENT_DEFAULT_VALUE
-                        label=move || t_string!(i18n, models.use_agent_default).to_owned()
-                    >
-                        <span class="ob-picker-row">
-                            <IconView icon=Icon::Bot size=IconSize::Inline />
-                            <span>{move || t!(i18n, models.use_agent_default)}</span>
-                        </span>
-                    </SelectItem>
+                <SelectContent header=picker_header footer=picker_footer side=picker_side>
+                    <Show when=move || modality_tab.get() == PickerModalityTab::All>
+                        <div class="ob-picker-default-wrap" on:mouseenter=move |_| hovered_model.set(None)>
+                            <SelectItem
+                                id="run-model-v2-agent-default"
+                                value=AGENT_DEFAULT_VALUE
+                                label=move || t_string!(i18n, models.use_agent_default).to_owned()
+                            >
+                                <span class="ob-picker-row">
+                                    <span class="ob-picker-row-left">
+                                        <IconView icon=Icon::Bot size=IconSize::Inline />
+                                        <span class="ob-picker-name">{move || t!(i18n, models.use_agent_default)}</span>
+                                    </span>
+                                </span>
+                            </SelectItem>
+                        </div>
+                    </Show>
                     <For
-                        each=move || state.choices.get()
+                        each=move || filtered_choices.get()
                         // Key on explicit unredacted fields (never Debug, because RunModelSelectionV2::Debug is redacted).
                         key=|choice| (
                             choice.source.as_str(),
@@ -912,46 +1349,118 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
                             let dom_id = option_dom_id(item_prefix, &choice);
                             let entry_disabled = choice.selection.is_none();
                             let supports = state.supports_explicit;
-                            let source_icon = match choice.source {
-                                ModelSelectionIntentSource::Custom => Icon::Key,
-                                ModelSelectionIntentSource::SdkGateway => Icon::Sparkles,
-                                ModelSelectionIntentSource::AccountBridge => Icon::Plug,
-                            };
                             let label = choice.name.clone();
                             let name = choice.name.clone();
+                            let is_custom = choice.source == ModelSelectionIntentSource::Custom;
+                            let custom_subid = (is_custom && choice.model != choice.name)
+                                .then(|| format!("({})", choice.model));
+                            let logo_model = choice.model.clone();
+                            let logo_name = choice.name.clone();
+                            let effort_key = choice.model_id.clone();
+                            let effort_model = choice.model.clone();
+                            let effort_name = choice.name.clone();
+                            let hover_target = (!entry_disabled).then(|| HoveredModel {
+                                value: value.clone(),
+                                effort_key: choice.model_id.clone(),
+                                model: choice.model.clone(),
+                                name: choice.name.clone(),
+                            });
+                            let promo_badge = choice.promo_badge.clone();
+                            let billing_multiplier = choice.billing_multiplier.clone();
+                            let has_free_pool = choice.free_pool_eligible == Some(true);
+                            let modality_pill = choice.image_input;
                             let summary_choice = StoredValue::new(choice);
-                            let tag_text = move || {
+                            let status_tag = move || {
                                 let locale = i18n.get_locale();
                                 summary_choice.with_value(|c| {
                                     if c.selection.is_none() {
-                                        td_string!(locale, models.disabled).to_owned()
+                                        Some(td_string!(locale, models.disabled).to_owned())
                                     } else if c.candidate_unproven {
-                                        td_string!(locale, models.bridge_unproven_candidate_badge).to_owned()
+                                        Some(td_string!(locale, models.bridge_unproven_candidate_badge).to_owned())
                                     } else {
-                                        source_badge_label(locale, c.source).to_owned()
+                                        None
                                     }
                                 })
                             };
                             view! {
-                                <SelectItem
-                                    id=dom_id
-                                    value=value
-                                    label=label
-                                    disabled=Signal::derive(move || {
-                                        entry_disabled
-                                            || !supports.get()
-                                            || state.status.get() != CatalogStatus::Ready
-                                    })
+                                <div
+                                    class="ob-picker-item-wrap"
+                                    on:mouseenter=move |_| {
+                                        if let Some(target) = &hover_target {
+                                            usage_open.set(false);
+                                            hovered_model.set(Some(target.clone()));
+                                        } else {
+                                            hovered_model.set(None);
+                                        }
+                                    }
                                 >
-                                    <span
-                                        class="ob-picker-row"
-                                        title=move || summary_choice.with_value(|c| choice_summary(i18n.get_locale(), c))
+                                    <SelectItem
+                                        id=dom_id
+                                        value=value
+                                        label=label
+                                        disabled=Signal::derive(move || {
+                                            entry_disabled
+                                                || !supports.get()
+                                                || state.status.get() != CatalogStatus::Ready
+                                        })
                                     >
-                                        <IconView icon=source_icon size=IconSize::Inline />
-                                        <span>{name}</span>
-                                        <span class="ob-picker-tag">{tag_text}</span>
-                                    </span>
-                                </SelectItem>
+                                        <span
+                                            class="ob-picker-row"
+                                            title=move || summary_choice.with_value(|c| choice_summary(i18n.get_locale(), c))
+                                        >
+                                            <span class="ob-picker-row-left">
+                                                <VendorBrandLogo model=logo_model name=logo_name />
+                                                <span class="ob-picker-name">{name}</span>
+                                                {custom_subid.map(|sub| view! {
+                                                    <span class="ob-picker-subid">{sub}</span>
+                                                })}
+                                            </span>
+                                            <span class="ob-picker-row-right">
+                                                {(!entry_disabled).then(|| {
+                                                    let ek = effort_key.clone();
+                                                    let em = effort_model.clone();
+                                                    let en = effort_name.clone();
+                                                    view! {
+                                                        <span class="ob-picker-effort-tag">
+                                                            {move || {
+                                                                let eff = effort_control
+                                                                    .map(|ctrl| ctrl.get(&ek, &em, &en))
+                                                                    .unwrap_or_else(|| ThinkingEffort::default_for_model(&em, &en));
+                                                                eff.label(i18n.get_locale())
+                                                            }}
+                                                        </span>
+                                                    }
+                                                })}
+                                                {modality_pill.map(|is_vision| view! {
+                                                    <span class="ob-picker-type-pill">
+                                                        {move || if is_vision {
+                                                            td_string!(i18n.get_locale(), models.picker_tab_vision)
+                                                        } else {
+                                                            td_string!(i18n.get_locale(), models.picker_tab_text)
+                                                        }}
+                                                    </span>
+                                                })}
+                                                {promo_badge.map(|badge| view! {
+                                                    <span class="ob-picker-promo-pill">{badge}</span>
+                                                })}
+                                                {has_free_pool.then(|| view! {
+                                                    <span class="ob-picker-free-pill">{move || t!(i18n, models.gateway_free_pool_eligible_badge)}</span>
+                                                })}
+                                                {billing_multiplier.map(|mult| view! {
+                                                    <span class="ob-picker-mult">{mult}</span>
+                                                })}
+                                                {move || status_tag().map(|txt| view! {
+                                                    <span class="ob-picker-tag">{txt}</span>
+                                                })}
+                                                {(!entry_disabled).then(|| view! {
+                                                    <span class="ob-picker-row-chevron" aria-hidden="true">
+                                                        <IconView icon=Icon::ChevronRight size=IconSize::Inline />
+                                                    </span>
+                                                })}
+                                            </span>
+                                        </span>
+                                    </SelectItem>
+                                </div>
                             }
                         }
                     />
@@ -961,7 +1470,7 @@ pub fn ModelPickerV2(state: ModelComposerV2, disabled: Signal<bool>) -> impl Int
                     <Show when=move || state.status.get()==CatalogStatus::Failed>
                         <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>{move || t!(i18n, models.load_failed)}</Notice>
                     </Show>
-                    <Show when=move || state.status.get()==CatalogStatus::Ready && state.choices.get().is_empty()>
+                    <Show when=move || state.status.get()==CatalogStatus::Ready && filtered_choices.with(Vec::is_empty)>
                         <p class="ob-picker-empty">{move || t!(i18n, models.none_available)}</p>
                     </Show>
                 </SelectContent>
@@ -1394,12 +1903,12 @@ mod tests {
 
             // Unpriced badge shown; None image_input makes zero positive/negative claim.
             let summary_en = choice_summary(Locale::en, &ca);
-            assert!(summary_en.contains("Account bridge"), "{summary_en}");
+            assert!(summary_en.contains("Third-party accounts"), "{summary_en}");
             assert!(summary_en.contains("Unpriced"), "{summary_en}");
             assert!(!summary_en.contains("Image input"), "{summary_en}");
             assert!(!summary_en.contains("Text only"), "{summary_en}");
             let summary_zh = choice_summary(Locale::zh_CN, &ca);
-            assert!(summary_zh.contains("账户桥"), "{summary_zh}");
+            assert!(summary_zh.contains("第三方账号"), "{summary_zh}");
             assert!(summary_zh.contains("未标价"), "{summary_zh}");
             assert!(!summary_zh.contains("支持图像输入"), "{summary_zh}");
             assert!(!summary_zh.contains("仅文本"), "{summary_zh}");

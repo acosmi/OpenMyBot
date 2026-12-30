@@ -202,6 +202,8 @@ pub enum ApprovalOutcome {
     Granted(Box<ApprovalEvidence>),
     /// 人拒绝了。
     Denied,
+    /// 审批等待超时，未做任何操作。
+    Expired,
 }
 
 /// 一次工具调用被拒的理由。
@@ -214,6 +216,8 @@ pub enum RefusalReason {
     },
     /// 人拒绝了。
     HumanDenied,
+    /// 人工审批在有效期内未获响应而超时。
+    ApprovalExpired,
     /// catalog 声明需要审批，但这一段拿到的是"不需要"。
     ApprovalMissing,
     /// 拿到的批准已经失效。
@@ -227,6 +231,7 @@ impl RefusalReason {
         match self {
             Self::PolicyDenied { .. } => "policy_denied",
             Self::HumanDenied => "human_denied",
+            Self::ApprovalExpired => "approval_expired",
             Self::ApprovalMissing => "approval_missing",
             Self::ApprovalInvalid(_) => "approval_invalid",
         }
@@ -562,6 +567,7 @@ impl PolicyPassed {
 
         let approval = match outcome {
             ApprovalOutcome::Denied => return Err(refuse(RefusalReason::HumanDenied)),
+            ApprovalOutcome::Expired => return Err(refuse(RefusalReason::ApprovalExpired)),
             ApprovalOutcome::NotRequired => {
                 if self
                     .context
@@ -1809,5 +1815,21 @@ mod tests {
             .resolve(actor(), target())
             .classify_effect();
         assert!(classified.is_acting());
+    }
+
+    #[test]
+    fn expired_approval_refuses_with_distinct_approval_expired_reason() {
+        let refused = Requested::new(request())
+            .validate(&metadata(ApprovalClass::EveryCall))
+            .unwrap()
+            .resolve(actor(), target())
+            .classify_effect()
+            .apply_policy(allow())
+            .unwrap()
+            .settle_approval(ApprovalOutcome::Expired)
+            .unwrap_err();
+        assert_eq!(refused.reason, RefusalReason::ApprovalExpired);
+        assert_eq!(refused.reason.as_str(), "approval_expired");
+        assert_ne!(refused.reason, RefusalReason::HumanDenied);
     }
 }

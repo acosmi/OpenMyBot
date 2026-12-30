@@ -2,18 +2,19 @@
 
 use leptos::prelude::*;
 use openmybot_contracts::budget::{RunCostBudgetPreference, RunCostCapInput};
+use openmybot_contracts::ui::UiLocale;
 
 #[cfg(target_arch = "wasm32")]
 use crate::api::{load_run_cost_budget, replace_run_cost_budget};
-use crate::features::layout::{PageHeader, PageSection, PageShell, PageWidth};
-use crate::i18n::{t, t_string, use_i18n};
+use crate::features::layout::{PageHeader, PageShell, PageWidth};
+use crate::i18n::{Locale, t, t_string, use_i18n};
 use crate::icons::Icon;
-use crate::preferences::PreferenceSaveStatus;
+use crate::preferences::{PreferenceSaveStatus, use_ui_preferences};
 use crate::primitives::{
-    Button, ButtonSize, ButtonVariant, Field, IconSize, IconView, Input, LocaleSwitch, Notice,
-    NoticePresentation, NoticeTone, Switch, ThemeToggle,
+    Button, ButtonSize, ButtonVariant, IconSize, IconView, Input, Notice, NoticePresentation,
+    NoticeTone, Switch, Theme,
 };
-use crate::shell::layout::{RailShortcutsControl, RailShortcutsEditor};
+use crate::shell::layout::RailShortcutsControl;
 use crate::shell::onboarding::OnboardingControl;
 
 const MICRO_UNITS_PER_UNIT: u128 = 1_000_000;
@@ -143,139 +144,140 @@ pub fn SettingsPage() -> impl IntoView {
     let amount_invalid = Signal::derive(move || {
         attempted.get() && cap_enabled.get() && parse_main_currency_amount(&amount.get()).is_err()
     });
+    let preferences = use_ui_preferences();
     let current_form = move || budget_form_snapshot(cap_enabled, currency, amount);
+    let locale_options = [
+        (Locale::zh_CN, UiLocale::ZhCn, "简体中文"),
+        (Locale::en, UiLocale::En, "English"),
+        (Locale::ja, UiLocale::Ja, "日本語"),
+        (Locale::ko, UiLocale::Ko, "한국어"),
+    ];
 
     view! {
         <PageShell width=PageWidth::Content>
             <PageHeader
                 heading_id="settings-page-title"
-                title=move || t_string!(i18n, settings.preferences_title).to_owned()
+                title=move || t_string!(i18n, settings.nav_general).to_owned()
                 description=move || t_string!(i18n, settings.preferences_description).to_owned()
             />
-            <super::account::AccountSummary/>
-            <PageSection
-                heading_id="settings-general-title"
-                title=move || t_string!(i18n, settings.nav_general).to_owned()
-            >
-                <div class="ob-settings-preference-list">
-                    <div class="ob-settings-preference-row">
-                        <div class="ob-settings-preference-copy">
-                            <h3>{move || t!(i18n, settings.appearance_theme_label)}</h3>
-                            <p>{move || t!(i18n, settings.appearance_theme_help)}</p>
-                        </div>
-                        <div class="ob-settings-preference-actions">
-                            <ThemeToggle />
-                        </div>
-                    </div>
-                    <div class="ob-settings-preference-row">
-                        <div class="ob-settings-preference-copy">
-                            <h3>{move || t!(i18n, settings.nav_language)}</h3>
-                            <p>{move || t!(i18n, settings.language_help)}</p>
-                        </div>
-                        <div class="ob-settings-preference-actions">
-                            <LocaleSwitch id="settings-locale-switch" />
-                        </div>
-                    </div>
-                    <div class="ob-settings-preference-row">
-                        <div class="ob-settings-preference-copy">
-                            <h3>{move || t!(i18n, settings.run_cost_budget_label)}</h3>
-                            <p>{move || t!(i18n, settings.run_cost_budget_help)}</p>
-                        </div>
-                        <div class="ob-settings-preference-actions ob-run-cost-budget">
-                            <Show when=move || loading.get()>
-                                <p class="ob-preference-saving" role="status">
-                                    {move || t!(i18n, settings.run_cost_budget_loading)}
-                                </p>
+            // Section 1: 3-column visual Theme Cards (1:1 Stitch v2-settings-general)
+            <section class="ob-sm-section" aria-labelledby="settings-appearance-title">
+                <div class="ob-sm-section-head">
+                    <h2 id="settings-appearance-title" class="ob-sm-section-title">
+                        {move || t!(i18n, settings.section_appearance)}
+                    </h2>
+                </div>
+                <div
+                    class="ob-theme-cards"
+                    role="radiogroup"
+                    aria-label=move || t_string!(i18n, shell.theme_label).to_owned()
+                >
+                    <button
+                        type="button"
+                        role="radio"
+                        class="ob-theme-card"
+                        aria-checked=move || (preferences.theme() == Theme::Light).to_string()
+                        on:click=move |_| preferences.select_theme(Theme::Light)
+                    >
+                        <div class="ob-theme-card-top">
+                            <span class="ob-theme-card-icon"><IconView icon=Icon::Sun size=IconSize::Inline /></span>
+                            <Show when=move || preferences.theme() == Theme::Light>
+                                <span class="ob-theme-card-check" aria-hidden="true">
+                                    <IconView icon=Icon::Check size=IconSize::Inline />
+                                </span>
                             </Show>
-                            <Show when=move || load_error.get()>
-                                <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>
-                                    <span>{move || t!(i18n, settings.run_cost_budget_load_error)}</span>
-                                    <Button
-                                        variant=ButtonVariant::Ghost
-                                        size=ButtonSize::Small
-                                        on_activate=retry
+                        </div>
+                        <span class="ob-theme-card-name">{move || t!(i18n, shell.theme_light)}</span>
+                        <span class="ob-theme-card-desc">{move || t!(i18n, settings.theme_light_desc)}</span>
+                    </button>
+                    <button
+                        type="button"
+                        role="radio"
+                        class="ob-theme-card"
+                        aria-checked=move || (preferences.theme() == Theme::Dark).to_string()
+                        on:click=move |_| preferences.select_theme(Theme::Dark)
+                    >
+                        <div class="ob-theme-card-top">
+                            <span class="ob-theme-card-icon"><IconView icon=Icon::Moon size=IconSize::Inline /></span>
+                            <Show when=move || preferences.theme() == Theme::Dark>
+                                <span class="ob-theme-card-check" aria-hidden="true">
+                                    <IconView icon=Icon::Check size=IconSize::Inline />
+                                </span>
+                            </Show>
+                        </div>
+                        <span class="ob-theme-card-name">{move || t!(i18n, shell.theme_dark)}</span>
+                        <span class="ob-theme-card-desc">{move || t!(i18n, settings.theme_dark_desc)}</span>
+                    </button>
+                    <button
+                        type="button"
+                        role="radio"
+                        class="ob-theme-card"
+                        aria-checked=move || (preferences.theme() == Theme::System).to_string()
+                        on:click=move |_| preferences.select_theme(Theme::System)
+                    >
+                        <div class="ob-theme-card-top">
+                            <span class="ob-theme-card-icon"><IconView icon=Icon::Monitor size=IconSize::Inline /></span>
+                            <Show when=move || preferences.theme() == Theme::System>
+                                <span class="ob-theme-card-check" aria-hidden="true">
+                                    <IconView icon=Icon::Check size=IconSize::Inline />
+                                </span>
+                            </Show>
+                        </div>
+                        <span class="ob-theme-card-name">{move || t!(i18n, shell.theme_system)}</span>
+                        <span class="ob-theme-card-desc">{move || t!(i18n, settings.theme_system_desc)}</span>
+                    </button>
+                </div>
+            </section>
+
+            // Section 2: Language & Workspace grouped card
+            <section class="ob-sm-section" aria-labelledby="settings-workspace-title">
+                <div class="ob-sm-section-head">
+                    <h2 id="settings-workspace-title" class="ob-sm-section-title">
+                        {move || t!(i18n, settings.section_workspace)}
+                    </h2>
+                </div>
+                <div class="ob-sm-group-card">
+                    <div class="ob-sm-row">
+                        <div class="ob-sm-row-copy">
+                            <div class="ob-sm-row-title">{move || t!(i18n, settings.nav_language)}</div>
+                            <div class="ob-sm-row-desc">{move || t!(i18n, settings.language_help)}</div>
+                        </div>
+                        <div
+                            id="settings-locale-switch"
+                            class="ob-sm-seg"
+                            role="radiogroup"
+                            aria-label=move || t_string!(i18n, shell.language_label).to_owned()
+                        >
+                            {locale_options.into_iter().map(|(loc, ui_loc, label)| {
+                                view! {
+                                    <button
+                                        type="button"
+                                        role="radio"
+                                        class="ob-sm-seg-item"
+                                        aria-checked=move || (i18n.get_locale() == loc).to_string()
+                                        on:click=move |_| preferences.select_locale(i18n, ui_loc)
                                     >
-                                        {move || t!(i18n, common.retry)}
-                                    </Button>
-                                </Notice>
-                            </Show>
-                            <Show when=move || !loading.get() && !load_error.get()>
-                                <Field
-                                    control_id="run-cost-cap-enabled"
-                                    label=move || t_string!(i18n, settings.run_cost_budget_enable_label).to_owned()
-                                    description=move || t_string!(i18n, settings.run_cost_budget_enable_help).to_owned()
-                                    disabled=Signal::derive(move || saving.get() || write_lock.get())
-                                >
-                                    <Switch checked=cap_enabled on_change=toggle_cap />
-                                </Field>
-                                <Show when=move || cap_enabled.get()>
-                                    <div class="ob-run-cost-budget-fields">
-                                        <Field
-                                            control_id="run-cost-cap-currency"
-                                            label=move || t_string!(i18n, settings.run_cost_budget_currency_label).to_owned()
-                                            description=move || t_string!(i18n, settings.run_cost_budget_currency_help).to_owned()
-                                            error=move || t_string!(i18n, settings.run_cost_budget_currency_error).to_owned()
-                                            invalid=currency_invalid
-                                            disabled=Signal::derive(move || saving.get() || write_lock.get())
-                                        >
-                                            <Input value=currency placeholder="USD" />
-                                        </Field>
-                                        <Field
-                                            control_id="run-cost-cap-amount"
-                                            label=move || t_string!(i18n, settings.run_cost_budget_amount_label).to_owned()
-                                            description=move || t_string!(i18n, settings.run_cost_budget_amount_help).to_owned()
-                                            error=move || t_string!(i18n, settings.run_cost_budget_amount_error).to_owned()
-                                            invalid=amount_invalid
-                                            disabled=Signal::derive(move || saving.get() || write_lock.get())
-                                        >
-                                            <Input
-                                                value=amount
-                                                placeholder=move || t_string!(i18n, settings.run_cost_budget_amount_placeholder).to_owned()
-                                            />
-                                        </Field>
-                                    </div>
-                                </Show>
-                                <div class="ob-run-cost-budget-footer">
-                                    <Button
-                                        variant=ButtonVariant::Primary
-                                        size=ButtonSize::Small
-                                        loading=saving
-                                        disabled=write_lock
-                                        on_activate=save
-                                    >
-                                        {move || t!(i18n, common.save)}
-                                    </Button>
-                                    <Show when=move || saving.get()>
-                                        <p class="ob-preference-saving" role="status">
-                                            {move || t!(i18n, settings.run_cost_budget_saving)}
-                                        </p>
-                                    </Show>
-                                    <Show when=move || saved_form.get().as_ref() == Some(&current_form())>
-                                        <p class="ob-run-cost-budget-saved" role="status">
-                                            {move || if cap_enabled.get() {
-                                                t_string!(i18n, settings.run_cost_budget_saved).to_owned()
-                                            } else {
-                                                t_string!(i18n, settings.run_cost_budget_disabled).to_owned()
-                                            }}
-                                        </p>
-                                    </Show>
-                                </div>
-                                <Show when=move || save_error_form.get().as_ref() == Some(&current_form())>
-                                    <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>
-                                        {move || t!(i18n, settings.run_cost_budget_save_error)}
-                                    </Notice>
-                                </Show>
-                            </Show>
+                                        {label}
+                                    </button>
+                                }
+                            }).collect_view()}
                         </div>
                     </div>
                     {rail_shortcuts.map(|shortcuts| view! {
-                        <div class="ob-settings-preference-row">
-                            <div class="ob-settings-preference-copy">
-                                <h3>{move || t!(i18n, shell.rail_settings_row_title)}</h3>
-                                <p>{move || t!(i18n, shell.rail_settings_row_help)}</p>
+                        <div class="ob-sm-row">
+                            <div class="ob-sm-row-copy">
+                                <div class="ob-sm-row-title">{move || t!(i18n, shell.rail_settings_row_title)}</div>
+                                <div class="ob-sm-row-desc">{move || t!(i18n, shell.rail_settings_row_help)}</div>
                             </div>
-                            <div class="ob-settings-preference-actions">
-                                <RailShortcutsEditor close_on_navigate=false />
+                            <div class="ob-sm-row-actions">
+                                <Button
+                                    variant=ButtonVariant::Chip
+                                    size=ButtonSize::Small
+                                    on_activate=move |_| shortcuts.customize_open.set(true)
+                                >
+                                    <span>{move || t!(i18n, shell.rail_customize)}</span>
+                                    <IconView icon=Icon::ChevronRight size=IconSize::Inline />
+                                </Button>
                                 <Button
                                     id="settings-rail-shortcuts-reset"
                                     variant=ButtonVariant::Ghost
@@ -288,29 +290,146 @@ pub fn SettingsPage() -> impl IntoView {
                             </div>
                         </div>
                     })}
-                    {onboarding.map(|guide| view! {
-                        <div class="ob-settings-preference-row">
-                            <div class="ob-settings-preference-copy">
-                                <h3>{move || t!(i18n, onboarding.settings_row_title)}</h3>
-                                <p>{move || t!(i18n, onboarding.settings_row_help)}</p>
-                            </div>
-                            <div class="ob-settings-preference-actions">
+                </div>
+            </section>
+
+            // Section 3: Cost control & safety grouped card
+            <section class="ob-sm-section" aria-labelledby="settings-budget-title">
+                <div class="ob-sm-section-head">
+                    <h2 id="settings-budget-title" class="ob-sm-section-title">
+                        {move || t!(i18n, settings.section_budget)}
+                    </h2>
+                </div>
+                <div class="ob-sm-group-card">
+                    <Show when=move || loading.get()>
+                        <div class="ob-sm-row">
+                            <p class="ob-preference-saving m-0" role="status">
+                                {move || t!(i18n, settings.run_cost_budget_loading)}
+                            </p>
+                        </div>
+                    </Show>
+                    <Show when=move || load_error.get()>
+                        <div class="ob-sm-row">
+                            <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>
+                                <span>{move || t!(i18n, settings.run_cost_budget_load_error)}</span>
                                 <Button
-                                    id="settings-open-onboarding"
-                                    variant=ButtonVariant::Chip
+                                    variant=ButtonVariant::Ghost
                                     size=ButtonSize::Small
-                                    on_activate=move |_| guide.open_guide()
+                                    on_activate=retry
                                 >
-                                    {move || t!(i18n, onboarding.open_guide)}
+                                    {move || t!(i18n, common.retry)}
                                 </Button>
+                            </Notice>
+                        </div>
+                    </Show>
+                    <Show when=move || !loading.get() && !load_error.get()>
+                        <div class="ob-sm-row">
+                            <div class="ob-sm-row-copy">
+                                <div class="ob-sm-row-title">{move || t!(i18n, settings.run_cost_budget_label)}</div>
+                                <div class="ob-sm-row-desc">{move || t!(i18n, settings.run_cost_budget_enable_help)}</div>
+                            </div>
+                            <div class="ob-sm-row-actions">
+                                <Switch
+                                    checked=cap_enabled
+                                    disabled=Signal::derive(move || saving.get() || write_lock.get())
+                                    on_change=toggle_cap
+                                />
                             </div>
                         </div>
-                    })}
+                        <div class="ob-sm-row">
+                            <div class="ob-sm-row-copy">
+                                <div class="ob-sm-row-title">{move || t!(i18n, settings.budget_max_label)}</div>
+                                <div class="ob-sm-row-desc">{move || t!(i18n, settings.budget_max_help)}</div>
+                            </div>
+                            <div class="ob-sm-inline-inputs">
+                                <Show when=move || cap_enabled.get()>
+                                    <span class="ob-sm-mini-field ob-sm-mini-currency">
+                                        <Input
+                                            id="run-cost-cap-currency"
+                                            value=currency
+                                            placeholder="USD"
+                                            invalid=currency_invalid
+                                            disabled=Signal::derive(move || saving.get() || write_lock.get())
+                                        />
+                                    </span>
+                                    <span class="ob-sm-mini-field ob-sm-mini-amount">
+                                        <Input
+                                            id="run-cost-cap-amount"
+                                            value=amount
+                                            placeholder=move || t_string!(i18n, settings.run_cost_budget_amount_placeholder).to_owned()
+                                            invalid=amount_invalid
+                                            disabled=Signal::derive(move || saving.get() || write_lock.get())
+                                        />
+                                    </span>
+                                </Show>
+                                <Button
+                                    variant=ButtonVariant::Primary
+                                    size=ButtonSize::Small
+                                    loading=saving
+                                    disabled=write_lock
+                                    on_activate=save
+                                >
+                                    {move || t!(i18n, common.save)}
+                                </Button>
+                                <Show when=move || saved_form.get().as_ref() == Some(&current_form())>
+                                    <span class="ob-sm-saved-tag" role="status">
+                                        {move || if cap_enabled.get() {
+                                            t_string!(i18n, settings.run_cost_budget_saved).to_owned()
+                                        } else {
+                                            t_string!(i18n, settings.run_cost_budget_disabled).to_owned()
+                                        }}
+                                    </span>
+                                </Show>
+                            </div>
+                        </div>
+                        <Show when=move || currency_invalid.get() || amount_invalid.get() || save_error_form.get().as_ref() == Some(&current_form())>
+                            <div class="ob-sm-row">
+                                <Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>
+                                    {move || if currency_invalid.get() {
+                                        t_string!(i18n, settings.run_cost_budget_currency_error).to_owned()
+                                    } else if amount_invalid.get() {
+                                        t_string!(i18n, settings.run_cost_budget_amount_error).to_owned()
+                                    } else {
+                                        t_string!(i18n, settings.run_cost_budget_save_error).to_owned()
+                                    }}
+                                </Notice>
+                            </div>
+                        </Show>
+                    </Show>
                 </div>
-                <div class="ob-settings-preference-status">
-                    <PreferenceSaveStatus id_prefix="settings-preferences-editor"/>
-                </div>
-            </PageSection>
+            </section>
+
+            // Section 4: Application & onboarding grouped card
+            {onboarding.map(|guide| view! {
+                <section class="ob-sm-section" aria-labelledby="settings-app-title">
+                    <div class="ob-sm-section-head">
+                        <h2 id="settings-app-title" class="ob-sm-section-title">
+                            {move || t!(i18n, settings.section_app)}
+                        </h2>
+                    </div>
+                    <div class="ob-sm-group-card">
+                        <div class="ob-sm-row">
+                            <div class="ob-sm-row-copy">
+                                <div class="ob-sm-row-title">{move || t!(i18n, onboarding.settings_row_title)}</div>
+                                <div class="ob-sm-row-desc">{move || t!(i18n, onboarding.settings_row_help)}</div>
+                            </div>
+                            <Button
+                                id="settings-open-onboarding"
+                                variant=ButtonVariant::Chip
+                                size=ButtonSize::Small
+                                on_activate=move |_| guide.open_guide()
+                            >
+                                {move || t!(i18n, onboarding.open_guide)}
+                            </Button>
+                        </div>
+                    </div>
+                </section>
+            })}
+
+            <super::account::AccountSummary/>
+            <div class="ob-settings-preference-status">
+                <PreferenceSaveStatus id_prefix="settings-preferences-editor"/>
+            </div>
         </PageShell>
     }
 }

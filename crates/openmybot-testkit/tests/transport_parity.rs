@@ -521,6 +521,7 @@ fn http_route_of(command: &AppCommand) -> Option<String> {
         | AppCommand::CreateModelConnection(_)
         | AppCommand::UpdateModelConnection { .. }
         | AppCommand::DeleteModelConnection { .. }
+        | AppCommand::TestModelConnection { .. }
         | AppCommand::CreateChannel { .. }
         | AppCommand::RouteChannelMessage { .. }
         | AppCommand::ListVisibleAgents { .. }

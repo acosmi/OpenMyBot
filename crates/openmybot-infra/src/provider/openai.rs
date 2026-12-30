@@ -19,7 +19,8 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use super::common::{
-    ImmediateSession, MAX_PROVIDER_FIELD_BYTES, map_start_error, response_retry_after,
+    ImmediateSession, MAX_PROVIDER_FIELD_BYTES, RawProbeOutcome, classify_non_success_response,
+    classify_safe_http_error, classify_stream_session, map_start_error, response_retry_after,
     validate_request,
 };
 use super::sse::SseDecoder;
@@ -288,6 +289,100 @@ impl ProviderAdapter for OpenAiProvider {
             stall_timeout: self.config.stall_timeout,
             ended: false,
         }))
+    }
+}
+
+impl OpenAiProvider {
+    /// Streaming connectivity probe reusing exact OpenAI framing, SafeDialer, and SSE decoder.
+    pub(crate) async fn probe(&self, request: ProviderRequest) -> RawProbeOutcome {
+        use openmybot_contracts::model_connections::ModelConnectionProbeOutcome;
+        if validate_request(&request).is_err()
+            || openmybot_domain::content_governance::contains_known_secret(&self.config.model)
+        {
+            return RawProbeOutcome {
+                outcome: ModelConnectionProbeOutcome::InvalidResponse,
+                http_status: None,
+            };
+        }
+        let Ok(body) = build_request_body(self.config.protocol, &self.config.model, &request)
+        else {
+            return RawProbeOutcome {
+                outcome: ModelConnectionProbeOutcome::InvalidResponse,
+                http_status: None,
+            };
+        };
+        let api_key = match self.credentials.resolve().await {
+            Ok(value) => value,
+            Err(OpenAiCredentialError::Missing | OpenAiCredentialError::Corrupt) => {
+                return RawProbeOutcome {
+                    outcome: ModelConnectionProbeOutcome::AuthFailed,
+                    http_status: None,
+                };
+            }
+            Err(OpenAiCredentialError::Unavailable) => {
+                return RawProbeOutcome {
+                    outcome: ModelConnectionProbeOutcome::UpstreamError,
+                    http_status: None,
+                };
+            }
+        };
+        let Ok(key_str) = core::str::from_utf8(api_key.0.expose()) else {
+            return RawProbeOutcome {
+                outcome: ModelConnectionProbeOutcome::AuthFailed,
+                http_status: None,
+            };
+        };
+        let mut bearer = Zeroizing::new(String::from("Bearer "));
+        bearer.push_str(key_str);
+        let Ok(authorization) = AuthorizationValue::parse(&bearer) else {
+            return RawProbeOutcome {
+                outcome: ModelConnectionProbeOutcome::AuthFailed,
+                http_status: None,
+            };
+        };
+        let Ok(http_request) = SafeHttpRequest::post_json_with_scheme(
+            self.config.endpoint.clone(),
+            self.config.scheme_policy,
+            body,
+            Some(authorization),
+            self.config.connect_budget,
+        ) else {
+            return RawProbeOutcome {
+                outcome: ModelConnectionProbeOutcome::NetworkBlocked,
+                http_status: None,
+            };
+        };
+        let response = match self.dialer.execute_stream(http_request).await {
+            Ok(response) => response,
+            Err(error) => return classify_safe_http_error(error),
+        };
+        if !response.status().is_success() {
+            return classify_non_success_response(response).await;
+        }
+        let status = response.status();
+        let content_type = response
+            .header(&CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if !content_type.eq_ignore_ascii_case(EVENT_STREAM_CONTENT_TYPE) {
+            return RawProbeOutcome {
+                outcome: ModelConnectionProbeOutcome::InvalidResponse,
+                http_status: Some(status.as_u16()),
+            };
+        }
+        let session: Box<dyn ProviderSession> = Box::new(OpenAiSession {
+            response,
+            sse: SseDecoder::default(),
+            decoder: Decoder::new(self.config.protocol),
+            pending: VecDeque::new(),
+            stall_timeout: self.config.stall_timeout,
+            ended: false,
+        });
+        classify_stream_session(status, session).await
     }
 }
 
