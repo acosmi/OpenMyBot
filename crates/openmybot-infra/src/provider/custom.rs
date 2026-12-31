@@ -651,12 +651,17 @@ mod v2_vault_tests {
             for mode in 0..12u64 {
                 let model=models.create(&auth,&CreateModelConnection{name:"Owned no-effect choice".into(),protocol:CustomModelProtocol::OpenaiChatCompletions,
                     endpoint:"https://owned-no-network.example.test/v1".into(),model:"owned-no-effect-model".into(),enabled:true,
-                    api_key:ModelApiKey::new(Zeroizing::new("OWNED_V2_VAULT_CALL_CANARY".into())).unwrap()}).await.unwrap();
+                    api_key:ModelApiKey::new(Zeroizing::new("OWNED_V2_VAULT_CALL_CANARY".into())).unwrap(),
+                    image_input: None,
+                    supported_thinking_efforts: None,
+                    default_thinking_effort: None,
+                    vendor_brand: None}).await.unwrap();
                 let mut entropy=[0u8;16];entropy[8..].copy_from_slice(&(500+mode).to_be_bytes());
                 let req=BeginThreadRunV2Request{deployment:DeploymentId::new(DEP),tenant:TenantId::new(TENANT),actor:ActorId::new("alice"),auth_generation:AuthGeneration::new(7),
                     command:BeginThreadRunV2{artifact_refs: Vec::new(),thread_id:ThreadIdentity::new(&DeploymentId::new(DEP)).mint_from_entropy(entropy),run_id:RunId::new(format!("owned-vault-run-{mode}")),
                         bot_id:BotId::new("bot"),anchor:ThreadRunAnchor::DirectBot,message:"Owned vault observation words".into(),selected_skill_slugs:vec![],
-                        model_selection:RunModelSelectionV2::new(ModelSelectionIntentSource::Custom,model.id.clone(),model.revision,format!("custom:{}",model.id),1).unwrap()}};
+                        model_selection:RunModelSelectionV2::new(ModelSelectionIntentSource::Custom,model.id.clone(),model.revision,format!("custom:{}",model.id),1).unwrap(),
+                        thinking_effort: None}};
                 directory.begin_thread_run_v2(req.clone()).await.unwrap();
                 let lease=RunExecutionLease::new(req.command.run_id.clone(),req.command.thread_id.clone(),req.command.bot_id.clone(),req.actor.clone(),FencingToken::new(1).unwrap(),0).unwrap();
                 let request=context.load(&lease).await.unwrap();
@@ -835,6 +840,10 @@ mod v2_vault_tests {
                             "OWNED_V2_CONCURRENT_VAULT_CANARY".into(),
                         ))
                         .unwrap(),
+                        image_input: None,
+                        supported_thinking_efforts: None,
+                        default_thinking_effort: None,
+                        vendor_brand: None,
                     },
                 )
                 .await
@@ -869,6 +878,7 @@ mod v2_vault_tests {
                         1,
                     )
                     .unwrap(),
+                    thinking_effort: None,
                 },
             };
             self.directory
@@ -1960,6 +1970,7 @@ mod v2_vault_tests {
                     connection_id: model.clone(),
                     expected_revision: 1,
                 }),
+                thinking_effort: None,
             },
         };
         // Begun before the requirement exists: a source absent from the cohort passes.

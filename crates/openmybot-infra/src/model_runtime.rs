@@ -2,7 +2,10 @@
 
 use openmybot_application::model_connections::normalize_model_configuration;
 use openmybot_application::{BeginThreadRunRequest, ThreadDirectoryError as Error};
-use openmybot_contracts::{command::ThreadRunAnchor, model_connections::CustomModelProtocol};
+use openmybot_contracts::{
+    command::ThreadRunAnchor, model_connections::CustomModelProtocol,
+    thinking_effort::ThinkingEffort,
+};
 use time::OffsetDateTime;
 use tokio_postgres::{Row, Transaction};
 use uuid::Uuid;
@@ -106,12 +109,71 @@ pub(crate) async fn validate_thread(
 }
 
 /// Lock order after user/thread/lease/skills: connection, then its current active secret.
+async fn validate_custom_thinking_effort(
+    tx: &Transaction<'_>,
+    connection_id: Uuid,
+    deployment: &str,
+    tenant: &str,
+    actor: &str,
+    requested: ThinkingEffort,
+) -> Result<(), Error> {
+    let row = tx
+        .query_opt(
+            "SELECT supported_thinking_efforts
+             FROM public.model_connection_metadata
+             WHERE connection_id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4
+             FOR SHARE",
+            &[&connection_id, &deployment, &tenant, &actor],
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    let Some(row) = row else {
+        return Err(Error::InvalidInput {
+            field: "thinking_effort",
+        });
+    };
+    let raw: Option<Vec<String>> =
+        row.try_get("supported_thinking_efforts")
+            .map_err(|_| Error::Corrupt {
+                field: "thinking_effort",
+            })?;
+    let Some(raw_vec) = raw else {
+        return Err(Error::InvalidInput {
+            field: "thinking_effort",
+        });
+    };
+    let mut parsed = Vec::with_capacity(raw_vec.len());
+    for item in &raw_vec {
+        let effort = ThinkingEffort::parse(item).ok_or(Error::Corrupt {
+            field: "thinking_effort",
+        })?;
+        parsed.push(effort);
+    }
+    if !ThinkingEffort::is_valid_supported_list(&parsed) {
+        return Err(Error::Corrupt {
+            field: "thinking_effort",
+        });
+    }
+    if parsed.contains(&requested) {
+        Ok(())
+    } else {
+        Err(Error::InvalidInput {
+            field: "thinking_effort",
+        })
+    }
+}
+
 pub(crate) async fn resolve(
     tx: &Transaction<'_>,
     request: &BeginThreadRunRequest,
     admission: &crate::recovery_control::RecoveryWorkerLease<'_>,
 ) -> Result<Option<SelectionSnapshot>, Error> {
     let Some(selection) = &request.command.model_selection else {
+        if request.command.thinking_effort.is_some() {
+            return Err(Error::InvalidInput {
+                field: "thinking_effort",
+            });
+        }
         return Ok(None);
     };
     let id = Uuid::parse_str(&selection.connection_id).map_err(|_| Error::InvalidInput {
@@ -177,6 +239,17 @@ pub(crate) async fn resolve(
     .map_err(|_| corrupt())?;
     if normalized.endpoint != endpoint {
         return Err(corrupt());
+    }
+    if let Some(requested) = request.command.thinking_effort {
+        validate_custom_thinking_effort(
+            tx,
+            id,
+            request.deployment.as_str(),
+            request.tenant.as_str(),
+            request.actor.as_str(),
+            requested,
+        )
+        .await?;
     }
     Ok(Some(SelectionSnapshot {
         connection_id: id,
@@ -1085,6 +1158,17 @@ pub(crate) async fn resolve_v2(
             if normalized.endpoint != endpoint || normalized.model != model {
                 return Err(corrupt());
             }
+            if let Some(requested) = request.command.thinking_effort {
+                validate_custom_thinking_effort(
+                    tx,
+                    id,
+                    request.deployment.as_str(),
+                    request.tenant.as_str(),
+                    request.actor.as_str(),
+                    requested,
+                )
+                .await?;
+            }
             Ok(SelectionSnapshotV2::Custom(CustomSelectionSnapshotV2 {
                 common: SelectionSnapshot {
                     connection_id: id,
@@ -1129,7 +1213,7 @@ pub(crate) async fn resolve_v2(
             // 2. Lock active (non-retired) SDK model catalog entry FOR SHARE (ignores refreshed_at -> 404).
             let catalog = tx
                 .query_opt(
-                    "SELECT cat.model_id,cat.catalog_revision,cat.protocol,cat.model
+                    "SELECT cat.model_id,cat.catalog_revision,cat.protocol,cat.model,cat.thinking_levels
                      FROM public.sdk_gateway_model_catalogs cat
                      WHERE cat.model_id=$1 AND cat.connection_id=$2
                        AND cat.deployment_id=$3 AND cat.tenant_id=$4 AND cat.owner_user_id=$5
@@ -1171,6 +1255,18 @@ pub(crate) async fn resolve_v2(
                 || model_id != format!("sdk_gateway:{id}:{model}")
             {
                 return Err(corrupt());
+            }
+            if let Some(requested) = request.command.thinking_effort {
+                let thinking_levels: Option<Vec<String>> = value(&catalog, "thinking_levels")?;
+                let allowed = crate::sdk_gateway_model_catalog::parse_sdk_thinking_efforts(
+                    thinking_levels.as_deref(),
+                )
+                .is_some_and(|list| list.contains(&requested));
+                if !allowed {
+                    return Err(Error::InvalidInput {
+                        field: "thinking_effort",
+                    });
+                }
             }
             Ok(SelectionSnapshotV2::SdkGateway(SdkSelectionSnapshotV2 {
                 connection_id: id,
@@ -1254,6 +1350,11 @@ pub(crate) async fn resolve_v2(
                 || model_id != format!("account_bridge:{id}:{model}")
             {
                 return Err(corrupt());
+            }
+            if request.command.thinking_effort.is_some() {
+                return Err(Error::InvalidInput {
+                    field: "thinking_effort",
+                });
             }
             Ok(SelectionSnapshotV2::AccountBridge(
                 AccountBridgeSelectionSnapshotV2 {
@@ -3965,6 +4066,7 @@ mod sdk_v2_tests {
                         1,
                     )
                     .unwrap(),
+                    thinking_effort: None,
                 },
             };
             let started = directory.begin_thread_run_v2(req.clone()).await.unwrap();
@@ -4456,6 +4558,7 @@ mod sdk_v2_tests {
                     1,
                 )
                 .unwrap(),
+                thinking_effort: None,
             },
         };
         directory
@@ -4507,6 +4610,7 @@ mod sdk_v2_tests {
                     99,
                 )
                 .unwrap(),
+                thinking_effort: None,
             },
         };
         assert!(matches!(

@@ -6,6 +6,14 @@ use std::sync::{Arc, Weak};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::model_connections::{CustomModelProtocol, ModelConnectionSource};
+use crate::thinking_effort::ThinkingEffort;
+use crate::vendor_brand::ModelVendorBrand;
+
+fn deserialize_required_option<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    Option::<T>::deserialize(deserializer)
+}
 
 /// 当前用户目录单页上限；仓储另读取一条 lookahead。
 pub const CUSTOM_MODEL_CATALOG_PAGE_SIZE: usize = 100;
@@ -70,6 +78,14 @@ pub struct CustomModelCatalogEntry {
     pub model: String,
     /// disabled 项仍显示，且不授予发送权限。
     pub enabled: bool,
+    /// Tri-state image input capability (serialized as explicit `null` when unknown).
+    pub image_input: Option<bool>,
+    /// Declared selectable thinking effort levels (`None` = unknown, `Some([])` = none selectable; explicit `null`).
+    pub supported_thinking_efforts: Option<Vec<ThinkingEffort>>,
+    /// Optional default thinking effort level (serialized as explicit `null` when unset).
+    pub default_thinking_effort: Option<ThinkingEffort>,
+    /// Optional presentation-only vendor brand override (serialized as explicit `null` when unset).
+    pub vendor_brand: Option<ModelVendorBrand>,
 }
 
 impl CustomModelCatalogEntry {
@@ -84,6 +100,10 @@ impl CustomModelCatalogEntry {
             && self.model_id.strip_prefix("custom:") == Some(self.connection_id.as_str())
             && bounded_text(&self.name, 100)
             && bounded_text(&self.model, 512)
+            && ThinkingEffort::is_valid_effort_config(
+                self.supported_thinking_efforts.as_deref(),
+                self.default_thinking_effort,
+            )
     }
 }
 
@@ -101,6 +121,14 @@ impl<'de> Deserialize<'de> for CustomModelCatalogEntry {
             protocol: CustomModelProtocol,
             model: String,
             enabled: bool,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            image_input: Option<bool>,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            supported_thinking_efforts: Option<Vec<ThinkingEffort>>,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            default_thinking_effort: Option<ThinkingEffort>,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            vendor_brand: Option<ModelVendorBrand>,
         }
         let wire = Wire::deserialize(deserializer)?;
         let value = Self {
@@ -113,6 +141,10 @@ impl<'de> Deserialize<'de> for CustomModelCatalogEntry {
             protocol: wire.protocol,
             model: wire.model,
             enabled: wire.enabled,
+            image_input: wire.image_input,
+            supported_thinking_efforts: wire.supported_thinking_efforts,
+            default_thinking_effort: wire.default_thinking_effort,
+            vendor_brand: wire.vendor_brand,
         };
         if !value.is_valid() {
             return Err(serde::de::Error::custom(

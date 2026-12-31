@@ -1035,6 +1035,7 @@ pub(crate) async fn verify_restore_catalog_in_transaction(
         58 => (EXPECTED_CATALOG_58, EXPECTED_CATALOG_58_ENTRY_MEMORY),
         59 => (EXPECTED_CATALOG_59, EXPECTED_CATALOG_59_ENTRY_MEMORY),
         60 => (EXPECTED_CATALOG_60, EXPECTED_CATALOG_60_ENTRY_MEMORY),
+        61 => (EXPECTED_CATALOG_61, EXPECTED_CATALOG_61_ENTRY_MEMORY),
         _ => return Err(CaptureSqlFailure::UnknownLayout),
     };
     budget.reserve_known(0, 0, memory, clock)?;
@@ -1408,6 +1409,11 @@ async fn collect_in_snapshot(
             native::NATIVE_0060_VERSION,
             EXPECTED_CATALOG_60,
             EXPECTED_CATALOG_60_ENTRY_MEMORY,
+        ),
+        49 => (
+            native::NATIVE_0061_VERSION,
+            EXPECTED_CATALOG_61,
+            EXPECTED_CATALOG_61_ENTRY_MEMORY,
         ),
         _ => return Err(CaptureSqlFailure::SourceMismatch),
     };
@@ -3041,6 +3047,8 @@ const EXPECTED_CATALOG_58_ENTRY_MEMORY: u64 = 722016;
 const EXPECTED_CATALOG_59_ENTRY_MEMORY: u64 = 722016;
 // 32 times the JSON length of the longest EXPECTED_CATALOG_60 entry; it follows that oracle.
 const EXPECTED_CATALOG_60_ENTRY_MEMORY: u64 = 722016;
+// 32 times the JSON length of the longest EXPECTED_CATALOG_61 entry; it follows that oracle.
+const EXPECTED_CATALOG_61_ENTRY_MEMORY: u64 = 722016;
 
 // Frozen output of the catalog projections above on PostgreSQL 17.11 for the fresh desktop
 // migrations, read as capture reads them (search_path=pg_catalog, UTC) and kept to each entry's
@@ -3067,3 +3075,4 @@ const EXPECTED_CATALOG_57: &str = r####"[{"projection":"catalog_columns","key":[
 const EXPECTED_CATALOG_58: &str = include_str!("../../../../fixtures/db/capture-catalog-0058.json");
 const EXPECTED_CATALOG_59: &str = include_str!("../../../../fixtures/db/capture-catalog-0059.json");
 const EXPECTED_CATALOG_60: &str = include_str!("../../../../fixtures/db/capture-catalog-0060.json");
+const EXPECTED_CATALOG_61: &str = include_str!("../../../../fixtures/db/capture-catalog-0061.json");

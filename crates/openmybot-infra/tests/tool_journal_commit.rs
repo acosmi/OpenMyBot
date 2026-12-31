@@ -331,7 +331,10 @@ impl ToolControlPlane for ApprovedControl {
     ) -> Result<ApprovalOutcome, ToolPortError> {
         *self.request.lock().expect("owned real approval request") = Some(request.clone());
         match self.coordinator.request_and_wait(request).await? {
-            DurableHumanDecision::Denied => Ok(ApprovalOutcome::Denied),
+            DurableHumanDecision::Denied | DurableHumanDecision::Cancelled => {
+                Ok(ApprovalOutcome::Denied)
+            }
+            DurableHumanDecision::Expired => Ok(ApprovalOutcome::Expired),
             DurableHumanDecision::Granted {
                 approval_id,
                 expires_at,
@@ -498,6 +501,7 @@ impl Fixture {
                 message: "owned synthetic journal source".into(),
                 selected_skill_slugs: vec![],
                 model_selection: None,
+                thinking_effort: None,
             },
         };
         let duration = time::Duration::minutes(10);

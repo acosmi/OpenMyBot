@@ -5016,6 +5016,7 @@ mod approval_pg_tests {
                     bot_id: BotId::new("fixture-owned-private"),
                     anchor: ThreadRunAnchor::DirectBot,
                     message: "fixture direct message".to_owned(),
+                    thinking_effort: None,
                 },
             })
             .await

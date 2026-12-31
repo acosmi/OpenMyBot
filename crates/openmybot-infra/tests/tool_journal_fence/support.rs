@@ -75,6 +75,7 @@ impl Fixture {
                     bot_id: BotId::new(BOT),
                     anchor: ThreadRunAnchor::DirectBot,
                     message: "owned journal fence case".to_owned(),
+                    thinking_effort: None,
                 },
             })
             .await

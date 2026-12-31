@@ -111,6 +111,7 @@ fn request(
                 channel_id: ChannelId::new(channel_id),
             },
             message: message.to_owned(),
+            thinking_effort: None,
         },
     }
 }

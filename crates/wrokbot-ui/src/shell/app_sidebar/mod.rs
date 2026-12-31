@@ -21,9 +21,15 @@ use crate::primitives::{
 use crate::shell::layout::{rail_gear_is_current, use_rail_shortcuts, visible_rail_shortcuts};
 
 pub(crate) use self::account::{AccountMenu, ShellAccount, use_shell_account};
+#[cfg(any(target_arch = "wasm32", test))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(unused_imports))]
 pub(crate) use self::account::{
-    QuotaRing, gateway_connection_operable, primary_gateway_connection,
+    account_bridge_usage_allowed, gateway_connection_operable, primary_gateway_connection,
+    resolve_bridge_usage_target,
+};
+#[cfg(target_arch = "wasm32")]
+pub(crate) use self::account::{
+    gateway_summary_rows, render_bridge_usage_body, render_usage_ring_rows,
 };
 use self::assistants::SidebarAssistants;
 use self::channels::SidebarChannels;

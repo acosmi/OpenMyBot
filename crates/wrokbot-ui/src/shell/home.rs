@@ -68,6 +68,7 @@ struct HomeDirectAttempt {
     selected_skill_slugs: Vec<String>,
     model_selection: Option<RunModelSelection>,
     model_selection_v2: Option<RunModelSelectionV2>,
+    thinking_effort: Option<openmybot_contracts::thinking_effort::ThinkingEffort>,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -208,6 +209,7 @@ pub fn HomePage() -> impl IntoView {
                 selected_skill_slugs: intent.selected_skill_slugs,
                 model_selection: intent.model_selection,
                 model_selection_v2: intent.model_selection_v2,
+                thinking_effort: intent.thinking_effort,
             }));
             begin_unknown.set(true);
             notice.set(None);
@@ -333,13 +335,17 @@ pub fn HomePage() -> impl IntoView {
             if !home_has_task(&message, selected_mention.get_untracked().as_ref()) {
                 return;
             }
-            let (model_selection, model_selection_v2) = if use_v2.get_untracked() {
+            let (model_selection, model_selection_v2, thinking_effort) = if use_v2.get_untracked() {
                 if let Some(model_notice) = model_notice(model_composer_v2.selection_status()) {
                     notice.set(Some(model_notice));
                     return;
                 }
                 match model_composer_v2.freeze_channel() {
-                    Ok(selection_v2) => (None, selection_v2),
+                    Ok(selection_v2) => {
+                        let effort =
+                            model_composer_v2.freeze_thinking_effort(selection_v2.as_ref());
+                        (None, selection_v2, effort)
+                    }
                     Err(_) => {
                         notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
                         return;
@@ -351,7 +357,10 @@ pub fn HomePage() -> impl IntoView {
                     return;
                 }
                 match model_composer.freeze() {
-                    Ok(selection) => (selection, None),
+                    Ok(selection) => {
+                        let effort = model_composer.freeze_thinking_effort(selection.as_ref());
+                        (selection, None, effort)
+                    }
                     Err(_) => {
                         notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
                         return;
@@ -364,6 +373,7 @@ pub fn HomePage() -> impl IntoView {
                 skill_composer.selected.get_untracked(),
                 model_selection,
                 model_selection_v2,
+                thinking_effort,
                 explicit,
                 agents.get_untracked(),
             ))
@@ -387,6 +397,7 @@ pub fn HomePage() -> impl IntoView {
                             selected_skill_slugs,
                             model_selection,
                             model_selection_v2,
+                            thinking_effort,
                             explicit,
                             roster,
                         ) = fresh.expect("fresh attempt");
@@ -439,6 +450,7 @@ pub fn HomePage() -> impl IntoView {
                             selected_skill_slugs,
                             model_selection,
                             model_selection_v2,
+                            thinking_effort,
                         };
                         // Route selection, thread id, and run identity are now fixed. Retries
                         // never reroute or mint a second thread.
@@ -457,6 +469,7 @@ pub fn HomePage() -> impl IntoView {
                         selected_skill_slugs: attempt.selected_skill_slugs.clone(),
                         model_selection: attempt.model_selection.clone(),
                         model_selection_v2: attempt.model_selection_v2.clone(),
+                        thinking_effort: attempt.thinking_effort,
                     },
                     channel: None,
                 };
@@ -486,6 +499,7 @@ pub fn HomePage() -> impl IntoView {
                         &attempt.message,
                         &attempt.selected_skill_slugs,
                         selection_v2,
+                        attempt.thinking_effort,
                     );
                     let outcome = submit_direct_input(
                         submissions,
@@ -590,6 +604,7 @@ pub fn HomePage() -> impl IntoView {
                     &attempt.message,
                     &attempt.selected_skill_slugs,
                     attempt.model_selection.as_ref(),
+                    attempt.thinking_effort,
                 )
                 .await;
                 match result {

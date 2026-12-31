@@ -832,6 +832,7 @@ fn test_official_run_agent_input_wire_compatibility() {
             tool_call_id: None,
             tool_name: None,
             tool_calls: Vec::new(),
+            reasoning_blocks: Vec::new(),
         },
         ProviderMessage {
             role: ProviderMessageRole::User,
@@ -839,6 +840,7 @@ fn test_official_run_agent_input_wire_compatibility() {
             tool_call_id: None,
             tool_name: None,
             tool_calls: Vec::new(),
+            reasoning_blocks: Vec::new(),
         },
         ProviderMessage {
             role: ProviderMessageRole::Assistant,
@@ -850,6 +852,7 @@ fn test_official_run_agent_input_wire_compatibility() {
                 name: "get_weather".to_owned(),
                 arguments: json!({"location": "Tokyo"}),
             }],
+            reasoning_blocks: Vec::new(),
         },
         ProviderMessage {
             role: ProviderMessageRole::Tool,
@@ -857,6 +860,7 @@ fn test_official_run_agent_input_wire_compatibility() {
             tool_call_id: Some("tc-weather-1".to_owned()),
             tool_name: Some("get_weather".to_owned()),
             tool_calls: Vec::new(),
+            reasoning_blocks: Vec::new(),
         },
     ];
 

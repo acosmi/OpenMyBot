@@ -77,6 +77,7 @@ fn request(entropy_tail: u8, run_id: &str, anchor: ThreadRunAnchor) -> BeginThre
             bot_id: BotId::new("bot-1"),
             anchor,
             message: format!("observation order {run_id}"),
+            thinking_effort: None,
         },
     }
 }

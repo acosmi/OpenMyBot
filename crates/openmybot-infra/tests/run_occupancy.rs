@@ -52,6 +52,7 @@ impl Fixture {
                 bot_id: BotId::new("bot"),
                 anchor: ThreadRunAnchor::DirectBot,
                 message: "owned occupancy journey".into(),
+                thinking_effort: None,
             },
         };
         let directory = directory(&p, &config);

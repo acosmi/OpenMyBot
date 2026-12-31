@@ -239,8 +239,14 @@ mod tests {
     #[test]
     fn cjk_lang_detector_handles_kana_hangul_han_and_suppresses_matching_ui_locale() {
         assert_eq!(detect_cjk_lang("Research Bot", Locale::en), None);
-        assert_eq!(detect_cjk_lang("日本語アシスタント", Locale::en), Some("ja"));
-        assert_eq!(detect_cjk_lang("日本語アシスタント", Locale::zh_CN), Some("ja"));
+        assert_eq!(
+            detect_cjk_lang("日本語アシスタント", Locale::en),
+            Some("ja")
+        );
+        assert_eq!(
+            detect_cjk_lang("日本語アシスタント", Locale::zh_CN),
+            Some("ja")
+        );
         assert_eq!(detect_cjk_lang("日本語アシスタント", Locale::ja), None);
         assert_eq!(detect_cjk_lang("한국어 비서", Locale::en), Some("ko"));
         assert_eq!(detect_cjk_lang("한국어 비서", Locale::zh_CN), Some("ko"));

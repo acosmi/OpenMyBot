@@ -1235,6 +1235,7 @@ impl OrdinaryInitializationSession {
                                 native::NATIVE_0057_VERSION => native::validate_custom_model_v2_layout_in_transaction(transaction, native::NATIVE_0057_VERSION, 45).await,
                                 native::NATIVE_0058_VERSION => native::validate_custom_model_v2_layout_in_transaction(transaction, native::NATIVE_0058_VERSION, 46).await,
                                 native::NATIVE_0059_VERSION => native::validate_custom_model_v2_layout_in_transaction(transaction, native::NATIVE_0059_VERSION, 47).await,
+                                native::NATIVE_0060_VERSION => native::validate_custom_model_v2_layout_in_transaction(transaction, native::NATIVE_0060_VERSION, 48).await,
                                 _ => native::validate_custom_model_v2_in_transaction(transaction).await,
                             }
                         }).await);
@@ -1446,7 +1447,7 @@ impl OrdinaryInitializationSession {
         let actual_version: i32 = row.try_get("version").map_err(|_| invalid())?;
         let migration_digest: String = row.try_get("checksum").map_err(|_| invalid())?;
         if actual_version != native::NATIVE_LATEST_VERSION
-            || migration_digest != native::native_0060_checksum()
+            || migration_digest != native::native_0061_checksum()
         {
             return Err(invalid());
         }
@@ -2053,6 +2054,7 @@ const fn is_admitted_local_legacy_version(version: i32) -> bool {
             | native::NATIVE_0057_VERSION
             | native::NATIVE_0058_VERSION
             | native::NATIVE_0059_VERSION
+            | native::NATIVE_0060_VERSION
             | native::NATIVE_LATEST_VERSION
     )
 }
@@ -2109,6 +2111,12 @@ fn pending_local_legacy_upgrades(version: i32) -> &'static [PendingLocalLegacyMi
                 native::NATIVE_0060_SQL,
                 native::native_0060_checksum,
             ),
+            (
+                native::NATIVE_0061_VERSION,
+                native::NATIVE_0061_NAME,
+                native::NATIVE_0061_SQL,
+                native::native_0061_checksum,
+            ),
         ],
         native::NATIVE_0053_VERSION => &[
             (
@@ -2153,6 +2161,12 @@ fn pending_local_legacy_upgrades(version: i32) -> &'static [PendingLocalLegacyMi
                 native::NATIVE_0060_SQL,
                 native::native_0060_checksum,
             ),
+            (
+                native::NATIVE_0061_VERSION,
+                native::NATIVE_0061_NAME,
+                native::NATIVE_0061_SQL,
+                native::native_0061_checksum,
+            ),
         ],
         native::NATIVE_0054_VERSION => &[
             (
@@ -2191,6 +2205,12 @@ fn pending_local_legacy_upgrades(version: i32) -> &'static [PendingLocalLegacyMi
                 native::NATIVE_0060_SQL,
                 native::native_0060_checksum,
             ),
+            (
+                native::NATIVE_0061_VERSION,
+                native::NATIVE_0061_NAME,
+                native::NATIVE_0061_SQL,
+                native::native_0061_checksum,
+            ),
         ],
         native::NATIVE_0055_VERSION => &[
             (
@@ -2223,6 +2243,12 @@ fn pending_local_legacy_upgrades(version: i32) -> &'static [PendingLocalLegacyMi
                 native::NATIVE_0060_SQL,
                 native::native_0060_checksum,
             ),
+            (
+                native::NATIVE_0061_VERSION,
+                native::NATIVE_0061_NAME,
+                native::NATIVE_0061_SQL,
+                native::native_0061_checksum,
+            ),
         ],
         native::NATIVE_0056_VERSION => &[
             (
@@ -2249,6 +2275,12 @@ fn pending_local_legacy_upgrades(version: i32) -> &'static [PendingLocalLegacyMi
                 native::NATIVE_0060_SQL,
                 native::native_0060_checksum,
             ),
+            (
+                native::NATIVE_0061_VERSION,
+                native::NATIVE_0061_NAME,
+                native::NATIVE_0061_SQL,
+                native::native_0061_checksum,
+            ),
         ],
         native::NATIVE_0057_VERSION => &[
             (
@@ -2269,6 +2301,12 @@ fn pending_local_legacy_upgrades(version: i32) -> &'static [PendingLocalLegacyMi
                 native::NATIVE_0060_SQL,
                 native::native_0060_checksum,
             ),
+            (
+                native::NATIVE_0061_VERSION,
+                native::NATIVE_0061_NAME,
+                native::NATIVE_0061_SQL,
+                native::native_0061_checksum,
+            ),
         ],
         native::NATIVE_0058_VERSION => &[
             (
@@ -2283,12 +2321,32 @@ fn pending_local_legacy_upgrades(version: i32) -> &'static [PendingLocalLegacyMi
                 native::NATIVE_0060_SQL,
                 native::native_0060_checksum,
             ),
+            (
+                native::NATIVE_0061_VERSION,
+                native::NATIVE_0061_NAME,
+                native::NATIVE_0061_SQL,
+                native::native_0061_checksum,
+            ),
         ],
-        native::NATIVE_0059_VERSION => &[(
-            native::NATIVE_0060_VERSION,
-            native::NATIVE_0060_NAME,
-            native::NATIVE_0060_SQL,
-            native::native_0060_checksum,
+        native::NATIVE_0059_VERSION => &[
+            (
+                native::NATIVE_0060_VERSION,
+                native::NATIVE_0060_NAME,
+                native::NATIVE_0060_SQL,
+                native::native_0060_checksum,
+            ),
+            (
+                native::NATIVE_0061_VERSION,
+                native::NATIVE_0061_NAME,
+                native::NATIVE_0061_SQL,
+                native::native_0061_checksum,
+            ),
+        ],
+        native::NATIVE_0060_VERSION => &[(
+            native::NATIVE_0061_VERSION,
+            native::NATIVE_0061_NAME,
+            native::NATIVE_0061_SQL,
+            native::native_0061_checksum,
         )],
         _ => &[],
     }

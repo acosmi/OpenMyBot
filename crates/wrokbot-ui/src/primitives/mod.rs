@@ -46,7 +46,6 @@ pub(crate) use avatar::bot_mascot_src;
 pub use avatar::{Avatar, AvatarSize};
 pub use badge::{Badge, BadgeTone};
 pub(crate) use brand::{BrandMark, BrandWordmark};
-pub(crate) use vendor_logo::VendorBrandLogo;
 pub use bubble::{Bubble, BubbleGroup, BubbleKind};
 pub use button::{Button, ButtonPreviewState, ButtonSize, ButtonVariant};
 pub use combobox::{
@@ -100,3 +99,4 @@ pub use timestamp::Timestamp;
 pub(crate) use toast::ToastClearControl;
 pub use toast::{TOAST_TIMEOUT_MS, Toast, ToastPreviewState, ToastViewport};
 pub use tooltip::{TOOLTIP_DELAY_MS, Tooltip, TooltipTrigger, TooltipTriggerAction};
+pub(crate) use vendor_logo::VendorBrandLogo;

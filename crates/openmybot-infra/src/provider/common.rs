@@ -5,8 +5,8 @@ use core::time::Duration;
 use http::HeaderValue;
 use http::header::RETRY_AFTER;
 use openmybot_application::{
-    ProviderEvent, ProviderFailure, ProviderMessageRole, ProviderPortError, ProviderRequest,
-    ProviderSession,
+    MAX_PROVIDER_REASONING_BLOCKS_PER_SAMPLING, ProviderEvent, ProviderFailure,
+    ProviderMessageRole, ProviderPortError, ProviderRequest, ProviderSession,
 };
 use openmybot_contracts::model_connections::ModelConnectionProbeOutcome;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +36,13 @@ pub(crate) fn validate_request(request: &ProviderRequest) -> Result<(), Provider
             || (message.role == ProviderMessageRole::Tool) != message.tool_call_id.is_some()
             || (message.role == ProviderMessageRole::Tool) != message.tool_name.is_some()
             || (message.role != ProviderMessageRole::Assistant && !message.tool_calls.is_empty())
+            || (message.role != ProviderMessageRole::Assistant
+                && !message.reasoning_blocks.is_empty())
+            || message.reasoning_blocks.len() > MAX_PROVIDER_REASONING_BLOCKS_PER_SAMPLING
+            || message
+                .reasoning_blocks
+                .iter()
+                .any(|(_, block)| !block.is_valid())
         {
             return Err(ProviderPortError::InvalidRequest {
                 field: "provider_message",
@@ -257,59 +264,43 @@ pub(crate) async fn classify_stream_session(
     mut session: Box<dyn ProviderSession>,
 ) -> RawProbeOutcome {
     let code = Some(status.as_u16());
-    for _ in 0..16 {
-        match session.next_event().await {
-            Ok(Some(ProviderEvent::Failed(failure))) => {
-                let outcome = match failure {
-                    ProviderFailure::Authentication => ModelConnectionProbeOutcome::AuthFailed,
-                    ProviderFailure::RateLimited { .. } => ModelConnectionProbeOutcome::RateLimited,
-                    ProviderFailure::StreamStalled => ModelConnectionProbeOutcome::Timeout,
-                    ProviderFailure::InvalidResponse => {
-                        ModelConnectionProbeOutcome::InvalidResponse
-                    }
-                    ProviderFailure::ServerUnavailable { .. }
-                    | ProviderFailure::Transport
-                    | ProviderFailure::GenerationFailed => {
-                        ModelConnectionProbeOutcome::UpstreamError
-                    }
-                };
-                return RawProbeOutcome {
-                    outcome,
-                    http_status: code,
-                };
-            }
-            Ok(Some(_valid_event)) => {
-                // Short-circuit immediately on the first valid stream event and drop the session
-                // so we never drain the full completion or trip Anthropic max_tokens termination.
-                drop(session);
-                return RawProbeOutcome {
-                    outcome: ModelConnectionProbeOutcome::Reachable,
-                    http_status: code,
-                };
-            }
-            Ok(None) => {
-                return RawProbeOutcome {
-                    outcome: ModelConnectionProbeOutcome::InvalidResponse,
-                    http_status: code,
-                };
-            }
-            Err(ProviderPortError::CommitUnknown) => {
-                return RawProbeOutcome {
-                    outcome: ModelConnectionProbeOutcome::Timeout,
-                    http_status: code,
-                };
-            }
-            Err(_) => {
-                return RawProbeOutcome {
-                    outcome: ModelConnectionProbeOutcome::InvalidResponse,
-                    http_status: code,
-                };
+    match session.next_event().await {
+        Ok(Some(ProviderEvent::Failed(failure))) => {
+            let outcome = match failure {
+                ProviderFailure::Authentication => ModelConnectionProbeOutcome::AuthFailed,
+                ProviderFailure::RateLimited { .. } => ModelConnectionProbeOutcome::RateLimited,
+                ProviderFailure::StreamStalled => ModelConnectionProbeOutcome::Timeout,
+                ProviderFailure::InvalidResponse => ModelConnectionProbeOutcome::InvalidResponse,
+                ProviderFailure::ServerUnavailable { .. }
+                | ProviderFailure::Transport
+                | ProviderFailure::GenerationFailed => ModelConnectionProbeOutcome::UpstreamError,
+            };
+            RawProbeOutcome {
+                outcome,
+                http_status: code,
             }
         }
-    }
-    RawProbeOutcome {
-        outcome: ModelConnectionProbeOutcome::InvalidResponse,
-        http_status: code,
+        Ok(Some(_valid_event)) => {
+            // Short-circuit immediately on the first valid stream event and drop the session
+            // so we never drain the full completion or trip Anthropic max_tokens termination.
+            drop(session);
+            RawProbeOutcome {
+                outcome: ModelConnectionProbeOutcome::Reachable,
+                http_status: code,
+            }
+        }
+        Ok(None) => RawProbeOutcome {
+            outcome: ModelConnectionProbeOutcome::InvalidResponse,
+            http_status: code,
+        },
+        Err(ProviderPortError::CommitUnknown) => RawProbeOutcome {
+            outcome: ModelConnectionProbeOutcome::Timeout,
+            http_status: code,
+        },
+        Err(_) => RawProbeOutcome {
+            outcome: ModelConnectionProbeOutcome::InvalidResponse,
+            http_status: code,
+        },
     }
 }
 
@@ -382,6 +373,7 @@ mod tests {
                         name: "remember".to_owned(),
                         arguments: serde_json::json!({}),
                     }],
+                    reasoning_blocks: Vec::new(),
                 },
                 openmybot_application::ProviderMessage {
                     role: ProviderMessageRole::Tool,
@@ -389,12 +381,14 @@ mod tests {
                     tool_call_id: Some("call-1".to_owned()),
                     tool_name: Some("remember".to_owned()),
                     tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
                 },
             ],
             tools: Vec::new(),
             max_output_tokens: Some(1),
             rate_card: None,
             cost_cap: None,
+            thinking_effort: None,
         };
         assert_eq!(validate_request(&request), Ok(()));
         let mut mismatched = request.clone();

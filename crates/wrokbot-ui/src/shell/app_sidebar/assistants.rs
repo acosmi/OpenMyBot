@@ -264,11 +264,7 @@ fn desktop_bot_row(
     let subtitle = desktop_bot_subtitle(&agent);
     let agent_id = agent.id.clone();
     let agent_name = agent.name.clone();
-    let lang_sample = format!(
-        "{} {}",
-        agent.name,
-        subtitle.as_deref().unwrap_or_default()
-    );
+    let lang_sample = format!("{} {}", agent.name, subtitle.as_deref().unwrap_or_default());
     let row_lang = Memo::new(move |_| detect_cjk_lang(&lang_sample, i18n.get_locale()));
     let remote = agent.endpoint.is_some();
 

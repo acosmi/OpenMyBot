@@ -291,6 +291,7 @@ struct OriginIntent {
     skills: Vec<String>,
     model: Option<openmybot_contracts::model_connections::RunModelSelection>,
     model_v2: Option<openmybot_contracts::versioned_model_selection::RunModelSelectionV2>,
+    thinking_effort: Option<openmybot_contracts::thinking_effort::ThinkingEffort>,
 }
 
 impl OriginIntent {
@@ -301,6 +302,7 @@ impl OriginIntent {
         skills: &[String],
         model: &Option<openmybot_contracts::model_connections::RunModelSelection>,
         model_v2: &Option<openmybot_contracts::versioned_model_selection::RunModelSelectionV2>,
+        thinking_effort: Option<openmybot_contracts::thinking_effort::ThinkingEffort>,
     ) -> Option<Self> {
         if text.is_empty()
             || text.len() > MAX_THREAD_MESSAGE_BYTES
@@ -325,6 +327,7 @@ impl OriginIntent {
             skills: skills.to_vec(),
             model: model.clone(),
             model_v2: model_v2.clone(),
+            thinking_effort,
         })
     }
 
@@ -335,6 +338,7 @@ impl OriginIntent {
             && self.skills == intent.selected_skill_slugs
             && self.model == intent.model_selection
             && self.model_v2 == intent.model_selection_v2
+            && self.thinking_effort == intent.thinking_effort
     }
 }
 
@@ -1710,9 +1714,10 @@ impl ArtifactActions {
         skills: &[String],
         model: &Option<openmybot_contracts::model_connections::RunModelSelection>,
         model_v2: &Option<openmybot_contracts::versioned_model_selection::RunModelSelectionV2>,
+        thinking_effort: Option<openmybot_contracts::thinking_effort::ThinkingEffort>,
     ) -> Option<ChannelOriginLease> {
         let owner = Owner::current()?.downgrade();
-        let intent = OriginIntent::new(run, bot, text, skills, model, model_v2)?;
+        let intent = OriginIntent::new(run, bot, text, skills, model, model_v2, thinking_effort)?;
         let id = self
             .state
             .try_update(|state| state.start_origin(intent.clone()))
@@ -2327,6 +2332,7 @@ mod tests {
             selected_skill_slugs: Vec::new(),
             model_selection: None,
             model_selection_v2: None,
+            thinking_effort: None,
         }
     }
 
@@ -3126,6 +3132,7 @@ mod tests {
             &intent.selected_skill_slugs,
             &intent.model_selection,
             &intent.model_selection_v2,
+            intent.thinking_effort,
         )
         .unwrap()
     }
@@ -3575,6 +3582,7 @@ mod tests {
                 &intent.selected_skill_slugs,
                 &intent.model_selection,
                 &intent.model_selection_v2,
+                intent.thinking_effort,
             )
             .is_none()
         );
@@ -3820,9 +3828,22 @@ mod tests {
                 &both.selected_skill_slugs,
                 &both.model_selection,
                 &both.model_selection_v2,
+                both.thinking_effort,
             )
             .is_none()
         );
         assert!(handoff_budget(&both, &actor, target).is_none());
+
+        // Differing thinking_effort must fail OriginIntent::matches.
+        let mut with_effort = channel_intent();
+        with_effort.thinking_effort =
+            Some(openmybot_contracts::thinking_effort::ThinkingEffort::High);
+        let origin = origin_intent(&with_effort);
+        assert!(origin.matches(&with_effort));
+        let mut drifted = with_effort.clone();
+        drifted.thinking_effort = Some(openmybot_contracts::thinking_effort::ThinkingEffort::Low);
+        assert!(!origin.matches(&drifted));
+        drifted.thinking_effort = None;
+        assert!(!origin.matches(&drifted));
     }
 }

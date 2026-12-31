@@ -1019,6 +1019,7 @@ impl SdkProviderFixture {
                 cat_rev,
             )
             .unwrap(),
+            thinking_effort: None,
         };
         begin_thread_run_v2(
             directory,
@@ -1058,6 +1059,10 @@ impl SdkProviderFixture {
                     model: model.to_owned(),
                     api_key: ModelApiKey::new(Zeroizing::new(CUSTOM_KEY.into())).unwrap(),
                     enabled: true,
+                    image_input: None,
+                    supported_thinking_efforts: None,
+                    default_thinking_effort: None,
+                    vendor_brand: None,
                 },
             )
             .await
@@ -1083,6 +1088,7 @@ impl SdkProviderFixture {
                 rev,
             )
             .unwrap(),
+            thinking_effort: None,
         };
         begin_thread_run_v2(
             directory,

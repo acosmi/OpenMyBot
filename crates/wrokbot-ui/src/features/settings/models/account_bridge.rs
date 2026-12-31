@@ -10,7 +10,12 @@
     allow(dead_code, unused_variables)
 )]
 
+#[cfg(target_arch = "wasm32")]
+use std::collections::BTreeMap;
+
 use leptos::prelude::*;
+#[cfg(target_arch = "wasm32")]
+use openmybot_contracts::account_bridge::AccountBridgeUsageSummaryResponse;
 use openmybot_contracts::account_bridge::{
     AccountBridgeConnection, AccountBridgeConnectionState, AccountBridgeConnector,
     AccountBridgeLoginAttempt, AccountBridgeLoginAttemptState, AccountBridgeLoginChallenge,
@@ -36,7 +41,7 @@ use crate::api::ApiError;
 #[cfg(target_arch = "wasm32")]
 use crate::api::{
     begin_account_bridge_login, cancel_account_bridge_login, disconnect_account_bridge_connection,
-    get_account_bridge_login, list_account_bridge_connections,
+    get_account_bridge_login, get_account_bridge_usage_summary, list_account_bridge_connections,
     list_all_account_bridge_model_catalog, refresh_account_bridge_model_catalog,
 };
 use crate::features::bot_threads::model::image_input_label;
@@ -49,6 +54,8 @@ use crate::primitives::{
     CopyButton, IconSize, IconView, Label, NoticeTone, Select, SelectContent, SelectItem,
     SelectTrigger,
 };
+#[cfg(target_arch = "wasm32")]
+use crate::primitives::{Notice, NoticePresentation};
 use crate::runtime_capabilities::{
     RuntimeCapabilitiesDirectory, SourceSurfacePolicy, source_surface_policy,
 };
@@ -391,6 +398,37 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
     let feedback = RwSignal::new(None::<BridgeFeedback>);
     let confirm_disconnect_id = RwSignal::new(None::<String>);
     let poll_epoch = RwSignal::new(0_u64);
+    #[cfg(target_arch = "wasm32")]
+    #[derive(Clone)]
+    enum BridgeRowUsage {
+        Loading,
+        Loaded(Box<AccountBridgeUsageSummaryResponse>),
+        Error,
+    }
+    #[cfg(target_arch = "wasm32")]
+    let usage_by_conn = RwSignal::new(BTreeMap::<String, BridgeRowUsage>::new());
+    #[cfg(target_arch = "wasm32")]
+    let usage_epochs = RwSignal::new(BTreeMap::<String, u64>::new());
+    #[cfg(target_arch = "wasm32")]
+    let invalidate_usage_for = move |conn_id: &str| {
+        let key = conn_id.to_owned();
+        usage_epochs.try_update(|map| {
+            let e = map.entry(key.clone()).or_insert(0);
+            *e = e.saturating_add(1);
+        });
+        usage_by_conn.try_update(|map| {
+            map.remove(&key);
+        });
+    };
+    #[cfg(target_arch = "wasm32")]
+    let invalidate_all_usage = move || {
+        usage_epochs.try_update(|map| {
+            for e in map.values_mut() {
+                *e = e.saturating_add(1);
+            }
+        });
+        usage_by_conn.try_update(|map| map.clear());
+    };
 
     // Clear stale "local confirmation needed" prompt once OS confirmation succeeds (zero auto-replay).
     #[cfg(target_arch = "wasm32")]
@@ -410,6 +448,8 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
     // Leaving `/settings/models` or unmounting immediately cancels any scheduled poll timer.
     on_cleanup(move || {
         poll_epoch.try_update(|epoch| *epoch = epoch.saturating_add(1));
+        #[cfg(target_arch = "wasm32")]
+        invalidate_all_usage();
     });
 
     // Read-only reload: deliberately performs ZERO mount-time catalog writes because
@@ -417,6 +457,8 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
     let reload_all = UnsyncCallback::new(move |()| {
         let epoch = read_epoch.get_untracked().saturating_add(1);
         read_epoch.set(epoch);
+        #[cfg(target_arch = "wasm32")]
+        invalidate_all_usage();
         connections_status.set(ReadStatus::Loading);
         catalog_status.set(ReadStatus::Loading);
         #[cfg(target_arch = "wasm32")]
@@ -452,17 +494,23 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
         }
     });
 
-    // Initial load on mount and reactive reload whenever the global v2 catalog epoch advances.
-    Effect::new(move |previous: Option<u64>| {
-        let current = caps.v2_catalog_epoch.get();
-        if previous.is_none() || previous != Some(current) {
-            reload_all.run(());
-        }
-        current
-    });
+    // Initial load on mount and reactive reload whenever catalog epoch or principal changes.
+    let shell_account = use_context::<crate::shell::app_sidebar::ShellAccount>();
+    Effect::new(
+        move |previous: Option<(u64, Option<openmybot_contracts::ids::ActorId>)>| {
+            let current_epoch = caps.v2_catalog_epoch.get();
+            let current_user = shell_account.and_then(|a| a.current_user.get().map(|u| u.id));
+            let key = (current_epoch, current_user);
+            if previous.as_ref() != Some(&key) {
+                reload_all.run(());
+            }
+            key
+        },
+    );
 
     #[cfg(target_arch = "wasm32")]
     let finalize_completed = UnsyncCallback::new(move |completed_id: String| {
+        invalidate_usage_for(&completed_id);
         let prior = relogin_prior.get_untracked();
         relogin_prior.set(None);
         leptos::task::spawn_local(async move {
@@ -627,6 +675,10 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
             if write_busy.get_untracked() || active_attempt.get_untracked().is_some() {
                 return;
             }
+            #[cfg(target_arch = "wasm32")]
+            if let Some(ref p) = prior {
+                invalidate_usage_for(&p.connection_id);
+            }
             repick_notice.set(false);
             confirm_disconnect_id.set(None);
             write_busy.set(true);
@@ -754,10 +806,49 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
         }
     });
 
+    #[cfg(target_arch = "wasm32")]
+    let check_usage = UnsyncCallback::new(move |connection_id: String| {
+        if !crate::api::desktop_transport::is_tauri_host() {
+            return;
+        }
+        let next_epoch = {
+            let mut next = 1_u64;
+            usage_epochs.update(|map| {
+                let entry = map.entry(connection_id.clone()).or_insert(0);
+                *entry = entry.saturating_add(1);
+                next = *entry;
+            });
+            next
+        };
+        usage_by_conn.update(|map| {
+            map.insert(connection_id.clone(), BridgeRowUsage::Loading);
+        });
+        leptos::task::spawn_local(async move {
+            let result = get_account_bridge_usage_summary(&connection_id).await;
+            let current_epoch = usage_epochs
+                .try_get_untracked()
+                .and_then(|map| map.get(&connection_id).copied());
+            if current_epoch != Some(next_epoch) {
+                return;
+            }
+            _ = usage_by_conn.try_update(|map| {
+                map.insert(
+                    connection_id,
+                    match result {
+                        Ok(summary) => BridgeRowUsage::Loaded(Box::new(summary)),
+                        Err(_) => BridgeRowUsage::Error,
+                    },
+                );
+            });
+        });
+    });
+
     let refresh_catalog = UnsyncCallback::new(move |(connection_id, revision): (String, i64)| {
         if write_busy.get_untracked() || active_attempt.get_untracked().is_some() {
             return;
         }
+        #[cfg(target_arch = "wasm32")]
+        invalidate_usage_for(&connection_id);
         write_busy.set(true);
         feedback.set(None);
         #[cfg(target_arch = "wasm32")]
@@ -799,6 +890,8 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
             let model_pref = use_context::<
                 crate::features::channels::composer::model_preference::ModelPreferenceControl,
             >();
+            #[cfg(target_arch = "wasm32")]
+            invalidate_usage_for(&connection_id);
             write_busy.set(true);
             confirm_disconnect_id.set(None);
             feedback.set(None);
@@ -1100,6 +1193,9 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
                     .map(|row| {
                         let row_id = row.id.clone();
                         let refresh_id = row.id.clone();
+                        let usage_id = row.id.clone();
+                        #[cfg(target_arch = "wasm32")]
+                        let usage_row_id = row.id.clone();
                         let disconnect_id = row.id.clone();
                         let relogin_id = row.id.clone();
                         let row_connector = row.connector;
@@ -1172,11 +1268,56 @@ fn AccountBridgeInteractive(policy: Signal<SourceSurfacePolicy>) -> impl IntoVie
                                         })}
                                     </div>
                                     {render_connection_tech_details(locale, row_id, row_revision)}
+                                    {#[cfg(target_arch = "wasm32")]
+                                    {
+                                        move || {
+                                            let state = usage_by_conn
+                                                .with(|map| map.get(&usage_row_id).cloned())?;
+                                            Some(match state {
+                                                BridgeRowUsage::Loading => view! {
+                                                    <p class="text-xs text-fg-muted m-0" role="status">
+                                                        {move || t!(i18n, common.loading)}
+                                                    </p>
+                                                }.into_any(),
+                                                BridgeRowUsage::Error => view! {
+                                                    <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
+                                                        {move || t!(i18n, models.gateway_quota_load_failed)}
+                                                    </Notice>
+                                                }.into_any(),
+                                                BridgeRowUsage::Loaded(summary) => {
+                                                    crate::shell::app_sidebar::render_bridge_usage_body(
+                                                        i18n,
+                                                        &summary,
+                                                        js_sys::Date::now(),
+                                                    )
+                                                }
+                                            })
+                                        }
+                                    }}
                                     {confirming.then(|| view! {
                                         <p class="text-xs text-fg-muted m-0">{td_string!(locale, models.bridge_disconnect_help)}</p>
                                     })}
                                 </div>
                                 <div class="ob-compact-row-actions">
+                                    {#[cfg(target_arch = "wasm32")]
+                                    {
+                                        can_refresh.then(|| view! {
+                                            <button
+                                                type="button"
+                                                class="ob-button"
+                                                data-variant="chip"
+                                                data-size="sm"
+                                                disabled=disabled
+                                                on:click=move |_| check_usage.run(usage_id.clone())
+                                            >
+                                                {td_string!(locale, models.picker_check_usage)}
+                                            </button>
+                                        })
+                                    }}
+                                    {#[cfg(not(target_arch = "wasm32"))]
+                                    {
+                                        let _ = usage_id;
+                                    }}
                                     {can_refresh.then(|| view! {
                                         <button
                                             type="button"

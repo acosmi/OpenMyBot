@@ -1088,6 +1088,7 @@ mod tests {
             bot_id: openmybot_contracts::ids::BotId::new("bot-1"),
             anchor: ThreadRunAnchor::DirectBot,
             message: "hello".to_owned(),
+            thinking_effort: None,
         }
     }
 
@@ -1120,6 +1121,7 @@ mod tests {
             message: old.message,
             selected_skill_slugs: vec!["one".to_owned(), "two".to_owned()],
             artifact_refs: Vec::new(),
+            thinking_effort: None,
         }
     }
 

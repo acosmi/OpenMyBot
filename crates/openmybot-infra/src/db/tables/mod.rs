@@ -733,6 +733,7 @@ pub mod account_bridge_operations;
 pub mod account_bridge_secrets;
 pub mod custom_model_catalogs;
 pub mod gateway_authorization_attempts;
+pub mod model_connection_metadata;
 pub mod model_connection_probes;
 pub mod model_connection_secrets;
 pub mod model_connections;
@@ -914,6 +915,15 @@ pub const NATIVE_0060_TABLES: &[TableSpec] = &[TableSpec {
     column_specs: model_connection_probes::COLUMN_SPECS,
 }];
 
+/// Native0061 personal custom model capability metadata side table.
+/// Internal run tables (`openbot_internal.run_thinking_efforts`,
+/// `openbot_internal.run_sampling_reasoning_blocks`) stay excluded from public parity specs.
+pub const NATIVE_0061_TABLES: &[TableSpec] = &[TableSpec {
+    name: model_connection_metadata::TABLE_NAME,
+    columns: model_connection_metadata::COLUMNS,
+    column_specs: model_connection_metadata::COLUMN_SPECS,
+}];
+
 /// Complete current public-table registry: fixed upstream 0012 plus every Rust-owned native table.
 /// Historical callers that specifically compare the upstream boundary must continue using
 /// [`ALL_TABLES`] instead.
@@ -948,6 +958,7 @@ pub fn current_table_specs() -> impl Iterator<Item = &'static TableSpec> {
         .chain(NATIVE_0056_TABLES.iter())
         .chain(NATIVE_0057_TABLES.iter())
         .chain(NATIVE_0060_TABLES.iter())
+        .chain(NATIVE_0061_TABLES.iter())
 }
 
 #[cfg(test)]

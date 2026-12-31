@@ -3120,13 +3120,13 @@ async fn artifact_rebind_faults_run() {
         ));
         DirBuilder::new().mode(0o700).create(&short).unwrap();
         std::env::set_current_dir(&short).unwrap();
-        let fixture = EntryFixture::with_entry_limits(4096, 384 << 20);
+        let fixture = EntryFixture::with_entry_limits(4096, 512 << 20);
         std::env::set_current_dir(&cwd).unwrap();
         s23_car_request(&fixture);
         let mut request: Value =
             serde_json::from_slice(&fs::read(&fixture.request).unwrap()).unwrap();
         for (field, value) in [
-            ("maxMetadataBytes", 384u64 << 20),
+            ("maxMetadataBytes", 512u64 << 20),
             ("maxPgConnections", 64),
             ("maxPgTransactions", 63),
             ("maxPgRows", 1 << 20),
@@ -3361,14 +3361,14 @@ async fn t046_14_run() {
     ));
     DirBuilder::new().mode(0o700).create(&short).unwrap();
     std::env::set_current_dir(&short).unwrap();
-    let fixture = EntryFixture::with_entry_limits(4096, 384 << 20);
+    let fixture = EntryFixture::with_entry_limits(4096, 512 << 20);
     std::env::set_current_dir(&original_cwd).unwrap();
     s23_car_request(&fixture);
     let mut request: Value = serde_json::from_slice(&fs::read(&fixture.request).unwrap()).unwrap();
     // This complete driver also pays the two artifact-binding transactions;
     // choose its finite budget before the operation, never after a rejection.
     for (field, value) in [
-        ("maxMetadataBytes", 384u64 << 20),
+        ("maxMetadataBytes", 512u64 << 20),
         ("maxPgConnections", 64),
         ("maxPgTransactions", 63),
         ("maxPgRows", 1 << 20),
@@ -3469,14 +3469,14 @@ async fn restore_publication_failure_run() {
     ));
     DirBuilder::new().mode(0o700).create(&short).unwrap();
     std::env::set_current_dir(&short).unwrap();
-    let fixture = EntryFixture::with_entry_limits(4096, 384 << 20);
+    let fixture = EntryFixture::with_entry_limits(4096, 512 << 20);
     std::env::set_current_dir(&cwd).unwrap();
     s23_car_request(&fixture);
     let mut request: Value = serde_json::from_slice(&fs::read(&fixture.request).unwrap()).unwrap();
     request["purpose"] = json!("restore_same_installation");
     request["expectedTargetInstallationId"] = request["expectedSourceInstallationId"].clone();
     for (field, value) in [
-        ("maxMetadataBytes", 384u64 << 20),
+        ("maxMetadataBytes", 512u64 << 20),
         ("maxPgConnections", 64),
         ("maxPgTransactions", 63),
         ("maxPgRows", 1 << 20),
@@ -3589,14 +3589,14 @@ async fn t046_40_run() {
     ));
     DirBuilder::new().mode(0o700).create(&short).unwrap();
     std::env::set_current_dir(&short).unwrap();
-    let fixture = EntryFixture::with_entry_limits(4096, 384 << 20);
+    let fixture = EntryFixture::with_entry_limits(4096, 512 << 20);
     std::env::set_current_dir(&cwd).unwrap();
     s23_car_request(&fixture);
     let mut request: Value = serde_json::from_slice(&fs::read(&fixture.request).unwrap()).unwrap();
     request["purpose"] = json!("restore_same_installation");
     request["expectedTargetInstallationId"] = request["expectedSourceInstallationId"].clone();
     for (field, value) in [
-        ("maxMetadataBytes", 384u64 << 20),
+        ("maxMetadataBytes", 512u64 << 20),
         ("maxPgConnections", 64),
         ("maxPgTransactions", 63),
         ("maxPgRows", 1 << 20),
@@ -3807,6 +3807,7 @@ async fn t046_40_run() {
                 bot_id: BotId::new("desktop-assistant"),
                 anchor: ThreadRunAnchor::DirectBot,
                 message: BODY.to_owned(),
+                thinking_effort: None,
             }),
         )
         .await

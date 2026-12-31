@@ -163,7 +163,7 @@ impl ProviderAdapter for GoogleProvider {
                 field: "content_secret",
             });
         }
-        let body = build_request_body(&request)?;
+        let body = build_request_body(&self.config.model, &request)?;
         let key = core::str::from_utf8(self.config.api_key.0.expose())
             .map_err(|_| ProviderPortError::InvalidRequest { field: "api_key" })?;
         let request = SafeHttpRequest::post_json_with_scheme(
@@ -219,7 +219,10 @@ impl ProviderAdapter for GoogleProvider {
     }
 }
 
-fn build_request_body(request: &ProviderRequest) -> Result<Vec<u8>, ProviderPortError> {
+fn build_request_body(
+    model: &str,
+    request: &ProviderRequest,
+) -> Result<Vec<u8>, ProviderPortError> {
     let mut system = Vec::new();
     let mut contents: Vec<Value> = Vec::new();
     for message in &request.messages {
@@ -284,11 +287,45 @@ fn build_request_body(request: &ProviderRequest) -> Result<Vec<u8>, ProviderPort
     if !declarations.is_empty() {
         body["tools"] = json!([{"functionDeclarations":declarations}]);
     }
+    let mut gen_config = json!({});
     if let Some(limit) = request.max_output_tokens {
-        body["generationConfig"] = json!({"maxOutputTokens":limit});
-    } else {
-        body["generationConfig"] = json!({});
+        gen_config["maxOutputTokens"] = json!(limit);
     }
+    if let Some(effort) = request.thinking_effort {
+        use openmybot_contracts::thinking_effort::ThinkingEffort;
+        let lower_model = model.to_ascii_lowercase();
+        let is_pro = lower_model.contains("pro");
+        let is_gemini_3 = lower_model.contains("gemini-3");
+        gen_config["thinkingConfig"] = if is_gemini_3 {
+            let level = match effort {
+                ThinkingEffort::Off if is_pro => {
+                    return Err(ProviderPortError::InvalidRequest {
+                        field: "thinking_effort",
+                    });
+                }
+                ThinkingEffort::Off => "minimal",
+                ThinkingEffort::Low => "low",
+                ThinkingEffort::Medium => "medium",
+                ThinkingEffort::High | ThinkingEffort::Xhigh | ThinkingEffort::Max => "high",
+            };
+            json!({"thinkingLevel": level})
+        } else {
+            let budget = match effort {
+                ThinkingEffort::Off if is_pro => {
+                    return Err(ProviderPortError::InvalidRequest {
+                        field: "thinking_effort",
+                    });
+                }
+                ThinkingEffort::Off => 0,
+                ThinkingEffort::Low => 1_024,
+                ThinkingEffort::Medium => 8_192,
+                ThinkingEffort::High => 16_384,
+                ThinkingEffort::Xhigh | ThinkingEffort::Max => 24_576,
+            };
+            json!({"thinkingBudget": budget})
+        };
+    }
+    body["generationConfig"] = gen_config;
     serde_json::to_vec(&body).map_err(|_| ProviderPortError::InvalidRequest {
         field: "provider_request",
     })
@@ -400,6 +437,7 @@ struct GoogleDecoder {
     tools: BTreeMap<String, (String, Value)>,
     usage_input: Option<u64>,
     usage_output: Option<u64>,
+    usage_thoughts: Option<u64>,
     usage_total: Option<u64>,
     usage_cached_input: Option<u64>,
     finish_seen: bool,
@@ -634,6 +672,7 @@ impl GoogleDecoder {
     fn update_usage(&mut self, value: &Value) -> Result<(), ProviderFailure> {
         update_monotonic_usage_field(value, "promptTokenCount", &mut self.usage_input)?;
         update_monotonic_usage_field(value, "candidatesTokenCount", &mut self.usage_output)?;
+        update_monotonic_usage_field(value, "thoughtsTokenCount", &mut self.usage_thoughts)?;
         update_monotonic_usage_field(value, "totalTokenCount", &mut self.usage_total)?;
         update_optional_lenient_usage_field(
             value,
@@ -642,12 +681,17 @@ impl GoogleDecoder {
         );
         if let (Some(input), Some(output), Some(total)) =
             (self.usage_input, self.usage_output, self.usage_total)
-            && total
-                < input
-                    .checked_add(output)
-                    .ok_or(ProviderFailure::InvalidResponse)?
         {
-            return Err(ProviderFailure::InvalidResponse);
+            let effective_output = output
+                .checked_add(self.usage_thoughts.unwrap_or(0))
+                .ok_or(ProviderFailure::InvalidResponse)?;
+            if total
+                < input
+                    .checked_add(effective_output)
+                    .ok_or(ProviderFailure::InvalidResponse)?
+            {
+                return Err(ProviderFailure::InvalidResponse);
+            }
         }
         Ok(())
     }
@@ -659,9 +703,14 @@ impl GoogleDecoder {
         if !self.finish_seen || self.response_id.is_none() {
             return Err(ProviderFailure::InvalidResponse);
         }
+        let output_tokens = self
+            .usage_output
+            .ok_or(ProviderFailure::InvalidResponse)?
+            .checked_add(self.usage_thoughts.unwrap_or(0))
+            .ok_or(ProviderFailure::InvalidResponse)?;
         let usage = ProviderUsage {
             input_tokens: self.usage_input.ok_or(ProviderFailure::InvalidResponse)?,
-            output_tokens: self.usage_output.ok_or(ProviderFailure::InvalidResponse)?,
+            output_tokens,
             total_tokens: self.usage_total.ok_or(ProviderFailure::InvalidResponse)?,
             cached_input_tokens: self.usage_cached_input,
             cache_creation_input_tokens: None,
@@ -838,51 +887,59 @@ mod tests {
     #[test]
     fn request_shape_preserves_system_tools_results_and_omits_unspecified_token_cap() {
         let body: Value = serde_json::from_slice(
-            &build_request_body(&ProviderRequest {
-                route: openmybot_application::ProviderRoute::Managed,
-                messages: vec![
-                    openmybot_application::ProviderMessage {
-                        role: ProviderMessageRole::System,
-                        content: "standing".to_owned(),
-                        tool_call_id: None,
-                        tool_name: None,
-                        tool_calls: Vec::new(),
-                    },
-                    openmybot_application::ProviderMessage {
-                        role: ProviderMessageRole::User,
-                        content: "hello".to_owned(),
-                        tool_call_id: None,
-                        tool_name: None,
-                        tool_calls: Vec::new(),
-                    },
-                    openmybot_application::ProviderMessage {
-                        role: ProviderMessageRole::Assistant,
-                        content: String::new(),
-                        tool_call_id: None,
-                        tool_name: None,
-                        tool_calls: vec![openmybot_application::ProviderToolCall {
-                            call_id: "call-1".to_owned(),
-                            name: "weather".to_owned(),
-                            arguments: json!({"city":"Paris"}),
-                        }],
-                    },
-                    openmybot_application::ProviderMessage {
-                        role: ProviderMessageRole::Tool,
-                        content: "sunny".to_owned(),
-                        tool_call_id: Some("call-1".to_owned()),
-                        tool_name: Some("weather".to_owned()),
-                        tool_calls: Vec::new(),
-                    },
-                ],
-                tools: vec![openmybot_application::ProviderToolDefinition {
-                    name: "weather".to_owned(),
-                    description: "weather".to_owned(),
-                    input_schema: json!({"type":"object"}),
-                }],
-                max_output_tokens: None,
-                rate_card: None,
-                cost_cap: None,
-            })
+            &build_request_body(
+                "gemini-2.5-flash",
+                &ProviderRequest {
+                    route: openmybot_application::ProviderRoute::Managed,
+                    messages: vec![
+                        openmybot_application::ProviderMessage {
+                            role: ProviderMessageRole::System,
+                            content: "standing".to_owned(),
+                            tool_call_id: None,
+                            tool_name: None,
+                            tool_calls: Vec::new(),
+                            reasoning_blocks: Vec::new(),
+                        },
+                        openmybot_application::ProviderMessage {
+                            role: ProviderMessageRole::User,
+                            content: "hello".to_owned(),
+                            tool_call_id: None,
+                            tool_name: None,
+                            tool_calls: Vec::new(),
+                            reasoning_blocks: Vec::new(),
+                        },
+                        openmybot_application::ProviderMessage {
+                            role: ProviderMessageRole::Assistant,
+                            content: String::new(),
+                            tool_call_id: None,
+                            tool_name: None,
+                            tool_calls: vec![openmybot_application::ProviderToolCall {
+                                call_id: "call-1".to_owned(),
+                                name: "weather".to_owned(),
+                                arguments: json!({"city":"Paris"}),
+                            }],
+                            reasoning_blocks: Vec::new(),
+                        },
+                        openmybot_application::ProviderMessage {
+                            role: ProviderMessageRole::Tool,
+                            content: "sunny".to_owned(),
+                            tool_call_id: Some("call-1".to_owned()),
+                            tool_name: Some("weather".to_owned()),
+                            tool_calls: Vec::new(),
+                            reasoning_blocks: Vec::new(),
+                        },
+                    ],
+                    tools: vec![openmybot_application::ProviderToolDefinition {
+                        name: "weather".to_owned(),
+                        description: "weather".to_owned(),
+                        input_schema: json!({"type":"object"}),
+                    }],
+                    max_output_tokens: None,
+                    rate_card: None,
+                    cost_cap: None,
+                    thinking_effort: None,
+                },
+            )
             .unwrap(),
         )
         .unwrap();
@@ -901,6 +958,84 @@ mod tests {
             "object"
         );
         assert_eq!(body["generationConfig"], json!({}));
+    }
+
+    #[test]
+    fn thoughts_token_count_and_model_thinking_configs_match_gemini_25_and_3() {
+        let mut decoder = GoogleDecoder::default();
+        decoder
+            .ingest(r#"{"responseId":"g3","candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"hi","thoughtSignature":"opaque-sig"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4,"thoughtsTokenCount":6,"totalTokenCount":20}}"#)
+            .unwrap();
+        let events = decoder.finish().unwrap();
+        assert_eq!(
+            events[0],
+            ProviderEvent::Usage(ProviderUsage {
+                input_tokens: 10,
+                output_tokens: 10,
+                total_tokens: 20,
+                cached_input_tokens: None,
+                cache_creation_input_tokens: None,
+            })
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ProviderEvent::ReasoningBlockCompleted { .. }))
+        );
+
+        let req = |effort| ProviderRequest {
+            route: openmybot_application::ProviderRoute::Managed,
+            messages: vec![openmybot_application::ProviderMessage {
+                role: ProviderMessageRole::User,
+                content: "hi".to_owned(),
+                tool_call_id: None,
+                tool_name: None,
+                tool_calls: Vec::new(),
+                reasoning_blocks: Vec::new(),
+            }],
+            tools: Vec::new(),
+            max_output_tokens: None,
+            rate_card: None,
+            cost_cap: None,
+            thinking_effort: Some(effort),
+        };
+        use openmybot_contracts::thinking_effort::ThinkingEffort;
+        assert_eq!(
+            build_request_body("gemini-2.5-pro", &req(ThinkingEffort::Off)),
+            Err(ProviderPortError::InvalidRequest {
+                field: "thinking_effort"
+            })
+        );
+        let f25: Value = serde_json::from_slice(
+            &build_request_body("gemini-2.5-flash", &req(ThinkingEffort::Off)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            f25["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            0
+        );
+        let g3_pro: Value = serde_json::from_slice(
+            &build_request_body("gemini-3-pro-preview", &req(ThinkingEffort::High)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            g3_pro["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "high"
+        );
+        assert_eq!(
+            build_request_body("gemini-3-pro-preview", &req(ThinkingEffort::Off)),
+            Err(ProviderPortError::InvalidRequest {
+                field: "thinking_effort"
+            })
+        );
+        let g3_flash: Value = serde_json::from_slice(
+            &build_request_body("gemini-3-flash-preview", &req(ThinkingEffort::Off)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            g3_flash["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "minimal"
+        );
     }
 
     #[test]
@@ -972,11 +1107,13 @@ mod tests {
                     tool_call_id: None,
                     tool_name: None,
                     tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
                 }],
                 tools: Vec::new(),
                 max_output_tokens: None,
                 rate_card: None,
                 cost_cap: None,
+                thinking_effort: None,
             })
             .await
             .unwrap();

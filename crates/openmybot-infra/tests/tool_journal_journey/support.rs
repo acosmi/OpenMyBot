@@ -88,6 +88,7 @@ impl Fixture {
                 bot_id: BotId::new("bot-1"),
                 anchor: ThreadRunAnchor::DirectBot,
                 message: "synthetic terminal fence journey".to_owned(),
+                thinking_effort: None,
             },
         };
         let directory = directory(&pool, config, OWNER)?;

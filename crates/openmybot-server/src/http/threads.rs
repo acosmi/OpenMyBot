@@ -336,6 +336,7 @@ pub async fn submit_input(
         selected_skill_slugs: body.selected_skill_slugs,
         model_selection: body.model_selection,
         artifact_refs: body.artifact_refs,
+        thinking_effort: body.thinking_effort,
     });
     match state.application().execute(auth, command).await? {
         AppReply::ThreadInputOutcome(outcome) => {
@@ -517,6 +518,7 @@ pub async fn begin_run(
             bot_id: body.bot_id,
             anchor: body.anchor,
             message: body.message,
+            thinking_effort: body.thinking_effort,
         }),
         DecodedBeginThreadRunBody::V2(body) => AppCommand::BeginThreadRunV2(BeginThreadRunV2 {
             artifact_refs: body.artifact_refs,
@@ -527,6 +529,7 @@ pub async fn begin_run(
             bot_id: body.bot_id,
             anchor: body.anchor,
             message: body.message,
+            thinking_effort: body.thinking_effort,
         }),
     };
     match state.application().execute(auth, command).await? {
@@ -1935,6 +1938,7 @@ mod tests {
                             channel_id: openmybot_contracts::ids::ChannelId::new("channel-1"),
                         },
                         message: "hello".to_owned(),
+                        thinking_effort: None,
                     },
                 }]
             );

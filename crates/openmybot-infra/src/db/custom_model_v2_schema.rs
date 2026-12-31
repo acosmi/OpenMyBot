@@ -36,7 +36,8 @@ fn layout_for_version(version: i32) -> Result<SnapshotLayout, InfraError> {
         native::NATIVE_0057_VERSION
         | native::NATIVE_0058_VERSION
         | native::NATIVE_0059_VERSION
-        | native::NATIVE_0060_VERSION => Ok(SnapshotLayout::Current0057),
+        | native::NATIVE_0060_VERSION
+        | native::NATIVE_0061_VERSION => Ok(SnapshotLayout::Current0057),
         _ => Err(corrupt("custom_model_v2_schema_invalid")),
     }
 }

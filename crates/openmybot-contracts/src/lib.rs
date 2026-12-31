@@ -112,8 +112,10 @@ pub mod sdk_gateway_model_catalog;
 mod secret_text;
 pub mod telemetry;
 pub mod text;
+pub mod thinking_effort;
 pub mod tool;
 pub mod ui;
+pub mod vendor_brand;
 pub mod versioned_model_selection;
 
 // R425 非 Serde 受信宿主接口。

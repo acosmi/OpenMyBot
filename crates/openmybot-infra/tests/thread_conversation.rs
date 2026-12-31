@@ -100,6 +100,7 @@ async fn atomic_snapshot_bridges_active_text_cursor_live_terminal_and_materializ
                             channel_id: ChannelId::new("channel-1"),
                         },
                         message: "hello".to_owned(),
+                        thinking_effort: None,
                     },
                 })
                 .await

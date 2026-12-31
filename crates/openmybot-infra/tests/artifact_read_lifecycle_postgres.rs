@@ -263,6 +263,7 @@ impl Fixture {
                 message: "small actual Begin; controlled own-row update then actual Save".into(),
                 selected_skill_slugs: Vec::new(),
                 model_selection: None,
+                thinking_effort: None,
             },
         };
         let directory = PostgresThreadDirectory::with_runtime(

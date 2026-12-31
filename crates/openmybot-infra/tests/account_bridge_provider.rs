@@ -158,6 +158,7 @@ fn v2_cmd(
         message: message.to_owned(),
         selected_skill_slugs: Vec::new(),
         model_selection: selection,
+        thinking_effort: None,
     }
 }
 

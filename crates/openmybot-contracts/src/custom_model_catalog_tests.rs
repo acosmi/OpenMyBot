@@ -28,6 +28,10 @@ fn entry(index: usize) -> CustomModelCatalogEntry {
         protocol: CustomModelProtocol::OpenaiResponses,
         model: "provider-model".into(),
         enabled: false,
+        image_input: None,
+        supported_thinking_efforts: None,
+        default_thinking_effort: None,
+        vendor_brand: None,
     }
 }
 
@@ -54,14 +58,22 @@ fn custom_catalog_dto_exposes_only_nine_entry_and_two_page_keys() {
             "catalogRevision",
             "connectionId",
             "connectionRevision",
+            "defaultThinkingEffort",
             "enabled",
+            "imageInput",
             "model",
             "modelId",
             "name",
             "protocol",
             "source",
+            "supportedThinkingEfforts",
+            "vendorBrand",
         ]
     );
+    assert_eq!(row["imageInput"], serde_json::Value::Null);
+    assert_eq!(row["supportedThinkingEfforts"], serde_json::Value::Null);
+    assert_eq!(row["defaultThinkingEffort"], serde_json::Value::Null);
+    assert_eq!(row["vendorBrand"], serde_json::Value::Null);
     assert_eq!(row["source"], "custom");
     assert_eq!(row["enabled"], false);
     assert_eq!(row["connectionRevision"], 3);

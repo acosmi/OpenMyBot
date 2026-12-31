@@ -7,11 +7,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use openmybot_application::{
     ClaimedRunCancellation, ClaimedRunDispatch, ProviderBillingFamily, ProviderCostUpperBound,
-    ProviderRateCard, ProviderRateCardInput, ProviderRemoteProjection, ProviderUsage,
-    RunCancellationDisposition, RunCostCap, RunDispatchConsumer, RunDispatchDecision,
-    RunExecutionLease, RunFailureCode, RunRuntime, RunRuntimeError, RunSemanticChannel,
-    RunTerminal, RunTokenUsage, RunTokenUsageReceipt, RunToolExchange, RunWriteReceipt,
-    SEMANTIC_CHUNK_MAX_BYTES,
+    ProviderRateCard, ProviderRateCardInput, ProviderReasoningBlock, ProviderRemoteProjection,
+    ProviderUsage, RunCancellationDisposition, RunCostCap, RunDispatchConsumer,
+    RunDispatchDecision, RunExecutionLease, RunFailureCode, RunRuntime, RunRuntimeError,
+    RunSamplingReasoning, RunSemanticChannel, RunTerminal, RunTokenUsage, RunTokenUsageReceipt,
+    RunToolExchange, RunWriteReceipt, SEMANTIC_CHUNK_MAX_BYTES,
 };
 use openmybot_contracts::ids::{ActorId, BotId, RunId, ThreadId};
 use openmybot_domain::audit::hash::Sha256Digest;
@@ -1913,7 +1913,7 @@ async fn append_tool_exchange_in_transaction(
         });
     }
     let expected = sequence_i64(expected_sequence)?;
-    let payload = json!({
+    let mut payload = json!({
         "kind":"tool_exchange",
         "toolCallId":exchange.internal_call_id().as_str(),
         "providerCallIdHash":Sha256Digest::of(exchange.provider_call_id().as_bytes()).to_hex(),
@@ -1922,6 +1922,22 @@ async fn append_tool_exchange_in_transaction(
         "resultHash":Sha256Digest::of(exchange.result().as_bytes()).to_hex(),
         "errorCode":exchange.error_code(),
     });
+    if let Some(s_idx) = exchange.sampling_index() {
+        payload["samplingIndex"] = json!(s_idx);
+    }
+    if let Some(reasoning) = exchange.sampling_reasoning() {
+        let Some(s_idx) = exchange.sampling_index() else {
+            return Err(RunRuntimeError::InvalidInput {
+                field: "tool_exchange",
+            });
+        };
+        if i32::try_from(s_idx).is_err() {
+            return Err(RunRuntimeError::InvalidInput {
+                field: "tool_exchange",
+            });
+        }
+        payload["reasoningDigest"] = json!(reasoning_digest_hex(reasoning));
+    }
     let schema = observe_writer_schema(transaction).await?;
     let Some(locked) = lock_run(transaction, lease.run_id().as_str()).await? else {
         return Err(RunRuntimeError::StaleLease);
@@ -1941,7 +1957,16 @@ async fn append_tool_exchange_in_transaction(
         let mut receipt = replay_event(transaction, lease, expected, "checkpoint", &payload, false)
             .await?
             .ok_or(RunRuntimeError::Conflict)?;
-        receipt.message_sequence = replay_tool_messages(transaction, lease, exchange).await?;
+        receipt.message_sequence = replay_tool_messages(
+            transaction,
+            lease,
+            &locked.deployment_id,
+            &locked.tenant_id,
+            expected,
+            is_terminal_status(&locked.status),
+            exchange,
+        )
+        .await?;
         return Ok(receipt);
     }
     if locked.next_event_seq != expected || locked.status != "running" {
@@ -1956,7 +1981,7 @@ async fn append_tool_exchange_in_transaction(
     let assistant_id =
         tool_assistant_message_id(lease.run_id(), exchange.internal_call_id().as_str());
     let result_id = tool_result_message_id(lease.run_id(), exchange.internal_call_id().as_str());
-    let assistant_content = json!({
+    let mut assistant_content = json!({
         "text":assistant_text,
         "toolCalls":[{
             "id":exchange.provider_call_id(),
@@ -1967,6 +1992,9 @@ async fn append_tool_exchange_in_transaction(
             }
         }]
     });
+    if let Some(s_idx) = exchange.sampling_index() {
+        assistant_content["samplingIndex"] = json!(s_idx);
+    }
     let result_content = json!({
         "text":exchange.result(),
         "toolCallId":exchange.provider_call_id(),
@@ -1995,6 +2023,24 @@ async fn append_tool_exchange_in_transaction(
         )
         .await
         .map_err(|error| write_error("写 durable tool pair", error))?;
+    if let Some(reasoning) = exchange.sampling_reasoning() {
+        let s_idx = exchange
+            .sampling_index()
+            .and_then(|value| i32::try_from(value).ok())
+            .ok_or(RunRuntimeError::InvalidInput {
+                field: "tool_exchange",
+            })?;
+        insert_sampling_reasoning_blocks(
+            transaction,
+            lease.run_id().as_str(),
+            &locked.deployment_id,
+            &locked.tenant_id,
+            s_idx,
+            reasoning,
+            now,
+        )
+        .await?;
+    }
     let thread_event = locked.thread_next_event_seq;
     let next_run = checked_increment(expected, "next_event_sequence")?;
     let next_thread = checked_increment(thread_event, "thread_next_event_sequence")?;
@@ -2551,9 +2597,94 @@ async fn record_provider_usage_in_transaction(
     }
 }
 
+fn reasoning_digest_hex(reasoning: &RunSamplingReasoning) -> String {
+    let mut material = Vec::new();
+    let proto = reasoning.source().protocol().as_str().as_bytes();
+    material.extend_from_slice(&(proto.len() as u64).to_be_bytes());
+    material.extend_from_slice(proto);
+    let model = reasoning.source().model_id().as_bytes();
+    material.extend_from_slice(&(model.len() as u64).to_be_bytes());
+    material.extend_from_slice(model);
+    material.extend_from_slice(&(reasoning.blocks().len() as u64).to_be_bytes());
+    for block in reasoning.blocks() {
+        match block {
+            ProviderReasoningBlock::Thinking {
+                thinking,
+                signature,
+            } => {
+                material.push(1);
+                material.extend_from_slice(&(thinking.len() as u64).to_be_bytes());
+                material.extend_from_slice(thinking.as_bytes());
+                material.extend_from_slice(&(signature.len() as u64).to_be_bytes());
+                material.extend_from_slice(signature.as_bytes());
+            }
+            ProviderReasoningBlock::RedactedThinking { data } => {
+                material.push(2);
+                material.extend_from_slice(&(data.len() as u64).to_be_bytes());
+                material.extend_from_slice(data.as_bytes());
+            }
+        }
+    }
+    Sha256Digest::of(&material).to_hex()
+}
+
+async fn insert_sampling_reasoning_blocks(
+    transaction: &Transaction<'_>,
+    run_id: &str,
+    deployment_id: &str,
+    tenant_id: &str,
+    sampling_index: i32,
+    reasoning: &RunSamplingReasoning,
+    created_at: OffsetDateTime,
+) -> Result<(), RunRuntimeError> {
+    let protocol = reasoning.source().protocol().as_str();
+    let model_id = reasoning.source().model_id();
+    for (order, block) in reasoning.blocks().iter().enumerate() {
+        let block_order = i32::try_from(order).map_err(|_| RunRuntimeError::InvalidInput {
+            field: "sampling_reasoning",
+        })?;
+        let (kind, thinking_text, signature_or_data) = match block {
+            ProviderReasoningBlock::Thinking {
+                thinking,
+                signature,
+            } => ("thinking", Some(thinking.as_str()), signature.as_str()),
+            ProviderReasoningBlock::RedactedThinking { data } => {
+                ("redacted_thinking", None, data.as_str())
+            }
+        };
+        transaction
+            .execute(
+                "INSERT INTO openbot_internal.run_sampling_reasoning_blocks \
+                   (run_id,deployment_id,tenant_id,sampling_index,block_order,provider_protocol, \
+                    model_id,block_kind,thinking_text,signature_or_data,created_at) \
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+                &[
+                    &run_id,
+                    &deployment_id,
+                    &tenant_id,
+                    &sampling_index,
+                    &block_order,
+                    &protocol,
+                    &model_id,
+                    &kind,
+                    &thinking_text,
+                    &signature_or_data,
+                    &created_at,
+                ],
+            )
+            .await
+            .map_err(|error| write_error("写 active-run reasoning blocks", error))?;
+    }
+    Ok(())
+}
+
 async fn replay_tool_messages(
     transaction: &Transaction<'_>,
     lease: &RunExecutionLease,
+    expected_deployment: &str,
+    expected_tenant: &str,
+    expected_seq: i64,
+    run_is_terminal: bool,
     exchange: &RunToolExchange,
 ) -> Result<Option<u64>, RunRuntimeError> {
     let assistant_id =
@@ -2562,7 +2693,7 @@ async fn replay_tool_messages(
     let message_ids = vec![assistant_id.clone(), result_id.clone()];
     let rows = transaction
         .query(
-            "SELECT message_id,seq,role,content FROM public.messages \
+            "SELECT message_id,seq,role,content,search_text FROM public.messages \
              WHERE thread_id=$1 AND run_id=$2 AND message_id=ANY($3) ORDER BY seq",
             &[
                 &lease.thread_id().as_str(),
@@ -2580,6 +2711,7 @@ async fn replay_tool_messages(
     let first_id: String = decode(&rows[0], "message_id")?;
     let first_role: String = decode(&rows[0], "role")?;
     let first_content: Value = decode(&rows[0], "content")?;
+    let first_search_text: String = decode(&rows[0], "search_text")?;
     let second_id: String = decode(&rows[1], "message_id")?;
     let second_role: String = decode(&rows[1], "role")?;
     let second_content: Value = decode(&rows[1], "content")?;
@@ -2588,10 +2720,26 @@ async fn replay_tool_messages(
         .and_then(Value::as_array)
         .filter(|calls| calls.len() == 1)
         .and_then(|calls| calls.first());
+    let stored_sampling_index = match first_content.get("samplingIndex") {
+        None => None,
+        Some(value) => match value.as_u64() {
+            Some(n) => Some(n),
+            None => {
+                return Err(RunRuntimeError::Corrupt {
+                    field: "tool_messages",
+                });
+            }
+        },
+    };
+    let expected_text =
+        aggregate_text_chunks_before(transaction, lease.run_id(), Some(expected_seq)).await?;
     if first_id != assistant_id
         || first_role != "assistant"
         || second_id != result_id
         || second_role != "tool"
+        || first_content.get("text").and_then(Value::as_str) != Some(expected_text.as_str())
+        || first_search_text != expected_text
+        || stored_sampling_index != exchange.sampling_index().map(u64::from)
         || first_call
             .and_then(|call| call.get("id"))
             .and_then(Value::as_str)
@@ -2614,6 +2762,85 @@ async fn replay_tool_messages(
         return Err(RunRuntimeError::Corrupt {
             field: "tool_messages",
         });
+    }
+    if let Some(reasoning) = exchange.sampling_reasoning() {
+        if run_is_terminal {
+            let remaining: i64 = transaction
+                .query_one(
+                    "SELECT count(*) FROM openbot_internal.run_sampling_reasoning_blocks \
+                     WHERE run_id=$1",
+                    &[&lease.run_id().as_str()],
+                )
+                .await
+                .map_err(|error| unavailable("核对终态 reasoning blocks 清理", error))?
+                .try_get(0)
+                .map_err(|_| RunRuntimeError::Corrupt {
+                    field: "sampling_reasoning_blocks",
+                })?;
+            if remaining != 0 {
+                return Err(RunRuntimeError::Corrupt {
+                    field: "sampling_reasoning_blocks",
+                });
+            }
+        } else {
+            let s_idx = exchange
+                .sampling_index()
+                .and_then(|value| i32::try_from(value).ok())
+                .ok_or(RunRuntimeError::Corrupt {
+                    field: "sampling_reasoning_blocks",
+                })?;
+            let block_rows = transaction
+                .query(
+                    "SELECT deployment_id,tenant_id,block_order,provider_protocol,model_id, \
+                            block_kind,thinking_text,signature_or_data \
+                     FROM openbot_internal.run_sampling_reasoning_blocks \
+                     WHERE run_id=$1 AND sampling_index=$2 ORDER BY block_order",
+                    &[&lease.run_id().as_str(), &s_idx],
+                )
+                .await
+                .map_err(|error| unavailable("核对 active-run reasoning blocks", error))?;
+            if block_rows.len() != reasoning.blocks().len() {
+                return Err(RunRuntimeError::Corrupt {
+                    field: "sampling_reasoning_blocks",
+                });
+            }
+            let expected_protocol = reasoning.source().protocol().as_str();
+            let expected_model = reasoning.source().model_id();
+            for (idx, (row, expected_block)) in
+                block_rows.iter().zip(reasoning.blocks()).enumerate()
+            {
+                let dep: String = decode(row, "deployment_id")?;
+                let ten: String = decode(row, "tenant_id")?;
+                let order: i32 = decode(row, "block_order")?;
+                let proto: String = decode(row, "provider_protocol")?;
+                let model: String = decode(row, "model_id")?;
+                let kind: String = decode(row, "block_kind")?;
+                let thinking_text: Option<String> = decode(row, "thinking_text")?;
+                let sig_or_data: String = decode(row, "signature_or_data")?;
+                let (exp_kind, exp_thinking, exp_sig) = match expected_block {
+                    ProviderReasoningBlock::Thinking {
+                        thinking,
+                        signature,
+                    } => ("thinking", Some(thinking.as_str()), signature.as_str()),
+                    ProviderReasoningBlock::RedactedThinking { data } => {
+                        ("redacted_thinking", None, data.as_str())
+                    }
+                };
+                if dep != expected_deployment
+                    || ten != expected_tenant
+                    || order != i32::try_from(idx).unwrap_or(i32::MAX)
+                    || proto != expected_protocol
+                    || model != expected_model
+                    || kind != exp_kind
+                    || thinking_text.as_deref() != exp_thinking
+                    || sig_or_data != exp_sig
+                {
+                    return Err(RunRuntimeError::Corrupt {
+                        field: "sampling_reasoning_blocks",
+                    });
+                }
+            }
+        }
     }
     let sequence: i64 = decode(&rows[0], "seq")?;
     Ok(Some(sequence_u64(sequence, "assistant_message_sequence")?))
@@ -2673,6 +2900,7 @@ async fn finish_run_in_transaction(
         crate::thread_history_writer::OpenOrClosed::Closed => String::new(),
     };
     scrub_reasoning_chunks(transaction, lease.run_id()).await?;
+    scrub_sampling_reasoning_blocks(transaction, lease.run_id()).await?;
     scrub_remote_projections(transaction, lease.run_id()).await?;
     retire_remote_interrupts(transaction, lease.run_id(), now).await?;
     let message_sequence = if assistant_text.is_empty() {
@@ -2795,6 +3023,20 @@ async fn scrub_reasoning_chunks(
         .await
         .map(|_| ())
         .map_err(|error| write_error("清除 terminal reasoning payload", error))
+}
+
+async fn scrub_sampling_reasoning_blocks(
+    transaction: &Transaction<'_>,
+    run_id: &RunId,
+) -> Result<(), RunRuntimeError> {
+    transaction
+        .execute(
+            "DELETE FROM openbot_internal.run_sampling_reasoning_blocks WHERE run_id=$1",
+            &[&run_id.as_str()],
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| write_error("清除 active-run reasoning blocks", error))
 }
 
 async fn scrub_remote_projections(
@@ -2939,6 +3181,8 @@ struct LockedRun {
     )>,
     run_id: String,
     thread_id: String,
+    deployment_id: String,
+    tenant_id: String,
     bot_id: String,
     actor_id: String,
     status: String,
@@ -2962,7 +3206,7 @@ async fn lock_run(
         .map_err(|_| RunRuntimeError::Unavailable)?;
     let row = transaction
         .query_opt(
-            "SELECT r.run_id,r.thread_id,r.bot_id,r.actor_id,r.status,r.fencing_token, \
+            "SELECT r.run_id,r.thread_id,t.deployment_id,t.tenant_id,r.bot_id,r.actor_id,r.status,r.fencing_token, \
                     r.next_event_seq,t.next_event_seq AS thread_next_event_seq, \
                     t.next_message_seq AS thread_next_message_seq,l.owner_id AS lease_owner, \
                     l.fencing_token AS lease_fencing,l.expires_at AS lease_expires_at,(m.content ? 'delegation' OR m.content ? 'delegationSnapshot') AS delegation_present,m.content->'delegationSnapshot' AS delegation_snapshot \
@@ -3013,6 +3257,8 @@ fn decode_locked_run(row: &Row) -> Result<LockedRun, RunRuntimeError> {
         automation: None,
         run_id: decode(row, "run_id")?,
         thread_id: decode(row, "thread_id")?,
+        deployment_id: decode(row, "deployment_id")?,
+        tenant_id: decode(row, "tenant_id")?,
         bot_id: decode(row, "bot_id")?,
         actor_id: decode(row, "actor_id")?,
         status: decode(row, "status")?,
@@ -3224,18 +3470,42 @@ async fn aggregate_text_chunks(
     transaction: &Transaction<'_>,
     run_id: &RunId,
 ) -> Result<String, RunRuntimeError> {
-    let rows = transaction
-        .query(
-            "SELECT payload FROM public.run_events \
-             WHERE run_id=$1 AND event_type='semantic_chunk' \
-               AND seq>coalesce((SELECT max(seq) FROM public.run_events \
-                                 WHERE run_id=$1 AND event_type='checkpoint' \
-                                   AND payload->>'kind'='tool_exchange'),-1) \
-             ORDER BY seq",
-            &[&run_id.as_str()],
-        )
-        .await
-        .map_err(|error| unavailable("读取 semantic chunks", error))?;
+    aggregate_text_chunks_before(transaction, run_id, None).await
+}
+
+async fn aggregate_text_chunks_before(
+    transaction: &Transaction<'_>,
+    run_id: &RunId,
+    before_seq: Option<i64>,
+) -> Result<String, RunRuntimeError> {
+    let rows = match before_seq {
+        None => transaction
+            .query(
+                "SELECT payload FROM public.run_events \
+                     WHERE run_id=$1 AND event_type='semantic_chunk' \
+                       AND seq>coalesce((SELECT max(seq) FROM public.run_events \
+                                         WHERE run_id=$1 AND event_type='checkpoint' \
+                                           AND payload->>'kind'='tool_exchange'),-1) \
+                     ORDER BY seq",
+                &[&run_id.as_str()],
+            )
+            .await
+            .map_err(|error| unavailable("读取 semantic chunks", error))?,
+        Some(limit_seq) => transaction
+            .query(
+                "SELECT payload FROM public.run_events \
+                     WHERE run_id=$1 AND event_type='semantic_chunk' \
+                       AND seq<$2 \
+                       AND seq>coalesce((SELECT max(seq) FROM public.run_events \
+                                         WHERE run_id=$1 AND event_type='checkpoint' \
+                                           AND payload->>'kind'='tool_exchange' \
+                                           AND seq<$2),-1) \
+                     ORDER BY seq",
+                &[&run_id.as_str(), &limit_seq],
+            )
+            .await
+            .map_err(|error| unavailable("读取 checkpoint 之前 semantic chunks", error))?,
+    };
     let mut text = String::new();
     for row in rows {
         let payload: Value = decode(&row, "payload")?;

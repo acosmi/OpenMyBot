@@ -272,6 +272,7 @@ fn begin_v1(
             message: format!("User prompt {index}"),
             selected_skill_slugs: vec![],
             model_selection: selection,
+            thinking_effort: None,
         },
     }
 }
@@ -876,6 +877,10 @@ impl V2 {
                     model: "owned-selected-model".into(),
                     enabled: true,
                     api_key: ModelApiKey::new(Zeroizing::new(MODEL_KEY.into())).map_err(text)?,
+                    image_input: None,
+                    supported_thinking_efforts: None,
+                    default_thinking_effort: None,
+                    vendor_brand: None,
                 },
             )
             .await
@@ -904,6 +909,7 @@ impl V2 {
                     1,
                 )
                 .unwrap(),
+                thinking_effort: None,
             },
         }
     }

@@ -165,6 +165,10 @@ impl Fixture {
                     model: "exact-chosen-model".into(),
                     enabled: true,
                     api_key: ModelApiKey::new(Zeroizing::new(KEY.into())).unwrap(),
+                    image_input: None,
+                    supported_thinking_efforts: None,
+                    default_thinking_effort: None,
+                    vendor_brand: None,
                 },
             )
             .await
@@ -194,6 +198,7 @@ impl Fixture {
                     connection_id: model.id.clone(),
                     expected_revision: model.revision,
                 }),
+                thinking_effort: None,
             },
         };
         self.directory.begin_thread_run(req.clone()).await.unwrap();
@@ -221,6 +226,10 @@ fn update(model: &ModelConnection) -> UpdateModelConnection {
         model: model.model.clone(),
         enabled: model.enabled,
         api_key: None,
+        image_input: MetadataPatch::Preserve,
+        supported_thinking_efforts: MetadataPatch::Preserve,
+        default_thinking_effort: MetadataPatch::Preserve,
+        vendor_brand: MetadataPatch::Preserve,
     }
 }
 #[derive(Clone)]

@@ -109,7 +109,10 @@ fn install_cmd_comma_shortcut(control: SettingsModalControl) {
             }
         },
     );
-    let listener: js_sys::Function = callback.as_ref().unchecked_ref::<js_sys::Function>().clone();
+    let listener: js_sys::Function = callback
+        .as_ref()
+        .unchecked_ref::<js_sys::Function>()
+        .clone();
     _ = window.add_event_listener_with_callback("keydown", &listener);
     let stored = StoredValue::new_local((window, listener, callback));
     on_cleanup(move || {
@@ -286,7 +289,9 @@ pub(crate) fn SettingsModalShell(children: Children) -> impl IntoView {
     let location = use_location();
     let account = use_shell_account();
     let modal = use_settings_modal();
-    let search = modal.map(|c| c.search).unwrap_or_else(|| RwSignal::new(String::new()));
+    let search = modal
+        .map(|c| c.search)
+        .unwrap_or_else(|| RwSignal::new(String::new()));
     let show_server_only = server_only_admin_surfaces_visible(is_tauri_host());
 
     // Register with the shared ModalStack so nested `<Dialog>`s stack above this modal
@@ -317,8 +322,10 @@ pub(crate) fn SettingsModalShell(children: Children) -> impl IntoView {
                     }
                 },
             );
-            let listener: js_sys::Function =
-                callback.as_ref().unchecked_ref::<js_sys::Function>().clone();
+            let listener: js_sys::Function = callback
+                .as_ref()
+                .unchecked_ref::<js_sys::Function>()
+                .clone();
             _ = document.add_event_listener_with_callback("keydown", &listener);
             let stored = StoredValue::new_local((document, listener, callback));
             on_cleanup(move || {
@@ -336,7 +343,9 @@ pub(crate) fn SettingsModalShell(children: Children) -> impl IntoView {
         PREF_ENTRIES
             .iter()
             .copied()
-            .filter(|entry| (!entry.server_only || show_server_only) && matches_query(entry, locale, &q))
+            .filter(|entry| {
+                (!entry.server_only || show_server_only) && matches_query(entry, locale, &q)
+            })
             .collect::<Vec<_>>()
     });
     let filtered_admin = Memo::new(move |_| {
@@ -348,7 +357,9 @@ pub(crate) fn SettingsModalShell(children: Children) -> impl IntoView {
         ADMIN_ENTRIES
             .iter()
             .copied()
-            .filter(|entry| (!entry.server_only || show_server_only) && matches_query(entry, locale, &q))
+            .filter(|entry| {
+                (!entry.server_only || show_server_only) && matches_query(entry, locale, &q)
+            })
             .collect::<Vec<_>>()
     });
 
@@ -520,6 +531,10 @@ mod tests {
     fn nav_search_matches_both_chinese_and_english_keywords() {
         assert!(matches_query(&PREF_ENTRIES[1], Locale::zh_CN, "模型"));
         assert!(matches_query(&PREF_ENTRIES[1], Locale::en, "openai"));
-        assert!(!matches_query(&PREF_ENTRIES[1], Locale::en, "nonexistent-xyz"));
+        assert!(!matches_query(
+            &PREF_ENTRIES[1],
+            Locale::en,
+            "nonexistent-xyz"
+        ));
     }
 }

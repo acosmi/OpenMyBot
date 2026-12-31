@@ -89,6 +89,16 @@ fn is_jwt_shape(value: &str) -> bool {
     )
 }
 
+/// Scan plaintext reasoning text for high-confidence secrets before persistence or replay.
+///
+/// Opaque provider signatures and `redacted_thinking.data` payloads are intentionally exempt
+/// from secret regex scanning; plaintext thinking that hits a secret must be rejected rather
+/// than mutated so signatures stay intact.
+#[must_use]
+pub fn reasoning_plaintext_contains_secret(thinking: &str) -> bool {
+    contains_known_secret(thinking)
+}
+
 /// Scan JSON string values and keys for actual high-confidence secret values.
 /// Unlike argument-field rejection, a schema declaring a password property is not a secret.
 #[must_use]
@@ -100,5 +110,37 @@ pub fn value_contains_known_secret(value: &serde_json::Value) -> bool {
         serde_json::Value::Array(values) => values.iter().any(value_contains_known_secret),
         serde_json::Value::String(value) => contains_known_secret(value),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_plaintext_secret_check_flags_known_secrets() {
+        assert!(!reasoning_plaintext_contains_secret(
+            "normal chain of thought"
+        ));
+        assert!(reasoning_plaintext_contains_secret(
+            "leaked OPENBOT_SECRET_CANARY here"
+        ));
+        assert!(reasoning_plaintext_contains_secret(
+            "token sk-abcdefghijklmnopqrstuvwxyz"
+        ));
+    }
+
+    #[test]
+    fn opaque_signature_shapes_are_handled_only_when_passed_to_plaintext_check() {
+        let jwt_like = [
+            "eyJhbGciOiJIUzI1NiJ9",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            "signaturePayload1234567890",
+        ]
+        .join(".");
+        assert!(contains_known_secret(&jwt_like));
+        // Plaintext helper detects it when invoked on plaintext thinking; callers never pass
+        // opaque `signature` or `redacted_thinking.data` into it.
+        assert!(reasoning_plaintext_contains_secret(&jwt_like));
     }
 }

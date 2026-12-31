@@ -471,6 +471,7 @@ pub(crate) mod tests {
             max_output_tokens: None,
             rate_card: None,
             cost_cap: None,
+            thinking_effort: None,
         };
         assert_eq!(
             RefusingProvider.start(request).await.err(),

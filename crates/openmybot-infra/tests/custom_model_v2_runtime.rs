@@ -264,6 +264,10 @@ impl Fixture {
                     model: "exact-chosen-model".into(),
                     enabled: true,
                     api_key: ModelApiKey::new(Zeroizing::new(KEY.into())).unwrap(),
+                    image_input: None,
+                    supported_thinking_efforts: None,
+                    default_thinking_effort: None,
+                    vendor_brand: None,
                 },
             )
             .await
@@ -297,6 +301,7 @@ impl Fixture {
                     1,
                 )
                 .unwrap(),
+                thinking_effort: None,
             },
         };
         (model, req)
@@ -354,6 +359,10 @@ fn update(model: &ModelConnection) -> UpdateModelConnection {
         model: model.model.clone(),
         enabled: model.enabled,
         api_key: None,
+        image_input: MetadataPatch::Preserve,
+        supported_thinking_efforts: MetadataPatch::Preserve,
+        default_thinking_effort: MetadataPatch::Preserve,
+        vendor_brand: MetadataPatch::Preserve,
     }
 }
 #[derive(Clone)]
@@ -1223,6 +1232,7 @@ async fn unconfigured_constructor_closes_v2_and_keeps_actual_legacy_v1_route() {
                     connection_id: model.id.clone(),
                     expected_revision: model.revision,
                 }),
+                thinking_effort: None,
             },
         };
         f.directory.begin_thread_run(legacy.clone()).await.unwrap();

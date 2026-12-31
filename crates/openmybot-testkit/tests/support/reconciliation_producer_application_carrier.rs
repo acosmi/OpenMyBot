@@ -571,6 +571,7 @@ impl Host {
                 message: "PRIVATE_RECONCARRIER_ORIGINAL_USER_MESSAGE".to_owned(),
                 selected_skill_slugs: Vec::new(),
                 model_selection: None,
+                thinking_effort: None,
             };
         // A preceding real completed run makes thread-global and run-local event coordinates
         // unequal. The Unknown query must return the original terminal run_events.seq.

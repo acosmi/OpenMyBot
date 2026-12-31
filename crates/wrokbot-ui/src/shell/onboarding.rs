@@ -2132,6 +2132,9 @@ mod tests {
             enabled,
             retired,
             image_input: Some(true),
+            supported_thinking_efforts: None,
+            default_thinking_effort: None,
+            vendor_brand: None,
         }
     }
 

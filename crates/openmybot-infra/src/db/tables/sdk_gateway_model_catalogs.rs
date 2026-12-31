@@ -18,4 +18,6 @@ crate::db::tables::define_table! {
     created_at: time::OffsetDateTime = ("created_at", "timestamp with time zone", true),
     updated_at: time::OffsetDateTime = ("updated_at", "timestamp with time zone", true),
     free_pool_eligible: Option<bool> = ("free_pool_eligible", "boolean", false),
+    thinking_levels: Option<Vec<Option<String>>> = ("thinking_levels", "text[]", false),
+    vendor_provider: Option<String> = ("vendor_provider", "text", false),
 }

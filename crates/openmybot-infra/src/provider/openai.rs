@@ -449,6 +449,14 @@ pub(super) fn build_request_body(
             if let Some(limit) = request.max_output_tokens {
                 body["max_output_tokens"] = json!(limit);
             }
+            if let Some(effort) = request.thinking_effort {
+                let wire = match effort {
+                    openmybot_contracts::thinking_effort::ThinkingEffort::Off => "none",
+                    openmybot_contracts::thinking_effort::ThinkingEffort::Max => "high",
+                    other => other.as_str(),
+                };
+                body["reasoning"] = json!({"effort": wire});
+            }
             body
         }
         OpenAiProtocol::ChatCompletions => {
@@ -511,7 +519,17 @@ pub(super) fn build_request_body(
             if !tools.is_empty() {
                 body["tools"] = Value::Array(tools);
             }
-            if let Some(limit) = request.max_output_tokens {
+            if let Some(effort) = request.thinking_effort {
+                let wire = match effort {
+                    openmybot_contracts::thinking_effort::ThinkingEffort::Off => "none",
+                    openmybot_contracts::thinking_effort::ThinkingEffort::Max => "high",
+                    other => other.as_str(),
+                };
+                body["reasoning_effort"] = json!(wire);
+                if let Some(limit) = request.max_output_tokens {
+                    body["max_completion_tokens"] = json!(limit);
+                }
+            } else if let Some(limit) = request.max_output_tokens {
                 body["max_tokens"] = json!(limit);
             }
             body
@@ -1458,6 +1476,7 @@ mod tests {
                     tool_call_id: None,
                     tool_name: None,
                     tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
                 },
                 openmybot_application::ProviderMessage {
                     role: ProviderMessageRole::Assistant,
@@ -1469,6 +1488,7 @@ mod tests {
                         name: "remember".to_owned(),
                         arguments: json!({"content":"tea"}),
                     }],
+                    reasoning_blocks: Vec::new(),
                 },
                 openmybot_application::ProviderMessage {
                     role: ProviderMessageRole::Tool,
@@ -1476,12 +1496,14 @@ mod tests {
                     tool_call_id: Some("call-1".to_owned()),
                     tool_name: Some("remember".to_owned()),
                     tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
                 },
             ],
             tools: Vec::new(),
             max_output_tokens: Some(32),
             rate_card: None,
             cost_cap: None,
+            thinking_effort: None,
         };
         let responses: Value = serde_json::from_slice(
             &build_request_body(OpenAiProtocol::Responses, "model", &request).unwrap(),
@@ -1501,6 +1523,32 @@ mod tests {
         assert_eq!(chat["max_tokens"], 32);
         assert_eq!(responses["stream"], true);
         assert_eq!(chat["stream_options"]["include_usage"], true);
+        assert!(chat.get("max_completion_tokens").is_none());
+
+        let mut effort_req = request.clone();
+        effort_req.thinking_effort =
+            Some(openmybot_contracts::thinking_effort::ThinkingEffort::Max);
+        let eff_resp: Value = serde_json::from_slice(
+            &build_request_body(OpenAiProtocol::Responses, "model", &effort_req).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(eff_resp["reasoning"], json!({"effort": "high"}));
+        let eff_chat: Value = serde_json::from_slice(
+            &build_request_body(OpenAiProtocol::ChatCompletions, "model", &effort_req).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(eff_chat["reasoning_effort"], "high");
+        assert_eq!(eff_chat["max_completion_tokens"], 32);
+        assert!(eff_chat.get("max_tokens").is_none());
+
+        effort_req.thinking_effort =
+            Some(openmybot_contracts::thinking_effort::ThinkingEffort::Off);
+        let off_chat: Value = serde_json::from_slice(
+            &build_request_body(OpenAiProtocol::ChatCompletions, "model", &effort_req).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(off_chat["reasoning_effort"], "none");
+        assert_eq!(off_chat["max_completion_tokens"], 32);
     }
 
     #[tokio::test]
@@ -1557,11 +1605,13 @@ mod tests {
                     tool_call_id: None,
                     tool_name: None,
                     tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
                 }],
                 tools: Vec::new(),
                 max_output_tokens: Some(16),
                 rate_card: None,
                 cost_cap: None,
+                thinking_effort: None,
             })
             .await
             .unwrap();

@@ -953,6 +953,10 @@ fn model_input() -> Result<CreateModelConnection, String> {
         model: "owned-disabled-model".to_owned(),
         enabled: false,
         api_key: ModelApiKey::new(KEY.to_owned().into()).map_err(|_| "owned_model_key_shape")?,
+        image_input: None,
+        supported_thinking_efforts: None,
+        default_thinking_effort: None,
+        vendor_brand: None,
     })
 }
 fn safe_body(body: &[u8]) -> Result<(), String> {

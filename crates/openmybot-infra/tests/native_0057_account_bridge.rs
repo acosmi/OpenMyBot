@@ -1377,6 +1377,16 @@ async fn account_bridge_coordinator_pg17_end_to_end_login_refresh_catalog_fold_a
                 .unwrap_or(Ok(Vec::new()))
         }
 
+        async fn fetch_usage(
+            &self,
+            _connection_id: Uuid,
+            _connector: AccountBridgeConnector,
+            _credential_generation: u64,
+            _token_set: &SecretBytes,
+        ) -> Result<serde_json::Map<String, serde_json::Value>, AccountBridgePluginError> {
+            Ok(serde_json::Map::new())
+        }
+
         async fn revoke(
             &self,
             _connection_id: Uuid,

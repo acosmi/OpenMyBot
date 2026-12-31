@@ -488,6 +488,13 @@ fn decode_page(rows: &[Row]) -> Result<CustomModelCatalogPage, Error> {
         ) {
             return Err(Error::Unavailable);
         }
+        let meta = crate::model_connections::decode_model_metadata(
+            column::<Option<bool>>(row, "page_image_input")?,
+            column::<Option<Vec<String>>>(row, "page_supported_thinking_efforts")?,
+            column::<Option<String>>(row, "page_default_thinking_effort")?,
+            column::<Option<String>>(row, "page_vendor_brand")?,
+        )
+        .map_err(|()| Error::Unavailable)?;
         let entry = CustomModelCatalogEntry {
             source: ModelConnectionSource::Custom,
             connection_id,
@@ -498,6 +505,10 @@ fn decode_page(rows: &[Row]) -> Result<CustomModelCatalogPage, Error> {
             protocol,
             model,
             enabled: required(row, "page_enabled")?,
+            image_input: meta.image_input,
+            supported_thinking_efforts: meta.supported_thinking_efforts,
+            default_thinking_effort: meta.default_thinking_effort,
+            vendor_brand: meta.vendor_brand,
         };
         if !entry.is_valid()
             || models.last().is_some_and(|last: &CustomModelCatalogEntry| {
@@ -607,14 +618,40 @@ fn current_sql(desktop: bool) -> &'static str {
               m.enabled,
               CASE WHEN octet_length(c.model_id)=43 THEN c.model_id END AS model_id,
               c.catalog_revision,
+              md.image_input AS image_input,
+              md.supported_thinking_efforts AS supported_thinking_efforts,
+              md.default_thinking_effort AS default_thinking_effort,
+              md.vendor_brand AS vendor_brand,
               NOT coalesce(octet_length(m.name) BETWEEN 1 AND 100
                 AND octet_length(m.endpoint) BETWEEN 1 AND 2048
                 AND octet_length(m.model) BETWEEN 1 AND 512
                 AND octet_length(c.model_id)=43
                 AND m.protocol IN ('openai_chat_completions','openai_responses','anthropic_messages')
-                AND m.revision>0 AND c.catalog_revision>0,false) AS invalid_row
+                AND m.revision>0 AND c.catalog_revision>0
+                AND (md.supported_thinking_efforts IS NULL
+                     OR md.supported_thinking_efforts = '{{}}'::text[]
+                     OR (pg_catalog.array_ndims(md.supported_thinking_efforts) = 1
+                         AND pg_catalog.array_position(md.supported_thinking_efforts, NULL) IS NULL
+                         AND pg_catalog.cardinality(md.supported_thinking_efforts) <= 6
+                         AND md.supported_thinking_efforts <@ ARRAY['off','low','medium','high','xhigh','max']::text[]
+                         AND pg_catalog.cardinality(md.supported_thinking_efforts) - pg_catalog.cardinality(pg_catalog.array_remove(md.supported_thinking_efforts, 'off')) <= 1
+                         AND pg_catalog.cardinality(md.supported_thinking_efforts) - pg_catalog.cardinality(pg_catalog.array_remove(md.supported_thinking_efforts, 'low')) <= 1
+                         AND pg_catalog.cardinality(md.supported_thinking_efforts) - pg_catalog.cardinality(pg_catalog.array_remove(md.supported_thinking_efforts, 'medium')) <= 1
+                         AND pg_catalog.cardinality(md.supported_thinking_efforts) - pg_catalog.cardinality(pg_catalog.array_remove(md.supported_thinking_efforts, 'high')) <= 1
+                         AND pg_catalog.cardinality(md.supported_thinking_efforts) - pg_catalog.cardinality(pg_catalog.array_remove(md.supported_thinking_efforts, 'xhigh')) <= 1
+                         AND pg_catalog.cardinality(md.supported_thinking_efforts) - pg_catalog.cardinality(pg_catalog.array_remove(md.supported_thinking_efforts, 'max')) <= 1))
+                AND (md.default_thinking_effort IS NULL
+                     OR md.default_thinking_effort IN ('off','low','medium','high','xhigh','max'))
+                AND (md.default_thinking_effort IS NULL
+                     OR md.supported_thinking_efforts IS NULL
+                     OR coalesce(md.default_thinking_effort = ANY(md.supported_thinking_efforts), false))
+                AND (md.vendor_brand IS NULL
+                     OR md.vendor_brand IN ('google','anthropic','openai','deepseek','qwen','meta','mistral','xai','moonshot','zhipu','generic')),false) AS invalid_row
             FROM public.model_connections m
             LEFT JOIN public.custom_model_catalogs c ON c.connection_id=m.id
+            LEFT JOIN public.model_connection_metadata md
+              ON md.connection_id=m.id AND md.deployment_id=m.deployment_id
+             AND md.tenant_id=m.tenant_id AND md.owner_user_id=m.owner_user_id
             WHERE m.deployment_id=$1 AND m.tenant_id=$2 AND m.owner_user_id=$3
               AND m.deleted_at IS NULL AND c.retired=false
               AND ($5::uuid IS NULL OR m.id>$5::uuid)
@@ -634,6 +671,10 @@ fn current_sql(desktop: bool) -> &'static str {
             p.connection_revision AS page_connection_revision,p.name AS page_name,
             p.protocol AS page_protocol,p.endpoint AS page_endpoint,p.model AS page_model,
             p.enabled AS page_enabled,p.model_id AS page_model_id,p.catalog_revision AS page_catalog_revision,
+            p.image_input AS page_image_input,
+            p.supported_thinking_efforts AS page_supported_thinking_efforts,
+            p.default_thinking_effort AS page_default_thinking_effort,
+            p.vendor_brand AS page_vendor_brand,
             coalesce(p.invalid_row,false) AS page_invalid
             {canary_columns}
           FROM (SELECT 1) anchor CROSS JOIN mapping_health h

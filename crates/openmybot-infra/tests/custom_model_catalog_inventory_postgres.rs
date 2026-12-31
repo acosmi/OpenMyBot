@@ -980,7 +980,11 @@ async fn inventory_owner_pagination_validates_101_and_preserves_independent_revi
             .ok_or("encoded models not array")?
         {
             require(
-                entry.as_object().is_some_and(|keys| keys.len() == 9)
+                entry.as_object().is_some_and(|keys| keys.len() == 13)
+                    && entry.get("imageInput").is_some()
+                    && entry.get("supportedThinkingEfforts").is_some()
+                    && entry.get("defaultThinkingEffort").is_some()
+                    && entry.get("vendorBrand").is_some()
                     && entry.get("endpoint").is_none()
                     && entry.get("ready").is_none()
                     && entry.get("apiKey").is_none(),

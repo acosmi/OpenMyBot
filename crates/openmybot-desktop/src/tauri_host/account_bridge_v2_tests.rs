@@ -2340,6 +2340,15 @@ async fn r495_desktop_focus_loss_after_begin_login_completes_initial_sync_while_
                 display_name: "GPT-5 Focus".to_owned(),
             }])
         }
+        async fn fetch_usage(
+            &self,
+            _connection_id: uuid::Uuid,
+            _connector: AccountBridgeConnector,
+            _credential_generation: u64,
+            _token_set: &SecretBytes,
+        ) -> Result<serde_json::Map<String, serde_json::Value>, AccountBridgePluginError> {
+            Ok(serde_json::Map::new())
+        }
         async fn revoke(
             &self,
             _connection_id: uuid::Uuid,

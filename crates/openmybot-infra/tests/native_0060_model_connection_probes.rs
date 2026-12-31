@@ -14,16 +14,15 @@ use openmybot_contracts::{
     auth::{AuthContext, AuthContextBuilder, AuthGeneration, Role},
     ids::{ActorId, DeploymentId, TenantId},
     model_connections::{
-        CreateModelConnection, CustomModelProtocol, DeleteModelConnection, ModelApiKey,
-        ModelConnectionPageRequest, ModelConnectionProbeOutcome, TestModelConnection,
+        CreateModelConnection, CustomModelProtocol, DeleteModelConnection, MetadataPatch,
+        ModelApiKey, ModelConnectionPageRequest, ModelConnectionProbeOutcome, TestModelConnection,
         UpdateModelConnection,
     },
 };
 use openmybot_domain::vault::{KeyVersion, SecretBytes, WrappingKey};
 use openmybot_infra::{
     db::{
-        baseline, custom_model_catalog_schema, custom_model_v2_schema, desktop_vault_canary, fresh,
-        fresh::FreshApplyOutcome,
+        baseline, custom_model_catalog_schema, custom_model_v2_schema, desktop_vault_canary,
         native::{self, ApplyOutcome},
         pool, schema_facts,
         schema_facts::SchemaFacts,
@@ -63,7 +62,7 @@ fn owner() -> AuthContext {
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL 17; explicit include-ignored only"]
 async fn native_0060_upgrades_from_0059_matches_frozen_oracles_and_persists_probe_without_revision_bump()
-{
+ {
     let admin = harness::admin_config("native0060_upgrade");
     let expected_0059: SchemaFacts =
         serde_json::from_str(include_str!("../../../fixtures/db/schema-0059.json"))
@@ -108,13 +107,13 @@ async fn native_0060_upgrades_from_0059_matches_frozen_oracles_and_persists_prob
 
         // Upgrade 0059 -> 0060 and verify idempotent replay.
         assert_eq!(
-            native::apply(&mut client)
+            native::apply_through(&mut client, native::NATIVE_0060_VERSION)
                 .await
                 .map_err(|e| e.to_string())?,
             ApplyOutcome::Applied
         );
         assert_eq!(
-            native::apply(&mut client)
+            native::apply_through(&mut client, native::NATIVE_0060_VERSION)
                 .await
                 .map_err(|e| e.to_string())?,
             ApplyOutcome::AlreadyApplied
@@ -130,7 +129,7 @@ async fn native_0060_upgrades_from_0059_matches_frozen_oracles_and_persists_prob
             .into_iter()
             .map(|r| (r.get(0), r.get(1), r.get(2)))
             .collect();
-        assert_eq!(ledger_after.len(), native::NATIVE_MIGRATION_COUNT);
+        assert_eq!(ledger_after.len(), ledger_before.len() + 1);
         assert_eq!(&ledger_after[..ledger_before.len()], ledger_before.as_slice());
         let last = ledger_after.last().expect("0060 row must exist");
         assert_eq!(last.0, native::NATIVE_0060_VERSION);
@@ -173,9 +172,10 @@ async fn native_0060_upgrades_from_0059_matches_frozen_oracles_and_persists_prob
             .map_err(|e| e.to_string())?;
         drop(client);
 
-        desktop_vault_canary::verify_current_layout(&pool)
+        let pre60 = desktop_vault_canary::verify_pre_upgrade_layout(&pool)
             .await
             .map_err(|e| e.to_string())?;
+        assert_eq!(pre60.native_version(), native::NATIVE_0060_VERSION);
 
         // Probe a DISABLED connection against a blocked private IP (127.0.0.1) via default SafeDialer:
         // must classify as network_blocked, persist to side table, NOT increment revision,
@@ -203,6 +203,10 @@ async fn native_0060_upgrades_from_0059_matches_frozen_oracles_and_persists_prob
                     enabled: false,
                     api_key: ModelApiKey::new(Zeroizing::new("sk-test-probe-key".to_owned()))
                         .unwrap(),
+                    image_input: None,
+                    supported_thinking_efforts: None,
+                    default_thinking_effort: None,
+                    vendor_brand: None,
                 },
             )
             .await
@@ -254,6 +258,10 @@ async fn native_0060_upgrades_from_0059_matches_frozen_oracles_and_persists_prob
                     model: "gpt-4o-mini".to_owned(),
                     enabled: true,
                     api_key: None,
+                    image_input: MetadataPatch::Preserve,
+                    supported_thinking_efforts: MetadataPatch::Preserve,
+                    default_thinking_effort: MetadataPatch::Preserve,
+                    vendor_brand: MetadataPatch::Preserve,
                 },
             )
             .await
@@ -274,6 +282,10 @@ async fn native_0060_upgrades_from_0059_matches_frozen_oracles_and_persists_prob
                     model: "gpt-4.1".to_owned(),
                     enabled: true,
                     api_key: None,
+                    image_input: MetadataPatch::Preserve,
+                    supported_thinking_efforts: MetadataPatch::Preserve,
+                    default_thinking_effort: MetadataPatch::Preserve,
+                    vendor_brand: MetadataPatch::Preserve,
                 },
             )
             .await
@@ -304,17 +316,22 @@ async fn native_0060_upgrades_from_0059_matches_frozen_oracles_and_persists_prob
     })
     .await;
 
-    // Fresh install at 0060 matches identical frozen oracles.
+    // Fresh install through 0060 matches identical frozen oracles.
     harness::with_temp_database(&admin, "probe60fresh", |config| async move {
         let pool = pool::connect(&config).await.map_err(|e| e.to_string())?;
         let mut client = pool.get().await.map_err(|e| e.to_string())?;
+        baseline::apply(&client).await.map_err(|e| e.to_string())?;
         assert_eq!(
-            fresh::apply(&mut client).await.map_err(|e| e.to_string())?,
-            FreshApplyOutcome::Applied(ApplyOutcome::Applied)
+            native::apply_through(&mut client, native::NATIVE_0060_VERSION)
+                .await
+                .map_err(|e| e.to_string())?,
+            ApplyOutcome::Applied
         );
         assert_eq!(
-            fresh::apply(&mut client).await.map_err(|e| e.to_string())?,
-            FreshApplyOutcome::AlreadyInitialized
+            native::apply_through(&mut client, native::NATIVE_0060_VERSION)
+                .await
+                .map_err(|e| e.to_string())?,
+            ApplyOutcome::AlreadyApplied
         );
         assert_eq!(
             schema_facts::fetch(&client)
@@ -335,9 +352,10 @@ async fn native_0060_upgrades_from_0059_matches_frozen_oracles_and_persists_prob
             expected_snapshot_fresh["schema"]
         );
         drop(client);
-        desktop_vault_canary::verify_current_layout(&pool)
+        let fresh60 = desktop_vault_canary::verify_pre_upgrade_layout(&pool)
             .await
             .map_err(|e| e.to_string())?;
+        assert_eq!(fresh60.native_version(), native::NATIVE_0060_VERSION);
         pool.close();
         Ok(())
     })

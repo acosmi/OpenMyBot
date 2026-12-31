@@ -25,6 +25,7 @@ fn request(secret: bool) -> ProviderRequest {
             tool_call_id: None,
             tool_name: None,
             tool_calls: vec![],
+            reasoning_blocks: Vec::new(),
         }],
         tools: vec![ProviderToolDefinition {
             name: "password_help".into(),
@@ -38,6 +39,7 @@ fn request(secret: bool) -> ProviderRequest {
         max_output_tokens: Some(32),
         rate_card: None,
         cost_cap: None,
+        thinking_effort: None,
     }
 }
 

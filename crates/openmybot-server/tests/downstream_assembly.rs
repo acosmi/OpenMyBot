@@ -184,7 +184,7 @@ async fn e08_three_default_inputs_preserve_legacy_assembly() {
                     assert_eq!(snapshot[table], json!([]));
                 }
                 let request=f.request("legacy-run").await?;
-                let legacy=AppCommand::BeginThreadRun(openmybot_contracts::command::BeginThreadRun {model_selection:None,thread_id:request.thread_id.clone(),run_id:request.run_id.clone(),bot_id:request.bot_id.clone(),anchor:openmybot_contracts::command::ThreadRunAnchor::DirectBot,message:"Legacy user input".into(),selected_skill_slugs:vec![],artifact_refs:vec![]});
+                let legacy=AppCommand::BeginThreadRun(openmybot_contracts::command::BeginThreadRun {model_selection:None,thread_id:request.thread_id.clone(),run_id:request.run_id.clone(),bot_id:request.bot_id.clone(),anchor:openmybot_contracts::command::ThreadRunAnchor::DirectBot,message:"Legacy user input".into(),selected_skill_slugs:vec![],artifact_refs:vec![], thinking_effort: None, });
                 let reply=f.assembly.application.execute(f.auth.clone(),legacy.clone()).await.map_err(text)?;
                 assert_eq!(serde_json::to_value(reply).map_err(text)?,json!({"kind":"thread_run_started","threadId":request.thread_id,"runId":"legacy-run","messageSequence":0,"eventSequence":0,"replayed":false}));
                 let c=f.pool.get().await.map_err(text)?;

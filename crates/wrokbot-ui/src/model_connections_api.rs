@@ -48,7 +48,13 @@ pub(crate) fn valid_metadata(name: &str, endpoint: &str, model: &str) -> bool {
 
 fn validate_row(row: &ModelConnection) -> Result<(), ApiError> {
     path(&row.id)?;
-    if row.revision <= 0 || !valid_metadata(&row.name, &row.endpoint, &row.model) {
+    if row.revision <= 0
+        || !valid_metadata(&row.name, &row.endpoint, &row.model)
+        || !openmybot_contracts::thinking_effort::ThinkingEffort::is_valid_effort_config(
+            row.supported_thinking_efforts.as_deref(),
+            row.default_thinking_effort,
+        )
+    {
         return Err(ApiError::InvalidResponse);
     }
     Ok(())
@@ -148,6 +154,12 @@ pub(crate) struct MetadataChange {
     pub(crate) base: ModelConnection,
     pub(crate) name: String,
     pub(crate) model: String,
+    pub(crate) image_input: Option<bool>,
+    pub(crate) supported_thinking_efforts:
+        Option<Vec<openmybot_contracts::thinking_effort::ThinkingEffort>>,
+    pub(crate) default_thinking_effort:
+        Option<openmybot_contracts::thinking_effort::ThinkingEffort>,
+    pub(crate) vendor_brand: Option<openmybot_contracts::vendor_brand::ModelVendorBrand>,
 }
 
 impl MetadataChange {
@@ -156,6 +168,10 @@ impl MetadataChange {
             && self.base.has_credential
             && self.base.revision.checked_add(1).is_some()
             && valid_metadata(&self.name, &self.base.endpoint, &self.model)
+            && openmybot_contracts::thinking_effort::ThinkingEffort::is_valid_effort_config(
+                self.supported_thinking_efforts.as_deref(),
+                self.default_thinking_effort,
+            )
     }
 }
 
@@ -168,6 +184,11 @@ pub(crate) enum MetadataError {
 }
 
 fn validate_metadata_ack(change: &MetadataChange, row: &ModelConnection) -> bool {
+    let created_at_ok = if change.model == change.base.model {
+        row.created_at == change.base.created_at
+    } else {
+        row.created_at == row.updated_at && row.created_at >= change.base.created_at
+    };
     change.valid()
         && validate_row(row).is_ok()
         && row.id == change.base.id
@@ -179,7 +200,11 @@ fn validate_metadata_ack(change: &MetadataChange, row: &ModelConnection) -> bool
         && row.protocol == change.base.protocol
         && row.enabled == change.base.enabled
         && row.has_credential
-        && row.created_at == change.base.created_at
+        && created_at_ok
+        && row.image_input == change.image_input
+        && row.supported_thinking_efforts == change.supported_thinking_efforts
+        && row.default_thinking_effort == change.default_thinking_effort
+        && row.vendor_brand == change.vendor_brand
 }
 
 pub(crate) async fn write_metadata(
@@ -199,6 +224,12 @@ pub(crate) async fn write_metadata(
             endpoint: change.base.endpoint.clone(),
             enabled: change.base.enabled,
             api_key: None,
+            image_input: MetadataPatch::from_option(change.image_input),
+            supported_thinking_efforts: MetadataPatch::from_option(
+                change.supported_thinking_efforts.clone(),
+            ),
+            default_thinking_effort: MetadataPatch::from_option(change.default_thinking_effort),
+            vendor_brand: MetadataPatch::from_option(change.vendor_brand),
         };
         let request = super::secret_json(builder(&route, "PUT"), &input)
             .map_err(|_| MetadataError::InvalidInput)?;
@@ -304,14 +335,32 @@ pub(crate) async fn write(input: Write) -> Result<(), WriteError> {
                 ROOT.to_owned(),
                 "POST",
                 201,
-                Some((v.name.clone(), v.protocol, v.model.clone(), v.enabled)),
+                Some((
+                    v.name.clone(),
+                    v.protocol,
+                    v.model.clone(),
+                    v.enabled,
+                    MetadataPatch::from_option(v.image_input),
+                    MetadataPatch::from_option(v.supported_thinking_efforts.clone()),
+                    MetadataPatch::from_option(v.default_thinking_effort),
+                    MetadataPatch::from_option(v.vendor_brand),
+                )),
                 None,
             ),
             Write::Update(id, v) => (
                 path(id).map_err(|_| WriteError::InvalidInput)?,
                 "PUT",
                 200,
-                Some((v.name.clone(), v.protocol, v.model.clone(), v.enabled)),
+                Some((
+                    v.name.clone(),
+                    v.protocol,
+                    v.model.clone(),
+                    v.enabled,
+                    v.image_input,
+                    v.supported_thinking_efforts.clone(),
+                    v.default_thinking_effort,
+                    v.vendor_brand,
+                )),
                 Some((id.clone(), v.expected_revision)),
             ),
             Write::Delete(id, v) => (
@@ -339,13 +388,47 @@ pub(crate) async fn write(input: Write) -> Result<(), WriteError> {
             }
             return Err(write_failure(response.status(), ""));
         }
-        if let Some((name, protocol, model, enabled)) = expected {
+        if let Some((
+            name,
+            protocol,
+            model,
+            enabled,
+            image_input,
+            supported_thinking_efforts,
+            default_thinking_effort,
+            vendor_brand,
+        )) = expected
+        {
             let row: ModelConnection = decode(response).await.map_err(|_| WriteError::Unknown)?;
             validate_row(&row).map_err(|_| WriteError::Unknown)?;
+            let patch_matches = |patch: &MetadataPatch<bool>, actual: &Option<bool>| match patch {
+                MetadataPatch::Preserve => true,
+                MetadataPatch::Clear => actual.is_none(),
+                MetadataPatch::Set(exp) => actual.as_ref() == Some(exp),
+            };
+            let efforts_ok = match &supported_thinking_efforts {
+                MetadataPatch::Preserve => true,
+                MetadataPatch::Clear => row.supported_thinking_efforts.is_none(),
+                MetadataPatch::Set(exp) => row.supported_thinking_efforts.as_ref() == Some(exp),
+            };
+            let default_ok = match &default_thinking_effort {
+                MetadataPatch::Preserve => true,
+                MetadataPatch::Clear => row.default_thinking_effort.is_none(),
+                MetadataPatch::Set(exp) => row.default_thinking_effort.as_ref() == Some(exp),
+            };
+            let brand_ok = match &vendor_brand {
+                MetadataPatch::Preserve => true,
+                MetadataPatch::Clear => row.vendor_brand.is_none(),
+                MetadataPatch::Set(exp) => row.vendor_brand.as_ref() == Some(exp),
+            };
             if row.name != name
                 || row.protocol != protocol
                 || row.model != model
                 || row.enabled != enabled
+                || !patch_matches(&image_input, &row.image_input)
+                || !efforts_ok
+                || !default_ok
+                || !brand_ok
                 || !row.has_credential
                 || prior.is_some_and(|(id, revision)| row.id != id || row.revision <= revision)
             {
@@ -441,21 +524,58 @@ mod tests {
             created_at: time::OffsetDateTime::UNIX_EPOCH,
             updated_at: time::OffsetDateTime::UNIX_EPOCH,
             last_probe: None,
+            image_input: None,
+            supported_thinking_efforts: None,
+            default_thinking_effort: None,
+            vendor_brand: None,
         }
     }
 
     #[test]
     fn metadata_ack_binds_exact_revision_and_every_unchanged_sensitive_field() {
         let base = row(1);
+        let later = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(5);
+        // Name-only change preserves created_at strictly.
+        let name_only = MetadataChange {
+            base: base.clone(),
+            name: "New label".into(),
+            model: base.model.clone(),
+            image_input: None,
+            supported_thinking_efforts: None,
+            default_thinking_effort: None,
+            vendor_brand: None,
+        };
+        let good_name = ModelConnection {
+            name: name_only.name.clone(),
+            revision: 2,
+            updated_at: later,
+            ..base.clone()
+        };
+        assert!(validate_metadata_ack(&name_only, &good_name));
+        assert!(!validate_metadata_ack(
+            &name_only,
+            &ModelConnection {
+                created_at: later,
+                ..good_name.clone()
+            }
+        ));
+
+        // Model-id change creates a new incarnation timestamp (created_at == updated_at >= base.created_at).
         let change = MetadataChange {
             base: base.clone(),
             name: "New label".into(),
             model: "new-model".into(),
+            image_input: None,
+            supported_thinking_efforts: None,
+            default_thinking_effort: None,
+            vendor_brand: None,
         };
         let good = ModelConnection {
             name: change.name.clone(),
             model: change.model.clone(),
             revision: 2,
+            created_at: later,
+            updated_at: later,
             ..base.clone()
         };
         assert!(validate_metadata_ack(&change, &good));
@@ -485,7 +605,13 @@ mod tests {
                 ..good.clone()
             },
             ModelConnection {
+                created_at: time::OffsetDateTime::UNIX_EPOCH - time::Duration::seconds(1),
+                updated_at: time::OffsetDateTime::UNIX_EPOCH - time::Duration::seconds(1),
+                ..good.clone()
+            },
+            ModelConnection {
                 created_at: time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1),
+                updated_at: later,
                 ..good.clone()
             },
         ] {

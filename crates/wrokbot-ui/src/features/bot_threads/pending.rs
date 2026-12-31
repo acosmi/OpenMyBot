@@ -389,6 +389,7 @@ mod tests {
             )
             .expect("catalog selection assembles"),
             artifact_refs: Vec::new(),
+            thinking_effort: None,
         }
     }
 

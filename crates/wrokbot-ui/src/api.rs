@@ -1320,11 +1320,13 @@ pub async fn begin_thread_run_with_skills(
         message,
         selected_skill_slugs,
         None,
+        None,
     )
     .await
 }
 
-/// Begin a run with ordered skills and one explicitly frozen v1 model connection revision.
+/// Begin a run with ordered skills, optional v1 model connection revision, and optional effort.
+#[allow(clippy::too_many_arguments)]
 pub async fn begin_thread_run_with_skills_and_model(
     thread_id: &ThreadId,
     agent_id: &BotId,
@@ -1333,6 +1335,7 @@ pub async fn begin_thread_run_with_skills_and_model(
     message: &str,
     selected_skill_slugs: &[String],
     model_selection: Option<&openmybot_contracts::model_connections::RunModelSelection>,
+    thinking_effort: Option<openmybot_contracts::thinking_effort::ThinkingEffort>,
 ) -> Result<ThreadRunStarted, ApiError> {
     if !openmybot_contracts::command::valid_selected_skill_slugs(selected_skill_slugs) {
         return Err(ApiError::InvalidResponse);
@@ -1358,6 +1361,7 @@ pub async fn begin_thread_run_with_skills_and_model(
                 message: message.to_owned(),
                 selected_skill_slugs: selected_skill_slugs.to_vec(),
                 artifact_refs: Vec::new(),
+                thinking_effort,
             })
             .map_err(|_| ApiError::InvalidResponse)?;
         let response = Request::send(request).await?;
@@ -1386,6 +1390,7 @@ pub async fn begin_thread_run_with_skills_and_model(
             message,
             selected_skill_slugs,
             model_selection,
+            thinking_effort,
         );
         Err(ApiError::Unavailable)
     }
@@ -1393,6 +1398,7 @@ pub async fn begin_thread_run_with_skills_and_model(
 
 /// Begin a channel run with ordered skills and one explicitly frozen v2 model selection on the
 /// unified `POST /api/threads/{thread_id}/runs` route (`spec revision R489`).
+#[allow(clippy::too_many_arguments)]
 pub async fn begin_thread_run_v2(
     thread_id: &ThreadId,
     agent_id: &BotId,
@@ -1401,6 +1407,7 @@ pub async fn begin_thread_run_v2(
     message: &str,
     selected_skill_slugs: &[String],
     model_selection: &RunModelSelectionV2,
+    thinking_effort: Option<openmybot_contracts::thinking_effort::ThinkingEffort>,
 ) -> Result<ThreadRunStarted, ApiError> {
     if !openmybot_contracts::command::valid_selected_skill_slugs(selected_skill_slugs) {
         return Err(ApiError::InvalidResponse);
@@ -1423,6 +1430,7 @@ pub async fn begin_thread_run_v2(
                 message: message.to_owned(),
                 selected_skill_slugs: selected_skill_slugs.to_vec(),
                 artifact_refs: Vec::new(),
+                thinking_effort,
             })
             .map_err(|_| ApiError::InvalidResponse)?;
         let response = Request::send(request).await?;
@@ -1451,6 +1459,7 @@ pub async fn begin_thread_run_v2(
             message,
             selected_skill_slugs,
             model_selection,
+            thinking_effort,
         );
         Err(ApiError::Unavailable)
     }
@@ -2604,6 +2613,49 @@ fn sdk_gateway_window_continue_pref_path(connection_id: &str) -> Result<String, 
     }
     Ok(format!(
         "/api/me/sdk-gateway-connections/{connection_id}/window-continue-pref"
+    ))
+}
+
+/// Read one ready account bridge connection's usage summary without refreshing credentials (`Gap #6`).
+pub async fn get_account_bridge_usage_summary(
+    connection_id: &str,
+) -> Result<openmybot_contracts::account_bridge::AccountBridgeUsageSummaryResponse, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) {
+        return Err(ApiError::NotSubmitted);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::api::request::Request;
+
+        let path = account_bridge_usage_summary_path(connection_id)?;
+        let response = Request::send(Request::get(&path)).await?;
+        if response.status() != 200 {
+            return Err(command_response_error(&response).await);
+        }
+        let summary = crate::api::request::Request::decode::<
+            openmybot_contracts::account_bridge::AccountBridgeUsageSummaryResponse,
+        >(&response)
+        .await
+        .map_err(|_| ApiError::InvalidResponse)?;
+        if !summary.is_valid() || !summary.connection_id.eq_ignore_ascii_case(connection_id) {
+            return Err(ApiError::InvalidResponse);
+        }
+        Ok(summary)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = connection_id;
+        Err(ApiError::Unavailable)
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn account_bridge_usage_summary_path(connection_id: &str) -> Result<String, ApiError> {
+    if !valid_sdk_gateway_uuid(connection_id) {
+        return Err(ApiError::InvalidResponse);
+    }
+    Ok(format!(
+        "/api/me/account-bridge-connections/{connection_id}/usage-summary"
     ))
 }
 
@@ -7198,6 +7250,12 @@ mod tests {
             format!("/api/me/sdk-gateway-connections/{uuid}/window-continue-pref")
         );
         assert!(sdk_gateway_window_continue_pref_path("not-a-uuid").is_err());
+        assert_eq!(
+            account_bridge_usage_summary_path(uuid).unwrap(),
+            format!("/api/me/account-bridge-connections/{uuid}/usage-summary")
+        );
+        assert!(account_bridge_usage_summary_path("../escape").is_err());
+        assert!(account_bridge_usage_summary_path("not-a-uuid").is_err());
         assert_eq!(
             custom_model_catalog_path(None).unwrap(),
             "/api/me/custom-model-catalog"

@@ -628,6 +628,7 @@ impl LocalFixture {
                 thread_id: ThreadIdentity::new(auth.deployment()).mint_from_entropy([9; 16]),
                 run_id: RunId::new("actual/local-lifecycle-run"), bot_id: BotId::new("desktop-assistant"),
                 anchor: ThreadRunAnchor::DirectBot, message: "small actual local Begin".to_owned(), selected_skill_slugs: Vec::new(), model_selection: None,
+                thinking_effort: None,
             };
             require(matches!(prepared.application().execute(auth.clone(), AppCommand::BeginThreadRun(begin.clone())).await.map_err(|error| error.to_string())?, AppReply::ThreadRunStarted(_)), "actual Local Begin did not return its durable receipt")?;
             // The real Local runtime settles this provider-less Run in its own Run-locked

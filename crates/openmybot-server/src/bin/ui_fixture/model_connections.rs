@@ -76,6 +76,10 @@ impl FixtureModelConnections {
             created_at: now,
             updated_at: now,
             last_probe: None,
+            image_input: None,
+            supported_thinking_efforts: None,
+            default_thinking_effort: None,
+            vendor_brand: None,
         };
         Self {
             deployment: DeploymentId::new(super::FIXTURE_DEPLOYMENT),
@@ -196,7 +200,10 @@ mod tests {
     use super::*;
     use openmybot_application::{ApplicationService, OpenMyBotApplication};
     use openmybot_contracts::{
-        auth::AuthGeneration, command::AppCommand, error::AppError, model_connections::ModelApiKey,
+        auth::AuthGeneration,
+        command::AppCommand,
+        error::AppError,
+        model_connections::{MetadataPatch, ModelApiKey},
     };
     use zeroize::Zeroizing;
 
@@ -260,6 +267,10 @@ mod tests {
             },
             enabled: true,
             api_key: synthetic_key(),
+            image_input: None,
+            supported_thinking_efforts: None,
+            default_thinking_effort: None,
+            vendor_brand: None,
         }
     }
 
@@ -272,6 +283,10 @@ mod tests {
             model: "test-only-model".to_owned(),
             enabled: true,
             api_key: replace_key.then(synthetic_key),
+            image_input: MetadataPatch::Preserve,
+            supported_thinking_efforts: MetadataPatch::Preserve,
+            default_thinking_effort: MetadataPatch::Preserve,
+            vendor_brand: MetadataPatch::Preserve,
         }
     }
 

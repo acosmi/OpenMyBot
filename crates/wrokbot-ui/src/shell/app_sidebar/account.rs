@@ -7,8 +7,13 @@
 //! user opens the popover (zero background polling). Server mode renders `CurrentUser`.
 
 use leptos::prelude::*;
+#[cfg(target_arch = "wasm32")]
+use openmybot_contracts::account_bridge::AccountBridgeUsageState;
+use openmybot_contracts::account_bridge::{
+    AccountBridgeConnection, AccountBridgeConnectionState, AccountBridgeUsageSummaryResponse,
+};
 use openmybot_contracts::people::CurrentUser;
-use openmybot_contracts::runtime_capabilities::RuntimeCapabilityId;
+use openmybot_contracts::runtime_capabilities::{RuntimeCapabilityEntry, RuntimeCapabilityId};
 #[cfg(any(target_arch = "wasm32", test))]
 use openmybot_contracts::sdk_gateway_login::{
     SdkGatewayConnectionState, SdkGatewayConnectionSummary, SdkGatewayLogin, SdkGatewayLoginState,
@@ -20,10 +25,10 @@ use openmybot_contracts::sdk_gateway_model_catalog::SdkGatewayQuotaSummaryRespon
 use crate::api::desktop_transport::is_tauri_host;
 #[cfg(target_arch = "wasm32")]
 use crate::api::{
-    begin_sdk_gateway_login, cancel_sdk_gateway_login, get_sdk_gateway_login,
-    get_sdk_gateway_quota_summary, list_sdk_gateway_connections, load_current_user,
-    load_session_status, require_admin_status, set_sdk_gateway_window_continue_preference,
-    sign_out_current_session,
+    begin_sdk_gateway_login, cancel_sdk_gateway_login, get_account_bridge_usage_summary,
+    get_sdk_gateway_login, get_sdk_gateway_quota_summary, list_account_bridge_connections,
+    list_sdk_gateway_connections, load_current_user, load_session_status, require_admin_status,
+    set_sdk_gateway_window_continue_preference, sign_out_current_session,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::features::settings::models::sdk_gateway::{
@@ -31,7 +36,7 @@ use crate::features::settings::models::sdk_gateway::{
     format_short_reset_time, install_login_resume_wake, poll_step_decision,
     quota_remaining_percent, trigger_sdk_gateway_prewarm,
 };
-use crate::i18n::{t, t_string, use_i18n};
+use crate::i18n::{Locale, t, t_string, td_string, use_i18n};
 use crate::icons::Icon;
 use crate::local_confirmation::{LocalConfirmationControl, account_menu_shows_local_confirmation};
 use crate::preferences::{PreferenceSaveStatus, use_ui_preferences};
@@ -41,9 +46,10 @@ use crate::primitives::{
     Avatar, AvatarSize, Button, ButtonSize, ButtonVariant, IconSize, IconView, Notice,
     NoticePresentation, NoticeTone, Theme,
 };
-use crate::runtime_capabilities::RuntimeCapabilitiesDirectory;
-#[cfg(target_arch = "wasm32")]
-use crate::runtime_capabilities::{SourceSurfacePolicy, source_surface_policy};
+use crate::runtime_capabilities::{
+    RuntimeCapabilitiesDirectory, RuntimeCapabilitiesStatus, SourceSurfacePolicy,
+    source_surface_policy,
+};
 
 /// Mount-scoped account and admin visibility projection owned by `AppLayout`.
 #[derive(Clone, Copy)]
@@ -96,11 +102,17 @@ impl ShellAccount {
         let model_pref = use_context::<
             crate::features::channels::composer::model_preference::ModelPreferenceControl,
         >();
+        let effort_pref = use_context::<
+            crate::features::channels::composer::model_preference::ThinkingEffortControl,
+        >();
         #[cfg(target_arch = "wasm32")]
         leptos::task::spawn_local_scoped_with_cancellation(async move {
             match sign_out_current_session().await {
                 Ok(()) => {
                     if let Some(pref) = model_pref {
+                        pref.clear_stored();
+                    }
+                    if let Some(pref) = effort_pref {
                         pref.clear_stored();
                     }
                     if let Some(window) = web_sys::window() {
@@ -115,7 +127,7 @@ impl ShellAccount {
         });
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = model_pref;
+            let _ = (model_pref, effort_pref);
             self.sign_out_pending.set(false);
             self.sign_out_error.set(true);
         }
@@ -283,8 +295,8 @@ pub(crate) fn reconcile_toggle_unconfirmed(
 
 /// Reusable emerald circular progress ring shared by Account Popover v2 (`D9`) and
 /// Model Picker Usage Flyout (`D7`).
+#[cfg(target_arch = "wasm32")]
 #[component]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code, unused_variables))]
 pub(crate) fn QuotaRing(percent: u32) -> impl IntoView {
     let clamped = percent.min(100);
     // Circle r=6 => circumference ≈ 37.699
@@ -322,11 +334,252 @@ pub(crate) fn QuotaRing(percent: u32) -> impl IntoView {
     }
 }
 
+/// Shared non-generic display row for circular progress ring usage lists (`A-8`, `B-4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UsageRingRow {
+    pub(crate) label: String,
+    pub(crate) remaining_pct: Option<u32>,
+    pub(crate) reset_text: Option<String>,
+}
+
+/// Convert basis points (`0..=10_000`) to a rounded integer percentage (`0..=100`).
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[must_use]
+pub(crate) fn bps_to_remaining_pct(bps: u32) -> u32 {
+    ((bps.min(10_000) + 50) / 100).min(100)
+}
+
+/// True iff third-party account usage routes are reachable and interactive on this host (`B-4`).
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[must_use]
+pub(crate) fn account_bridge_usage_allowed(
+    is_tauri: bool,
+    caps_status: RuntimeCapabilitiesStatus,
+    entry: Option<RuntimeCapabilityEntry>,
+) -> bool {
+    is_tauri
+        && matches!(
+            source_surface_policy(caps_status, entry),
+            SourceSurfacePolicy::Interactive { .. }
+        )
+}
+
+/// True iff an account bridge connection is ready and operable for read-only usage queries.
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[must_use]
+pub(crate) fn account_bridge_connection_operable(conn: &AccountBridgeConnection) -> bool {
+    conn.state == AccountBridgeConnectionState::Ready && conn.enabled && !conn.needs_login
+}
+
+/// Resolve the exact target account bridge connection without silent cross-connection fallback.
+///
+/// If `selected_connection_id` is provided, only that exact connection is allowed (returning
+/// `Err(Some(name))` or `Err(None)` if missing/inoperable). When no connection is explicitly
+/// selected, picks the first operable connection matching `fallback_connection_ids`.
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) fn resolve_bridge_usage_target<'a>(
+    connections: &'a [AccountBridgeConnection],
+    selected_connection_id: Option<&str>,
+    fallback_connection_ids: &[&str],
+) -> Result<&'a AccountBridgeConnection, Option<&'a str>> {
+    if let Some(id) = selected_connection_id {
+        let matched = connections.iter().find(|c| c.id.eq_ignore_ascii_case(id));
+        return match matched {
+            Some(conn) if account_bridge_connection_operable(conn) => Ok(conn),
+            Some(conn) => Err(Some(conn.name.as_str())),
+            None => Err(None),
+        };
+    }
+    for id in fallback_connection_ids {
+        if let Some(conn) = connections
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(id) && account_bridge_connection_operable(c))
+        {
+            return Ok(conn);
+        }
+    }
+    Err(None)
+}
+
+/// Project SDK gateway quota summary into shared [`UsageRingRow`] entries (`A-8`).
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn gateway_summary_rows(
+    locale: Locale,
+    summary: &SdkGatewayQuotaSummaryResponse,
+    now_ms: f64,
+    windows_first: bool,
+) -> Vec<UsageRingRow> {
+    let mut pools = Vec::new();
+    if let Some(pool) = &summary.subscription_pool {
+        pools.push(UsageRingRow {
+            label: td_string!(locale, models.quota_compact_pool).to_owned(),
+            remaining_pct: quota_remaining_percent(pool.used, pool.quota),
+            reset_text: None,
+        });
+    }
+    if let Some(pool) = &summary.free_pool {
+        pools.push(UsageRingRow {
+            label: td_string!(locale, models.gateway_quota_free_pool).to_owned(),
+            remaining_pct: quota_remaining_percent(pool.used, pool.quota),
+            reset_text: None,
+        });
+    }
+    let mut windows = Vec::new();
+    if let Some(limits) = &summary.window_limits {
+        for limit in limits {
+            let label = match limit.kind.as_str() {
+                "FIVE_HOUR" => td_string!(locale, models.quota_compact_five_hour).to_owned(),
+                "WEEKLY" => td_string!(locale, models.quota_compact_weekly).to_owned(),
+                other => other.to_owned(),
+            };
+            let reset_text = limit
+                .reset_at
+                .as_deref()
+                .and_then(|ts| format_short_reset_time(locale, ts, now_ms));
+            windows.push(UsageRingRow {
+                label,
+                remaining_pct: quota_remaining_percent(limit.used_credits, limit.limit_credits),
+                reset_text,
+            });
+        }
+    }
+    if windows_first {
+        windows.extend(pools);
+        windows
+    } else {
+        pools.extend(windows);
+        pools
+    }
+}
+
+/// Project an account bridge usage summary into shared [`UsageRingRow`] entries (`B-4`).
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) fn bridge_summary_rows(
+    locale: Locale,
+    summary: &AccountBridgeUsageSummaryResponse,
+    now_ms: f64,
+) -> Vec<UsageRingRow> {
+    let format_reset = |ts: &str| {
+        #[cfg(target_arch = "wasm32")]
+        {
+            format_short_reset_time(locale, ts, now_ms)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (locale, now_ms);
+            Some(ts.to_owned())
+        }
+    };
+    if !summary.windows.is_empty() {
+        return summary
+            .windows
+            .iter()
+            .map(|w| UsageRingRow {
+                label: w.label.clone(),
+                remaining_pct: w.remaining_bps.map(bps_to_remaining_pct),
+                reset_text: w.resets_at.as_deref().and_then(format_reset),
+            })
+            .collect();
+    }
+    if summary.remaining_bps.is_some()
+        || summary.limiting_window_label.is_some()
+        || summary.resets_at.is_some()
+    {
+        return vec![UsageRingRow {
+            label: summary
+                .limiting_window_label
+                .clone()
+                .unwrap_or_else(|| td_string!(locale, models.picker_usage_title).to_owned()),
+            remaining_pct: summary.remaining_bps.map(bps_to_remaining_pct),
+            reset_text: summary.resets_at.as_deref().and_then(format_reset),
+        }];
+    }
+    Vec::new()
+}
+
+/// Shared non-generic renderer for circular progress ring usage rows (`A-8`).
+#[inline(never)]
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn render_usage_ring_rows(
+    i18n: leptos_i18n::I18nContext<Locale>,
+    rows: Vec<UsageRingRow>,
+    verbose_remaining: bool,
+) -> AnyView {
+    view! {
+        <div class="ob-picker-usage-list">
+            {rows.into_iter().map(|row| {
+                view! {
+                    <div class="ob-qr-ring-row">
+                        <div class="ob-qr-ring-copy">
+                            <span class="ob-qr-ring-label">{row.label}</span>
+                            {row.reset_text.map(|ts| view! { <span class="ob-qr-ring-reset">{ts}</span> })}
+                        </div>
+                        {row.remaining_pct.map(|pct| view! {
+                            <div class="ob-qr-ring-val">
+                                <span>{move || if verbose_remaining {
+                                    t!(i18n, models.picker_remaining_pct, pct = pct).into_any()
+                                } else {
+                                    format!("{pct}%").into_any()
+                                }}</span>
+                                <QuotaRing percent=pct />
+                            </div>
+                        })}
+                    </div>
+                }
+            }).collect_view()}
+        </div>
+    }
+    .into_any()
+}
+
+/// Shared non-generic renderer for account bridge usage summary state and windows (`B-4`).
+#[inline(never)]
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn render_bridge_usage_body(
+    i18n: leptos_i18n::I18nContext<Locale>,
+    summary: &AccountBridgeUsageSummaryResponse,
+    now_ms: f64,
+) -> AnyView {
+    let locale = i18n.get_locale();
+    let status_note = match summary.state {
+        AccountBridgeUsageState::Available => None,
+        AccountBridgeUsageState::Unsupported => Some((
+            NoticeTone::Status,
+            td_string!(locale, models.bridge_usage_unsupported),
+        )),
+        AccountBridgeUsageState::Cooldown => Some((
+            NoticeTone::Caution,
+            td_string!(locale, models.bridge_usage_cooldown),
+        )),
+        AccountBridgeUsageState::Exhausted => Some((
+            NoticeTone::Caution,
+            td_string!(locale, models.bridge_usage_exhausted),
+        )),
+        AccountBridgeUsageState::Unknown => Some((
+            NoticeTone::Caution,
+            if summary.reason_code.as_deref() == Some("credential_refresh_required") {
+                td_string!(locale, models.bridge_usage_refresh_required)
+            } else {
+                td_string!(locale, models.bridge_usage_unknown)
+            },
+        )),
+    };
+    let rows = bridge_summary_rows(locale, summary, now_ms);
+    let has_rows = !rows.is_empty();
+    view! {
+        {status_note.map(|(tone, text)| view! {
+            <Notice tone=tone presentation=NoticePresentation::Inline>{text}</Notice>
+        })}
+        {has_rows.then(|| render_usage_ring_rows(i18n, rows, false))}
+    }
+    .into_any()
+}
+
 #[cfg(target_arch = "wasm32")]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn render_compact_account_quota(
-    i18n: leptos_i18n::I18nContext<crate::i18n::Locale>,
+    i18n: leptos_i18n::I18nContext<Locale>,
     summary: &SdkGatewayQuotaSummaryResponse,
     fetched_at_ms: f64,
     toggle_busy: RwSignal<bool>,
@@ -336,65 +589,11 @@ fn render_compact_account_quota(
     on_refresh: UnsyncCallback<()>,
 ) -> AnyView {
     let locale = i18n.get_locale();
-    let now_ms = js_sys::Date::now();
-    let mut rows = Vec::<(String, Option<u32>, Option<String>)>::new();
-    if let Some(pool) = &summary.subscription_pool {
-        rows.push((
-            crate::i18n::td_string!(locale, models.quota_compact_pool).to_owned(),
-            quota_remaining_percent(pool.used, pool.quota),
-            None,
-        ));
-    }
-    if let Some(pool) = &summary.free_pool {
-        rows.push((
-            crate::i18n::td_string!(locale, models.gateway_quota_free_pool).to_owned(),
-            quota_remaining_percent(pool.used, pool.quota),
-            None,
-        ));
-    }
-    if let Some(limits) = &summary.window_limits {
-        for limit in limits {
-            let label = match limit.kind.as_str() {
-                "FIVE_HOUR" => {
-                    crate::i18n::td_string!(locale, models.quota_compact_five_hour).to_owned()
-                }
-                "WEEKLY" => crate::i18n::td_string!(locale, models.quota_compact_weekly).to_owned(),
-                other => other.to_owned(),
-            };
-            let reset = limit
-                .reset_at
-                .as_deref()
-                .and_then(|ts| format_short_reset_time(locale, ts, now_ms));
-            rows.push((
-                label,
-                quota_remaining_percent(limit.used_credits, limit.limit_credits),
-                reset,
-            ));
-        }
-    }
+    let rows = gateway_summary_rows(locale, summary, js_sys::Date::now(), false);
     let continue_pref = summary.window_five_hour_continue_enabled;
     let updated_hms = format_local_hms(fetched_at_ms);
     let has_rows = !rows.is_empty();
-    let rows_view = rows
-        .into_iter()
-        .map(|(label, remaining, reset)| {
-            let pct_text = remaining.map(|pct| format!("{pct}%"));
-            view! {
-                <div class="ob-qr-ring-row">
-                    <div class="ob-qr-ring-copy">
-                        <span class="ob-qr-ring-label">{label}</span>
-                        {reset.map(|ts| view! { <span class="ob-qr-ring-reset">{ts}</span> })}
-                    </div>
-                    {remaining.map(|pct| view! {
-                        <div class="ob-qr-ring-val">
-                            <span>{pct_text.unwrap_or_default()}</span>
-                            <QuotaRing percent=pct />
-                        </div>
-                    })}
-                </div>
-            }
-        })
-        .collect_view();
+    let rows_view = has_rows.then(|| render_usage_ring_rows(i18n, rows, false));
     let toggle_view = continue_pref.map(|enabled| {
         view! {
             <div class="ob-qt">
@@ -434,7 +633,7 @@ fn render_compact_account_quota(
                     <IconView icon=Icon::RefreshCw size=IconSize::Inline />
                 </button>
             </div>
-            {has_rows.then_some(rows_view)}
+            {rows_view}
             {toggle_view}
             <Show when=move || toggle_unconfirmed.get()>
                 <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
@@ -519,6 +718,18 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
     #[cfg(target_arch = "wasm32")]
     let gateway_connections = RwSignal::new(Vec::<SdkGatewayConnectionSummary>::new());
     #[cfg(target_arch = "wasm32")]
+    let bridge_connections = RwSignal::new(Vec::<AccountBridgeConnection>::new());
+    #[cfg(target_arch = "wasm32")]
+    let selected_bridge_id = RwSignal::new(None::<String>);
+    #[cfg(target_arch = "wasm32")]
+    let bridge_usage_loading = RwSignal::new(false);
+    #[cfg(target_arch = "wasm32")]
+    let bridge_usage_error = RwSignal::new(false);
+    #[cfg(target_arch = "wasm32")]
+    let bridge_usage_summary = RwSignal::new(None::<AccountBridgeUsageSummaryResponse>);
+    #[cfg(target_arch = "wasm32")]
+    let bridge_usage_epoch = RwSignal::new(0_u64);
+    #[cfg(target_arch = "wasm32")]
     let quota_state = RwSignal::new(CardQuotaState::Idle);
     #[cfg(target_arch = "wasm32")]
     let quota_scope = RwSignal::new(None::<QuotaCacheScope>);
@@ -562,6 +773,7 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
         poll_gate.reset();
         quota_epoch.try_update(|epoch| *epoch = epoch.saturating_add(1));
         toggle_epoch.try_update(|epoch| *epoch = epoch.saturating_add(1));
+        bridge_usage_epoch.try_update(|epoch| *epoch = epoch.saturating_add(1));
     });
 
     #[cfg(target_arch = "wasm32")]
@@ -641,6 +853,91 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
     }
 
     #[cfg(target_arch = "wasm32")]
+    let bridge_interactive = Signal::derive(move || {
+        caps.is_some_and(|dir| {
+            account_bridge_usage_allowed(
+                desktop,
+                dir.status.get(),
+                dir.entry(RuntimeCapabilityId::ModelAccountBridge),
+            )
+        })
+    });
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let bridge_read_epoch = RwSignal::new(0_u64);
+        Effect::new(move |_| {
+            let interactive = bridge_interactive.get();
+            let _principal = account
+                .current_user
+                .get()
+                .map(|u| u.id.as_str().to_owned())
+                .unwrap_or_default();
+            let _catalog_epoch = caps.map_or(0, |dir| dir.v2_catalog_epoch.get());
+            bridge_usage_epoch.update(|e| *e = e.saturating_add(1));
+            bridge_usage_loading.set(false);
+            bridge_usage_error.set(false);
+            bridge_usage_summary.set(None);
+            if !interactive {
+                bridge_connections.set(Vec::new());
+                selected_bridge_id.set(None);
+                return;
+            }
+            let epoch = bridge_read_epoch.get_untracked().saturating_add(1);
+            bridge_read_epoch.set(epoch);
+            leptos::task::spawn_local_scoped_with_cancellation(async move {
+                if let Ok(list) = list_account_bridge_connections().await
+                    && bridge_read_epoch.try_get_untracked() == Some(epoch)
+                {
+                    let prev_id = selected_bridge_id.get_untracked();
+                    let next_id = prev_id
+                        .filter(|id| list.connections.iter().any(|c| c.id == *id))
+                        .or_else(|| list.connections.first().map(|c| c.id.clone()));
+                    selected_bridge_id.set(next_id);
+                    bridge_connections.set(list.connections);
+                }
+            });
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    let refresh_bridge_usage = UnsyncCallback::new(move |()| {
+        if !bridge_interactive.get_untracked() {
+            return;
+        }
+        let target = bridge_connections.with_untracked(|rows| {
+            let sel = selected_bridge_id.get_untracked();
+            resolve_bridge_usage_target(rows, sel.as_deref(), &[])
+                .ok()
+                .map(|c| c.id.clone())
+        });
+        let Some(conn_id) = target else {
+            bridge_usage_summary.set(None);
+            bridge_usage_error.set(false);
+            bridge_usage_loading.set(false);
+            return;
+        };
+        let epoch = bridge_usage_epoch.get_untracked().saturating_add(1);
+        bridge_usage_epoch.set(epoch);
+        bridge_usage_loading.set(true);
+        bridge_usage_error.set(false);
+        leptos::task::spawn_local_scoped_with_cancellation(async move {
+            let result = get_account_bridge_usage_summary(&conn_id).await;
+            if bridge_usage_epoch.try_get_untracked() != Some(epoch) {
+                return;
+            }
+            bridge_usage_loading.set(false);
+            match result {
+                Ok(summary) => bridge_usage_summary.set(Some(summary)),
+                Err(_) => {
+                    bridge_usage_summary.set(None);
+                    bridge_usage_error.set(true);
+                }
+            }
+        });
+    });
+
+    #[cfg(target_arch = "wasm32")]
     let load_quota_on_open = move |event: leptos::ev::Event| {
         use wasm_bindgen::JsCast as _;
         if !desktop {
@@ -651,6 +948,8 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
             .and_then(|target| target.dyn_into::<web_sys::HtmlDetailsElement>().ok())
             .is_some_and(|details| details.open());
         if !opened {
+            bridge_usage_epoch.update(|e| *e = e.saturating_add(1));
+            bridge_usage_loading.set(false);
             return;
         }
         if login_notice.get_untracked() == Some(CardLoginNotice::ConfirmRefresh) {
@@ -1270,6 +1569,121 @@ pub(crate) fn AccountMenu(#[prop(optional)] compact_rail: bool) -> impl IntoView
                         }
                     }
                 }}
+                // Tier 2b: Independent third-party Account Bridge usage card (never mixed with Acosmi quota).
+                {#[cfg(target_arch = "wasm32")]
+                {
+                    move || {
+                        if !bridge_interactive.get() {
+                            return ().into_any();
+                        }
+                        let list = bridge_connections.get();
+                        if list.is_empty() {
+                            return ().into_any();
+                        }
+                        let sel_id = selected_bridge_id.get();
+                        let selected = sel_id
+                            .as_deref()
+                            .and_then(|id| list.iter().find(|c| c.id == id))
+                            .cloned();
+                        let operable = selected
+                            .as_ref()
+                            .is_some_and(account_bridge_connection_operable);
+                        let conn_label = selected
+                            .as_ref()
+                            .map(|c| c.name.clone())
+                            .unwrap_or_default();
+                        let show_switcher = list.len() > 1;
+                        view! {
+                            <div class="ob-account-quota">
+                                <div class="ob-quota-compact">
+                                    <div class="ob-qf">
+                                        <span class="ob-qf-title">{move || t!(i18n, models.account_bridge_source)}</span>
+                                        <span class="truncate">{conn_label}</span>
+                                        <button
+                                            type="button"
+                                            class="ob-picker-refresh"
+                                            aria-label=move || t_string!(i18n, models.picker_check_usage).to_owned()
+                                            title=move || t_string!(i18n, models.picker_check_usage).to_owned()
+                                            disabled=move || !operable || bridge_usage_loading.get()
+                                            on:click=move |_| refresh_bridge_usage.run(())
+                                        >
+                                            <IconView icon=Icon::RefreshCw size=IconSize::Inline />
+                                        </button>
+                                    </div>
+                                    {show_switcher.then(|| view! {
+                                        <div class="ob-compact-row-actions">
+                                            {list.into_iter().map(|conn| {
+                                                let cid = conn.id.clone();
+                                                let active = sel_id.as_deref() == Some(cid.as_str());
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class="ob-button"
+                                                        data-variant=if active { "primary" } else { "chip" }
+                                                        data-size="sm"
+                                                        aria-pressed=active.to_string()
+                                                        on:click=move |_| {
+                                                            if selected_bridge_id.get_untracked().as_deref() != Some(cid.as_str()) {
+                                                                selected_bridge_id.set(Some(cid.clone()));
+                                                                bridge_usage_epoch.update(|e| *e = e.saturating_add(1));
+                                                                bridge_usage_loading.set(false);
+                                                                bridge_usage_error.set(false);
+                                                                bridge_usage_summary.set(None);
+                                                            }
+                                                        }
+                                                    >
+                                                        {conn.name}
+                                                    </button>
+                                                }
+                                            }).collect_view()}
+                                        </div>
+                                    })}
+                                    {move || {
+                                        if !operable {
+                                            return view! {
+                                                <p class="text-xs text-fg-muted m-0">
+                                                    {move || t!(i18n, models.bridge_usage_unknown)}
+                                                </p>
+                                            }.into_any();
+                                        }
+                                        if bridge_usage_loading.get() {
+                                            return view! {
+                                                <p class="text-xs text-fg-muted m-0" role="status">
+                                                    {move || t!(i18n, common.loading)}
+                                                </p>
+                                            }.into_any();
+                                        }
+                                        if bridge_usage_error.get() {
+                                            return view! {
+                                                <Notice tone=NoticeTone::Caution presentation=NoticePresentation::Inline>
+                                                    {move || t!(i18n, models.gateway_quota_load_failed)}
+                                                </Notice>
+                                            }.into_any();
+                                        }
+                                        match bridge_usage_summary.get() {
+                                            Some(summary) => render_bridge_usage_body(
+                                                i18n,
+                                                &summary,
+                                                js_sys::Date::now(),
+                                            ),
+                                            None => view! {
+                                                <button
+                                                    type="button"
+                                                    class="ob-button"
+                                                    data-variant="chip"
+                                                    data-size="sm"
+                                                    on:click=move |_| refresh_bridge_usage.run(())
+                                                >
+                                                    {move || t!(i18n, models.picker_check_usage)}
+                                                </button>
+                                            }.into_any(),
+                                        }
+                                    }}
+                                </div>
+                            </div>
+                        }.into_any()
+                    }
+                }}
                 // Tier 3: Compact single-line 3-icon theme switcher (no locale form in popover)
                 <div class="ob-account-theme-row">
                     <span class="ob-account-theme-label">
@@ -1631,11 +2045,20 @@ mod tests {
 
     use super::{
         CardLoginNotice, CardQuotaState, QUOTA_SWR_WINDOW_MS, QuotaCacheScope,
+        account_bridge_usage_allowed, bps_to_remaining_pct, bridge_summary_rows,
         card_login_error_notice, card_login_refresh_notice, gateway_connection_operable,
         is_section_path, primary_gateway_connection, quota_state_on_open, quota_state_on_result,
-        reconcile_toggle_unconfirmed, should_clear_card_login_on_cancel, split_profile_summary,
+        reconcile_toggle_unconfirmed, resolve_bridge_usage_target,
+        should_clear_card_login_on_cancel, split_profile_summary,
     };
     use crate::api::ApiError;
+    use crate::i18n::Locale;
+    use crate::runtime_capabilities::RuntimeCapabilitiesStatus;
+    use openmybot_contracts::account_bridge::{
+        AccountBridgeConnection, AccountBridgeConnectionState, AccountBridgeUsageState,
+        AccountBridgeUsageSummaryResponse,
+    };
+    use openmybot_contracts::runtime_capabilities::{RuntimeCapabilityEntry, RuntimeCapabilityId};
     use openmybot_contracts::sdk_gateway_login::{SdkGatewayLogin, SdkGatewayLoginState};
     use openmybot_contracts::sdk_gateway_model_catalog::{
         SDK_GATEWAY_QUOTA_SUMMARY_SCHEMA_VERSION, SdkGatewayQuotaSummaryResponse,
@@ -1878,5 +2301,95 @@ mod tests {
             &scope,
             &Ok(make_summary(Some(false)))
         ));
+    }
+
+    #[test]
+    fn account_bridge_usage_helpers_guard_server_bps_and_no_silent_fallback() {
+        use openmybot_contracts::account_bridge::{
+            AccountBridgeConnector, AccountBridgeUsageWindow,
+        };
+        use openmybot_contracts::model_connections::ModelConnectionSource;
+        use openmybot_contracts::runtime_capabilities::{
+            RuntimeCapabilityReasonCode, RuntimeCapabilityState,
+        };
+
+        let ready_entry = RuntimeCapabilityEntry::try_new(
+            RuntimeCapabilityId::ModelAccountBridge,
+            RuntimeCapabilityState::Ready,
+            RuntimeCapabilityReasonCode::CurrentChecksAvailable,
+        )
+        .unwrap();
+        assert!(!account_bridge_usage_allowed(
+            false,
+            RuntimeCapabilitiesStatus::Ready,
+            Some(ready_entry)
+        ));
+        assert!(account_bridge_usage_allowed(
+            true,
+            RuntimeCapabilitiesStatus::Ready,
+            Some(ready_entry)
+        ));
+        assert_eq!(bps_to_remaining_pct(7235), 72);
+        assert_eq!(bps_to_remaining_pct(7250), 73);
+        assert_eq!(bps_to_remaining_pct(10_500), 100);
+
+        let conn_bad = AccountBridgeConnection {
+            id: "11234567-89ab-4def-8123-456789abcdef".to_owned(),
+            source: ModelConnectionSource::AccountBridge,
+            connector: AccountBridgeConnector::Openai,
+            name: "Expired A".to_owned(),
+            account_id: "a".to_owned(),
+            enabled: true,
+            revision: 1,
+            credential_generation: 1,
+            state: AccountBridgeConnectionState::AuthRequired,
+            needs_login: true,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        let conn_ok = AccountBridgeConnection {
+            id: "21234567-89ab-4def-8123-456789abcdef".to_owned(),
+            name: "Ready B".to_owned(),
+            state: AccountBridgeConnectionState::Ready,
+            needs_login: false,
+            ..conn_bad.clone()
+        };
+        let list = [conn_bad.clone(), conn_ok.clone()];
+        // Explicit selection of inoperable connection NEVER silently falls back to conn_ok.
+        assert_eq!(
+            resolve_bridge_usage_target(&list, Some(&conn_bad.id), &[&conn_ok.id]),
+            Err(Some("Expired A"))
+        );
+        assert_eq!(
+            resolve_bridge_usage_target(&list, Some(&conn_ok.id), &[]),
+            Ok(&conn_ok)
+        );
+        assert_eq!(
+            resolve_bridge_usage_target(&list, None, &[&conn_bad.id, &conn_ok.id]),
+            Ok(&conn_ok)
+        );
+
+        let summary = AccountBridgeUsageSummaryResponse {
+            schema_version: 1,
+            connection_id: conn_ok.id.clone(),
+            connector: AccountBridgeConnector::Openai,
+            state: AccountBridgeUsageState::Unknown,
+            reason_code: None,
+            remaining_bps: Some(5040),
+            limiting_window_label: Some("five_hour".to_owned()),
+            resets_at: None,
+            windows: vec![AccountBridgeUsageWindow {
+                label: "five_hour".to_owned(),
+                limit_decimal: None,
+                used_decimal: None,
+                remaining_bps: Some(5050),
+                resets_at: None,
+            }],
+            observed_at: "2026-12-30T15:00:00Z".to_owned(),
+        };
+        let rows = bridge_summary_rows(Locale::en, &summary, 0.0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "five_hour");
+        assert_eq!(rows[0].remaining_pct, Some(51));
     }
 }

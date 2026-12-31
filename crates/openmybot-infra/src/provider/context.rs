@@ -6,16 +6,18 @@ use async_trait::async_trait;
 use openmybot_application::{
     AgentContextError, AgentContextSource, AgentSamplingContext, ComponentAdministration,
     ComponentRuntimeScope, DisclosureInput, DisclosureOutput, DisclosureRunContext,
-    PassThroughDisclosurePolicy, ProviderMessage, ProviderMessageRole, ProviderRateCard,
-    ProviderRequest, ProviderRoute, ProviderToolCall, ProviderToolDefinition,
-    RemoteAguiAuthorization, RemoteAguiRoute, RunCostCap, RunExecutionLease,
-    SandboxedComponentAdministration, ToolCandidate, ToolDisclosurePolicy,
+    MAX_PROVIDER_REASONING_BLOCKS_PER_SAMPLING, PassThroughDisclosurePolicy, ProviderMessage,
+    ProviderMessageRole, ProviderRateCard, ProviderReasoningBlock, ProviderReasoningProtocol,
+    ProviderReasoningSource, ProviderRequest, ProviderRoute, ProviderToolCall,
+    ProviderToolDefinition, RemoteAguiAuthorization, RemoteAguiRoute, RunCostCap,
+    RunExecutionLease, SandboxedComponentAdministration, ToolCandidate, ToolDisclosurePolicy,
     format_granted_system_guidance,
 };
 use openmybot_contracts::components::{
     compiled_component_manifest, compiled_component_parameter_schema,
 };
 use openmybot_contracts::ids::{ActorId, BotId, DeploymentId, TenantId};
+use openmybot_contracts::thinking_effort::ThinkingEffort;
 use openmybot_domain::remote_callback::{RemoteRunAssertionSigner, RemoteRunScope, RemoteToolSet};
 use openmybot_domain::vault::{SecretKind, SecretPrincipal, ServiceId};
 use serde_json::Value;
@@ -758,9 +760,159 @@ impl PostgresAgentContextSource {
                 }
             });
         }
+        let thinking_effort = match client
+            .query_opt(
+                "SELECT deployment_id,tenant_id,thinking_effort \
+                 FROM openbot_internal.run_thinking_efforts WHERE run_id=$1",
+                &[&lease.run_id().as_str()],
+            )
+            .await
+            .map_err(|_| AgentContextError::Unavailable)?
+        {
+            None => None,
+            Some(row) => {
+                let dep: String =
+                    row.try_get("deployment_id")
+                        .map_err(|_| AgentContextError::Corrupt {
+                            field: "run_thinking_effort",
+                        })?;
+                let ten: String =
+                    row.try_get("tenant_id")
+                        .map_err(|_| AgentContextError::Corrupt {
+                            field: "run_thinking_effort",
+                        })?;
+                let raw: String =
+                    row.try_get("thinking_effort")
+                        .map_err(|_| AgentContextError::Corrupt {
+                            field: "run_thinking_effort",
+                        })?;
+                if dep != self.deployment.as_str() || ten != self.tenant.as_str() {
+                    return Err(AgentContextError::Corrupt {
+                        field: "run_thinking_effort",
+                    });
+                }
+                Some(
+                    ThinkingEffort::parse(&raw).ok_or(AgentContextError::Corrupt {
+                        field: "run_thinking_effort",
+                    })?,
+                )
+            }
+        };
+        let reasoning_rows = client
+            .query(
+                "SELECT deployment_id,tenant_id,sampling_index,block_order,provider_protocol, \
+                        model_id,block_kind,thinking_text,signature_or_data \
+                 FROM openbot_internal.run_sampling_reasoning_blocks \
+                 WHERE run_id=$1 ORDER BY sampling_index,block_order",
+                &[&lease.run_id().as_str()],
+            )
+            .await
+            .map_err(|_| AgentContextError::Unavailable)?;
+        let mut reasoning_by_sampling: BTreeMap<
+            u32,
+            Vec<(ProviderReasoningSource, ProviderReasoningBlock)>,
+        > = BTreeMap::new();
+        for row in reasoning_rows {
+            let dep: String =
+                row.try_get("deployment_id")
+                    .map_err(|_| AgentContextError::Corrupt {
+                        field: "sampling_reasoning_blocks",
+                    })?;
+            let ten: String = row
+                .try_get("tenant_id")
+                .map_err(|_| AgentContextError::Corrupt {
+                    field: "sampling_reasoning_blocks",
+                })?;
+            let s_idx_raw: i32 =
+                row.try_get("sampling_index")
+                    .map_err(|_| AgentContextError::Corrupt {
+                        field: "sampling_reasoning_blocks",
+                    })?;
+            let order_raw: i32 =
+                row.try_get("block_order")
+                    .map_err(|_| AgentContextError::Corrupt {
+                        field: "sampling_reasoning_blocks",
+                    })?;
+            let proto_raw: String =
+                row.try_get("provider_protocol")
+                    .map_err(|_| AgentContextError::Corrupt {
+                        field: "sampling_reasoning_blocks",
+                    })?;
+            let model_id: String =
+                row.try_get("model_id")
+                    .map_err(|_| AgentContextError::Corrupt {
+                        field: "sampling_reasoning_blocks",
+                    })?;
+            let kind: String =
+                row.try_get("block_kind")
+                    .map_err(|_| AgentContextError::Corrupt {
+                        field: "sampling_reasoning_blocks",
+                    })?;
+            let thinking_text: Option<String> =
+                row.try_get("thinking_text")
+                    .map_err(|_| AgentContextError::Corrupt {
+                        field: "sampling_reasoning_blocks",
+                    })?;
+            let sig_or_data: String =
+                row.try_get("signature_or_data")
+                    .map_err(|_| AgentContextError::Corrupt {
+                        field: "sampling_reasoning_blocks",
+                    })?;
+            let s_idx = u32::try_from(s_idx_raw).map_err(|_| AgentContextError::Corrupt {
+                field: "sampling_reasoning_blocks",
+            })?;
+            let order = usize::try_from(order_raw).map_err(|_| AgentContextError::Corrupt {
+                field: "sampling_reasoning_blocks",
+            })?;
+            if dep != self.deployment.as_str() || ten != self.tenant.as_str() {
+                return Err(AgentContextError::Corrupt {
+                    field: "sampling_reasoning_blocks",
+                });
+            }
+            let protocol =
+                ProviderReasoningProtocol::parse(&proto_raw).ok_or(AgentContextError::Corrupt {
+                    field: "sampling_reasoning_blocks",
+                })?;
+            let source = ProviderReasoningSource::new(protocol, model_id).ok_or(
+                AgentContextError::Corrupt {
+                    field: "sampling_reasoning_blocks",
+                },
+            )?;
+            let block = match (kind.as_str(), thinking_text) {
+                ("thinking", Some(thinking)) => {
+                    if openmybot_domain::content_governance::reasoning_plaintext_contains_secret(
+                        &thinking,
+                    ) {
+                        return Err(AgentContextError::Corrupt {
+                            field: "sampling_reasoning_blocks",
+                        });
+                    }
+                    ProviderReasoningBlock::thinking(thinking, sig_or_data)
+                }
+                ("redacted_thinking", None) => {
+                    ProviderReasoningBlock::redacted_thinking(sig_or_data)
+                }
+                _ => None,
+            }
+            .ok_or(AgentContextError::Corrupt {
+                field: "sampling_reasoning_blocks",
+            })?;
+            let entry = reasoning_by_sampling.entry(s_idx).or_default();
+            if entry.len() != order
+                || entry.len() >= MAX_PROVIDER_REASONING_BLOCKS_PER_SAMPLING
+                || entry
+                    .first()
+                    .is_some_and(|(first_src, _)| first_src != &source)
+            {
+                return Err(AgentContextError::Corrupt {
+                    field: "sampling_reasoning_blocks",
+                });
+            }
+            entry.push((source, block));
+        }
         let rows = client
             .query(
-                "SELECT role,content FROM public.messages WHERE thread_id=$1 ORDER BY seq",
+                "SELECT role,content,run_id FROM public.messages WHERE thread_id=$1 ORDER BY seq",
                 &[&lease.thread_id().as_str()],
             )
             .await
@@ -781,9 +933,25 @@ impl PostgresAgentContextSource {
         })? {
             return Err(AgentContextError::Stale);
         }
+        struct PendingSamplingGroup {
+            sampling_index: u32,
+            assistant: ProviderMessage,
+            tools: Vec<ProviderMessage>,
+        }
+        fn flush_sampling_group(
+            open: &mut Option<PendingSamplingGroup>,
+            out: &mut Vec<ProviderMessage>,
+        ) {
+            if let Some(group) = open.take() {
+                out.push(group.assistant);
+                out.extend(group.tools);
+            }
+        }
         let mut history_messages = Vec::with_capacity(rows.len());
         let mut history_bytes = 0_usize;
         let mut pending_tool_calls = BTreeMap::<String, String>::new();
+        let mut last_current_sampling: Option<u32> = None;
+        let mut open_group: Option<PendingSamplingGroup> = None;
         for row in rows {
             let role: String = row
                 .try_get("role")
@@ -791,6 +959,10 @@ impl PostgresAgentContextSource {
             let content: Value = row
                 .try_get("content")
                 .map_err(|_| AgentContextError::Corrupt { field: "content" })?;
+            let row_run_id: Option<String> = row
+                .try_get("run_id")
+                .map_err(|_| AgentContextError::Corrupt { field: "run_id" })?;
+            let is_current_run = row_run_id.as_deref() == Some(lease.run_id().as_str());
             let text = text_content(&content).ok_or(AgentContextError::Corrupt {
                 field: "message_content",
             })?;
@@ -829,6 +1001,22 @@ impl PostgresAgentContextSource {
                     });
                 }
                 Vec::new()
+            };
+            let sampling_index = match content.get("samplingIndex") {
+                None => None,
+                Some(raw) => {
+                    if role != "assistant" || tool_calls.is_empty() {
+                        return Err(AgentContextError::Corrupt {
+                            field: "sampling_index",
+                        });
+                    }
+                    let value = raw.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or(
+                        AgentContextError::Corrupt {
+                            field: "sampling_index",
+                        },
+                    )?;
+                    Some(value)
+                }
             };
             let tool_call_id = if role == "tool" {
                 Some(required_content_string(&content, "toolCallId")?)
@@ -893,19 +1081,96 @@ impl PostgresAgentContextSource {
             if history_bytes > MAX_AGENT_CONTEXT_BYTES {
                 return Err(AgentContextError::TooLarge);
             }
-            let role = match role.as_str() {
+            let role_enum = match role.as_str() {
                 "user" => ProviderMessageRole::User,
                 "assistant" => ProviderMessageRole::Assistant,
                 "system" | "summary" => ProviderMessageRole::System,
                 "tool" => ProviderMessageRole::Tool,
                 _ => return Err(AgentContextError::Corrupt { field: "role" }),
             };
+            if role == "assistant"
+                && is_current_run
+                && !tool_calls.is_empty()
+                && let Some(s_idx) = sampling_index
+            {
+                if let Some(group) = open_group.as_mut()
+                    && group.sampling_index == s_idx
+                {
+                    if !text.is_empty() {
+                        return Err(AgentContextError::Corrupt {
+                            field: "parallel_tool_text",
+                        });
+                    }
+                    group.assistant.tool_calls.extend(tool_calls);
+                    continue;
+                }
+                if last_current_sampling.is_some_and(|prev| s_idx <= prev) {
+                    return Err(AgentContextError::Corrupt {
+                        field: "sampling_index",
+                    });
+                }
+                flush_sampling_group(&mut open_group, &mut history_messages);
+                let reasoning_blocks = reasoning_by_sampling.remove(&s_idx).unwrap_or_default();
+                let reasoning_bytes =
+                    reasoning_blocks.iter().try_fold(0_usize, |total, (_, b)| {
+                        total
+                            .checked_add(b.encoded_bytes())
+                            .ok_or(AgentContextError::TooLarge)
+                    })?;
+                history_bytes = history_bytes
+                    .checked_add(reasoning_bytes)
+                    .ok_or(AgentContextError::TooLarge)?;
+                if history_bytes > MAX_AGENT_CONTEXT_BYTES {
+                    return Err(AgentContextError::TooLarge);
+                }
+                last_current_sampling = Some(s_idx);
+                open_group = Some(PendingSamplingGroup {
+                    sampling_index: s_idx,
+                    assistant: ProviderMessage {
+                        role: role_enum,
+                        content: text,
+                        tool_call_id,
+                        tool_name,
+                        tool_calls,
+                        reasoning_blocks,
+                    },
+                    tools: Vec::new(),
+                });
+                continue;
+            }
+            if role == "tool"
+                && is_current_run
+                && let Some(group) = open_group.as_mut()
+            {
+                group.tools.push(ProviderMessage {
+                    role: role_enum,
+                    content: text,
+                    tool_call_id,
+                    tool_name,
+                    tool_calls,
+                    reasoning_blocks: Vec::new(),
+                });
+                continue;
+            }
+            if role == "tool" && open_group.is_some() {
+                return Err(AgentContextError::Corrupt {
+                    field: "tool_pair_binding",
+                });
+            }
+            flush_sampling_group(&mut open_group, &mut history_messages);
             history_messages.push(ProviderMessage {
-                role,
+                role: role_enum,
                 content: text,
                 tool_call_id,
                 tool_name,
                 tool_calls,
+                reasoning_blocks: Vec::new(),
+            });
+        }
+        flush_sampling_group(&mut open_group, &mut history_messages);
+        if !reasoning_by_sampling.is_empty() {
+            return Err(AgentContextError::Corrupt {
+                field: "sampling_reasoning_blocks",
             });
         }
         if !pending_tool_calls.is_empty() {
@@ -958,6 +1223,7 @@ impl PostgresAgentContextSource {
             tool_call_id: None,
             tool_name: None,
             tool_calls: Vec::new(),
+            reasoning_blocks: Vec::new(),
         });
         messages.extend(history_messages);
         if let Some((granted_tool_count, deferred_tool_count)) = builtin_sizing {
@@ -988,6 +1254,7 @@ impl PostgresAgentContextSource {
             max_output_tokens,
             rate_card,
             cost_cap,
+            thinking_effort,
         })
     }
 }

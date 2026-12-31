@@ -7,6 +7,7 @@
 
 use openmybot_contracts::command::{BeginThreadRunV2Body, ThreadInputOutcome, ThreadRunAnchor};
 use openmybot_contracts::ids::{BotId, RunId};
+use openmybot_contracts::thinking_effort::ThinkingEffort;
 use openmybot_contracts::versioned_model_selection::RunModelSelectionV2;
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -107,6 +108,7 @@ pub(crate) fn v2_body(
     message: &str,
     selected_skill_slugs: &[String],
     model_selection: &RunModelSelectionV2,
+    thinking_effort: Option<ThinkingEffort>,
 ) -> BeginThreadRunV2Body {
     BeginThreadRunV2Body {
         model_selection: model_selection.clone(),
@@ -116,6 +118,7 @@ pub(crate) fn v2_body(
         message: message.to_owned(),
         selected_skill_slugs: selected_skill_slugs.to_vec(),
         artifact_refs: Vec::new(),
+        thinking_effort,
     }
 }
 
@@ -155,6 +158,7 @@ mod tests {
                 selected_skill_slugs: vec!["review".to_owned()],
                 model_selection: None,
                 model_selection_v2: Some(selection()),
+                thinking_effort: None,
             },
             channel: None,
         }
@@ -356,6 +360,7 @@ mod tests {
             "hello",
             &["review".to_owned()],
             &selection(),
+            Some(ThinkingEffort::High),
         );
         assert_eq!(body.anchor, ThreadRunAnchor::DirectBot);
         assert_eq!(body.model_selection, selection());
@@ -363,6 +368,7 @@ mod tests {
         assert_eq!(body.bot_id, BotId::new("bot-1"));
         assert_eq!(body.message, "hello");
         assert_eq!(body.selected_skill_slugs, vec!["review".to_owned()]);
+        assert_eq!(body.thinking_effort, Some(ThinkingEffort::High));
         assert!(body.artifact_refs.is_empty());
     }
 }

@@ -8,6 +8,7 @@ use openmybot_contracts::model_connections::RunModelSelection;
 use openmybot_contracts::runtime_capabilities::{
     RuntimeCapabilityEntry, RuntimeCapabilityReasonCode, RuntimeCapabilityState,
 };
+pub(crate) use openmybot_contracts::thinking_effort::ThinkingEffort;
 use openmybot_contracts::versioned_model_selection::{
     ModelSelectionIntentSource, RunModelSelectionV2,
 };
@@ -310,98 +311,343 @@ fn remove_storage_raw() {
 fn remove_storage_raw() {}
 
 /// Client-persisted reasoning / thinking effort preference per model (`D7`).
-/// Stored locally until the backend adds `RunModelSelectionV2.thinking_effort` pass-through.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) const THINKING_EFFORT_STORAGE_KEY: &str = "wrokbot.ui.thinking_effort.v1";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum ThinkingEffort {
-    Low,
-    Medium,
-    High,
-    Max,
+#[must_use]
+pub(crate) fn thinking_effort_label(
+    effort: ThinkingEffort,
+    locale: crate::i18n::Locale,
+) -> &'static str {
+    match effort {
+        ThinkingEffort::Off => crate::i18n::td_string!(locale, models.picker_effort_off),
+        ThinkingEffort::Low => crate::i18n::td_string!(locale, models.picker_effort_low),
+        ThinkingEffort::Medium => crate::i18n::td_string!(locale, models.picker_effort_medium),
+        ThinkingEffort::High => crate::i18n::td_string!(locale, models.picker_effort_high),
+        ThinkingEffort::Xhigh => crate::i18n::td_string!(locale, models.picker_effort_xhigh),
+        ThinkingEffort::Max => crate::i18n::td_string!(locale, models.picker_effort_max),
+    }
 }
 
-impl ThinkingEffort {
-    pub(crate) const ALL: [Self; 4] = [Self::Low, Self::Medium, Self::High, Self::Max];
-
-    #[must_use]
-    pub(crate) fn default_for_model(model: &str, name: &str) -> Self {
-        let hay = format!("{} {}", model.to_ascii_lowercase(), name.to_ascii_lowercase());
-        if hay.contains("opus") || hay.contains("o3") || hay.contains("o4") || hay.contains("r1") {
-            Self::High
-        } else {
-            Self::Medium
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn label(self, locale: crate::i18n::Locale) -> &'static str {
-        match self {
-            Self::Low => crate::i18n::td_string!(locale, models.picker_effort_low),
-            Self::Medium => crate::i18n::td_string!(locale, models.picker_effort_medium),
-            Self::High => crate::i18n::td_string!(locale, models.picker_effort_high),
-            Self::Max => crate::i18n::td_string!(locale, models.picker_effort_max),
-        }
-    }
+/// Return the active thinking effort only when explicitly saved and still whitelisted (`A-2`).
+#[must_use]
+pub(crate) fn active_thinking_effort(
+    saved: Option<ThinkingEffort>,
+    supported: &[ThinkingEffort],
+) -> Option<ThinkingEffort> {
+    saved.filter(|e| supported.contains(e))
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct ThinkingEffortControl {
+    account: Option<ShellAccount>,
     efforts: RwSignal<std::collections::BTreeMap<String, ThinkingEffort>>,
 }
 
 impl ThinkingEffortControl {
     pub(crate) fn provide() -> Self {
-        let initial = read_effort_map();
-        let control = Self {
-            efforts: RwSignal::new(initial),
-        };
+        let account = use_context::<ShellAccount>();
+        let initial = account
+            .and_then(|acct| {
+                acct.current_user
+                    .with_untracked(|u| u.as_ref().map(|user| user.id.as_str().to_owned()))
+            })
+            .filter(|id| !id.is_empty())
+            .map(|principal| read_effort_envelope(&principal))
+            .unwrap_or_default();
+        let efforts = RwSignal::new(initial);
+        if let Some(acct) = account {
+            Effect::new(move |_| {
+                let principal = acct
+                    .current_user
+                    .with(|u| u.as_ref().map(|user| user.id.as_str().to_owned()))
+                    .filter(|id| !id.is_empty());
+                let next = principal
+                    .as_deref()
+                    .map(read_effort_envelope)
+                    .unwrap_or_default();
+                efforts.set(next);
+            });
+        }
+        let control = Self { account, efforts };
         provide_context(control);
         control
     }
 
     #[must_use]
-    pub(crate) fn get(self, key: &str, model: &str, name: &str) -> ThinkingEffort {
-        self.efforts
-            .with(|map| map.get(key).copied())
-            .unwrap_or_else(|| ThinkingEffort::default_for_model(model, name))
+    pub(crate) fn get_saved(self, key: &str) -> Option<ThinkingEffort> {
+        self.efforts.with(|map| map.get(key).copied())
+    }
+
+    #[must_use]
+    pub(crate) fn get_saved_untracked(self, key: &str) -> Option<ThinkingEffort> {
+        self.efforts.with_untracked(|map| map.get(key).copied())
     }
 
     pub(crate) fn set(self, key: String, effort: ThinkingEffort) {
+        let principal = self
+            .account
+            .and_then(|acct| {
+                acct.current_user
+                    .with_untracked(|u| u.as_ref().map(|user| user.id.as_str().to_owned()))
+            })
+            .filter(|id| !id.is_empty());
         self.efforts.update(|map| {
             map.insert(key, effort);
-            write_effort_map(map);
+            if let Some(principal_id) = principal.as_deref()
+                && let Some(encoded) = encode_effort_envelope(principal_id, map)
+            {
+                write_effort_raw(&encoded);
+            }
         });
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn clear_stored(self) {
+        remove_effort_raw();
+        self.efforts.set(std::collections::BTreeMap::new());
     }
 }
 
+/// Shared non-generic thinking effort flyout rendered identically by v1 and v2 model pickers.
+#[inline(never)]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code, unused_variables))]
+pub(crate) fn render_thinking_effort_flyout(
+    i18n: leptos_i18n::I18nContext<crate::i18n::Locale>,
+    supported_efforts: Vec<ThinkingEffort>,
+    current_effort: Option<ThinkingEffort>,
+    on_select: UnsyncCallback<ThinkingEffort>,
+) -> AnyView {
+    use crate::icons::Icon;
+    use crate::primitives::{IconSize, IconView};
+    view! {
+        <div
+            class="ob-picker-effort-flyout"
+            role="menu"
+            aria-label=move || crate::i18n::t_string!(i18n, models.picker_thinking_effort).to_owned()
+        >
+            <div class="ob-picker-flyout-head">
+                <span>{move || crate::i18n::t!(i18n, models.picker_thinking_effort)}</span>
+                <span
+                    class="ob-picker-flyout-info"
+                    title=move || crate::i18n::t_string!(i18n, models.picker_effort_hint).to_owned()
+                >
+                    <IconView icon=Icon::Info size=IconSize::Inline />
+                </span>
+            </div>
+            {supported_efforts.into_iter().map(|level| {
+                let is_active = current_effort == Some(level);
+                view! {
+                    <button
+                        type="button"
+                        role="menuitemradio"
+                        class="ob-picker-effort-opt"
+                        aria-checked=is_active.to_string()
+                        on:click=move |ev| {
+                            ev.stop_propagation();
+                            on_select.run(level);
+                        }
+                    >
+                        <span>{move || thinking_effort_label(level, i18n.get_locale())}</span>
+                        {is_active.then(|| view! {
+                            <IconView icon=Icon::Check size=IconSize::Inline />
+                        })}
+                    </button>
+                }
+            }).collect_view()}
+        </div>
+    }
+    .into_any()
+}
+
+/// Shared non-generic picker header bar rendered identically by v1 and v2 model pickers.
+#[inline(never)]
+pub(crate) fn render_picker_header_bar(
+    i18n: leptos_i18n::I18nContext<crate::i18n::Locale>,
+    on_refresh: UnsyncCallback<()>,
+) -> AnyView {
+    use crate::icons::Icon;
+    use crate::primitives::{IconSize, IconView};
+    view! {
+        <div class="ob-picker-header">
+            <span class="ob-picker-title">{move || crate::i18n::t!(i18n, models.picker_heading)}</span>
+            <button
+                type="button"
+                class="ob-picker-refresh"
+                aria-label=move || crate::i18n::t_string!(i18n, models.picker_refresh).to_owned()
+                title=move || crate::i18n::t_string!(i18n, models.picker_refresh).to_owned()
+                on:click=move |_| on_refresh.run(())
+            >
+                <IconView icon=Icon::RefreshCw size=IconSize::Inline />
+            </button>
+        </div>
+    }
+    .into_any()
+}
+
+/// Shared non-generic picker modality pill bar (`0=All`, `1=Vision`, `2=Text`).
+#[inline(never)]
+pub(crate) fn render_picker_modality_bar(
+    i18n: leptos_i18n::I18nContext<crate::i18n::Locale>,
+    active: Signal<u8>,
+    on_select: UnsyncCallback<u8>,
+) -> AnyView {
+    view! {
+        <div class="ob-picker-modality">
+            <button
+                type="button"
+                class="ob-picker-pill"
+                aria-pressed=move || (active.get() == 0).to_string()
+                on:click=move |_| on_select.run(0)
+            >
+                {move || crate::i18n::t!(i18n, models.picker_tab_all)}
+            </button>
+            <button
+                type="button"
+                class="ob-picker-pill"
+                aria-pressed=move || (active.get() == 1).to_string()
+                on:click=move |_| on_select.run(1)
+            >
+                <svg class="ob-picker-micro-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M1.5 8s2.5-4 6.5-4 6.5 4 6.5 4-2.5 4-6.5 4-6.5-4-6.5-4Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+                    <circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.4"/>
+                </svg>
+                <span>{move || crate::i18n::t!(i18n, models.picker_tab_vision)}</span>
+            </button>
+            <button
+                type="button"
+                class="ob-picker-pill"
+                aria-pressed=move || (active.get() == 2).to_string()
+                on:click=move |_| on_select.run(2)
+            >
+                <span class="ob-picker-glyph-t" aria-hidden="true">"T"</span>
+                <span>{move || crate::i18n::t!(i18n, models.picker_tab_text)}</span>
+            </button>
+        </div>
+    }
+    .into_any()
+}
+
+/// Shared non-generic picker footer link to `/settings/models`.
+#[inline(never)]
+pub(crate) fn render_picker_footer_link(
+    i18n: leptos_i18n::I18nContext<crate::i18n::Locale>,
+    on_navigate: UnsyncCallback<()>,
+) -> AnyView {
+    use crate::icons::Icon;
+    use crate::primitives::{IconSize, IconView};
+    view! {
+        <a
+            class="ob-picker-footer"
+            href="/settings/models"
+            on:click=move |_| on_navigate.run(())
+        >
+            <IconView icon=Icon::Plus size=IconSize::Inline />
+            <span>{move || crate::i18n::t!(i18n, models.picker_manage_custom)}</span>
+            <IconView icon=Icon::ChevronRight size=IconSize::Inline />
+        </a>
+    }
+    .into_any()
+}
+
+/// Encode principal-isolated thinking efforts envelope (`{"principalId":...,"efforts":{...}}`).
+pub(crate) fn encode_effort_envelope(
+    principal_id: &str,
+    map: &std::collections::BTreeMap<String, ThinkingEffort>,
+) -> Option<String> {
+    if principal_id.is_empty() {
+        return None;
+    }
+    let mut efforts_obj = serde_json::Map::with_capacity(map.len());
+    for (k, v) in map {
+        efforts_obj.insert(k.clone(), serde_json::Value::String(v.as_str().to_owned()));
+    }
+    let mut root = serde_json::Map::with_capacity(2);
+    root.insert(
+        "principalId".to_owned(),
+        serde_json::Value::String(principal_id.to_owned()),
+    );
+    root.insert("efforts".to_owned(), serde_json::Value::Object(efforts_obj));
+    serde_json::to_string(&serde_json::Value::Object(root)).ok()
+}
+
+/// Decode a principal-isolated effort envelope leniently per entry; rejects mismatched principals.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn parse_effort_envelope(
+    raw: &str,
+    expected_principal: &str,
+) -> std::collections::BTreeMap<String, ThinkingEffort> {
+    if expected_principal.is_empty() {
+        return std::collections::BTreeMap::new();
+    }
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return std::collections::BTreeMap::new();
+    };
+    if root.get("principalId").and_then(serde_json::Value::as_str) != Some(expected_principal) {
+        return std::collections::BTreeMap::new();
+    }
+    let Some(serde_json::Value::Object(entries)) = root.get("efforts") else {
+        return std::collections::BTreeMap::new();
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for (key, value) in entries {
+        if let Some(effort) = value.as_str().and_then(ThinkingEffort::parse) {
+            out.insert(key.clone(), effort);
+        }
+    }
+    out
+}
+
+/// Entry-by-entry lenient decoder so one invalid legacy value never wipes other saved entries.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn parse_effort_map(raw: &str) -> std::collections::BTreeMap<String, ThinkingEffort> {
+    let Ok(serde_json::Value::Object(entries)) = serde_json::from_str::<serde_json::Value>(raw)
+    else {
+        return std::collections::BTreeMap::new();
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for (key, value) in entries {
+        if let Some(effort) = value.as_str().and_then(ThinkingEffort::parse) {
+            out.insert(key, effort);
+        }
+    }
+    out
+}
+
 #[cfg(target_arch = "wasm32")]
-fn read_effort_map() -> std::collections::BTreeMap<String, ThinkingEffort> {
+fn read_effort_envelope(principal_id: &str) -> std::collections::BTreeMap<String, ThinkingEffort> {
     web_sys::window()
         .and_then(|w| w.local_storage().ok().flatten())
         .and_then(|s| s.get_item(THINKING_EFFORT_STORAGE_KEY).ok().flatten())
-        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .map(|raw| parse_effort_envelope(&raw, principal_id))
         .unwrap_or_default()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn read_effort_map() -> std::collections::BTreeMap<String, ThinkingEffort> {
+fn read_effort_envelope(_principal_id: &str) -> std::collections::BTreeMap<String, ThinkingEffort> {
     std::collections::BTreeMap::new()
 }
 
 #[cfg(target_arch = "wasm32")]
-fn write_effort_map(map: &std::collections::BTreeMap<String, ThinkingEffort>) {
-    if let Ok(raw) = serde_json::to_string(map)
-        && let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
-    {
-        _ = storage.set_item(THINKING_EFFORT_STORAGE_KEY, &raw);
+fn write_effort_raw(raw: &str) {
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        _ = storage.set_item(THINKING_EFFORT_STORAGE_KEY, raw);
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn write_effort_map(_map: &std::collections::BTreeMap<String, ThinkingEffort>) {}
+fn write_effort_raw(_raw: &str) {}
+
+#[cfg(target_arch = "wasm32")]
+fn remove_effort_raw() {
+    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        _ = storage.remove_item(THINKING_EFFORT_STORAGE_KEY);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(dead_code)]
+fn remove_effort_raw() {}
 
 #[cfg(test)]
 mod tests {
@@ -521,5 +767,48 @@ mod tests {
             assert_eq!(control.take_channel_handoff_for("ch-1"), Some(handoff));
             assert_eq!(control.take_channel_handoff_for("ch-1"), None);
         });
+    }
+
+    #[test]
+    fn parse_effort_map_decodes_valid_entries_leniently() {
+        let map = parse_effort_map(
+            r#"{"custom:a":"off","custom:b":"bogus","custom:c":42,"sdk_gateway:1:m":"xhigh","custom:d":"max"}"#,
+        );
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.get("custom:a"), Some(&ThinkingEffort::Off));
+        assert_eq!(map.get("sdk_gateway:1:m"), Some(&ThinkingEffort::Xhigh));
+        assert_eq!(map.get("custom:d"), Some(&ThinkingEffort::Max));
+        assert!(parse_effort_map("not json").is_empty());
+        assert!(parse_effort_map("[]").is_empty());
+    }
+
+    #[test]
+    fn effort_envelope_is_principal_isolated_and_lenient_per_entry() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("custom:a".to_owned(), ThinkingEffort::High);
+        let encoded = encode_effort_envelope("user-a", &map).expect("encode");
+        assert_eq!(parse_effort_envelope(&encoded, "user-a"), map);
+        assert!(parse_effort_envelope(&encoded, "user-b").is_empty());
+        assert!(parse_effort_envelope(&encoded, "").is_empty());
+        let mixed = r#"{"principalId":"user-a","efforts":{"k1":"low","k2":"bogus","k3":"max"}}"#;
+        let parsed = parse_effort_envelope(mixed, "user-a");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed.get("k1"), Some(&ThinkingEffort::Low));
+        assert_eq!(parsed.get("k3"), Some(&ThinkingEffort::Max));
+        assert!(encode_effort_envelope("", &map).is_none());
+    }
+
+    #[test]
+    fn active_thinking_effort_requires_explicit_saved_whitelisted_level() {
+        let supported = [ThinkingEffort::Low, ThinkingEffort::High];
+        assert_eq!(active_thinking_effort(None, &supported), None);
+        assert_eq!(
+            active_thinking_effort(Some(ThinkingEffort::Medium), &supported),
+            None
+        );
+        assert_eq!(
+            active_thinking_effort(Some(ThinkingEffort::High), &supported),
+            Some(ThinkingEffort::High)
+        );
     }
 }

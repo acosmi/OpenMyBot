@@ -61,6 +61,7 @@ fn request(deployment: &DeploymentId, entropy_tail: u64, run_id: &str) -> BeginT
             bot_id: BotId::new("bot-1"),
             anchor: ThreadRunAnchor::DirectBot,
             message: "hello runtime".to_owned(),
+            thinking_effort: None,
         },
     }
 }

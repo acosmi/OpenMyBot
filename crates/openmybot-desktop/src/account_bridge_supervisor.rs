@@ -56,6 +56,53 @@ pub const ACCOUNT_BRIDGE_VENDOR_PORT: u16 = 443;
 /// (spec revision R486).
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
+/// Maximum wait for one read-only account bridge `usage` request (`Gap #6`).
+pub const USAGE_SUMMARY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum concurrent read-only `usage` calls across the host supervisor (`Gap #6`).
+const MAX_CONCURRENT_USAGE_CALLS: usize = 4;
+
+#[derive(Default)]
+struct UsageLimiterState {
+    in_flight: std::collections::BTreeSet<String>,
+}
+
+#[derive(Clone, Default)]
+struct UsageLimiter(Arc<std::sync::Mutex<UsageLimiterState>>);
+
+struct UsagePermit {
+    state: Arc<std::sync::Mutex<UsageLimiterState>>,
+    connection_id: String,
+}
+
+impl Drop for UsagePermit {
+    fn drop(&mut self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.in_flight.remove(&self.connection_id);
+    }
+}
+
+impl UsageLimiter {
+    fn try_acquire(&self, connection_id: &str) -> Result<UsagePermit, AccountBridgeError> {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.in_flight.len() >= MAX_CONCURRENT_USAGE_CALLS
+            || !guard.in_flight.insert(connection_id.to_owned())
+        {
+            return Err(AccountBridgeError::InvalidRequest("usage_busy"));
+        }
+        Ok(UsagePermit {
+            state: Arc::clone(&self.0),
+            connection_id: connection_id.to_owned(),
+        })
+    }
+}
+
 /// Maximum trailing non-NUL `stderr` bytes retained in memory per plugin process (spec revision R486).
 pub const STDERR_TAIL_MAX_BYTES: usize = 2048;
 
@@ -773,6 +820,7 @@ pub struct AccountBridgeSupervisor {
     slot: Mutex<SupervisorSlot>,
     archived_records: Arc<std::sync::Mutex<ArchivedRecords>>,
     hello_state: AtomicU8,
+    usage_limiter: UsageLimiter,
     #[cfg(test)]
     custom_egress: Option<TestEgressFactory>,
 }
@@ -795,6 +843,7 @@ impl AccountBridgeSupervisor {
             }),
             archived_records: Arc::new(std::sync::Mutex::new(ArchivedRecords::default())),
             hello_state: AtomicU8::new(HELLO_UNTESTED),
+            usage_limiter: UsageLimiter::default(),
             #[cfg(test)]
             custom_egress: None,
         }
@@ -816,6 +865,7 @@ impl AccountBridgeSupervisor {
             }),
             archived_records: Arc::new(std::sync::Mutex::new(ArchivedRecords::default())),
             hello_state: AtomicU8::new(HELLO_UNTESTED),
+            usage_limiter: UsageLimiter::default(),
             custom_egress: Some(Arc::new(move || Box::pin(factory()))),
         }
     }
@@ -970,6 +1020,47 @@ impl AccountBridgeSupervisor {
                 })
             }
         }
+    }
+
+    /// Execute one bounded, concurrency-limited read-only `usage` request (15s cap, global 4, per-connection 1).
+    pub async fn request_usage(
+        &self,
+        connection_id: &str,
+        credential_load: HostFrame,
+        request: HostFrame,
+    ) -> Result<(u64, PluginFrame), AccountBridgeError> {
+        self.request_usage_inner(
+            connection_id,
+            credential_load,
+            request,
+            USAGE_SUMMARY_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn request_usage_inner(
+        &self,
+        connection_id: &str,
+        credential_load: HostFrame,
+        request: HostFrame,
+        timeout: Duration,
+    ) -> Result<(u64, PluginFrame), AccountBridgeError> {
+        let _permit = self.usage_limiter.try_acquire(connection_id)?;
+        tokio::time::timeout(timeout, self.request(Some(credential_load), request))
+            .await
+            .map_err(|_| AccountBridgeError::InvalidRequest("usage_timeout"))?
+    }
+
+    #[cfg(test)]
+    async fn request_usage_with_timeout(
+        &self,
+        connection_id: &str,
+        credential_load: HostFrame,
+        request: HostFrame,
+        timeout: Duration,
+    ) -> Result<(u64, PluginFrame), AccountBridgeError> {
+        self.request_usage_inner(connection_id, credential_load, request, timeout)
+            .await
     }
 
     /// Start one streaming `infer` request (optionally preceded atomically by `credential_load`)
@@ -1871,6 +1962,9 @@ mod tests {
                                 connection_id,
                                 ..
                             } => {
+                                if request_id == "usage-slow" {
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                }
                                 let mut usage = Map::new();
                                 usage.insert("connection".to_owned(), Value::from(connection_id));
                                 if let Ok(snap) = std::env::var(ENV_SNAPSHOT_ENV) {
@@ -2334,6 +2428,95 @@ mod tests {
         assert!(env_snap.lines().any(|l| l == "PATH=/usr/bin:/bin"));
         assert!(env_snap.lines().any(|l| l == "LANG=C"));
         assert!(env_snap.lines().any(|l| l == "LC_ALL=C"));
+        supervisor.shutdown().await;
+    }
+
+    #[test]
+    fn usage_limiter_enforces_per_connection_and_global_limits_with_raii_release() {
+        let limiter = UsageLimiter::default();
+        let c1 = "conn-1";
+        let c2 = "conn-2";
+        let c3 = "conn-3";
+        let c4 = "conn-4";
+        let c5 = "conn-5";
+
+        let p1 = limiter.try_acquire(c1).expect("first c1");
+        assert!(matches!(
+            limiter.try_acquire(c1),
+            Err(AccountBridgeError::InvalidRequest("usage_busy"))
+        ));
+        let _p2 = limiter.try_acquire(c2).expect("c2");
+        let _p3 = limiter.try_acquire(c3).expect("c3");
+        let _p4 = limiter.try_acquire(c4).expect("c4");
+        assert!(matches!(
+            limiter.try_acquire(c5),
+            Err(AccountBridgeError::InvalidRequest("usage_busy"))
+        ));
+
+        drop(p1);
+        let p5 = limiter.try_acquire(c5).expect("c5 after release");
+        drop(p5);
+        let _p1_again = limiter.try_acquire(c1).expect("c1 after release");
+    }
+
+    #[tokio::test]
+    async fn request_usage_timeout_releases_permit_discards_late_frame_and_allows_next_call() {
+        let temp = TempDir::new();
+        let (segment, _) = write_fake_bundle(&temp.0, "custom-routing", None);
+        let supervisor = AccountBridgeSupervisor::new(segment.verify_tree(&temp.0).unwrap());
+        let conn_str = uuid::Uuid::from_u128(42).to_string();
+
+        let err = supervisor
+            .request_usage_with_timeout(
+                &conn_str,
+                HostFrame::CredentialLoad {
+                    request_id: "load-slow".to_owned(),
+                    connection_id: conn_str.clone(),
+                    connector: Connector::Openai,
+                    credential_generation: 1,
+                    token_set: TokenSet(Map::new()),
+                },
+                HostFrame::Usage {
+                    request_id: "usage-slow".to_owned(),
+                    connection_id: conn_str.clone(),
+                    credential_generation: 1,
+                },
+                Duration::from_millis(60),
+            )
+            .await
+            .expect_err("slow usage should time out");
+        assert!(matches!(
+            err,
+            AccountBridgeError::InvalidRequest("usage_timeout")
+        ));
+
+        // Wait for the late frame to arrive and be discarded cleanly.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let (generation, reply) = supervisor
+            .request_usage(
+                &conn_str,
+                HostFrame::CredentialLoad {
+                    request_id: "load-after-timeout".to_owned(),
+                    connection_id: conn_str.clone(),
+                    connector: Connector::Openai,
+                    credential_generation: 1,
+                    token_set: TokenSet(Map::new()),
+                },
+                HostFrame::Usage {
+                    request_id: "usage-after-timeout".to_owned(),
+                    connection_id: conn_str.clone(),
+                    credential_generation: 1,
+                },
+            )
+            .await
+            .expect("follow-up usage after timeout should succeed");
+        assert_eq!(generation, 1);
+        assert!(matches!(
+            reply,
+            PluginFrame::UsageResult { ref request_id, .. }
+                if request_id == "usage-after-timeout"
+        ));
         supervisor.shutdown().await;
     }
 

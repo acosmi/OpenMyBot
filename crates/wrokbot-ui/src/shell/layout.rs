@@ -728,7 +728,13 @@ fn install_gate_background_inert(
         });
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = (toast_clear, new_bot_modal, rail_shortcuts, onboarding, local_confirmation);
+    let _ = (
+        toast_clear,
+        new_bot_modal,
+        rail_shortcuts,
+        onboarding,
+        local_confirmation,
+    );
 }
 
 /// Zone 1 primary function rail: fixed `/` anchor, 8-choose-6 customizable shortcuts,

@@ -457,6 +457,52 @@ pub enum RunSemanticChannel {
     Reasoning,
 }
 
+/// Bounded replayable reasoning blocks attached to the first tool pair of one sampling turn.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RunSamplingReasoning {
+    source: crate::ProviderReasoningSource,
+    blocks: Vec<crate::ProviderReasoningBlock>,
+}
+
+impl RunSamplingReasoning {
+    /// Validate non-empty bounded block count and every block's byte invariants.
+    pub fn new(
+        source: crate::ProviderReasoningSource,
+        blocks: Vec<crate::ProviderReasoningBlock>,
+    ) -> Result<Self, RunRuntimeError> {
+        if blocks.is_empty()
+            || blocks.len() > crate::MAX_PROVIDER_REASONING_BLOCKS_PER_SAMPLING
+            || blocks.iter().any(|block| !block.is_valid())
+        {
+            return Err(RunRuntimeError::InvalidInput {
+                field: "sampling_reasoning",
+            });
+        }
+        Ok(Self { source, blocks })
+    }
+
+    /// Originating exact protocol and model identifier.
+    #[must_use]
+    pub const fn source(&self) -> &crate::ProviderReasoningSource {
+        &self.source
+    }
+
+    /// Ordered reasoning blocks emitted before tool calls in this sampling turn.
+    #[must_use]
+    pub fn blocks(&self) -> &[crate::ProviderReasoningBlock] {
+        &self.blocks
+    }
+}
+
+impl core::fmt::Debug for RunSamplingReasoning {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RunSamplingReasoning")
+            .field("source", &self.source)
+            .field("block_count", &self.blocks.len())
+            .finish()
+    }
+}
+
 /// A complete, redacted tool pair ready for durable message history.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RunToolExchange {
@@ -466,6 +512,8 @@ pub struct RunToolExchange {
     arguments: Value,
     result: String,
     error_code: Option<String>,
+    sampling_index: Option<u32>,
+    sampling_reasoning: Option<RunSamplingReasoning>,
 }
 
 impl RunToolExchange {
@@ -504,7 +552,23 @@ impl RunToolExchange {
             arguments,
             result,
             error_code,
+            sampling_index: None,
+            sampling_reasoning: None,
         })
+    }
+
+    /// Attach the monotonic sampling index for parallel tool-pair recombination.
+    #[must_use]
+    pub fn with_sampling_index(mut self, sampling_index: u32) -> Self {
+        self.sampling_index = Some(sampling_index);
+        self
+    }
+
+    /// Attach active-run replayable reasoning blocks (only on the sampling turn's first pair).
+    #[must_use]
+    pub fn with_sampling_reasoning(mut self, reasoning: RunSamplingReasoning) -> Self {
+        self.sampling_reasoning = Some(reasoning);
+        self
     }
 
     /// Rust-minted control-plane call id.
@@ -542,6 +606,18 @@ impl RunToolExchange {
     pub fn error_code(&self) -> Option<&str> {
         self.error_code.as_deref()
     }
+
+    /// Monotonic sampling index within this run, if recorded.
+    #[must_use]
+    pub const fn sampling_index(&self) -> Option<u32> {
+        self.sampling_index
+    }
+
+    /// Active-run replayable reasoning blocks attached to this first pair, if any.
+    #[must_use]
+    pub const fn sampling_reasoning(&self) -> Option<&RunSamplingReasoning> {
+        self.sampling_reasoning.as_ref()
+    }
 }
 
 impl core::fmt::Debug for RunToolExchange {
@@ -553,6 +629,8 @@ impl core::fmt::Debug for RunToolExchange {
             .field("arguments", &"[redacted]")
             .field("result_bytes", &self.result.len())
             .field("error_code", &self.error_code)
+            .field("sampling_index", &self.sampling_index)
+            .field("has_sampling_reasoning", &self.sampling_reasoning.is_some())
             .finish()
     }
 }

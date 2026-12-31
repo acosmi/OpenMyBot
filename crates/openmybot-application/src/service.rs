@@ -285,6 +285,7 @@ pub const fn command_kind(command: &AppCommand) -> &'static str {
         AppCommand::DisconnectAccountBridgeConnection(_) => "disconnect_account_bridge_connection",
         AppCommand::RefreshAccountBridgeModelCatalog(_) => "refresh_account_bridge_model_catalog",
         AppCommand::ListAccountBridgeModelCatalog(_) => "list_account_bridge_model_catalog",
+        AppCommand::GetAccountBridgeUsageSummary(_) => "get_account_bridge_usage_summary",
         AppCommand::GetNativeControlState { .. } => "get_native_control_state",
         AppCommand::ListNativeTargetCandidates => "list_native_target_candidates",
         AppCommand::GrantNativeTarget { .. } => "grant_native_target",
@@ -491,6 +492,7 @@ mod tests {
                     bot_id: BotId::new("b2"),
                     anchor: openmybot_contracts::command::ThreadRunAnchor::DirectBot,
                     message: "hello".to_owned(),
+                    thinking_effort: None,
                 }),
                 "begin_thread_run",
             ),
@@ -812,6 +814,14 @@ mod tests {
                     openmybot_contracts::account_bridge::AccountBridgeModelCatalogPageRequest::default(),
                 ),
                 "list_account_bridge_model_catalog",
+            ),
+            (
+                AppCommand::GetAccountBridgeUsageSummary(
+                    openmybot_contracts::account_bridge::GetAccountBridgeUsageSummary {
+                        connection_id: "01234567-89ab-7def-8123-456789abcdef".to_owned(),
+                    },
+                ),
+                "get_account_bridge_usage_summary",
             ),
             (
                 AppCommand::GetNativeControlState {

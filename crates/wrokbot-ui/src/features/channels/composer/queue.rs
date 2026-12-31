@@ -117,6 +117,7 @@ mod tests {
                 expected_revision: revision,
             }),
             model_selection_v2: None,
+            thinking_effort: None,
         }
     }
 

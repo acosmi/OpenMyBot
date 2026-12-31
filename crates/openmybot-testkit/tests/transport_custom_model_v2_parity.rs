@@ -111,6 +111,7 @@ fn command(raw: &[u8]) -> AppCommand {
             anchor: body.anchor,
             message: body.message,
             selected_skill_slugs: body.selected_skill_slugs,
+            thinking_effort: body.thinking_effort,
         }),
         DecodedBeginThreadRunBody::V2(body) => AppCommand::BeginThreadRunV2(BeginThreadRunV2 {
             artifact_refs: Vec::new(),
@@ -121,6 +122,7 @@ fn command(raw: &[u8]) -> AppCommand {
             anchor: body.anchor,
             message: body.message,
             selected_skill_slugs: body.selected_skill_slugs,
+            thinking_effort: body.thinking_effort,
         }),
     }
 }

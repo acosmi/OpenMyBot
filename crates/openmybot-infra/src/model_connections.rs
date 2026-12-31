@@ -24,6 +24,8 @@ use openmybot_contracts::{
     model_connections::*,
     recovery::RecoveryAdmissionLease,
     request_binding::VerifiedHostRequestBinding,
+    thinking_effort::ThinkingEffort,
+    vendor_brand::ModelVendorBrand,
 };
 use openmybot_domain::{
     audit::{
@@ -40,8 +42,100 @@ use time::OffsetDateTime;
 use tokio_postgres::{Row, Transaction};
 use uuid::Uuid;
 
-const COLUMNS: &str = "c.id,c.name,c.protocol,c.endpoint,c.model,c.enabled,c.revision,c.current_secret_id,c.created_at,c.updated_at,EXISTS(SELECT 1 FROM public.model_connection_secrets s WHERE s.id=c.current_secret_id AND s.connection_id=c.id AND s.deployment_id=c.deployment_id AND s.tenant_id=c.tenant_id AND s.owner_user_id=c.owner_user_id AND s.retired_at IS NULL) AS has_credential,p.config_fingerprint AS probe_fingerprint,p.outcome AS probe_outcome,p.http_status AS probe_http_status,p.latency_ms AS probe_latency_ms,p.tested_at AS probe_tested_at";
+const BASE_COLUMNS: &str = "c.id,c.name,c.protocol,c.endpoint,c.model,c.enabled,c.revision,c.current_secret_id,c.created_at,c.updated_at,EXISTS(SELECT 1 FROM public.model_connection_secrets s WHERE s.id=c.current_secret_id AND s.connection_id=c.id AND s.deployment_id=c.deployment_id AND s.tenant_id=c.tenant_id AND s.owner_user_id=c.owner_user_id AND s.retired_at IS NULL) AS has_credential";
+const PROBE_COLUMNS: &str = "p.config_fingerprint AS probe_fingerprint,p.outcome AS probe_outcome,p.http_status AS probe_http_status,p.latency_ms AS probe_latency_ms,p.tested_at AS probe_tested_at";
+const NO_PROBE_COLUMNS: &str = "NULL::text AS probe_fingerprint,NULL::text AS probe_outcome,NULL::smallint AS probe_http_status,NULL::integer AS probe_latency_ms,NULL::timestamptz AS probe_tested_at";
 const PROBE_JOIN: &str = "LEFT JOIN public.model_connection_probes p ON p.connection_id=c.id AND p.deployment_id=c.deployment_id AND p.tenant_id=c.tenant_id AND p.owner_user_id=c.owner_user_id";
+const META_COLUMNS: &str = "md.image_input AS meta_image_input,md.supported_thinking_efforts AS meta_supported_thinking_efforts,md.default_thinking_effort AS meta_default_thinking_effort,md.vendor_brand AS meta_vendor_brand";
+const NO_META_COLUMNS: &str = "NULL::boolean AS meta_image_input,NULL::text[] AS meta_supported_thinking_efforts,NULL::text AS meta_default_thinking_effort,NULL::text AS meta_vendor_brand";
+const META_JOIN: &str = "LEFT JOIN public.model_connection_metadata md ON md.connection_id=c.id AND md.deployment_id=c.deployment_id AND md.tenant_id=c.tenant_id AND md.owner_user_id=c.owner_user_id";
+
+/// Validated custom model metadata side-table row shared with `custom_model_catalog`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DecodedModelMetadata {
+    pub(crate) image_input: Option<bool>,
+    pub(crate) supported_thinking_efforts: Option<Vec<ThinkingEffort>>,
+    pub(crate) default_thinking_effort: Option<ThinkingEffort>,
+    pub(crate) vendor_brand: Option<ModelVendorBrand>,
+}
+
+/// Shared strict validator for `public.model_connection_metadata` columns.
+pub(crate) fn decode_model_metadata(
+    image_input: Option<bool>,
+    supported_raw: Option<Vec<String>>,
+    default_raw: Option<String>,
+    brand_raw: Option<String>,
+) -> Result<DecodedModelMetadata, ()> {
+    let supported_thinking_efforts = match supported_raw {
+        None => None,
+        Some(items) => {
+            if items.len() > 6 {
+                return Err(());
+            }
+            let mut parsed = Vec::with_capacity(items.len());
+            for item in items {
+                let effort = ThinkingEffort::parse(&item).ok_or(())?;
+                if parsed.contains(&effort) {
+                    return Err(());
+                }
+                parsed.push(effort);
+            }
+            Some(parsed)
+        }
+    };
+    let default_thinking_effort = match default_raw {
+        None => None,
+        Some(item) => Some(ThinkingEffort::parse(&item).ok_or(())?),
+    };
+    if !ThinkingEffort::is_valid_effort_config(
+        supported_thinking_efforts.as_deref(),
+        default_thinking_effort,
+    ) {
+        return Err(());
+    }
+    let vendor_brand = match brand_raw {
+        None => None,
+        Some(item) => Some(ModelVendorBrand::parse(&item).ok_or(())?),
+    };
+    Ok(DecodedModelMetadata {
+        image_input,
+        supported_thinking_efforts,
+        default_thinking_effort,
+        vendor_brand,
+    })
+}
+
+async fn select_parts(tx: &Transaction<'_>) -> Result<(String, String), Error> {
+    let (probes, meta) = (has_probes_table(tx).await?, has_metadata_table(tx).await?);
+    let cols = format!(
+        "{BASE_COLUMNS},{},{}",
+        if probes {
+            PROBE_COLUMNS
+        } else {
+            NO_PROBE_COLUMNS
+        },
+        if meta { META_COLUMNS } else { NO_META_COLUMNS }
+    );
+    let join = format!(
+        "{} {}",
+        if probes { PROBE_JOIN } else { "" },
+        if meta { META_JOIN } else { "" }
+    );
+    Ok((cols, join))
+}
+
+fn validate_metadata_input(
+    supported: Option<&[ThinkingEffort]>,
+    default: Option<ThinkingEffort>,
+) -> Result<(), Error> {
+    if ThinkingEffort::is_valid_effort_config(supported, default) {
+        Ok(())
+    } else {
+        Err(Error::InvalidInput {
+            field: "supportedThinkingEfforts",
+        })
+    }
+}
 const PROBE_COOLDOWN: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_MAX_RESPONSE_BYTES: usize = 64 * 1024;
@@ -231,7 +325,8 @@ impl PostgresModelConnections {
         lock: bool,
     ) -> Result<Row, Error> {
         let lock = if lock { " FOR UPDATE OF c" } else { "" };
-        tx.query_opt(&format!("SELECT {COLUMNS} FROM public.model_connections c {PROBE_JOIN} WHERE c.id=$1 AND c.deployment_id=$2 AND c.tenant_id=$3 AND c.owner_user_id=$4 AND c.deleted_at IS NULL{lock}"),
+        let (columns, join) = select_parts(tx).await?;
+        tx.query_opt(&format!("SELECT {columns} FROM public.model_connections c {join} WHERE c.id=$1 AND c.deployment_id=$2 AND c.tenant_id=$3 AND c.owner_user_id=$4 AND c.deleted_at IS NULL{lock}"),
             &[&id, &self.deployment.as_str(), &self.tenant.as_str(), &auth.actor().as_str()])
             .await.map_err(unavailable)?.ok_or(Error::NotVisible)
     }
@@ -367,7 +462,8 @@ impl ModelConnectionAdministration for PostgresModelConnections {
             .map_err(unavailable)?;
         lock_actor(&tx, auth).await?;
         let limit = (MODEL_CONNECTION_PAGE_SIZE + 1) as i64;
-        let rows = tx.query(&format!("SELECT {COLUMNS} FROM public.model_connections c {PROBE_JOIN} WHERE c.deployment_id=$1 AND c.tenant_id=$2 AND c.owner_user_id=$3 AND c.deleted_at IS NULL AND ($4::uuid IS NULL OR c.id>$4) ORDER BY c.id LIMIT $5"),
+        let (columns, join) = select_parts(&tx).await?;
+        let rows = tx.query(&format!("SELECT {columns} FROM public.model_connections c {join} WHERE c.deployment_id=$1 AND c.tenant_id=$2 AND c.owner_user_id=$3 AND c.deleted_at IS NULL AND ($4::uuid IS NULL OR c.id>$4) ORDER BY c.id LIMIT $5"),
             &[&self.deployment.as_str(),&self.tenant.as_str(),&auth.actor().as_str(),&cursor,&limit]).await.map_err(unavailable)?;
         let connections: Vec<_> = rows
             .iter()
@@ -415,6 +511,10 @@ impl ModelConnectionAdministration for PostgresModelConnections {
             &input.model,
             input.enabled,
         )?;
+        validate_metadata_input(
+            input.supported_thinking_efforts.as_deref(),
+            input.default_thinking_effort,
+        )?;
         let (binding, admission, deadline) = admitted(auth).await?;
         let mut client = self.pool.get().await.map_err(|_| Error::Unavailable)?;
         let tx = client
@@ -429,6 +529,17 @@ impl ModelConnectionAdministration for PostgresModelConnections {
         let secret = self.new_secret(&tx, auth, id, &input.api_key, now).await?;
         tx.execute("INSERT INTO public.model_connections(id,deployment_id,tenant_id,owner_user_id,name,protocol,endpoint,model,enabled,revision,current_secret_id,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,1,$10,$11,$11)",
             &[&id,&self.deployment.as_str(),&self.tenant.as_str(),&auth.actor().as_str(),&config.name,&config.protocol.as_str(),&config.endpoint,&config.model,&config.enabled,&secret,&now]).await.map_err(unavailable)?;
+        self.write_metadata(
+            &tx,
+            auth,
+            id,
+            input.image_input,
+            input.supported_thinking_efforts.as_deref(),
+            input.default_thinking_effort,
+            input.vendor_brand,
+            now,
+        )
+        .await?;
         self.audit(&tx, auth, id, "model_connection_created")
             .await?;
         let result = project(&self.row(&tx, auth, id, false).await?)?;
@@ -453,6 +564,9 @@ impl ModelConnectionAdministration for PostgresModelConnections {
             &input.model,
             input.enabled,
         )?;
+        if let MetadataPatch::Set(efforts) = &input.supported_thinking_efforts {
+            validate_metadata_input(Some(efforts.as_slice()), None)?;
+        }
         let (binding, admission, deadline) = admitted(auth).await?;
         let mut client = self.pool.get().await.map_err(|_| Error::Unavailable)?;
         let tx = client
@@ -467,6 +581,18 @@ impl ModelConnectionAdministration for PostgresModelConnections {
         if previous.revision != input.expected_revision {
             return Err(stale_snapshot(&previous)?);
         }
+        let image_input = input.image_input.apply_ref(previous.image_input);
+        let supported_thinking_efforts = input
+            .supported_thinking_efforts
+            .apply_ref(previous.supported_thinking_efforts.clone());
+        let default_thinking_effort = input
+            .default_thinking_effort
+            .apply_ref(previous.default_thinking_effort);
+        let vendor_brand = input.vendor_brand.apply_ref(previous.vendor_brand);
+        validate_metadata_input(
+            supported_thinking_efforts.as_deref(),
+            default_thinking_effort,
+        )?;
         if (previous.protocol != config.protocol || previous.endpoint != config.endpoint)
             && input.api_key.is_none()
         {
@@ -511,6 +637,17 @@ impl ModelConnectionAdministration for PostgresModelConnections {
         };
         tx.execute("UPDATE public.model_connections SET name=$2,protocol=$3,endpoint=$4,model=$5,enabled=$6,revision=$7,current_secret_id=$8,updated_at=$9,created_at=$10 WHERE id=$1",
             &[&id,&config.name,&config.protocol.as_str(),&config.endpoint,&config.model,&config.enabled,&revision,&secret,&now,&birth]).await.map_err(unavailable)?;
+        self.write_metadata(
+            &tx,
+            auth,
+            id,
+            image_input,
+            supported_thinking_efforts.as_deref(),
+            default_thinking_effort,
+            vendor_brand,
+            now,
+        )
+        .await?;
         if secret != old_secret {
             tx.execute("UPDATE public.model_connection_secrets SET retired_at=$2 WHERE id=$1 AND retired_at IS NULL", &[&old_secret,&now]).await.map_err(unavailable)?;
         }
@@ -553,12 +690,22 @@ impl ModelConnectionAdministration for PostgresModelConnections {
         let now = now(&tx).await?;
         tx.execute("UPDATE public.model_connections SET enabled=false,deleted_at=$2,updated_at=$2,revision=$3 WHERE id=$1", &[&id,&now,&revision]).await.map_err(unavailable)?;
         tx.execute("UPDATE public.model_connection_secrets SET retired_at=coalesce(retired_at,$2) WHERE connection_id=$1", &[&id,&now]).await.map_err(unavailable)?;
-        tx.execute(
-            "DELETE FROM public.model_connection_probes WHERE connection_id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4",
-            &[&id, &self.deployment.as_str(), &self.tenant.as_str(), &auth.actor().as_str()],
-        )
-        .await
-        .map_err(unavailable)?;
+        if has_probes_table(&tx).await? {
+            tx.execute(
+                "DELETE FROM public.model_connection_probes WHERE connection_id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4",
+                &[&id, &self.deployment.as_str(), &self.tenant.as_str(), &auth.actor().as_str()],
+            )
+            .await
+            .map_err(unavailable)?;
+        }
+        if has_metadata_table(&tx).await? {
+            tx.execute(
+                "DELETE FROM public.model_connection_metadata WHERE connection_id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4",
+                &[&id, &self.deployment.as_str(), &self.tenant.as_str(), &auth.actor().as_str()],
+            )
+            .await
+            .map_err(unavailable)?;
+        }
         self.audit(&tx, auth, id, "model_connection_deleted")
             .await?;
         current(&admission, binding, auth, deadline)?;
@@ -580,7 +727,8 @@ impl ModelConnectionAdministration for PostgresModelConnections {
         let id = parse_id(id)?;
         revision(input.expected_revision)?;
         let dialer = self.probe_dialer.clone().ok_or(Error::Unavailable)?;
-        let (binding, admission, deadline) = admitted_with_timeout(auth, Duration::from_secs(15)).await?;
+        let (binding, admission, deadline) =
+            admitted_with_timeout(auth, Duration::from_secs(15)).await?;
         let _probe_guard = self.probe_limiter.try_acquire(
             self.deployment.as_str(),
             self.tenant.as_str(),
@@ -599,6 +747,9 @@ impl ModelConnectionAdministration for PostgresModelConnections {
                 .await
                 .map_err(unavailable)?;
             lock_actor(&tx, auth).await?;
+            if !has_probes_table(&tx).await? {
+                return Err(Error::Unavailable);
+            }
             let row = self.row(&tx, auth, id, false).await?;
             let previous = project(&row)?;
             if previous.revision != input.expected_revision {
@@ -691,11 +842,13 @@ impl ModelConnectionAdministration for PostgresModelConnections {
                 tool_call_id: None,
                 tool_name: None,
                 tool_calls: Vec::new(),
+                reasoning_blocks: Vec::new(),
             }],
             tools: Vec::new(),
             max_output_tokens: Some(PROBE_MAX_OUTPUT_TOKENS),
             rate_card: None,
             cost_cap: None,
+            thinking_effort: None,
         };
         let raw_probe = match tokio::time::timeout(PROBE_TIMEOUT, async {
             match protocol {
@@ -802,8 +955,7 @@ impl ModelConnectionAdministration for PostgresModelConnections {
         )
         .await
         .map_err(unavailable)?;
-        self.audit(&tx, auth, id, "model_connection_tested")
-            .await?;
+        self.audit(&tx, auth, id, "model_connection_tested").await?;
         current(&admission, binding, auth, deadline)?;
         tx.commit().await.map_err(|_| Error::CommitUnknown)?;
         Ok(ModelConnectionProbeResult {
@@ -862,6 +1014,110 @@ fn current(
     admission
         .verify_current_before(binding, auth, deadline)
         .map_err(|_| Error::Unavailable)
+}
+
+async fn has_probes_table(tx: &Transaction<'_>) -> Result<bool, Error> {
+    tx.query_one(
+        "SELECT to_regclass('public.model_connection_probes') IS NOT NULL",
+        &[],
+    )
+    .await
+    .map_err(unavailable)?
+    .try_get(0)
+    .map_err(|_| Error::Corrupt)
+}
+
+async fn has_metadata_table(tx: &Transaction<'_>) -> Result<bool, Error> {
+    tx.query_one(
+        "SELECT to_regclass('public.model_connection_metadata') IS NOT NULL",
+        &[],
+    )
+    .await
+    .map_err(unavailable)?
+    .try_get(0)
+    .map_err(|_| Error::Corrupt)
+}
+
+impl PostgresModelConnections {
+    #[allow(clippy::too_many_arguments)]
+    async fn write_metadata(
+        &self,
+        tx: &Transaction<'_>,
+        auth: &AuthContext,
+        id: Uuid,
+        image_input: Option<bool>,
+        supported: Option<&[ThinkingEffort]>,
+        default: Option<ThinkingEffort>,
+        brand: Option<ModelVendorBrand>,
+        now: OffsetDateTime,
+    ) -> Result<(), Error> {
+        let all_none =
+            image_input.is_none() && supported.is_none() && default.is_none() && brand.is_none();
+        if !has_metadata_table(tx).await? {
+            return if all_none {
+                Ok(())
+            } else {
+                Err(Error::Unavailable)
+            };
+        }
+        if all_none {
+            let deleted = tx
+                .execute(
+                    "DELETE FROM public.model_connection_metadata WHERE connection_id=$1 AND deployment_id=$2 AND tenant_id=$3 AND owner_user_id=$4",
+                    &[&id, &self.deployment.as_str(), &self.tenant.as_str(), &auth.actor().as_str()],
+                )
+                .await
+                .map_err(unavailable)?;
+            if deleted == 0 {
+                let wrong_scope = tx
+                    .query_opt(
+                        "SELECT 1 FROM public.model_connection_metadata WHERE connection_id=$1",
+                        &[&id],
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                if wrong_scope.is_some() {
+                    return Err(Error::Corrupt);
+                }
+            }
+            return Ok(());
+        }
+        let supported_wire: Option<Vec<String>> =
+            supported.map(|items| items.iter().map(|e| e.as_str().to_owned()).collect());
+        let default_wire: Option<&str> = default.map(ThinkingEffort::as_str);
+        let brand_wire: Option<&str> = brand.map(ModelVendorBrand::as_str);
+        let affected = tx
+            .execute(
+                "INSERT INTO public.model_connection_metadata(connection_id,deployment_id,tenant_id,owner_user_id,image_input,supported_thinking_efforts,default_thinking_effort,vendor_brand,updated_at) \
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) \
+                 ON CONFLICT (connection_id) DO UPDATE SET \
+                   image_input=EXCLUDED.image_input,\
+                   supported_thinking_efforts=EXCLUDED.supported_thinking_efforts,\
+                   default_thinking_effort=EXCLUDED.default_thinking_effort,\
+                   vendor_brand=EXCLUDED.vendor_brand,\
+                   updated_at=EXCLUDED.updated_at \
+                 WHERE public.model_connection_metadata.deployment_id=EXCLUDED.deployment_id \
+                   AND public.model_connection_metadata.tenant_id=EXCLUDED.tenant_id \
+                   AND public.model_connection_metadata.owner_user_id=EXCLUDED.owner_user_id",
+                &[
+                    &id,
+                    &self.deployment.as_str(),
+                    &self.tenant.as_str(),
+                    &auth.actor().as_str(),
+                    &image_input,
+                    &supported_wire,
+                    &default_wire,
+                    &brand_wire,
+                    &now,
+                ],
+            )
+            .await
+            .map_err(unavailable)?;
+        if affected != 1 {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
 }
 
 async fn lock_actor(tx: &Transaction<'_>, auth: &AuthContext) -> Result<(), Error> {
@@ -939,8 +1195,8 @@ fn project(row: &Row) -> Result<ModelConnection, Error> {
         probe_config_fingerprint(protocol, &config.endpoint, &config.model, current_secret_id);
     let probe_fingerprint: Option<String> = get(row, "probe_fingerprint")?;
     let last_probe = if probe_fingerprint.as_deref() == Some(expected_fingerprint.as_str()) {
-        let outcome_str: String = get::<Option<String>>(row, "probe_outcome")?
-            .ok_or(Error::Corrupt)?;
+        let outcome_str: String =
+            get::<Option<String>>(row, "probe_outcome")?.ok_or(Error::Corrupt)?;
         let outcome = ModelConnectionProbeOutcome::parse(&outcome_str).ok_or(Error::Corrupt)?;
         let http_status = match get::<Option<i16>>(row, "probe_http_status")? {
             Some(status) => {
@@ -952,11 +1208,11 @@ fn project(row: &Row) -> Result<ModelConnection, Error> {
             }
             None => None,
         };
-        let latency_ms_i32: i32 = get::<Option<i32>>(row, "probe_latency_ms")?
-            .ok_or(Error::Corrupt)?;
+        let latency_ms_i32: i32 =
+            get::<Option<i32>>(row, "probe_latency_ms")?.ok_or(Error::Corrupt)?;
         let latency_ms = u32::try_from(latency_ms_i32).map_err(|_| Error::Corrupt)?;
-        let tested_at: OffsetDateTime = get::<Option<OffsetDateTime>>(row, "probe_tested_at")?
-            .ok_or(Error::Corrupt)?;
+        let tested_at: OffsetDateTime =
+            get::<Option<OffsetDateTime>>(row, "probe_tested_at")?.ok_or(Error::Corrupt)?;
         Some(ModelConnectionProbeSummary {
             outcome,
             http_status,
@@ -966,6 +1222,13 @@ fn project(row: &Row) -> Result<ModelConnection, Error> {
     } else {
         None
     };
+    let meta = decode_model_metadata(
+        get::<Option<bool>>(row, "meta_image_input")?,
+        get::<Option<Vec<String>>>(row, "meta_supported_thinking_efforts")?,
+        get::<Option<String>>(row, "meta_default_thinking_effort")?,
+        get::<Option<String>>(row, "meta_vendor_brand")?,
+    )
+    .map_err(|()| Error::Corrupt)?;
     Ok(ModelConnection {
         id: get::<Uuid>(row, "id")?.to_string(),
         source: ModelConnectionSource::Custom,
@@ -979,6 +1242,10 @@ fn project(row: &Row) -> Result<ModelConnection, Error> {
         created_at: get(row, "created_at")?,
         updated_at: get(row, "updated_at")?,
         last_probe,
+        image_input: meta.image_input,
+        supported_thinking_efforts: meta.supported_thinking_efforts,
+        default_thinking_effort: meta.default_thinking_effort,
+        vendor_brand: meta.vendor_brand,
     })
 }
 
@@ -1044,9 +1311,7 @@ mod probe_unit_tests {
         let guard_a = limiter.try_acquire("dep", "ten", "user-1", conn_a).unwrap();
         // Same user cannot probe another connection concurrently.
         assert_eq!(
-            limiter
-                .try_acquire("dep", "ten", "user-1", conn_b)
-                .err(),
+            limiter.try_acquire("dep", "ten", "user-1", conn_b).err(),
             Some(Error::RateLimited)
         );
         // Different user can probe concurrently.
@@ -1054,9 +1319,7 @@ mod probe_unit_tests {
         drop(guard_a);
         // After drop, conn_a is still in 10s cooldown, while conn_b is allowed.
         assert_eq!(
-            limiter
-                .try_acquire("dep", "ten", "user-1", conn_a)
-                .err(),
+            limiter.try_acquire("dep", "ten", "user-1", conn_a).err(),
             Some(Error::RateLimited)
         );
         let guard_b = limiter.try_acquire("dep", "ten", "user-1", conn_b).unwrap();

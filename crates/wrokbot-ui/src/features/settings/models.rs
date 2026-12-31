@@ -17,8 +17,8 @@ use crate::runtime_capabilities::{
 };
 use crate::{
     features::layout::{
-        DetailPanel, DetailPanelLayout, DetailPanelMain, PageHeader, PageShell,
-        PageWidth, editor_location::EditorLocation,
+        DetailPanel, DetailPanelLayout, DetailPanelMain, PageHeader, PageShell, PageWidth,
+        editor_location::EditorLocation,
     },
     i18n::{Locale, t, t_string, td_string, use_i18n},
     icons::Icon,
@@ -27,7 +27,7 @@ use crate::{
 use form::{EditTarget, ModelDeleteDialog, ModelEditor};
 use leptos::prelude::*;
 use openmybot_contracts::model_connections::{
-    ModelConnection, ModelConnectionProbeOutcome, ModelConnectionProbeSummary,
+    MetadataPatch, ModelConnection, ModelConnectionProbeOutcome, ModelConnectionProbeSummary,
     UpdateModelConnection,
 };
 use openmybot_contracts::runtime_capabilities::{RuntimeCapabilityId, RuntimeCapabilityState};
@@ -379,9 +379,15 @@ pub fn ModelServicesPage() -> impl IntoView {
 
 fn probe_outcome_label(locale: Locale, outcome: ModelConnectionProbeOutcome) -> &'static str {
     match outcome {
-        ModelConnectionProbeOutcome::Reachable => td_string!(locale, models.probe_outcome_reachable),
-        ModelConnectionProbeOutcome::AuthFailed => td_string!(locale, models.probe_outcome_auth_failed),
-        ModelConnectionProbeOutcome::RateLimited => td_string!(locale, models.probe_outcome_rate_limited),
+        ModelConnectionProbeOutcome::Reachable => {
+            td_string!(locale, models.probe_outcome_reachable)
+        }
+        ModelConnectionProbeOutcome::AuthFailed => {
+            td_string!(locale, models.probe_outcome_auth_failed)
+        }
+        ModelConnectionProbeOutcome::RateLimited => {
+            td_string!(locale, models.probe_outcome_rate_limited)
+        }
         ModelConnectionProbeOutcome::ModelNotFound => {
             td_string!(locale, models.probe_outcome_model_not_found)
         }
@@ -499,6 +505,10 @@ fn CustomConnections(editor: EditorLocation) -> impl IntoView {
                 model: row.model,
                 enabled: !row.enabled,
                 api_key: None,
+                image_input: MetadataPatch::Preserve,
+                supported_thinking_efforts: MetadataPatch::Preserve,
+                default_thinking_effort: MetadataPatch::Preserve,
+                vendor_brand: MetadataPatch::Preserve,
             };
             let _ = write(Write::Update(id.clone(), input)).await;
             toggling_ids.update(|set| {
@@ -614,13 +624,14 @@ fn CustomConnections(editor: EditorLocation) -> impl IntoView {
                         };
                         let logo_model = row.model.clone();
                         let logo_name = row.name.clone();
+                        let logo_brand = row.vendor_brand;
                         let endpoint_title = row.endpoint.clone();
                         let endpoint_short = row.endpoint;
                         view! {
                             <div class="ob-ms-model-row">
                                 <div class="ob-ms-model-left">
                                     <span class="ob-ms-brand-box">
-                                        <VendorBrandLogo model=logo_model name=logo_name />
+                                        <VendorBrandLogo model=logo_model name=logo_name brand=logo_brand />
                                     </span>
                                     <div class="ob-ms-model-copy">
                                         <div class="ob-ms-model-title-line">

@@ -33,7 +33,8 @@ use time::OffsetDateTime;
 use crate::account_bridge::{
     AccountBridgeConnectionDisconnected, AccountBridgeConnectionList, AccountBridgeLoginAttempt,
     AccountBridgeModelCatalogPage, AccountBridgeModelCatalogPageRequest,
-    AccountBridgeModelCatalogRefresh, BeginAccountBridgeLogin, DisconnectAccountBridgeConnection,
+    AccountBridgeModelCatalogRefresh, AccountBridgeUsageSummaryResponse, BeginAccountBridgeLogin,
+    DisconnectAccountBridgeConnection, GetAccountBridgeUsageSummary,
     RefreshAccountBridgeModelCatalog,
 };
 use crate::agent::{
@@ -306,6 +307,8 @@ pub enum AppCommand {
     RefreshAccountBridgeModelCatalog(RefreshAccountBridgeModelCatalog),
     /// List the current actor's persisted account bridge model catalog page.
     ListAccountBridgeModelCatalog(AccountBridgeModelCatalogPageRequest),
+    /// Read one account bridge connection's usage summary without mutating credentials.
+    GetAccountBridgeUsageSummary(GetAccountBridgeUsageSummary),
     /// Read current macOS native accessibility control state for one visible thread (`spec revision R491`).
     #[serde(rename_all = "camelCase")]
     GetNativeControlState {
@@ -1138,6 +1141,8 @@ pub enum AppReply {
     AccountBridgeModelCatalogRefresh(AccountBridgeModelCatalogRefresh),
     /// [`AppCommand::ListAccountBridgeModelCatalog`] response.
     AccountBridgeModelCatalog(AccountBridgeModelCatalogPage),
+    /// [`AppCommand::GetAccountBridgeUsageSummary`] response.
+    AccountBridgeUsageSummary(AccountBridgeUsageSummaryResponse),
     /// [`AppCommand::ListNativeTargetCandidates`] response (`spec revision R491`).
     NativeTargetCandidates(NativeTargetCandidatesResponse),
     /// [`AppCommand::GetNativeControlState`], [`AppCommand::GrantNativeTarget`], or
@@ -1303,6 +1308,9 @@ pub struct BeginThreadRun {
     /// Referenced artifacts, in caller order; authority is checked during admission.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifact_refs: Vec<String>,
+    /// Optional caller-requested reasoning/thinking effort level; omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_effort: Option<crate::thinking_effort::ThinkingEffort>,
 }
 
 /// Native HTTP body for beginning a run on the thread identified by the route path.
@@ -1326,6 +1334,9 @@ pub struct BeginThreadRunBody {
     /// Referenced artifacts, in caller order; authority is checked during admission.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifact_refs: Vec<String>,
+    /// Optional caller-requested reasoning/thinking effort level; omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_effort: Option<crate::thinking_effort::ThinkingEffort>,
 }
 
 /// v2 foreground 输入；模型、凭据、scope 和 dataset 权限由原事务重新核验。
@@ -1350,6 +1361,9 @@ pub struct BeginThreadRunV2 {
     /// Referenced artifacts, in caller order; authority is checked during admission.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifact_refs: Vec<String>,
+    /// Optional caller-requested reasoning/thinking effort level; omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_effort: Option<crate::thinking_effort::ThinkingEffort>,
 }
 
 impl core::fmt::Debug for BeginThreadRunV2 {
@@ -1378,6 +1392,9 @@ pub struct BeginThreadRunV2Body {
     /// Referenced artifacts, in caller order; authority is checked during admission.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifact_refs: Vec<String>,
+    /// Optional caller-requested reasoning/thinking effort level; omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_effort: Option<crate::thinking_effort::ThinkingEffort>,
 }
 
 impl core::fmt::Debug for BeginThreadRunV2Body {
@@ -1507,6 +1524,9 @@ pub struct PendingInput {
     pub model_selection: crate::versioned_model_selection::RunModelSelectionV2,
     /// Frozen ordered artifact references.
     pub artifact_refs: Vec<String>,
+    /// Optional caller-requested reasoning/thinking effort level; omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_effort: Option<crate::thinking_effort::ThinkingEffort>,
 }
 
 /// All pending and held inputs in one visible conversation.
@@ -2317,6 +2337,7 @@ mod tests {
                 channel_id: ChannelId::new("channel-1"),
             },
             message: "hello".to_owned(),
+            thinking_effort: None,
         };
         let json = serde_json::to_string(&begin).unwrap();
         assert_eq!(
@@ -2603,6 +2624,7 @@ mod tests {
             bot_id: BotId::new("bot-1"),
             anchor: ThreadRunAnchor::DirectBot,
             message: "hello".to_owned(),
+            thinking_effort: None,
         });
         let wire = serde_json::to_string(&begin).unwrap();
         assert_eq!(

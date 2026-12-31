@@ -7,9 +7,13 @@ use async_trait::async_trait;
 use http::StatusCode;
 use http::header::CONTENT_TYPE;
 use openmybot_application::{
-    ProviderAdapter, ProviderEvent, ProviderFailure, ProviderMessageRole, ProviderOutputKind,
-    ProviderPortError, ProviderRequest, ProviderSession, ProviderUsage,
+    MAX_PROVIDER_REASONING_SIGNATURE_BYTES, MAX_PROVIDER_REASONING_TEXT_BYTES,
+    MAX_PROVIDER_REDACTED_REASONING_BYTES, ProviderAdapter, ProviderEvent, ProviderFailure,
+    ProviderMessageRole, ProviderOutputKind, ProviderPortError, ProviderReasoningBlock,
+    ProviderReasoningProtocol, ProviderReasoningSource, ProviderRequest, ProviderSession,
+    ProviderUsage,
 };
+use openmybot_contracts::thinking_effort::ThinkingEffort;
 use openmybot_domain::vault::SecretBytes;
 use serde_json::{Value, json};
 use url::Url;
@@ -210,10 +214,17 @@ impl ProviderAdapter for AnthropicProvider {
                 ProviderFailure::InvalidResponse,
             ))));
         }
+        let source = ProviderReasoningSource::new(
+            ProviderReasoningProtocol::AnthropicMessages,
+            self.config.model.clone(),
+        )
+        .ok_or(ProviderPortError::InvalidRequest {
+            field: "provider_config",
+        })?;
         Ok(Box::new(AnthropicSession {
             response,
             sse: SseDecoder::default(),
-            decoder: AnthropicDecoder::default(),
+            decoder: AnthropicDecoder::with_reasoning_source(source),
             pending: VecDeque::new(),
             stall_timeout: self.config.stall_timeout,
             ended: false,
@@ -312,6 +323,14 @@ pub(super) fn build_request_body_object(
     model: &str,
     request: &ProviderRequest,
 ) -> Result<serde_json::Map<String, Value>, ProviderPortError> {
+    build_request_body_object_with_thinking(model, request, true)
+}
+
+pub(super) fn build_request_body_object_with_thinking(
+    model: &str,
+    request: &ProviderRequest,
+    emit_direct_thinking: bool,
+) -> Result<serde_json::Map<String, Value>, ProviderPortError> {
     let mut system = Vec::new();
     let mut messages: Vec<Value> = Vec::new();
     for message in &request.messages {
@@ -327,6 +346,28 @@ pub(super) fn build_request_body_object(
                 )?;
             }
             ProviderMessageRole::Assistant => {
+                for (source, block) in &message.reasoning_blocks {
+                    if source.protocol() != ProviderReasoningProtocol::AnthropicMessages
+                        || source.model_id() != model
+                    {
+                        continue;
+                    }
+                    let encoded = match block {
+                        ProviderReasoningBlock::Thinking {
+                            thinking,
+                            signature,
+                        } => json!({
+                            "type": "thinking",
+                            "thinking": thinking,
+                            "signature": signature,
+                        }),
+                        ProviderReasoningBlock::RedactedThinking { data } => json!({
+                            "type": "redacted_thinking",
+                            "data": data,
+                        }),
+                    };
+                    push_message_block(&mut messages, "assistant", encoded)?;
+                }
                 if !message.content.is_empty() {
                     push_message_block(
                         &mut messages,
@@ -393,12 +434,63 @@ pub(super) fn build_request_body_object(
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
     }
+    if emit_direct_thinking && let Some(effort) = request.thinking_effort {
+        apply_direct_thinking(&mut body, model, effort, max_tokens)?;
+    }
     match body {
         Value::Object(map) => Ok(map),
         _ => Err(ProviderPortError::InvalidRequest {
             field: "provider_request",
         }),
     }
+}
+
+pub(super) fn classic_thinking_budget_tokens(effort: ThinkingEffort, effective_max: u32) -> u32 {
+    let target = match effort {
+        ThinkingEffort::Off => 0,
+        ThinkingEffort::Low => 2_048,
+        ThinkingEffort::Medium => 6_144,
+        ThinkingEffort::High => 12_288,
+        ThinkingEffort::Xhigh => 24_576,
+        ThinkingEffort::Max => 32_768,
+    };
+    let max_budget = if effective_max >= 2_048 {
+        effective_max - 1_024
+    } else {
+        effective_max - 1
+    };
+    target.clamp(1_024, max_budget)
+}
+
+fn apply_direct_thinking(
+    body: &mut Value,
+    model: &str,
+    effort: ThinkingEffort,
+    effective_max: u32,
+) -> Result<(), ProviderPortError> {
+    if effort == ThinkingEffort::Off {
+        body["thinking"] = json!({"type": "disabled"});
+        return Ok(());
+    }
+    if effective_max <= 1_024 {
+        return Err(ProviderPortError::InvalidRequest {
+            field: "max_output_tokens",
+        });
+    }
+    let adaptive = model.starts_with("claude-opus-4-6") || model.starts_with("claude-sonnet-4-6");
+    if adaptive {
+        let wire_effort = match effort {
+            ThinkingEffort::Max if model.starts_with("claude-opus-4-6") => "max",
+            ThinkingEffort::Max | ThinkingEffort::Xhigh => "high",
+            other => other.as_str(),
+        };
+        body["thinking"] = json!({"type": "adaptive"});
+        body["output_config"] = json!({"effort": wire_effort});
+    } else {
+        let budget = classic_thinking_budget_tokens(effort, effective_max);
+        body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+    }
+    Ok(())
 }
 
 fn push_message_block(
@@ -422,7 +514,7 @@ fn push_message_block(
     Ok(())
 }
 
-fn default_max_output_tokens(model: &str) -> u32 {
+pub(super) fn default_max_output_tokens(model: &str) -> u32 {
     const DEFAULTS: [(&str, u32); 14] = [
         ("claude-opus-4-6", 16_384),
         ("claude-sonnet-4-6", 16_384),
@@ -447,6 +539,7 @@ fn default_max_output_tokens(model: &str) -> u32 {
 
 fn status_failure(status: StatusCode, retry_after: Option<Duration>) -> Option<ProviderFailure> {
     match status {
+        StatusCode::BAD_REQUEST => Some(ProviderFailure::InvalidResponse),
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Some(ProviderFailure::Authentication),
         StatusCode::TOO_MANY_REQUESTS => Some(ProviderFailure::RateLimited { retry_after }),
         status if status.is_server_error() => {
@@ -524,6 +617,7 @@ impl AnthropicSession {
 
 #[derive(Default)]
 pub(super) struct AnthropicDecoder {
+    reasoning_source: Option<ProviderReasoningSource>,
     response_id: Option<String>,
     blocks: BTreeMap<u32, AnthropicBlock>,
     input_tokens: Option<u64>,
@@ -536,7 +630,13 @@ pub(super) struct AnthropicDecoder {
 
 enum AnthropicBlock {
     Text,
-    Reasoning,
+    Reasoning {
+        thinking: String,
+        signature: String,
+    },
+    RedactedReasoning {
+        data: String,
+    },
     Tool {
         call_id: String,
         name: String,
@@ -547,6 +647,13 @@ enum AnthropicBlock {
 }
 
 impl AnthropicDecoder {
+    pub(super) fn with_reasoning_source(source: ProviderReasoningSource) -> Self {
+        Self {
+            reasoning_source: Some(source),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn ingest(&mut self, data: &str) -> Result<Vec<ProviderEvent>, ProviderFailure> {
         let value: Value =
             serde_json::from_str(data).map_err(|_| ProviderFailure::InvalidResponse)?;
@@ -597,14 +704,45 @@ impl AnthropicDecoder {
                         (AnthropicBlock::Text, ProviderOutputKind::Message)
                     }
                     "thinking" => {
-                        let initial = bounded_string_field(block, "thinking")?;
+                        let initial = bounded_string_field_max(
+                            block,
+                            "thinking",
+                            MAX_PROVIDER_REASONING_TEXT_BYTES,
+                        )?;
+                        let initial_sig = optional_bounded_string_field_max(
+                            block,
+                            "signature",
+                            MAX_PROVIDER_REASONING_SIGNATURE_BYTES,
+                        )?;
                         if !initial.is_empty() {
                             output.push(ProviderEvent::ReasoningDelta {
                                 index,
                                 delta: initial.to_owned(),
                             });
                         }
-                        (AnthropicBlock::Reasoning, ProviderOutputKind::Reasoning)
+                        (
+                            AnthropicBlock::Reasoning {
+                                thinking: initial.to_owned(),
+                                signature: initial_sig.to_owned(),
+                            },
+                            ProviderOutputKind::Reasoning,
+                        )
+                    }
+                    "redacted_thinking" => {
+                        let data = bounded_string_field_max(
+                            block,
+                            "data",
+                            MAX_PROVIDER_REDACTED_REASONING_BYTES,
+                        )?;
+                        if data.is_empty() {
+                            return Err(ProviderFailure::InvalidResponse);
+                        }
+                        (
+                            AnthropicBlock::RedactedReasoning {
+                                data: data.to_owned(),
+                            },
+                            ProviderOutputKind::Reasoning,
+                        )
                     }
                     "tool_use" => {
                         let call_id = string_field(block, "id")?.to_owned();
@@ -655,18 +793,39 @@ impl AnthropicDecoder {
                             });
                         }
                     }
-                    (AnthropicBlock::Reasoning, "thinking_delta") => {
-                        let thinking = bounded_string_field(delta, "thinking")?;
-                        if !thinking.is_empty() {
+                    (AnthropicBlock::Reasoning { thinking, .. }, "thinking_delta") => {
+                        let delta_text = bounded_string_field_max(
+                            delta,
+                            "thinking",
+                            MAX_PROVIDER_REASONING_TEXT_BYTES,
+                        )?;
+                        if delta_text.len()
+                            > MAX_PROVIDER_REASONING_TEXT_BYTES.saturating_sub(thinking.len())
+                        {
+                            return Err(ProviderFailure::InvalidResponse);
+                        }
+                        thinking.push_str(delta_text);
+                        if !delta_text.is_empty() {
                             output.push(ProviderEvent::ReasoningDelta {
                                 index,
-                                delta: thinking.to_owned(),
+                                delta: delta_text.to_owned(),
                             });
                         }
                     }
-                    (AnthropicBlock::Reasoning, "signature_delta")
-                    | (AnthropicBlock::Text, "citations_delta")
-                    | (AnthropicBlock::Extension, _) => {}
+                    (AnthropicBlock::Reasoning { signature, .. }, "signature_delta") => {
+                        let delta_sig = bounded_string_field_max(
+                            delta,
+                            "signature",
+                            MAX_PROVIDER_REASONING_SIGNATURE_BYTES,
+                        )?;
+                        if delta_sig.len()
+                            > MAX_PROVIDER_REASONING_SIGNATURE_BYTES.saturating_sub(signature.len())
+                        {
+                            return Err(ProviderFailure::InvalidResponse);
+                        }
+                        signature.push_str(delta_sig);
+                    }
+                    (AnthropicBlock::Text, "citations_delta") | (AnthropicBlock::Extension, _) => {}
                     (
                         AnthropicBlock::Tool {
                             call_id, arguments, ..
@@ -697,34 +856,63 @@ impl AnthropicDecoder {
                     .blocks
                     .remove(&index)
                     .ok_or(ProviderFailure::InvalidResponse)?;
-                if let AnthropicBlock::Tool {
-                    call_id,
-                    name,
-                    initial_input,
-                    arguments,
-                } = block
-                {
-                    let arguments = if arguments.is_empty() {
-                        initial_input
-                    } else {
-                        if initial_input
-                            .as_object()
-                            .is_some_and(|value| !value.is_empty())
+                match block {
+                    AnthropicBlock::Reasoning {
+                        thinking,
+                        signature,
+                    } => {
+                        if let Some(source) = self.reasoning_source.clone()
+                            && !signature.is_empty()
                         {
-                            return Err(ProviderFailure::InvalidResponse);
+                            let reasoning = ProviderReasoningBlock::thinking(thinking, signature)
+                                .ok_or(ProviderFailure::InvalidResponse)?;
+                            output.push(ProviderEvent::ReasoningBlockCompleted {
+                                index,
+                                source,
+                                block: reasoning,
+                            });
                         }
-                        serde_json::from_str(&arguments)
-                            .map_err(|_| ProviderFailure::InvalidResponse)?
-                    };
-                    if !arguments.is_object() {
-                        return Err(ProviderFailure::InvalidResponse);
                     }
-                    output.push(ProviderEvent::ToolCallCompleted {
-                        index,
+                    AnthropicBlock::RedactedReasoning { data } => {
+                        if let Some(source) = self.reasoning_source.clone() {
+                            let reasoning = ProviderReasoningBlock::redacted_thinking(data)
+                                .ok_or(ProviderFailure::InvalidResponse)?;
+                            output.push(ProviderEvent::ReasoningBlockCompleted {
+                                index,
+                                source,
+                                block: reasoning,
+                            });
+                        }
+                    }
+                    AnthropicBlock::Tool {
                         call_id,
                         name,
+                        initial_input,
                         arguments,
-                    });
+                    } => {
+                        let arguments = if arguments.is_empty() {
+                            initial_input
+                        } else {
+                            if initial_input
+                                .as_object()
+                                .is_some_and(|value| !value.is_empty())
+                            {
+                                return Err(ProviderFailure::InvalidResponse);
+                            }
+                            serde_json::from_str(&arguments)
+                                .map_err(|_| ProviderFailure::InvalidResponse)?
+                        };
+                        if !arguments.is_object() {
+                            return Err(ProviderFailure::InvalidResponse);
+                        }
+                        output.push(ProviderEvent::ToolCallCompleted {
+                            index,
+                            call_id,
+                            name,
+                            arguments,
+                        });
+                    }
+                    AnthropicBlock::Text | AnthropicBlock::Extension => {}
                 }
             }
             "message_delta" => {
@@ -861,11 +1049,31 @@ fn string_field<'a>(value: &'a Value, field: &str) -> Result<&'a str, ProviderFa
 }
 
 fn bounded_string_field<'a>(value: &'a Value, field: &str) -> Result<&'a str, ProviderFailure> {
+    bounded_string_field_max(value, field, MAX_PROVIDER_FIELD_BYTES)
+}
+
+fn bounded_string_field_max<'a>(
+    value: &'a Value,
+    field: &str,
+    max_bytes: usize,
+) -> Result<&'a str, ProviderFailure> {
     value
         .get(field)
         .and_then(Value::as_str)
-        .filter(|value| value.len() <= MAX_PROVIDER_FIELD_BYTES)
+        .filter(|value| value.len() <= max_bytes)
         .ok_or(ProviderFailure::InvalidResponse)
+}
+
+fn optional_bounded_string_field_max<'a>(
+    value: &'a Value,
+    field: &str,
+    max_bytes: usize,
+) -> Result<&'a str, ProviderFailure> {
+    match value.get(field) {
+        None | Some(Value::Null) => Ok(""),
+        Some(Value::String(text)) if text.len() <= max_bytes => Ok(text.as_str()),
+        _ => Err(ProviderFailure::InvalidResponse),
+    }
 }
 
 fn u32_field(value: &Value, field: &str) -> Result<u32, ProviderFailure> {
@@ -1011,6 +1219,7 @@ mod tests {
                     tool_call_id: None,
                     tool_name: None,
                     tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
                 },
                 openmybot_application::ProviderMessage {
                     role: ProviderMessageRole::User,
@@ -1018,6 +1227,7 @@ mod tests {
                     tool_call_id: None,
                     tool_name: None,
                     tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
                 },
                 openmybot_application::ProviderMessage {
                     role: ProviderMessageRole::User,
@@ -1025,6 +1235,7 @@ mod tests {
                     tool_call_id: None,
                     tool_name: None,
                     tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
                 },
                 openmybot_application::ProviderMessage {
                     role: ProviderMessageRole::Assistant,
@@ -1036,6 +1247,7 @@ mod tests {
                         name: "remember".to_owned(),
                         arguments: json!({"content":"tea"}),
                     }],
+                    reasoning_blocks: Vec::new(),
                 },
                 openmybot_application::ProviderMessage {
                     role: ProviderMessageRole::Tool,
@@ -1043,6 +1255,7 @@ mod tests {
                     tool_call_id: Some("call-1".to_owned()),
                     tool_name: Some("remember".to_owned()),
                     tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
                 },
             ],
             tools: vec![openmybot_application::ProviderToolDefinition {
@@ -1053,6 +1266,7 @@ mod tests {
             max_output_tokens: None,
             rate_card: None,
             cost_cap: None,
+            thinking_effort: None,
         };
         let body: Value =
             serde_json::from_slice(&build_request_body("claude-sonnet-4-5", &request).unwrap())
@@ -1116,11 +1330,13 @@ mod tests {
                     tool_call_id: None,
                     tool_name: None,
                     tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
                 }],
                 tools: Vec::new(),
                 max_output_tokens: Some(16),
                 rate_card: None,
                 cost_cap: None,
+                thinking_effort: None,
             })
             .await
             .unwrap();
@@ -1143,6 +1359,10 @@ mod tests {
     #[test]
     fn status_and_in_stream_errors_normalize_without_vendor_text() {
         assert_eq!(
+            status_failure(StatusCode::BAD_REQUEST, None),
+            Some(ProviderFailure::InvalidResponse)
+        );
+        assert_eq!(
             status_failure(StatusCode::TOO_MANY_REQUESTS, Some(Duration::from_secs(2))),
             Some(ProviderFailure::RateLimited {
                 retry_after: Some(Duration::from_secs(2))
@@ -1157,6 +1377,235 @@ mod tests {
                 retry_after: None
             })]
         );
+    }
+
+    #[test]
+    fn signed_and_redacted_reasoning_roundtrip_and_cross_model_blocks_are_omitted() {
+        let source = ProviderReasoningSource::new(
+            ProviderReasoningProtocol::AnthropicMessages,
+            "claude-sonnet-4-5".to_owned(),
+        )
+        .unwrap();
+        let other = ProviderReasoningSource::new(
+            ProviderReasoningProtocol::AnthropicMessages,
+            "claude-opus-4-6".to_owned(),
+        )
+        .unwrap();
+        let mut decoder = AnthropicDecoder::with_reasoning_source(source.clone());
+        let mut events = Vec::new();
+        for data in [
+            r#"{"type":"message_start","message":{"id":"msg_r","content":[],"usage":{"input_tokens":5,"output_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"init ","signature":"sig-a"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"more"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"-b"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"opaque-data"}}"#,
+            r#"{"type":"content_block_stop","index":1}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            events.extend(decoder.ingest(data).unwrap());
+        }
+        assert!(
+            events.contains(&ProviderEvent::ReasoningBlockCompleted {
+                index: 0,
+                source: source.clone(),
+                block: ProviderReasoningBlock::thinking(
+                    "init more".to_owned(),
+                    "sig-a-b".to_owned()
+                )
+                .unwrap(),
+            })
+        );
+        assert!(events.contains(&ProviderEvent::ReasoningBlockCompleted {
+            index: 1,
+            source: source.clone(),
+            block: ProviderReasoningBlock::redacted_thinking("opaque-data".to_owned()).unwrap(),
+        }));
+
+        // Default decoder (no reasoning_source) emits no ReasoningBlockCompleted.
+        let mut unsigned_decoder = AnthropicDecoder::default();
+        let mut unsigned_events = Vec::new();
+        for data in [
+            r#"{"type":"message_start","message":{"id":"msg_u","content":[],"usage":{"input_tokens":1,"output_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"x","signature":"s"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+        ] {
+            unsigned_events.extend(unsigned_decoder.ingest(data).unwrap());
+        }
+        assert!(
+            !unsigned_events
+                .iter()
+                .any(|e| matches!(e, ProviderEvent::ReasoningBlockCompleted { .. }))
+        );
+
+        // Replaying matching blocks emits them BEFORE text/tool_use; mismatched model is omitted.
+        let req = ProviderRequest {
+            route: openmybot_application::ProviderRoute::Managed,
+            messages: vec![
+                openmybot_application::ProviderMessage {
+                    role: ProviderMessageRole::User,
+                    content: "hi".to_owned(),
+                    tool_call_id: None,
+                    tool_name: None,
+                    tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
+                },
+                openmybot_application::ProviderMessage {
+                    role: ProviderMessageRole::Assistant,
+                    content: "ans".to_owned(),
+                    tool_call_id: None,
+                    tool_name: None,
+                    tool_calls: vec![openmybot_application::ProviderToolCall {
+                        call_id: "c1".to_owned(),
+                        name: "tool_a".to_owned(),
+                        arguments: json!({}),
+                    }],
+                    reasoning_blocks: vec![
+                        (
+                            source.clone(),
+                            ProviderReasoningBlock::thinking("t".to_owned(), "s".to_owned())
+                                .unwrap(),
+                        ),
+                        (
+                            other,
+                            ProviderReasoningBlock::thinking("drop".to_owned(), "s2".to_owned())
+                                .unwrap(),
+                        ),
+                        (
+                            source,
+                            ProviderReasoningBlock::redacted_thinking("d".to_owned()).unwrap(),
+                        ),
+                    ],
+                },
+                openmybot_application::ProviderMessage {
+                    role: ProviderMessageRole::Tool,
+                    content: "res".to_owned(),
+                    tool_call_id: Some("c1".to_owned()),
+                    tool_name: Some("tool_a".to_owned()),
+                    tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
+                },
+            ],
+            tools: Vec::new(),
+            max_output_tokens: Some(4096),
+            rate_card: None,
+            cost_cap: None,
+            thinking_effort: None,
+        };
+        let body: Value =
+            serde_json::from_slice(&build_request_body("claude-sonnet-4-5", &req).unwrap())
+                .unwrap();
+        let blocks = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[0]["type"], "thinking");
+        assert_eq!(blocks[1]["type"], "redacted_thinking");
+        assert_eq!(blocks[2]["type"], "text");
+        assert_eq!(blocks[3]["type"], "tool_use");
+    }
+
+    #[test]
+    fn direct_thinking_maps_off_classic_clamp_adaptive_and_tool_tail_merge() {
+        let base_req = |model_max: Option<u32>, effort: Option<ThinkingEffort>| ProviderRequest {
+            route: openmybot_application::ProviderRoute::Managed,
+            messages: vec![
+                openmybot_application::ProviderMessage {
+                    role: ProviderMessageRole::User,
+                    content: "u1".to_owned(),
+                    tool_call_id: None,
+                    tool_name: None,
+                    tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
+                },
+                openmybot_application::ProviderMessage {
+                    role: ProviderMessageRole::Tool,
+                    content: "orphan-tail-tool".to_owned(),
+                    tool_call_id: Some("c1".to_owned()),
+                    tool_name: Some("t".to_owned()),
+                    tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
+                },
+            ],
+            tools: Vec::new(),
+            max_output_tokens: model_max,
+            rate_card: None,
+            cost_cap: None,
+            thinking_effort: effort,
+        };
+
+        // Tool-tail user merge via push_message_block (e.g. empty assistant after max_tokens).
+        let off_body: Value = serde_json::from_slice(
+            &build_request_body(
+                "claude-sonnet-4-5",
+                &base_req(Some(512), Some(ThinkingEffort::Off)),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(off_body["thinking"], json!({"type": "disabled"}));
+        assert_eq!(off_body["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            off_body["messages"][0]["content"].as_array().unwrap().len(),
+            2
+        );
+
+        // Classic effective_max <= 1024 refused.
+        assert_eq!(
+            build_request_body(
+                "claude-sonnet-4-5",
+                &base_req(Some(1024), Some(ThinkingEffort::Low))
+            ),
+            Err(ProviderPortError::InvalidRequest {
+                field: "max_output_tokens"
+            })
+        );
+
+        // Classic clamp reserves >=1024 output when effective_max >= 2048.
+        let clamped: Value = serde_json::from_slice(
+            &build_request_body(
+                "claude-sonnet-4-5",
+                &base_req(Some(2048), Some(ThinkingEffort::Max)),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            clamped["thinking"],
+            json!({"type": "enabled", "budget_tokens": 1024})
+        );
+        let classic_low: Value = serde_json::from_slice(
+            &build_request_body(
+                "claude-sonnet-4-5",
+                &base_req(Some(1500), Some(ThinkingEffort::Low)),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            classic_low["thinking"],
+            json!({"type": "enabled", "budget_tokens": 1499})
+        );
+
+        // Adaptive opus-4-6 maps Max -> max; sonnet-4-6 maps Max -> high.
+        let opus_max: Value = serde_json::from_slice(
+            &build_request_body(
+                "claude-opus-4-6",
+                &base_req(Some(8192), Some(ThinkingEffort::Max)),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(opus_max["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(opus_max["output_config"], json!({"effort": "max"}));
+        let sonnet_max: Value = serde_json::from_slice(
+            &build_request_body(
+                "claude-sonnet-4-6",
+                &base_req(Some(8192), Some(ThinkingEffort::Max)),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sonnet_max["output_config"], json!({"effort": "high"}));
     }
 
     async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {

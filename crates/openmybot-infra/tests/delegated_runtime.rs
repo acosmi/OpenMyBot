@@ -979,6 +979,7 @@ async fn cancel_active_run(tag: &str, chunk: bool, delegated: bool) {
                         message: "Synthetic ordinary request".into(),
                         selected_skill_slugs: Vec::new(),
                         artifact_refs: Vec::new(),
+                        thinking_effort: None,
                     }),
                 )
                 .await

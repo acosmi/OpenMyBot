@@ -486,6 +486,7 @@ impl Fixture {
                 message: TEXT.into(),
                 selected_skill_slugs: vec![],
                 model_selection: None,
+                thinking_effort: None,
             },
         }
     }
@@ -1314,6 +1315,10 @@ async fn w07_history_delete_withdraws_inputs() {
             name:"Work deletion choice".into(),protocol:CustomModelProtocol::OpenaiResponses,
             endpoint:"https://work-control.example.test/v1".into(),model:"owned-work-model".into(),enabled:true,
             api_key:ModelApiKey::new(Zeroizing::new("OWNED_WORK_SYNTHETIC_KEY".into())).map_err(text)?,
+            image_input: None,
+            supported_thinking_efforts: None,
+            default_thinking_effort: None,
+            vendor_brand: None,
         })).await.map_err(text)? {
             AppReply::ModelConnection(model)=>model,
             other=>return Err(format!("unexpected model reply: {other:?}")),
@@ -1336,6 +1341,7 @@ async fn w07_history_delete_withdraws_inputs() {
             anchor:ThreadRunAnchor::DirectBot,message:"Delete target with injected copy".into(),selected_skill_slugs:Vec::new(),
             artifact_refs:vec![saved.artifact_id.clone()],
             model_selection:RunModelSelectionV2::new(ModelSelectionIntentSource::Custom,model.id.clone(),model.revision,format!("custom:{}",model.id),1).map_err(text)?,
+            thinking_effort: None,
         };
         let thread=command.thread_id.clone();let j=thread.as_str();
         check(matches!(f.assembly.application.execute(a.clone(),AppCommand::SubmitThreadInput(command.clone())).await.map_err(text)?,AppReply::ThreadInputOutcome(ThreadInputOutcome::Started(_))),"target did not start through Application")?;

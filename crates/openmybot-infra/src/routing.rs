@@ -74,11 +74,13 @@ impl ChannelRoutingBackend for PostgresChannelRouting {
                 tool_call_id: None,
                 tool_name: None,
                 tool_calls: Vec::new(),
+                reasoning_blocks: Vec::new(),
             }],
             tools: Vec::new(),
             max_output_tokens: Some(ROUTING_MAX_OUTPUT_TOKENS),
             rate_card: None,
             cost_cap: None,
+            thinking_effort: None,
         };
         tokio::time::timeout(
             ROUTING_DEADLINE,
@@ -297,6 +299,7 @@ async fn collect_completion(
                 ProviderEvent::ResponseStarted { .. }
                 | ProviderEvent::OutputItemAdded { .. }
                 | ProviderEvent::ReasoningDelta { .. }
+                | ProviderEvent::ReasoningBlockCompleted { .. }
                 | ProviderEvent::RemoteProjection(_)
                 | ProviderEvent::Usage(_),
             ) => {}
@@ -397,11 +400,13 @@ mod tests {
                     tool_call_id: None,
                     tool_name: None,
                     tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
                 }],
                 tools: Vec::new(),
                 max_output_tokens: Some(ROUTING_MAX_OUTPUT_TOKENS),
                 rate_card: None,
                 cost_cap: None,
+                thinking_effort: None,
             },
         )
         .await
@@ -437,6 +442,7 @@ mod tests {
                         max_output_tokens: Some(1),
                         rate_card: None,
                         cost_cap: None,
+                        thinking_effort: None,
                     },
                 )
                 .await

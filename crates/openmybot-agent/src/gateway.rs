@@ -428,6 +428,7 @@ impl AgentToolGateway {
                 | AppReply::AccountBridgeConnectionDisconnected(_)
                 | AppReply::AccountBridgeModelCatalogRefresh(_)
                 | AppReply::AccountBridgeModelCatalog(_)
+                | AppReply::AccountBridgeUsageSummary(_)
                 | AppReply::NativeTargetCandidates(_)
                 | AppReply::NativeControlState(_)
                 | AppReply::NativeOsPermissions(_)

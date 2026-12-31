@@ -369,6 +369,7 @@ fn begin_request(original: &AuthContext, run: &str) -> BeginThreadRunRequest {
             message: "OWNED_STOP_CLEAR_LOCAL_BODY_CANARY café".into(),
             selected_skill_slugs: vec![],
             model_selection: None,
+            thinking_effort: None,
         },
     }
 }

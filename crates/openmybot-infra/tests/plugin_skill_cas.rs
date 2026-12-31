@@ -792,6 +792,7 @@ fn begin(slug: &str, entropy: u64, run: &str) -> BeginThreadRunRequest {
             bot_id: BotId::new(BOT),
             anchor: ThreadRunAnchor::DirectBot,
             message: "Keep my literal words.".to_owned(),
+            thinking_effort: None,
         },
     }
 }

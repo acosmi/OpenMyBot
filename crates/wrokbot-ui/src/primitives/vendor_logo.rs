@@ -2,6 +2,7 @@
 //! Uses pure inline SVG fills (zero Tailwind arbitrary color classes, 100% `design-lint` compliant).
 
 use leptos::prelude::*;
+use openmybot_contracts::vendor_brand::ModelVendorBrand;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ModelVendor {
@@ -18,47 +19,86 @@ pub(crate) enum ModelVendor {
     Generic,
 }
 
+impl From<ModelVendorBrand> for ModelVendor {
+    fn from(brand: ModelVendorBrand) -> Self {
+        match brand {
+            ModelVendorBrand::Google => Self::Google,
+            ModelVendorBrand::Anthropic => Self::Anthropic,
+            ModelVendorBrand::OpenAi => Self::OpenAi,
+            ModelVendorBrand::DeepSeek => Self::DeepSeek,
+            ModelVendorBrand::Qwen => Self::Qwen,
+            ModelVendorBrand::Meta => Self::Meta,
+            ModelVendorBrand::Mistral => Self::Mistral,
+            ModelVendorBrand::Xai => Self::Xai,
+            ModelVendorBrand::Moonshot => Self::Moonshot,
+            ModelVendorBrand::Zhipu => Self::Zhipu,
+            ModelVendorBrand::Generic => Self::Generic,
+        }
+    }
+}
+
+fn has_token(hay: &str, token: &str) -> bool {
+    hay.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == token)
+}
+
+fn has_openai_o_series(hay: &str) -> bool {
+    hay.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .any(|part| {
+            ["o1", "o3", "o4"].iter().any(|prefix| {
+                part == *prefix
+                    || part
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.starts_with('-'))
+            })
+        })
+}
+
 /// Infer vendor logo from model identifier or display name (pure presentation only; never authority).
 #[must_use]
 pub(crate) fn detect_vendor(model: &str, name: &str) -> ModelVendor {
-    let hay = format!("{} {}", model.to_ascii_lowercase(), name.to_ascii_lowercase());
+    let hay = format!(
+        "{} {}",
+        model.to_ascii_lowercase(),
+        name.to_ascii_lowercase()
+    );
     if hay.contains("gemini") || hay.contains("google") || hay.contains("gemma") {
         ModelVendor::Google
     } else if hay.contains("claude") || hay.contains("anthropic") {
         ModelVendor::Anthropic
-    } else if hay.contains("gpt")
-        || hay.contains("openai")
-        || hay.contains("o1-")
-        || hay.contains("o3-")
-        || hay.contains("o4-")
-        || hay.starts_with("o1")
-        || hay.starts_with("o3")
-        || hay.starts_with("o4")
-    {
+    } else if hay.contains("gpt") || hay.contains("openai") || has_openai_o_series(&hay) {
         ModelVendor::OpenAi
     } else if hay.contains("deepseek") {
         ModelVendor::DeepSeek
     } else if hay.contains("qwen") || hay.contains("tongyi") || hay.contains("qwq") {
         ModelVendor::Qwen
-    } else if hay.contains("llama") || hay.contains("meta") {
+    } else if hay.contains("llama") || has_token(&hay, "meta") {
         ModelVendor::Meta
     } else if hay.contains("mistral") || hay.contains("mixtral") || hay.contains("codestral") {
         ModelVendor::Mistral
-    } else if hay.contains("grok") || hay.contains("xai") {
+    } else if hay.contains("grok") || has_token(&hay, "xai") {
         ModelVendor::Xai
     } else if hay.contains("kimi") || hay.contains("moonshot") {
         ModelVendor::Moonshot
-    } else if hay.contains("glm") || hay.contains("zhipu") || hay.contains("chatglm") {
+    } else if hay.contains("glm")
+        || hay.contains("zhipu")
+        || hay.contains("chatglm")
+        || has_token(&hay, "zai")
+    {
         ModelVendor::Zhipu
     } else {
         ModelVendor::Generic
     }
 }
 
-/// Crisp 16x16 colorful brand SVG mark.
+/// Crisp 16x16 colorful brand SVG mark. Explicit `brand` always takes precedence over heuristics.
 #[component]
-pub(crate) fn VendorBrandLogo(model: String, name: String) -> impl IntoView {
-    let vendor = detect_vendor(&model, &name);
+pub(crate) fn VendorBrandLogo(
+    model: String,
+    name: String,
+    #[prop(default = None)] brand: Option<ModelVendorBrand>,
+) -> impl IntoView {
+    let vendor = brand.map_or_else(|| detect_vendor(&model, &name), ModelVendor::from);
     match vendor {
         ModelVendor::Google => view! {
             <svg class="ob-vendor-logo" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -140,5 +180,25 @@ pub(crate) fn VendorBrandLogo(model: String, name: String) -> impl IntoView {
             </svg>
         }
         .into_any(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_vendor_fixes_zai_meta_substring_and_o_series_boundaries() {
+        assert_eq!(detect_vendor("glm-4.5", "zai"), ModelVendor::Zhipu);
+        assert_eq!(detect_vendor("custom-model", "zai"), ModelVendor::Zhipu);
+        assert_eq!(
+            detect_vendor("metadata-model", "notes"),
+            ModelVendor::Generic
+        );
+        assert_eq!(detect_vendor("meta/llama-3", "Llama"), ModelVendor::Meta);
+        assert_eq!(detect_vendor("o1-mini", "Reasoning"), ModelVendor::OpenAi);
+        assert_eq!(detect_vendor("o3", "Reasoning"), ModelVendor::OpenAi);
+        assert_eq!(detect_vendor("o10-custom", "Other"), ModelVendor::Generic);
+        assert_eq!(detect_vendor("o3foo", "Other"), ModelVendor::Generic);
     }
 }

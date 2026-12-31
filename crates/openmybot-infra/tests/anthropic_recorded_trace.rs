@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use openmybot_application::{
     ProviderAdapter, ProviderEvent, ProviderFailure, ProviderMessage, ProviderMessageRole,
-    ProviderOutputKind, ProviderRequest, ProviderToolDefinition, ProviderUsage,
+    ProviderOutputKind, ProviderReasoningBlock, ProviderReasoningProtocol, ProviderReasoningSource,
+    ProviderRequest, ProviderToolDefinition, ProviderUsage,
 };
 use openmybot_infra::net::safe_http::{
     CidrAllowlist, EgressPolicy, SafeDialer, SafeHttpBudget, SchemePolicy,
@@ -555,6 +556,19 @@ fn expected_thinking_events() -> Vec<ProviderEvent> {
             index: 0,
             delta: "2 + 2 = 4.".to_owned(),
         },
+        ProviderEvent::ReasoningBlockCompleted {
+            index: 0,
+            source: ProviderReasoningSource::new(
+                ProviderReasoningProtocol::AnthropicMessages,
+                "claude-sonnet-4-5".to_owned(),
+            )
+            .expect("valid reasoning source"),
+            block: ProviderReasoningBlock::thinking(
+                "Let me think. 2 + 2 = 4.".to_owned(),
+                "abc123sig==".to_owned(),
+            )
+            .expect("valid reasoning block"),
+        },
         ProviderEvent::OutputItemAdded {
             index: 1,
             kind: ProviderOutputKind::Message,
@@ -730,11 +744,13 @@ fn provider_request(case: ReplayCase) -> ProviderRequest {
             tool_call_id: None,
             tool_name: None,
             tool_calls: Vec::new(),
+            reasoning_blocks: Vec::new(),
         }],
         tools,
         max_output_tokens: Some(512),
         rate_card: None,
         cost_cap: None,
+        thinking_effort: None,
     }
 }
 

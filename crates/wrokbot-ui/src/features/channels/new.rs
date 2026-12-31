@@ -48,6 +48,7 @@ pub(crate) struct StartAttempt {
     pub(crate) selected_skill_slugs: Vec<String>,
     pub(crate) model_selection: Option<RunModelSelection>,
     pub(crate) model_selection_v2: Option<RunModelSelectionV2>,
+    pub(crate) thinking_effort: Option<openmybot_contracts::thinking_effort::ThinkingEffort>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,6 +236,7 @@ pub(crate) async fn execute_start_attempt(
                 selected_skill_slugs: attempt.selected_skill_slugs.clone(),
                 model_selection: attempt.model_selection.clone(),
                 model_selection_v2: attempt.model_selection_v2.clone(),
+                thinking_effort: attempt.thinking_effort,
             };
             let Some(ticket) = submissions.start_create(&create_intent) else {
                 return Err(Box::new(StartFailure {
@@ -252,6 +254,7 @@ pub(crate) async fn execute_start_attempt(
                         &attempt.selected_skill_slugs,
                         &attempt.model_selection,
                         &attempt.model_selection_v2,
+                        attempt.thinking_effort,
                     );
             }
             match create_channel(&attempt.agent_id).await {
@@ -294,6 +297,7 @@ pub(crate) async fn execute_start_attempt(
         selected_skill_slugs: attempt.selected_skill_slugs.clone(),
         model_selection: attempt.model_selection.clone(),
         model_selection_v2: attempt.model_selection_v2.clone(),
+        thinking_effort: attempt.thinking_effort,
     };
     let recovery = RunRecovery {
         source: attempt.source,
@@ -366,6 +370,7 @@ pub(crate) async fn execute_start_attempt(
                 &attempt.message,
                 &attempt.selected_skill_slugs,
                 selection_v2,
+                attempt.thinking_effort,
             )
             .await
         }
@@ -378,6 +383,7 @@ pub(crate) async fn execute_start_attempt(
                 &attempt.message,
                 &attempt.selected_skill_slugs,
                 attempt.model_selection.as_ref(),
+                attempt.thinking_effort,
             )
             .await
         }
@@ -532,6 +538,7 @@ pub fn ChannelNewPage() -> impl IntoView {
                 selected_skill_slugs: intent.selected_skill_slugs,
                 model_selection: intent.model_selection,
                 model_selection_v2: intent.model_selection_v2,
+                thinking_effort: intent.thinking_effort,
             }));
             begin_unknown.set(true);
             notice.set(None);
@@ -642,13 +649,17 @@ pub fn ChannelNewPage() -> impl IntoView {
             if trim_ecmascript(&message).is_empty() {
                 return;
             }
-            let (model_selection, model_selection_v2) = if use_v2.get_untracked() {
+            let (model_selection, model_selection_v2, thinking_effort) = if use_v2.get_untracked() {
                 if let Some(model_notice) = model_notice(model_composer_v2.selection_status()) {
                     notice.set(Some(model_notice));
                     return;
                 }
                 match model_composer_v2.freeze_channel() {
-                    Ok(selection_v2) => (None, selection_v2),
+                    Ok(selection_v2) => {
+                        let effort =
+                            model_composer_v2.freeze_thinking_effort(selection_v2.as_ref());
+                        (None, selection_v2, effort)
+                    }
                     Err(_) => {
                         notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
                         return;
@@ -660,7 +671,10 @@ pub fn ChannelNewPage() -> impl IntoView {
                     return;
                 }
                 match model_composer.freeze() {
-                    Ok(selection) => (selection, None),
+                    Ok(selection) => {
+                        let effort = model_composer.freeze_thinking_effort(selection.as_ref());
+                        (selection, None, effort)
+                    }
                     Err(_) => {
                         notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
                         return;
@@ -688,6 +702,7 @@ pub fn ChannelNewPage() -> impl IntoView {
                 skill_composer.selected.get_untracked(),
                 model_selection,
                 model_selection_v2,
+                thinking_effort,
             ))
         } else {
             None
@@ -702,8 +717,14 @@ pub fn ChannelNewPage() -> impl IntoView {
         leptos::task::spawn_local_scoped_with_cancellation(async move {
             let retry_unknown = prior_attempt.is_some();
             let attempt = prior_attempt.unwrap_or_else(|| {
-                let (profile, message, selected_skill_slugs, model_selection, model_selection_v2) =
-                    fresh.expect("fresh attempt");
+                let (
+                    profile,
+                    message,
+                    selected_skill_slugs,
+                    model_selection,
+                    model_selection_v2,
+                    thinking_effort,
+                ) = fresh.expect("fresh attempt");
                 StartAttempt {
                     source: SubmissionSource::ChannelNew,
                     agent_id: profile.id,
@@ -713,6 +734,7 @@ pub fn ChannelNewPage() -> impl IntoView {
                     selected_skill_slugs,
                     model_selection,
                     model_selection_v2,
+                    thinking_effort,
                 }
             });
             match execute_start_attempt(attempt, retry_unknown).await {
@@ -1053,6 +1075,7 @@ mod tests {
                 expected_revision: 1,
             }),
             model_selection_v2: None,
+            thinking_effort: None,
             agent_id: BotId::new("agent-1"),
             message: "hello".to_owned(),
             run_id: RunId::new("run-1"),
@@ -1090,6 +1113,7 @@ mod tests {
             selected_skill_slugs: Vec::new(),
             model_selection: None,
             model_selection_v2: None,
+            thinking_effort: None,
         };
         let observed = StartedChannel::observed(attempt.clone(), channel.clone());
         assert!(observed.ack.is_none());

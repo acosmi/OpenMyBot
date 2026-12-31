@@ -1323,11 +1323,13 @@ mod account_bridge_run_binding_tests {
                 tool_call_id: None,
                 tool_name: None,
                 tool_calls: vec![],
+                reasoning_blocks: Vec::new(),
             }],
             tools: vec![],
             max_output_tokens: None,
             rate_card: None,
             cost_cap: None,
+            thinking_effort: None,
         };
         assert_eq!(
             req.validate_business_content(),
@@ -1847,6 +1849,177 @@ impl core::fmt::Debug for ProviderToolCall {
     }
 }
 
+/// Maximum UTF-8 bytes allowed in one plaintext reasoning block persisted for active-run replay.
+pub const MAX_PROVIDER_REASONING_TEXT_BYTES: usize = 262_144;
+/// Maximum UTF-8 bytes allowed in one opaque reasoning signature.
+pub const MAX_PROVIDER_REASONING_SIGNATURE_BYTES: usize = 65_536;
+/// Maximum UTF-8 bytes allowed in one opaque redacted reasoning payload.
+pub const MAX_PROVIDER_REDACTED_REASONING_BYTES: usize = 262_144;
+/// Maximum UTF-8 bytes allowed in a reasoning block's source model identifier.
+pub const MAX_PROVIDER_REASONING_MODEL_ID_BYTES: usize = 512;
+/// Maximum reasoning blocks retained for one sampling turn.
+pub const MAX_PROVIDER_REASONING_BLOCKS_PER_SAMPLING: usize = 16;
+
+/// Closed provider wire protocol families whose opaque reasoning signatures may be replayed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProviderReasoningProtocol {
+    /// Anthropic Messages API (`thinking` / `redacted_thinking` blocks).
+    AnthropicMessages,
+}
+
+impl ProviderReasoningProtocol {
+    /// Stable storage literal matching `native_0061` CHECK constraints.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AnthropicMessages => "anthropic_messages",
+        }
+    }
+
+    /// Parse an exact persisted protocol literal.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "anthropic_messages" => Some(Self::AnthropicMessages),
+            _ => None,
+        }
+    }
+}
+
+/// Source identity binding replayable reasoning blocks to the exact protocol and model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderReasoningSource {
+    protocol: ProviderReasoningProtocol,
+    model_id: String,
+}
+
+impl ProviderReasoningSource {
+    /// Construct a validated reasoning source identifier without normalizing `model_id`.
+    #[must_use]
+    pub fn new(protocol: ProviderReasoningProtocol, model_id: String) -> Option<Self> {
+        if model_id.is_empty()
+            || model_id.len() > MAX_PROVIDER_REASONING_MODEL_ID_BYTES
+            || model_id.chars().any(|ch| ch == '\0' || ch.is_control())
+        {
+            return None;
+        }
+        Some(Self { protocol, model_id })
+    }
+
+    /// Originating protocol family.
+    #[must_use]
+    pub const fn protocol(&self) -> ProviderReasoningProtocol {
+        self.protocol
+    }
+
+    /// Originating exact provider model identifier.
+    #[must_use]
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+}
+
+/// Bounded active-run reasoning block retained verbatim for same-run tool-loop replay.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ProviderReasoningBlock {
+    /// Plaintext reasoning text paired with its opaque provider signature.
+    Thinking {
+        /// Provider reasoning text (bounded by [`MAX_PROVIDER_REASONING_TEXT_BYTES`]).
+        thinking: String,
+        /// Opaque signature required when replaying this block back to the originating model.
+        signature: String,
+    },
+    /// Opaque redacted reasoning block emitted by the provider.
+    RedactedThinking {
+        /// Opaque encrypted payload (bounded by [`MAX_PROVIDER_REDACTED_REASONING_BYTES`]).
+        data: String,
+    },
+}
+
+impl ProviderReasoningBlock {
+    /// Construct a bounded `Thinking` block; returns `None` when lengths or NUL rules fail.
+    #[must_use]
+    pub fn thinking(thinking: String, signature: String) -> Option<Self> {
+        if thinking.len() > MAX_PROVIDER_REASONING_TEXT_BYTES
+            || signature.is_empty()
+            || signature.len() > MAX_PROVIDER_REASONING_SIGNATURE_BYTES
+            || thinking.as_bytes().contains(&0)
+            || signature.as_bytes().contains(&0)
+        {
+            return None;
+        }
+        Some(Self::Thinking {
+            thinking,
+            signature,
+        })
+    }
+
+    /// Construct a bounded `RedactedThinking` block; returns `None` when lengths or NUL rules fail.
+    #[must_use]
+    pub fn redacted_thinking(data: String) -> Option<Self> {
+        if data.is_empty()
+            || data.len() > MAX_PROVIDER_REDACTED_REASONING_BYTES
+            || data.as_bytes().contains(&0)
+        {
+            return None;
+        }
+        Some(Self::RedactedThinking { data })
+    }
+
+    /// Re-verify byte and NUL invariants.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Thinking {
+                thinking,
+                signature,
+            } => {
+                thinking.len() <= MAX_PROVIDER_REASONING_TEXT_BYTES
+                    && !signature.is_empty()
+                    && signature.len() <= MAX_PROVIDER_REASONING_SIGNATURE_BYTES
+                    && !thinking.as_bytes().contains(&0)
+                    && !signature.as_bytes().contains(&0)
+            }
+            Self::RedactedThinking { data } => {
+                !data.is_empty()
+                    && data.len() <= MAX_PROVIDER_REDACTED_REASONING_BYTES
+                    && !data.as_bytes().contains(&0)
+            }
+        }
+    }
+
+    /// Total UTF-8 byte length charged against context size budgets.
+    #[must_use]
+    pub fn encoded_bytes(&self) -> usize {
+        match self {
+            Self::Thinking {
+                thinking,
+                signature,
+            } => thinking.len().saturating_add(signature.len()),
+            Self::RedactedThinking { data } => data.len(),
+        }
+    }
+}
+
+impl core::fmt::Debug for ProviderReasoningBlock {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Thinking {
+                thinking,
+                signature,
+            } => f
+                .debug_struct("Thinking")
+                .field("thinking_bytes", &thinking.len())
+                .field("signature_bytes", &signature.len())
+                .finish(),
+            Self::RedactedThinking { data } => f
+                .debug_struct("RedactedThinking")
+                .field("data_bytes", &data.len())
+                .finish(),
+        }
+    }
+}
+
 /// Provider-neutral input message；Debug 只显示长度。
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProviderMessage {
@@ -1860,6 +2033,8 @@ pub struct ProviderMessage {
     pub tool_name: Option<String>,
     /// Assistant tool-call blocks. Non-assistant roles must leave this empty.
     pub tool_calls: Vec<ProviderToolCall>,
+    /// Active-run replayable reasoning blocks paired with their exact originating source.
+    pub reasoning_blocks: Vec<(ProviderReasoningSource, ProviderReasoningBlock)>,
 }
 
 impl core::fmt::Debug for ProviderMessage {
@@ -1870,6 +2045,7 @@ impl core::fmt::Debug for ProviderMessage {
             .field("has_tool_call_id", &self.tool_call_id.is_some())
             .field("has_tool_name", &self.tool_name.is_some())
             .field("tool_call_count", &self.tool_calls.len())
+            .field("reasoning_block_count", &self.reasoning_blocks.len())
             .finish()
     }
 }
@@ -2310,6 +2486,8 @@ pub struct ProviderRequest {
     pub rate_card: Option<ProviderRateCard>,
     /// User cap frozen onto this run when it was created; never supplied by the model/renderer.
     pub cost_cap: Option<crate::run_cost_budget::RunCostCap>,
+    /// Optional run-level thinking effort admitted for this run (`None` when unset).
+    pub thinking_effort: Option<openmybot_contracts::thinking_effort::ThinkingEffort>,
 }
 
 /// Maximum encoded bytes for one normalized remote projection checkpoint.
@@ -2827,6 +3005,15 @@ pub enum ProviderEvent {
         /// Complete UTF-8 delta。
         delta: String,
     },
+    /// Completed signed or redacted reasoning block captured for active-run tool-loop replay.
+    ReasoningBlockCompleted {
+        /// Provider content block index within the current sampling response.
+        index: u32,
+        /// Exact originating protocol and model identifier.
+        source: ProviderReasoningSource,
+        /// Bounded signed or redacted reasoning block payload.
+        block: ProviderReasoningBlock,
+    },
     /// Bounded AG-UI state/progress/display data, explicitly non-authoritative.
     RemoteProjection(ProviderRemoteProjection),
     /// Remote protocol run reached a durable human interrupt outcome.
@@ -2889,6 +3076,16 @@ impl core::fmt::Debug for ProviderEvent {
                 .debug_struct("ReasoningDelta")
                 .field("index", index)
                 .field("bytes", &delta.len())
+                .finish(),
+            Self::ReasoningBlockCompleted {
+                index,
+                source,
+                block,
+            } => f
+                .debug_struct("ReasoningBlockCompleted")
+                .field("index", index)
+                .field("source", source)
+                .field("block", block)
                 .finish(),
             Self::RemoteProjection(projection) => {
                 f.debug_tuple("RemoteProjection").field(projection).finish()
@@ -3496,6 +3693,7 @@ mod rate_card_tests {
                     max_output_tokens: None,
                     rate_card: None,
                     cost_cap: None,
+                    thinking_effort: None,
                 })
             }
         }
@@ -3514,5 +3712,79 @@ mod rate_card_tests {
             .await
             .unwrap();
         assert_eq!(req.route, ProviderRoute::Managed);
+    }
+
+    #[test]
+    fn reasoning_block_bounds_and_debug_redaction_are_strict() {
+        assert!(
+            ProviderReasoningSource::new(
+                ProviderReasoningProtocol::AnthropicMessages,
+                String::new(),
+            )
+            .is_none()
+        );
+        assert!(
+            ProviderReasoningSource::new(
+                ProviderReasoningProtocol::AnthropicMessages,
+                "m".repeat(MAX_PROVIDER_REASONING_MODEL_ID_BYTES + 1),
+            )
+            .is_none()
+        );
+        assert!(
+            ProviderReasoningSource::new(
+                ProviderReasoningProtocol::AnthropicMessages,
+                "bad\nmodel".to_owned(),
+            )
+            .is_none()
+        );
+        let source = ProviderReasoningSource::new(
+            ProviderReasoningProtocol::AnthropicMessages,
+            "claude-sonnet-4-5".to_owned(),
+        )
+        .unwrap();
+        assert_eq!(source.protocol().as_str(), "anthropic_messages");
+        assert_eq!(
+            ProviderReasoningProtocol::parse("anthropic_messages"),
+            Some(ProviderReasoningProtocol::AnthropicMessages)
+        );
+        assert_eq!(ProviderReasoningProtocol::parse("openai_responses"), None);
+
+        let thinking =
+            ProviderReasoningBlock::thinking("secret thought".to_owned(), "sig-abc".to_owned())
+                .unwrap();
+        let redacted =
+            ProviderReasoningBlock::redacted_thinking("opaque-cipher".to_owned()).unwrap();
+        assert_eq!(
+            thinking.encoded_bytes(),
+            "secret thought".len() + "sig-abc".len()
+        );
+        assert_eq!(redacted.encoded_bytes(), "opaque-cipher".len());
+        let dbg_t = format!("{thinking:?}");
+        let dbg_r = format!("{redacted:?}");
+        assert!(!dbg_t.contains("secret thought") && !dbg_t.contains("sig-abc"));
+        assert!(!dbg_r.contains("opaque-cipher"));
+
+        assert!(ProviderReasoningBlock::thinking("x".to_owned(), String::new()).is_none());
+        assert!(
+            ProviderReasoningBlock::thinking(
+                "x".repeat(MAX_PROVIDER_REASONING_TEXT_BYTES + 1),
+                "s".to_owned(),
+            )
+            .is_none()
+        );
+        assert!(
+            ProviderReasoningBlock::thinking(
+                "x".to_owned(),
+                "s".repeat(MAX_PROVIDER_REASONING_SIGNATURE_BYTES + 1),
+            )
+            .is_none()
+        );
+        assert!(
+            ProviderReasoningBlock::redacted_thinking(
+                "r".repeat(MAX_PROVIDER_REDACTED_REASONING_BYTES + 1),
+            )
+            .is_none()
+        );
+        assert!(ProviderReasoningBlock::thinking("a\0b".to_owned(), "s".to_owned()).is_none());
     }
 }

@@ -15,7 +15,6 @@ use openmybot_contracts::tool::{
 use time::format_description::well_known::Rfc3339;
 
 use super::{ApprovalCardView, NativeApprovalActionKind};
-use crate::api::{ApiError, bot_chat_href};
 #[cfg(target_arch = "wasm32")]
 use crate::api::decide_tool_approval;
 #[cfg(target_arch = "wasm32")]
@@ -24,6 +23,7 @@ use crate::api::desktop_transport::{
 };
 #[cfg(target_arch = "wasm32")]
 use crate::api::list_pending_tool_approvals;
+use crate::api::{ApiError, bot_chat_href};
 use crate::features::layout::{PageHeader, PageShell, PageWidth};
 use crate::i18n::{t, t_string, use_i18n};
 use crate::icons::Icon;
@@ -991,7 +991,8 @@ fn remaining_seconds(expires_at: i64, now: i64) -> i64 {
 }
 
 fn parse_change_rows(raw: &str) -> Option<Vec<(String, String, bool)>> {
-    let serde_json::Value::Object(map) = serde_json::from_str::<serde_json::Value>(raw).ok()? else {
+    let serde_json::Value::Object(map) = serde_json::from_str::<serde_json::Value>(raw).ok()?
+    else {
         return None;
     };
     if map.is_empty() {

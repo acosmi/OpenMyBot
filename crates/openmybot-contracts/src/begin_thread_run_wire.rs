@@ -64,7 +64,7 @@ impl<'de> Deserialize<'de> for BodyProbe<'de> {
             }
 
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut seen = [false; 7];
+                let mut seen = [false; 8];
                 let mut selection = None;
                 while let Some(key) = map.next_key::<String>()? {
                     let index = match key.as_str() {
@@ -75,6 +75,7 @@ impl<'de> Deserialize<'de> for BodyProbe<'de> {
                         "message" => 4,
                         "selectedSkillSlugs" => 5,
                         "artifactRefs" => 6,
+                        "thinkingEffort" => 7,
                         _ => return Err(de::Error::custom("invalid_begin_thread_run_body")),
                     };
                     if seen[index] {
@@ -302,5 +303,81 @@ mod tests {
             panic!("original sequence must remain legacy");
         };
         assert!(value.artifact_refs.is_empty());
+        assert_eq!(value.thinking_effort, None);
+    }
+
+    #[test]
+    fn thinking_effort_eighth_key_decodes_closed_levels_for_legacy_and_v2() {
+        use crate::thinking_effort::{ALL_THINKING_EFFORTS, ThinkingEffort};
+
+        for selection in [None, Some(V2)] {
+            let base = body(selection, REFS);
+            match decode_begin_thread_run_body(base.as_bytes()).unwrap() {
+                DecodedBeginThreadRunBody::Legacy(v) => assert_eq!(v.thinking_effort, None),
+                DecodedBeginThreadRunBody::V2(v) => assert_eq!(v.thinking_effort, None),
+            }
+            let prefix = base.strip_suffix('}').unwrap();
+            for effort in ALL_THINKING_EFFORTS {
+                let input = format!(r#"{prefix},"thinkingEffort":"{}"}}"#, effort.as_str());
+                match decode_begin_thread_run_body(input.as_bytes()).unwrap() {
+                    DecodedBeginThreadRunBody::Legacy(v) => {
+                        assert!(selection.is_none());
+                        assert_eq!(v.thinking_effort, Some(effort));
+                    }
+                    DecodedBeginThreadRunBody::V2(v) => {
+                        assert!(selection.is_some());
+                        assert_eq!(v.thinking_effort, Some(effort));
+                    }
+                }
+            }
+            for bad in [
+                format!(r#"{prefix},"thinkingEffort":"high","thinkingEffort":"low"}}"#),
+                format!(r#"{prefix},"thinkingEffort":"low","thinking\u0045ffort":"high"}}"#),
+                format!(r#"{prefix},"thinkingEffort":"ultra"}}"#),
+                format!(r#"{prefix},"thinkingEffort":""}}"#),
+                format!(r#"{prefix},"thinkingEffort":123}}"#),
+                format!(r#"{prefix},"thinkingLevel":"high"}}"#),
+            ] {
+                assert_eq!(
+                    decode_begin_thread_run_body(bad.as_bytes()),
+                    Err(BeginThreadRunDecodeError::MalformedBody)
+                );
+            }
+            // Also verify ThinkingEffort enum value matches expected literal round-trip.
+            let null_input = format!(r#"{prefix},"thinkingEffort":null}}"#);
+            match decode_begin_thread_run_body(null_input.as_bytes()).unwrap() {
+                DecodedBeginThreadRunBody::Legacy(v) => assert_eq!(v.thinking_effort, None),
+                DecodedBeginThreadRunBody::V2(v) => assert_eq!(v.thinking_effort, None),
+            }
+            assert_eq!(ThinkingEffort::parse("max"), Some(ThinkingEffort::Max));
+        }
+    }
+
+    #[test]
+    fn thinking_effort_preserves_original_v2_selection_lexeme_budget() {
+        let padding = " ".repeat(MAX_MODEL_SELECTION_JSON_BYTES - V2.len());
+        let exact = format!("{padding}{V2}");
+        let base = body(Some(&exact), REFS);
+        let prefix = base.strip_suffix('}').unwrap();
+        let ok_input = format!(r#"{prefix},"thinkingEffort":"xhigh"}}"#);
+        let DecodedBeginThreadRunBody::V2(value) =
+            decode_begin_thread_run_body(ok_input.as_bytes()).unwrap()
+        else {
+            panic!("original v2 selection must remain v2");
+        };
+        assert_eq!(
+            value.thinking_effort,
+            Some(crate::thinking_effort::ThinkingEffort::Xhigh)
+        );
+        let oversized = format!(" {exact}");
+        let base_over = body(Some(&oversized), REFS);
+        let over_input = format!(
+            r#"{},"thinkingEffort":"xhigh"}}"#,
+            base_over.strip_suffix('}').unwrap()
+        );
+        assert_eq!(
+            decode_begin_thread_run_body(over_input.as_bytes()),
+            Err(BeginThreadRunDecodeError::ModelSelectionTooLarge)
+        );
     }
 }

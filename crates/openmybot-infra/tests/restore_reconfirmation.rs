@@ -1122,6 +1122,10 @@ mod consumers {
                         model: "restore-model".to_owned(),
                         enabled: true,
                         api_key: key("MODEL_FAKE_RESTORE_ONE")?,
+                        image_input: None,
+                        supported_thinking_efforts: None,
+                        default_thinking_effort: None,
+                        vendor_brand: None,
                     },
                 )
                 .await
@@ -1136,6 +1140,12 @@ mod consumers {
                     model: "restore-model".to_owned(),
                     enabled: true,
                     api_key: Some(key(value)?),
+                    image_input: openmybot_contracts::model_connections::MetadataPatch::Preserve,
+                    supported_thinking_efforts:
+                        openmybot_contracts::model_connections::MetadataPatch::Preserve,
+                    default_thinking_effort:
+                        openmybot_contracts::model_connections::MetadataPatch::Preserve,
+                    vendor_brand: openmybot_contracts::model_connections::MetadataPatch::Preserve,
                 })
             };
             let secrets = || async {

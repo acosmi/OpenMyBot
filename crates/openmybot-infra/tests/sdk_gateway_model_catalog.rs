@@ -921,3 +921,150 @@ async fn sdk_gateway_model_catalog_refresh_revisions_errors_concurrency_and_pagi
     )
     .await;
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL 17.11 and owned TLS; explicit include-ignored only"]
+async fn sdk_gateway_model_catalog_thinking_levels_bump_revision_and_vendor_provider_does_not() {
+    let admin = harness::admin_config("sdk_gateway_model_catalog_thinking");
+    harness::with_temp_database(
+        &admin,
+        "sdkgatewaycatalogthinking",
+        |config: DatabaseConfig| async move {
+            let pool = pool::connect(&config.with_max_pool_size(8)).await.unwrap();
+            let mut client = pool.get().await.unwrap();
+            fresh::apply(&mut client).await.unwrap();
+            client
+                .batch_execute(
+                    "INSERT INTO public.users(id,email,auth_generation) VALUES ('alice','alice-t@example.test',7);
+                     INSERT INTO public.user_roles(user_id,role) VALUES ('alice','user');",
+                )
+                .await
+                .unwrap();
+            drop(client);
+
+            let with_levels = |provider: &str, levels: Option<Value>| {
+                let mut m = model_json("m-think", "Think", provider, true, Some(true), None, base_caps());
+                m["preferred_format"] = json!("anthropic");
+                m["supported_formats"] = json!(["anthropic"]);
+                if let Some(l) = levels {
+                    m["thinking_levels"] = l;
+                }
+                json!({ "code": 0, "data": [m] }).to_string()
+            };
+
+            let tls = TlsFixture::new(vec![
+                // Enroll alice
+                json_plan_status(200, metadata_body()),
+                json_plan_status(200, profile_body("alice-think-acct")),
+                // Refresh 1: None + anthropic -> rev 1
+                json_plan_status(200, with_levels("anthropic", None)),
+                // Refresh 2: None + openai -> display-only, rev stays 1
+                json_plan_status(200, with_levels("openai", None)),
+                // Refresh 3: Some([]) -> Class-A None -> Some([]), rev 2
+                json_plan_status(200, with_levels("openai", Some(json!([])))),
+                // Refresh 4: Some(["low","high","future_level"]) -> Class-A, rev 3
+                json_plan_status(
+                    200,
+                    with_levels("openai", Some(json!(["low", "high", "future_level"]))),
+                ),
+            ])
+            .await;
+            let origin = tls.endpoint();
+            let vault = CredentialRecordVault::single_key(
+                TenantId::new(TENANT),
+                KeyVersion::new(1),
+                WrappingKey::from_bytes(vec![0x55; 32]).unwrap(),
+            );
+            let gate = RecoveryReadGate::outside_recovery_domain(
+                &pool,
+                &DeploymentId::new(DEP),
+                &TenantId::new(TENANT),
+            );
+            let accounts = Arc::new(
+                PostgresGatewayAccounts::new(
+                    pool.clone(),
+                    vault,
+                    DeploymentId::new(DEP),
+                    TenantId::new(TENANT),
+                    SecretBytes::new(vec![0x56; 32]),
+                    tls.dialer_with(false, true),
+                    &origin,
+                    gate.clone(),
+                )
+                .unwrap(),
+            );
+            let catalog = PostgresSdkGatewayModelCatalog::new(
+                pool.clone(),
+                DeploymentId::new(DEP),
+                TenantId::new(TENANT),
+                accounts.clone(),
+                &origin,
+                gate,
+            )
+            .unwrap();
+            let receipt = enroll_ready(&accounts, "alice", 7, &origin, "ALICE_T").await;
+            let conn_id = receipt.id().to_string();
+            let alice_auth = auth("alice", 7);
+            let do_refresh = || {
+                refresh_sdk_gateway_model_catalog(
+                    Some(&catalog),
+                    &alice_auth,
+                    RefreshSdkGatewayModelCatalog {
+                        connection_id: conn_id.clone(),
+                        expected_connection_revision: 1,
+                    },
+                )
+            };
+            let do_list = || {
+                list_sdk_gateway_model_catalog(
+                    Some(&catalog),
+                    &alice_auth,
+                    SdkGatewayModelCatalogPageRequest { cursor: None },
+                )
+            };
+
+            let r1 = do_refresh().await.unwrap();
+            assert_eq!((r1.added, r1.changed), (1, 0));
+            let p1 = do_list().await.unwrap();
+            assert_eq!(p1.models[0].catalog_revision, 1);
+            assert_eq!(p1.models[0].supported_thinking_efforts, None);
+            assert_eq!(
+                p1.models[0].vendor_brand,
+                Some(openmybot_contracts::vendor_brand::ModelVendorBrand::Anthropic)
+            );
+
+            let r2 = do_refresh().await.unwrap();
+            assert_eq!((r2.added, r2.changed), (0, 0));
+            let p2 = do_list().await.unwrap();
+            assert_eq!(p2.models[0].catalog_revision, 1);
+            assert_eq!(
+                p2.models[0].vendor_brand,
+                Some(openmybot_contracts::vendor_brand::ModelVendorBrand::OpenAi)
+            );
+
+            let r3 = do_refresh().await.unwrap();
+            assert_eq!((r3.added, r3.changed), (0, 1));
+            let p3 = do_list().await.unwrap();
+            assert_eq!(p3.models[0].catalog_revision, 2);
+            assert_eq!(p3.models[0].supported_thinking_efforts, Some(vec![]));
+
+            let r4 = do_refresh().await.unwrap();
+            assert_eq!((r4.added, r4.changed), (0, 1));
+            let p4 = do_list().await.unwrap();
+            assert_eq!(p4.models[0].catalog_revision, 3);
+            assert_eq!(
+                p4.models[0].supported_thinking_efforts,
+                Some(vec![
+                    openmybot_contracts::thinking_effort::ThinkingEffort::Low,
+                    openmybot_contracts::thinking_effort::ThinkingEffort::High,
+                ])
+            );
+
+            tls.stop().await;
+            drop((catalog, accounts));
+            pool.close();
+            Ok(())
+        },
+    )
+    .await;
+}

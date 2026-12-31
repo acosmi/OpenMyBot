@@ -259,6 +259,12 @@ pub struct SdkGatewayModelCatalogEntry {
     pub enabled: bool,
     /// Tri-state read-only free-pool eligibility metadata (`Some(true)`, `Some(false)`, or `None` when unknown; serialized as `null`, `spec revision R492`).
     pub free_pool_eligible: Option<bool>,
+    /// Declared selectable thinking effort levels (`None` = unknown, `Some([])` = none selectable; serialized as `null` when unknown).
+    pub supported_thinking_efforts: Option<Vec<crate::thinking_effort::ThinkingEffort>>,
+    /// Optional default thinking effort level (serialized as `null` when unset).
+    pub default_thinking_effort: Option<crate::thinking_effort::ThinkingEffort>,
+    /// Presentation-only vendor brand projected from gateway provider hint (serialized as `null` when unknown).
+    pub vendor_brand: Option<crate::vendor_brand::ModelVendorBrand>,
 }
 
 impl SdkGatewayModelCatalogEntry {
@@ -278,6 +284,10 @@ impl SdkGatewayModelCatalogEntry {
                 .and_then(|rest| rest.strip_prefix(self.connection_id.as_str()))
                 .and_then(|rest| rest.strip_prefix(':'))
                 == Some(self.model.as_str())
+            && crate::thinking_effort::ThinkingEffort::is_valid_effort_config(
+                self.supported_thinking_efforts.as_deref(),
+                self.default_thinking_effort,
+            )
     }
 }
 
@@ -299,6 +309,12 @@ impl<'de> Deserialize<'de> for SdkGatewayModelCatalogEntry {
             enabled: bool,
             #[serde(deserialize_with = "deserialize_required_option")]
             free_pool_eligible: Option<bool>,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            supported_thinking_efforts: Option<Vec<crate::thinking_effort::ThinkingEffort>>,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            default_thinking_effort: Option<crate::thinking_effort::ThinkingEffort>,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            vendor_brand: Option<crate::vendor_brand::ModelVendorBrand>,
         }
         let wire = Wire::deserialize(deserializer)?;
         let value = Self {
@@ -313,6 +329,9 @@ impl<'de> Deserialize<'de> for SdkGatewayModelCatalogEntry {
             image_input: wire.image_input,
             enabled: wire.enabled,
             free_pool_eligible: wire.free_pool_eligible,
+            supported_thinking_efforts: wire.supported_thinking_efforts,
+            default_thinking_effort: wire.default_thinking_effort,
+            vendor_brand: wire.vendor_brand,
         };
         if !value.is_valid() {
             return Err(serde::de::Error::custom(
@@ -876,6 +895,9 @@ mod tests {
             image_input,
             enabled: true,
             free_pool_eligible,
+            supported_thinking_efforts: None,
+            default_thinking_effort: None,
+            vendor_brand: None,
         }
     }
 
@@ -987,6 +1009,63 @@ mod tests {
             .unwrap()
             .remove("freePoolEligible");
         assert!(serde_json::from_value::<SdkGatewayModelCatalogEntry>(missing_free).is_err());
+
+        for required in [
+            "supportedThinkingEfforts",
+            "defaultThinkingEffort",
+            "vendorBrand",
+        ] {
+            let mut missing = serde_json::to_value(sample_entry(1, None, None)).unwrap();
+            assert!(missing.get(required).is_some(), "{required} must exist");
+            missing.as_object_mut().unwrap().remove(required);
+            assert!(
+                serde_json::from_value::<SdkGatewayModelCatalogEntry>(missing).is_err(),
+                "missing {required} must fail"
+            );
+        }
+
+        // Valid empty list vs null vs non-empty list + default + vendorBrand.
+        let mut rich = sample_entry(1, Some(true), Some(false));
+        rich.supported_thinking_efforts = Some(vec![]);
+        rich.vendor_brand = Some(crate::vendor_brand::ModelVendorBrand::Anthropic);
+        let rich_wire = serde_json::to_value(&rich).unwrap();
+        assert_eq!(rich_wire["supportedThinkingEfforts"], json!([]));
+        assert_eq!(rich_wire["defaultThinkingEffort"], serde_json::Value::Null);
+        assert_eq!(rich_wire["vendorBrand"], json!("anthropic"));
+        assert_eq!(
+            serde_json::from_value::<SdkGatewayModelCatalogEntry>(rich_wire).unwrap(),
+            rich
+        );
+
+        let mut with_default = sample_entry(1, None, None);
+        with_default.supported_thinking_efforts = Some(vec![
+            crate::thinking_effort::ThinkingEffort::Low,
+            crate::thinking_effort::ThinkingEffort::High,
+        ]);
+        with_default.default_thinking_effort = Some(crate::thinking_effort::ThinkingEffort::High);
+        assert!(with_default.is_valid());
+        let mut out_of_list = with_default.clone();
+        out_of_list.default_thinking_effort = Some(crate::thinking_effort::ThinkingEffort::Max);
+        assert!(!out_of_list.is_valid());
+        assert!(
+            serde_json::from_value::<SdkGatewayModelCatalogEntry>(json!({
+                "source": "sdk_gateway",
+                "connectionId": CONN,
+                "connectionRevision": 2,
+                "modelId": format!("sdk_gateway:{CONN}:model-001"),
+                "catalogRevision": 3,
+                "name": "Model 1",
+                "protocol": "anthropic_messages",
+                "model": "model-001",
+                "imageInput": null,
+                "enabled": true,
+                "freePoolEligible": null,
+                "supportedThinkingEfforts": ["high", "high"],
+                "defaultThinkingEffort": null,
+                "vendorBrand": null
+            }))
+            .is_err()
+        );
 
         let mut extra_field =
             serde_json::to_value(sample_entry(1, Some(true), Some(true))).unwrap();

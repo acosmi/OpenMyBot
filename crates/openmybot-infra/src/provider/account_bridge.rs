@@ -513,6 +513,9 @@ impl ProviderAdapter for PostgresAccountBridgeProvider {
         if request.rate_card.is_some() || request.cost_cap.is_some() {
             return Err(invalid("account_bridge_unpriced"));
         }
+        if request.thinking_effort.is_some() {
+            return Err(invalid("account_bridge_thinking_effort"));
+        }
         validate_request(&request)?;
         if openmybot_domain::content_governance::contains_known_secret(expected.model()) {
             return Err(invalid("content_secret"));

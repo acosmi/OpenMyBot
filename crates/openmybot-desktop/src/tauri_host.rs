@@ -3457,6 +3457,7 @@ impl DesktopTauriProtocol {
                         selected_skill_slugs: body.selected_skill_slugs,
                         model_selection: body.model_selection,
                         artifact_refs: body.artifact_refs,
+                        thinking_effort: body.thinking_effort,
                     }),
                 )
                 .await
@@ -3574,6 +3575,7 @@ impl DesktopTauriProtocol {
                             bot_id: body.bot_id,
                             anchor: body.anchor,
                             message: body.message,
+                            thinking_effort: body.thinking_effort,
                         })
                     }
                     DecodedBeginThreadRunBody::V2(body) => {
@@ -3586,6 +3588,7 @@ impl DesktopTauriProtocol {
                             bot_id: body.bot_id,
                             anchor: body.anchor,
                             message: body.message,
+                            thinking_effort: body.thinking_effort,
                         })
                     }
                 };
@@ -9012,6 +9015,7 @@ mod tests {
                 channel_id: created.id.clone(),
             },
             message: SECRET.to_owned(),
+            thinking_effort: None,
         })
         .unwrap();
         let begin_path = format!("/api/threads/{}/runs", thread_id.as_str());

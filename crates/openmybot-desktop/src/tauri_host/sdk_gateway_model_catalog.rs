@@ -523,6 +523,9 @@ mod tests {
                             image_input: None,
                             enabled: true,
                             free_pool_eligible: Some(true),
+                            supported_thinking_efforts: None,
+                            default_thinking_effort: None,
+                            vendor_brand: None,
                         }],
                         next_cursor: None,
                     })
@@ -966,6 +969,9 @@ mod tests {
                     image_input: Some(true),
                     enabled: true,
                     free_pool_eligible: Some(false),
+                    supported_thinking_efforts: None,
+                    default_thinking_effort: None,
+                    vendor_brand: None,
                 }
             })
             .collect();

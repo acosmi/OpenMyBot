@@ -102,6 +102,7 @@ async fn lost_notify_replays_and_one_commit_wakes_two_replicas_without_duplicate
                         bot_id: BotId::new("bot-1"),
                         anchor: ThreadRunAnchor::DirectBot,
                         message: "hello".to_owned(),
+                        thinking_effort: None,
                     },
                 })
                 .await

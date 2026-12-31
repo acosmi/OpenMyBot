@@ -2079,11 +2079,11 @@ html[data-window-chrome="macos-overlay"] .ob-sidebar-header, html[data-window-ch
 .ob-assistant-identity[data-size="active"] .ob-assistant-identity-copy { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; }
 .ob-assistant-identity[data-size="active"] h1 { margin: 0; font-size: 13px; }
 .ob-assistant-identity[data-size="active"] p { margin: 0; font-size: 12px; color: var(--fw); }
-.ob-chat-composer { position: relative; min-width: 0; min-height: 168px; padding: 16px 18px 12px; border: 1px solid var(--input-border); border-radius: var(--size-composer-radius); background: var(--bg-input); box-shadow: var(--shadow-composer); font-size: var(--tb); transition: border-color var(--tr-h); }
+.ob-chat-composer { position: relative; min-width: 0; min-height: 100px; padding: 12px 18px 10px; border: 1px solid var(--input-border); border-radius: var(--size-composer-radius); background: var(--bg-input); box-shadow: var(--shadow-composer); font-size: var(--tb); transition: border-color var(--tr-h); }
 .ob-chat-composer:focus-within { border-color: var(--bf); outline: 2px solid var(--ring); outline-offset: 2px; }
-.ob-chat-composer .ob-textarea { width: 100%; flex: 1 1 auto; min-height: 92px; padding: 0; border: 0; border-radius: 0; background: none; font-size: var(--tb); line-height: 1.6; box-shadow: none; resize: none; }
+.ob-chat-composer .ob-textarea { width: 100%; flex: 1 1 auto; min-height: 36px; padding: 0; border: 0; border-radius: 0; background: none; font-size: var(--tb); line-height: 1.6; box-shadow: none; resize: none; }
 .ob-chat-composer .ob-textarea:focus-visible { outline: none; box-shadow: none; }
-.ob-chat-controls { flex-wrap: wrap; gap: 8px; min-width: 0; margin-top: 8px; }
+.ob-chat-controls { flex-wrap: wrap; gap: 8px; min-width: 0; margin-top: 6px; }
 .ob-chat-controls > :is(.ob-skill-picker, .ob-channel-new-recipient) { min-width: 0; max-width: 100%; }
 /* The small control buttons size to their label, not to the 180px listbox default (UI spec v5.2 §7.3). */
 .ob-chat-controls .ob-listbox-root:not([data-kind="editable"]) { width: auto; }
@@ -2199,8 +2199,8 @@ html[data-window-chrome="macos-overlay"] .ob-sidebar-header, html[data-window-ch
 .ob-channel-conversation > .ob-message-scroller { flex: 1 1 auto; min-height: 0; }
 
 .ob-conversation-input { flex: none; margin-top: auto; padding-top: 8px; }
-.ob-chat-composer[data-kind="active"] { min-height: 128px; padding: 14px 18px 12px; }
-.ob-chat-composer[data-kind="active"] .ob-textarea { min-height: 66px; max-height: 180px; }
+.ob-chat-composer[data-kind="active"] { min-height: 80px; padding: 9px 18px 7px; }
+.ob-chat-composer[data-kind="active"] .ob-textarea { min-height: 24px; max-height: 180px; }
 .ob-composer-menu-link { display: block; padding: 7px; color: var(--fs); font-size: 12px; }
 .ob-chat-note { margin: 0; color: var(--fm); font-size: 12px; }
 .ob-queue-heading { margin: 16px 0 8px; color: var(--fm); font-size: 12px; font-weight: 550; }
