@@ -69,11 +69,8 @@ pub fn Item(
                     }
                 }
                 on:keydown=move |event: KeyboardEvent| {
-                    if matches!(event.key().as_str(), "Enter" | " ")
-                        && !disabled.get().unwrap_or(false)
-                    {
+                    if event.repeat() && matches!(event.key().as_str(), "Enter" | " ") {
                         event.prevent_default();
-                        on_activate.run(());
                     }
                 }
             >

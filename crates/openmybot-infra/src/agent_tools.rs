@@ -822,7 +822,10 @@ where
             return Ok(ApprovalOutcome::Denied);
         };
         match coordinator.request_and_wait(request).await? {
-            DurableHumanDecision::Denied => Ok(ApprovalOutcome::Denied),
+            DurableHumanDecision::Denied | DurableHumanDecision::Cancelled => {
+                Ok(ApprovalOutcome::Denied)
+            }
+            DurableHumanDecision::Expired => Ok(ApprovalOutcome::Expired),
             DurableHumanDecision::Granted {
                 approval_id,
                 expires_at,

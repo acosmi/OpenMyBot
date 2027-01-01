@@ -50,6 +50,10 @@ fn input() -> CreateModelConnection {
         model: "model-1".to_owned(),
         enabled: true,
         api_key: ModelApiKey::new(Zeroizing::new("MODEL_FAKE_CANARY_ONE".to_owned())).unwrap(),
+        image_input: None,
+        supported_thinking_efforts: None,
+        default_thinking_effort: None,
+        vendor_brand: None,
     }
 }
 fn update(row: &ModelConnection) -> UpdateModelConnection {
@@ -61,6 +65,10 @@ fn update(row: &ModelConnection) -> UpdateModelConnection {
         model: row.model.clone(),
         enabled: row.enabled,
         api_key: None,
+        image_input: MetadataPatch::Preserve,
+        supported_thinking_efforts: MetadataPatch::Preserve,
+        default_thinking_effort: MetadataPatch::Preserve,
+        vendor_brand: MetadataPatch::Preserve,
     }
 }
 async fn setup(
@@ -307,6 +315,203 @@ async fn concurrent_metadata_replacements_commit_exactly_one_revision() {
             .get(0);
         assert_eq!(audit_count, 2);
         drop(client);
+        pool.close();
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated loopback PostgreSQL; explicit include-ignored only"]
+async fn metadata_four_fields_upsert_clear_birth_invariance_and_delete_cleanup() {
+    use openmybot_contracts::{thinking_effort::ThinkingEffort, vendor_brand::ModelVendorBrand};
+    let config = harness::admin_config("model_connections_metadata_four_fields");
+    harness::with_temp_database(&config, "modelmeta4", |config| async move {
+        let pool = pool::connect(&config).await.map_err(|e| e.to_string())?;
+        let (port, _) = setup(&pool).await?;
+        let mut create_req = input();
+        create_req.image_input = Some(true);
+        create_req.supported_thinking_efforts =
+            Some(vec![ThinkingEffort::Low, ThinkingEffort::High]);
+        create_req.default_thinking_effort = Some(ThinkingEffort::High);
+        create_req.vendor_brand = Some(ModelVendorBrand::Anthropic);
+        let created = port.create(&owner(), &create_req).await.unwrap();
+        assert_eq!(created.image_input, Some(true));
+        assert_eq!(
+            created.supported_thinking_efforts,
+            Some(vec![ThinkingEffort::Low, ThinkingEffort::High])
+        );
+        assert_eq!(created.default_thinking_effort, Some(ThinkingEffort::High));
+        assert_eq!(created.vendor_brand, Some(ModelVendorBrand::Anthropic));
+        assert_eq!(port.get(&owner(), &created.id).await.unwrap(), created);
+        let listed = port
+            .list(&owner(), &ModelConnectionPageRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(listed.connections[0], created);
+
+        // Omitting all 4 metadata fields (Preserve) leaves existing metadata unchanged.
+        let preserved = port
+            .update(&owner(), &created.id, &update(&created))
+            .await
+            .unwrap();
+        assert_eq!(preserved.revision, 2);
+        assert_eq!(preserved.created_at, created.created_at);
+        assert_eq!(preserved.image_input, Some(true));
+        assert_eq!(
+            preserved.supported_thinking_efforts,
+            Some(vec![ThinkingEffort::Low, ThinkingEffort::High])
+        );
+        assert_eq!(preserved.default_thinking_effort, Some(ThinkingEffort::High));
+        assert_eq!(preserved.vendor_brand, Some(ModelVendorBrand::Anthropic));
+
+        // Setting 1 field while preserving the other 3 updates only that field.
+        let mut partial = update(&preserved);
+        partial.vendor_brand = MetadataPatch::Set(ModelVendorBrand::DeepSeek);
+        let partial_updated = port.update(&owner(), &created.id, &partial).await.unwrap();
+        assert_eq!(partial_updated.revision, 3);
+        assert_eq!(partial_updated.image_input, Some(true));
+        assert_eq!(
+            partial_updated.supported_thinking_efforts,
+            Some(vec![ThinkingEffort::Low, ThinkingEffort::High])
+        );
+        assert_eq!(
+            partial_updated.default_thinking_effort,
+            Some(ThinkingEffort::High)
+        );
+        assert_eq!(
+            partial_updated.vendor_brand,
+            Some(ModelVendorBrand::DeepSeek)
+        );
+
+        // Setting default incompatible with preserved supported_thinking_efforts fails without mutation.
+        let mut bad_default = update(&partial_updated);
+        bad_default.default_thinking_effort = MetadataPatch::Set(ThinkingEffort::Medium);
+        assert!(matches!(
+            port.update(&owner(), &created.id, &bad_default).await,
+            Err(Error::InvalidInput { .. })
+        ));
+        assert_eq!(
+            port.get(&owner(), &created.id).await.unwrap().revision,
+            partial_updated.revision
+        );
+
+        // Updating only metadata bumps revision while preserving created_at (birth).
+        let mut meta_only = update(&partial_updated);
+        meta_only.image_input = MetadataPatch::Set(false);
+        meta_only.supported_thinking_efforts = MetadataPatch::Set(vec![ThinkingEffort::Medium]);
+        meta_only.default_thinking_effort = MetadataPatch::Set(ThinkingEffort::Medium);
+        meta_only.vendor_brand = MetadataPatch::Set(ModelVendorBrand::OpenAi);
+        let updated = port
+            .update(&owner(), &created.id, &meta_only)
+            .await
+            .unwrap();
+        assert_eq!(updated.revision, 4);
+        assert_eq!(updated.created_at, created.created_at);
+        assert_eq!(updated.image_input, Some(false));
+        assert_eq!(
+            updated.supported_thinking_efforts,
+            Some(vec![ThinkingEffort::Medium])
+        );
+        assert_eq!(
+            updated.default_thinking_effort,
+            Some(ThinkingEffort::Medium)
+        );
+        assert_eq!(updated.vendor_brand, Some(ModelVendorBrand::OpenAi));
+
+        // Invalid default outside supported set is rejected.
+        let mut invalid_meta = update(&updated);
+        invalid_meta.supported_thinking_efforts = MetadataPatch::Set(vec![]);
+        invalid_meta.default_thinking_effort = MetadataPatch::Set(ThinkingEffort::High);
+        assert!(matches!(
+            port.update(&owner(), &created.id, &invalid_meta).await,
+            Err(Error::InvalidInput { .. })
+        ));
+
+        // Scope-mismatched metadata row refuses both upsert and clear with Error::Corrupt.
+        let c = pool.get().await.unwrap();
+        c.execute(
+            "UPDATE public.model_connection_metadata SET tenant_id='wrong-tenant' WHERE connection_id=$1",
+            &[&Uuid::parse_str(&created.id).unwrap()],
+        )
+        .await
+        .unwrap();
+        let mut conflict_upsert = update(&updated);
+        conflict_upsert.vendor_brand = MetadataPatch::Set(ModelVendorBrand::Google);
+        assert!(matches!(
+            port.update(&owner(), &created.id, &conflict_upsert).await,
+            Err(Error::Corrupt)
+        ));
+        let mut clear_all = update(&updated);
+        clear_all.image_input = MetadataPatch::Clear;
+        clear_all.supported_thinking_efforts = MetadataPatch::Clear;
+        clear_all.default_thinking_effort = MetadataPatch::Clear;
+        clear_all.vendor_brand = MetadataPatch::Clear;
+        assert!(matches!(
+            port.update(&owner(), &created.id, &clear_all).await,
+            Err(Error::Corrupt)
+        ));
+        let wrong_tenant_still: String = c
+            .query_one(
+                "SELECT tenant_id FROM public.model_connection_metadata WHERE connection_id=$1",
+                &[&Uuid::parse_str(&created.id).unwrap()],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(wrong_tenant_still, "wrong-tenant");
+        c.execute(
+            "UPDATE public.model_connection_metadata SET tenant_id=$2 WHERE connection_id=$1",
+            &[&Uuid::parse_str(&created.id).unwrap(), &TENANT],
+        )
+        .await
+        .unwrap();
+        drop(c);
+
+        // Clearing all 4 fields deletes the side-table row.
+        let cleared = port.update(&owner(), &created.id, &clear_all).await.unwrap();
+        assert_eq!(cleared.revision, 5);
+        assert_eq!(cleared.created_at, created.created_at);
+        assert_eq!(cleared.image_input, None);
+        assert_eq!(cleared.supported_thinking_efforts, None);
+        assert_eq!(cleared.default_thinking_effort, None);
+        assert_eq!(cleared.vendor_brand, None);
+        let c = pool.get().await.unwrap();
+        let count: i64 = c
+            .query_one(
+                "SELECT count(*) FROM public.model_connection_metadata WHERE connection_id=$1",
+                &[&Uuid::parse_str(&created.id).unwrap()],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(count, 0);
+        drop(c);
+
+        // Re-populate metadata, then verify delete removes the side-table row in the same tx.
+        let mut repop = update(&cleared);
+        repop.vendor_brand = MetadataPatch::Set(ModelVendorBrand::Google);
+        let repopped = port.update(&owner(), &created.id, &repop).await.unwrap();
+        port.delete(
+            &owner(),
+            &created.id,
+            &DeleteModelConnection {
+                expected_revision: repopped.revision,
+            },
+        )
+        .await
+        .unwrap();
+        let c = pool.get().await.unwrap();
+        let count_after_del: i64 = c
+            .query_one(
+                "SELECT count(*) FROM public.model_connection_metadata WHERE connection_id=$1",
+                &[&Uuid::parse_str(&created.id).unwrap()],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(count_after_del, 0);
+        drop(c);
         pool.close();
         Ok(())
     })

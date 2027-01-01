@@ -173,6 +173,10 @@ pub(super) fn ModelForm(
                         model,
                         enabled: enabled.get_untracked(),
                         api_key,
+                        image_input: MetadataPatch::Preserve,
+                        supported_thinking_efforts: MetadataPatch::Preserve,
+                        default_thinking_effort: MetadataPatch::Preserve,
+                        vendor_brand: MetadataPatch::Preserve,
                     },
                 )
             } else {
@@ -187,6 +191,10 @@ pub(super) fn ModelForm(
                     model,
                     enabled: enabled.get_untracked(),
                     api_key,
+                    image_input: None,
+                    supported_thinking_efforts: None,
+                    default_thinking_effort: None,
+                    vendor_brand: None,
                 })
             }
         };

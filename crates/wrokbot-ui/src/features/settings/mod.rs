@@ -5,6 +5,7 @@ mod account;
 pub mod components_gallery;
 pub mod computer_placeholder_art;
 pub mod connected_accounts;
+pub mod modal_shell;
 pub mod models;
 pub mod preferences;
 pub mod shell;

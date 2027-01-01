@@ -177,6 +177,7 @@ impl Fixture {
                 message: "owned source for current authority".into(),
                 selected_skill_slugs: vec![],
                 model_selection: None,
+                thinking_effort: None,
             },
         };
         let directory = PostgresThreadDirectory::with_runtime(

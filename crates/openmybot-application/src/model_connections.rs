@@ -8,7 +8,8 @@ use openmybot_contracts::{
         CreateModelConnection, CustomModelProtocol, DeleteModelConnection,
         MAX_MODEL_CONNECTION_ENDPOINT_BYTES, MAX_MODEL_CONNECTION_MODEL_BYTES,
         MAX_MODEL_CONNECTION_NAME_BYTES, ModelConnection, ModelConnectionDeleted,
-        ModelConnectionPage, ModelConnectionPageRequest, UpdateModelConnection,
+        ModelConnectionPage, ModelConnectionPageRequest, ModelConnectionProbeResult,
+        TestModelConnection, UpdateModelConnection,
     },
 };
 
@@ -36,6 +37,9 @@ pub enum ModelConnectionError {
     /// Stored schema/AAD is corrupt; no fallback.
     #[error("model_connection_corrupt")]
     Corrupt,
+    /// Probe rate or concurrency limit reached.
+    #[error("model_connection_rate_limited")]
+    RateLimited,
     /// The COMMIT acknowledgement was lost; never auto replay.
     #[error("model_connection_commit_unknown")]
     CommitUnknown,
@@ -55,6 +59,7 @@ impl ModelConnectionError {
             Self::Conflict => AppError::RequestConflict {
                 resource: "model_connection",
             },
+            Self::RateLimited => AppError::ModelConnectionRateLimited,
             Self::Unavailable | Self::Corrupt => AppError::DependencyUnavailable {
                 dependency: "model_connections",
             },
@@ -193,6 +198,15 @@ pub trait ModelConnectionAdministration: Send + Sync {
         id: &str,
         input: &DeleteModelConnection,
     ) -> Result<ModelConnectionDeleted, ModelConnectionError>;
+    /// Streaming connectivity probe; never increments connection revision.
+    async fn test_connection(
+        &self,
+        _auth: &AuthContext,
+        _id: &str,
+        _input: &TestModelConnection,
+    ) -> Result<ModelConnectionProbeResult, ModelConnectionError> {
+        Err(ModelConnectionError::Unavailable)
+    }
 }
 
 /// Missing assembly is unavailable, never an empty success.

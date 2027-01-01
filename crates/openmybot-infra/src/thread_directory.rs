@@ -20,6 +20,7 @@ use openmybot_contracts::command::{
 };
 use openmybot_contracts::ids::thread::ThreadIdentity;
 use openmybot_contracts::ids::{ActorId, BotId, DeploymentId, RunId, TenantId, ThreadId};
+use openmybot_contracts::thinking_effort::ThinkingEffort;
 use openmybot_domain::run::{Run, RunEvent, RunEventKind};
 use openmybot_domain::thread::{FencingToken, Message, MessageId, MessageRole};
 use serde_json::{Value, json};
@@ -375,6 +376,7 @@ impl PostgresThreadDirectory {
                 selected_skill_slugs: Vec::new(),
                 artifact_refs: Vec::new(),
                 model_selection: None,
+                thinking_effort: None,
             },
         };
         let result = apply_begin_observed(
@@ -938,6 +940,10 @@ impl ThreadDirectory for PostgresThreadDirectory {
                             field: "pending_input_model",
                         })?,
                     artifact_refs: decode(&row, "artifact_refs")?,
+                    thinking_effort: parse_optional_thinking_effort(
+                        decode(&row, "thinking_effort")?,
+                        "pending_input_thinking_effort",
+                    )?,
                 };
                 let generation =
                     u64::try_from(saved_generation).map_err(|_| ThreadDirectoryError::Corrupt {
@@ -1311,7 +1317,7 @@ impl ThreadDirectory for PostgresThreadDirectory {
         let rows = tx
             .query(
                 "SELECT run_id,state,held_reason,last_error,submitted_at,queued_at,message,
-                    selected_skill_slugs,model_selection,artifact_refs
+                    selected_skill_slugs,model_selection,artifact_refs,thinking_effort
              FROM openbot_internal.thread_pending_inputs
              WHERE thread_id=$1 AND state IN ('pending','held') ORDER BY queued_at,run_id",
                 &[&thread_id.as_str()],
@@ -1345,6 +1351,10 @@ impl ThreadDirectory for PostgresThreadDirectory {
                     },
                 )?,
                 artifact_refs: decode(&row, "artifact_refs")?,
+                thinking_effort: parse_optional_thinking_effort(
+                    decode(&row, "thinking_effort")?,
+                    "pending_input_thinking_effort",
+                )?,
             });
         }
         admission
@@ -3073,11 +3083,15 @@ async fn apply_submit_input(
         }
     })?;
     let prior = tx.query_opt(
-        "SELECT thread_id,actor_id,bot_id,anchor_kind,message,selected_skill_slugs,model_selection,artifact_refs,queued_at
+        "SELECT thread_id,actor_id,bot_id,anchor_kind,message,selected_skill_slugs,model_selection,artifact_refs,thinking_effort,queued_at
          FROM openbot_internal.thread_pending_inputs WHERE run_id=$1 FOR UPDATE",
         &[&command.run_id.as_str()],
     ).await.map_err(|error| unavailable("read submitted input identity", error))?;
     if let Some(row) = prior {
+        let stored_effort = parse_optional_thinking_effort(
+            decode(&row, "thinking_effort")?,
+            "pending_input_thinking_effort",
+        )?;
         if decode::<String>(&row, "thread_id")? != command.thread_id.as_str()
             || decode::<String>(&row, "actor_id")? != request.actor.as_str()
             || decode::<String>(&row, "bot_id")? != command.bot_id.as_str()
@@ -3086,6 +3100,7 @@ async fn apply_submit_input(
             || decode::<Vec<String>>(&row, "selected_skill_slugs")? != command.selected_skill_slugs
             || decode::<Value>(&row, "model_selection")? != model
             || decode::<Vec<String>>(&row, "artifact_refs")? != command.artifact_refs
+            || stored_effort != command.thinking_effort
         {
             return Err(ThreadDirectoryError::RequestConflict);
         }
@@ -3177,6 +3192,7 @@ async fn apply_submit_input(
             Err(error) => return Err(error),
         }
     }
+    crate::model_runtime::resolve_v2(tx, request, admission, source_access).await?;
     if retained >= i64::from(openmybot_contracts::command::THREAD_PENDING_INPUTS_MAX) {
         return Err(ThreadDirectoryError::PendingInputLimit);
     }
@@ -3185,13 +3201,14 @@ async fn apply_submit_input(
     }
     let generation = i64::try_from(request.auth_generation.get())
         .map_err(|_| ThreadDirectoryError::NotVisible)?;
+    let thinking_effort_str = command.thinking_effort.map(ThinkingEffort::as_str);
     tx.execute(
         "INSERT INTO openbot_internal.thread_pending_inputs
          (run_id,thread_id,actor_id,auth_generation,bot_id,anchor_kind,message,selected_skill_slugs,model_selection,artifact_refs,
-          state,submitted_at,queued_at,state_changed_at)
-         VALUES($1,$2,$3,$4,$5,'direct_bot',$6,$7,$8,$9,'pending',$10,$10,$10)",
+          thinking_effort,state,submitted_at,queued_at,state_changed_at)
+         VALUES($1,$2,$3,$4,$5,'direct_bot',$6,$7,$8,$9,$10,'pending',$11,$11,$11)",
         &[&command.run_id.as_str(),&command.thread_id.as_str(),&request.actor.as_str(),&generation,
-          &command.bot_id.as_str(),&command.message,&command.selected_skill_slugs,&model,&command.artifact_refs,&now],
+          &command.bot_id.as_str(),&command.message,&command.selected_skill_slugs,&model,&command.artifact_refs,&thinking_effort_str,&now],
     ).await.map_err(|error| write_error("retain pending input", error))?;
     tx.execute(
         "UPDATE public.threads SET updated_at=$2 WHERE thread_id=$1",
@@ -3578,6 +3595,15 @@ async fn apply_begin_observed(
         )
         .await
         .map_err(|error| write_error("写 running run 失败", error))?;
+    insert_run_thinking_effort(
+        transaction,
+        run.id().as_str(),
+        request.deployment.as_str(),
+        request.tenant.as_str(),
+        command.thinking_effort,
+        now,
+    )
+    .await?;
     if let Some(snapshot) = &model_snapshot {
         crate::model_runtime::insert(transaction, request, snapshot, now).await?;
     }
@@ -3796,6 +3822,62 @@ async fn replay_existing(
     replay_existing_delegated(transaction, request, None).await
 }
 
+fn parse_optional_thinking_effort(
+    raw: Option<String>,
+    field: &'static str,
+) -> Result<Option<ThinkingEffort>, ThreadDirectoryError> {
+    match raw {
+        None => Ok(None),
+        Some(value) => ThinkingEffort::parse(&value)
+            .map(Some)
+            .ok_or(ThreadDirectoryError::Corrupt { field }),
+    }
+}
+
+fn decode_run_thinking_effort(
+    row: &Row,
+    expected_deployment: &str,
+    expected_tenant: &str,
+) -> Result<Option<ThinkingEffort>, ThreadDirectoryError> {
+    let effort: Option<String> = decode(row, "run_thinking_effort")?;
+    let deployment: Option<String> = decode(row, "rte_deployment_id")?;
+    let tenant: Option<String> = decode(row, "rte_tenant_id")?;
+    if effort.is_none() && deployment.is_none() && tenant.is_none() {
+        return Ok(None);
+    }
+    if deployment.as_deref() != Some(expected_deployment)
+        || tenant.as_deref() != Some(expected_tenant)
+    {
+        return Err(ThreadDirectoryError::Corrupt {
+            field: "run_thinking_effort",
+        });
+    }
+    parse_optional_thinking_effort(effort, "run_thinking_effort")
+}
+
+async fn insert_run_thinking_effort(
+    transaction: &Transaction<'_>,
+    run_id: &str,
+    deployment: &str,
+    tenant: &str,
+    thinking_effort: Option<ThinkingEffort>,
+    created_at: OffsetDateTime,
+) -> Result<(), ThreadDirectoryError> {
+    let Some(effort) = thinking_effort else {
+        return Ok(());
+    };
+    transaction
+        .execute(
+            "INSERT INTO openbot_internal.run_thinking_efforts \
+               (run_id,deployment_id,tenant_id,thinking_effort,created_at) \
+             VALUES($1,$2,$3,$4,$5)",
+            &[&run_id, &deployment, &tenant, &effort.as_str(), &created_at],
+        )
+        .await
+        .map_err(|error| write_error("写 run thinking effort 失败", error))?;
+    Ok(())
+}
+
 async fn replay_existing_delegated(
     transaction: &Transaction<'_>,
     request: &BeginThreadRunRequest,
@@ -3806,11 +3888,15 @@ async fn replay_existing_delegated(
     let row = transaction
         .query_opt(
             "SELECT r.thread_id,r.bot_id,r.actor_id,r.foreground, \
-                    m.seq AS message_seq,m.content,e.event_seq,r.created_at \
+                    m.seq AS message_seq,m.content,e.event_seq,r.created_at, \
+                    rte.thinking_effort AS run_thinking_effort, \
+                    rte.deployment_id AS rte_deployment_id, \
+                    rte.tenant_id AS rte_tenant_id \
              FROM public.runs r \
              LEFT JOIN public.messages m ON m.message_id=$2 AND m.run_id=r.run_id \
              LEFT JOIN public.run_events e ON e.run_id=r.run_id AND e.seq=0 \
                                            AND e.event_type='started' \
+             LEFT JOIN openbot_internal.run_thinking_efforts rte ON rte.run_id=r.run_id \
              WHERE r.run_id=$1",
             &[&command.run_id.as_str(), &message_id],
         )
@@ -3819,6 +3905,8 @@ async fn replay_existing_delegated(
     let Some(row) = row else {
         return Ok(None);
     };
+    let stored_effort =
+        decode_run_thinking_effort(&row, request.deployment.as_str(), request.tenant.as_str())?;
     let thread: String = decode(&row, "thread_id")?;
     let bot: String = decode(&row, "bot_id")?;
     let actor: String = decode(&row, "actor_id")?;
@@ -3830,6 +3918,7 @@ async fn replay_existing_delegated(
         || bot != command.bot_id.as_str()
         || actor != request.actor.as_str()
         || !foreground
+        || stored_effort != command.thinking_effort
         || content.as_ref()
             != Some(&delegated_content(
                 command,
@@ -4462,6 +4551,15 @@ async fn apply_begin_v2_observed(
         )
         .await
         .map_err(|error| write_error("写 running run 失败", error))?;
+    insert_run_thinking_effort(
+        transaction,
+        run.id().as_str(),
+        request.deployment.as_str(),
+        request.tenant.as_str(),
+        command.thinking_effort,
+        now,
+    )
+    .await?;
     crate::model_runtime::insert_v2(transaction, request, &model_snapshot, &dataset, now).await?;
     for (index, snapshot) in skill_snapshots.iter().enumerate() {
         let skill_message_id = format!("{}:selected_skill:{index}", command.run_id);
@@ -4760,21 +4858,28 @@ async fn replay_existing_v2(
     let command = &request.command;
     let row=transaction.query_opt("SELECT r.thread_id,r.bot_id,r.actor_id,r.foreground,r.created_at,
         m.seq AS message_seq,m.content,m.role,m.thread_id AS input_thread,m.actor_id AS input_actor,
-        e.event_seq,o.outbox_id
+        e.event_seq,o.outbox_id,
+        rte.thinking_effort AS run_thinking_effort,
+        rte.deployment_id AS rte_deployment_id,
+        rte.tenant_id AS rte_tenant_id
         FROM public.runs r LEFT JOIN public.messages m ON m.message_id=$2 AND m.run_id=r.run_id
         LEFT JOIN public.run_events e ON e.run_id=r.run_id AND e.seq=0 AND e.event_type='started'
           AND e.thread_id=r.thread_id AND NOT e.terminal
         LEFT JOIN public.outbox o ON o.outbox_id=r.run_id||':agent_run_dispatch' AND o.aggregate_kind='thread'
           AND o.aggregate_id=r.thread_id AND o.destination='agent_run_dispatch' AND o.delivery_class='internal'
+        LEFT JOIN openbot_internal.run_thinking_efforts rte ON rte.run_id=r.run_id
         WHERE r.run_id=$1", &[&command.run_id.as_str(),&input_message_id(command.run_id.as_str())])
         .await.map_err(|_|ThreadDirectoryError::Unavailable)?;
     let Some(row) = row else {
         return Ok(None);
     };
+    let stored_effort =
+        decode_run_thinking_effort(&row, request.deployment.as_str(), request.tenant.as_str())?;
     if decode::<String>(&row, "thread_id")? != command.thread_id.as_str()
         || decode::<String>(&row, "bot_id")? != command.bot_id.as_str()
         || decode::<String>(&row, "actor_id")? != request.actor.as_str()
         || !decode::<bool>(&row, "foreground")?
+        || stored_effort != command.thinking_effort
         || decode::<Option<Value>>(&row, "content")?.as_ref()
             != Some(&skills::input_content_v2(command))
     {
@@ -4895,6 +5000,7 @@ mod restore_consumer_tests {
                     connection_id: model.clone(),
                     expected_revision: 1,
                 }),
+                thinking_effort: None,
             },
         };
         let runs = || async {

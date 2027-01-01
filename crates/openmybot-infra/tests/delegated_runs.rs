@@ -393,6 +393,7 @@ async fn body(f: &Fixture, index: usize) -> Result<(), String> {
                 selected_skill_slugs: Vec::new(),
                 artifact_refs: Vec::new(),
                 model_selection: None,
+                thinking_effort: None,
             };
             f.assembly
                 .application

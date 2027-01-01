@@ -17,7 +17,8 @@ use openmybot_contracts::{
     model_connections::{
         CreateModelConnection, CustomModelProtocol, DeleteModelConnection, ModelConnection,
         ModelConnectionDeleted, ModelConnectionPage, ModelConnectionPageRequest,
-        ModelConnectionSource, UpdateModelConnection,
+        ModelConnectionProbeOutcome, ModelConnectionProbeResult, ModelConnectionSource,
+        TestModelConnection, UpdateModelConnection,
     },
 };
 use time::OffsetDateTime;
@@ -74,6 +75,11 @@ impl FixtureModelConnections {
             has_credential,
             created_at: now,
             updated_at: now,
+            last_probe: None,
+            image_input: None,
+            supported_thinking_efforts: None,
+            default_thinking_effort: None,
+            vendor_brand: None,
         };
         Self {
             deployment: DeploymentId::new(super::FIXTURE_DEPLOYMENT),
@@ -158,6 +164,35 @@ impl ModelConnectionAdministration for FixtureModelConnections {
         self.ensure_actor(auth)?;
         Err(ModelConnectionError::Unavailable)
     }
+
+    async fn test_connection(
+        &self,
+        auth: &AuthContext,
+        id: &str,
+        input: &TestModelConnection,
+    ) -> Result<ModelConnectionProbeResult, ModelConnectionError> {
+        self.ensure_actor(auth)?;
+        let row = self
+            .connections
+            .iter()
+            .find(|connection| connection.id == id)
+            .ok_or(ModelConnectionError::NotVisible)?;
+        if input.expected_revision != row.revision {
+            return Err(ModelConnectionError::Conflict);
+        }
+        Ok(ModelConnectionProbeResult {
+            id: row.id.clone(),
+            revision: row.revision,
+            outcome: if row.has_credential {
+                ModelConnectionProbeOutcome::Reachable
+            } else {
+                ModelConnectionProbeOutcome::AuthFailed
+            },
+            http_status: Some(if row.has_credential { 200 } else { 401 }),
+            latency_ms: 42,
+            tested_at: row.updated_at,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -165,7 +200,10 @@ mod tests {
     use super::*;
     use openmybot_application::{ApplicationService, OpenMyBotApplication};
     use openmybot_contracts::{
-        auth::AuthGeneration, command::AppCommand, error::AppError, model_connections::ModelApiKey,
+        auth::AuthGeneration,
+        command::AppCommand,
+        error::AppError,
+        model_connections::{MetadataPatch, ModelApiKey},
     };
     use zeroize::Zeroizing;
 
@@ -229,6 +267,10 @@ mod tests {
             },
             enabled: true,
             api_key: synthetic_key(),
+            image_input: None,
+            supported_thinking_efforts: None,
+            default_thinking_effort: None,
+            vendor_brand: None,
         }
     }
 
@@ -241,6 +283,10 @@ mod tests {
             model: "test-only-model".to_owned(),
             enabled: true,
             api_key: replace_key.then(synthetic_key),
+            image_input: MetadataPatch::Preserve,
+            supported_thinking_efforts: MetadataPatch::Preserve,
+            default_thinking_effort: MetadataPatch::Preserve,
+            vendor_brand: MetadataPatch::Preserve,
         }
     }
 

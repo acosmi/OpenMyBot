@@ -61,6 +61,7 @@ fn request(
             bot_id: BotId::new("bot-1"),
             anchor: ThreadRunAnchor::DirectBot,
             message: message.to_owned(),
+            thinking_effort: None,
         },
     }
 }
@@ -622,6 +623,7 @@ async fn existing_legacy_uuid_is_writable_but_a_new_foreign_uuid_is_rejected() {
                     bot_id: BotId::new("bot-1"),
                     anchor: ThreadRunAnchor::DirectBot,
                     message: "must not create".to_owned(),
+                    thinking_effort: None,
                 },
             };
             if directory.begin_thread_run(foreign).await

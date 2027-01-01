@@ -210,6 +210,7 @@ async fn create_is_atomic_scoped_independent_native_and_single_connection() {
                             channel_id: first.id.clone(),
                         },
                         message: "first real channel message".to_owned(),
+                        thinking_effort: None,
                     },
                 })
                 .await

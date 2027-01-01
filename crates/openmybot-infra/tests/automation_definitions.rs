@@ -329,6 +329,7 @@ async fn definition_revision_owner_scope_and_exclusive_thread() {
                     model_selection:openmybot_contracts::versioned_model_selection::RunModelSelectionV2::new(
                         openmybot_contracts::versioned_model_selection::ModelSelectionIntentSource::Custom,
                         "10000000-0000-4000-8000-000000000001".to_owned(),1,"custom:10000000-0000-4000-8000-000000000001".to_owned(),1).unwrap(),
+                    thinking_effort: None,
                 }),
                 AppCommand::ListPendingInputs{thread_id:created.thread_id.clone()},
                 AppCommand::WithdrawPendingInput{thread_id:created.thread_id.clone(),run_id:openmybot_contracts::ids::RunId::new("absent")},
@@ -403,6 +404,7 @@ async fn bot_pages_keep_ordinary_threads_and_reject_a_dedicated_cursor() {
                         model_selection: None,
                         selected_skill_slugs: Vec::new(),
                         artifact_refs: Vec::new(),
+                        thinking_effort: None,
                     }),
                 )
                 .await
@@ -648,6 +650,7 @@ async fn core_reference_counterexamples(
                     selected_skill_slugs: Vec::new(),
                     artifact_refs: Vec::new(),
                     model_selection: None,
+                    thinking_effort: None,
                 },
             })
             .await

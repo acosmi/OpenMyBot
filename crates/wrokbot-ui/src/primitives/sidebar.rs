@@ -280,6 +280,7 @@ pub fn SidebarTrigger(
     } else {
         context.trigger_ref
     };
+    let icon_context = context.clone();
     view! {
         <button
             id=id
@@ -292,7 +293,50 @@ pub fn SidebarTrigger(
             node_ref=trigger_node
             on:click=move |_| toggle_sidebar(click_context.clone())
         >
-            <IconView icon=Icon::PanelLeft size=IconSize::Navigation />
+            {move || {
+                let expanded = sidebar_expanded(&icon_context);
+                if expanded {
+                    view! {
+                        <svg
+                            class="ob-sidebar-trigger-svg"
+                            width="16"
+                            height="16"
+                            viewBox="0 0 16 16"
+                            fill="none"
+                            aria-hidden="true"
+                        >
+                            <path
+                                d="M3 3v10M12.5 8H6.5M9 5.5 6.5 8 9 10.5"
+                                stroke="currentColor"
+                                stroke-width="1.5"
+                                stroke-linecap="round"
+                                stroke-linejoin="round"
+                            />
+                        </svg>
+                    }
+                    .into_any()
+                } else {
+                    view! {
+                        <svg
+                            class="ob-sidebar-trigger-svg"
+                            width="16"
+                            height="16"
+                            viewBox="0 0 16 16"
+                            fill="none"
+                            aria-hidden="true"
+                        >
+                            <path
+                                d="M3 3v10M6.5 8h6M10 5.5 12.5 8 10 10.5"
+                                stroke="currentColor"
+                                stroke-width="1.5"
+                                stroke-linecap="round"
+                                stroke-linejoin="round"
+                            />
+                        </svg>
+                    }
+                    .into_any()
+                }
+            }}
         </button>
     }
     .into_any()
@@ -377,6 +421,9 @@ pub fn SidebarRow(
     /// Reveal `actions` on row hover or focus while keeping `<Menu>` a direct child.
     #[prop(optional)]
     hover_actions: bool,
+    /// Optional BCP-47 script `lang` tag for cross-script CJK text (`M12`).
+    #[prop(optional, into)]
+    lang: MaybeProp<&'static str>,
     /// Content shown beneath the row.
     #[prop(optional, into)]
     below: Option<ViewFn>,
@@ -408,7 +455,7 @@ pub fn SidebarRow(
                     }}
                 </span>
             })}
-            <span class="ob-sidebar-row-text">
+            <span class="ob-sidebar-row-text" lang=move || lang.get()>
                 <span class="ob-sidebar-row-label">{move || label.get()}</span>
                 {move || secondary.get().map(|text| view! {
                     <span class="ob-sidebar-row-secondary">{text}</span>

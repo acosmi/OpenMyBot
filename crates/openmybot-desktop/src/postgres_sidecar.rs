@@ -6153,6 +6153,7 @@ mod tests {
                     bot_id: BotId::new("desktop-assistant"),
                     anchor: ThreadRunAnchor::DirectBot,
                     message: "prove the Desktop Agent consumer".to_owned(),
+                    thinking_effort: None,
                 }),
             )
             .await

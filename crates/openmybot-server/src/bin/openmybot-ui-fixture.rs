@@ -3875,7 +3875,11 @@ async fn assemble_approval_fixture(
                 println!("OPENBOT_UI_APPROVAL_WAITER=granted");
                 1
             }
-            Ok(DurableHumanDecision::Denied) => {
+            Ok(
+                DurableHumanDecision::Denied
+                | DurableHumanDecision::Expired
+                | DurableHumanDecision::Cancelled,
+            ) => {
                 println!("OPENBOT_UI_APPROVAL_WAITER=denied");
                 2
             }
@@ -5012,6 +5016,7 @@ mod approval_pg_tests {
                     bot_id: BotId::new("fixture-owned-private"),
                     anchor: ThreadRunAnchor::DirectBot,
                     message: "fixture direct message".to_owned(),
+                    thinking_effort: None,
                 },
             })
             .await

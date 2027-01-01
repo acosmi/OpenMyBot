@@ -19,7 +19,8 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use super::common::{
-    ImmediateSession, MAX_PROVIDER_FIELD_BYTES, map_start_error, response_retry_after,
+    ImmediateSession, MAX_PROVIDER_FIELD_BYTES, RawProbeOutcome, classify_non_success_response,
+    classify_safe_http_error, classify_stream_session, map_start_error, response_retry_after,
     validate_request,
 };
 use super::sse::SseDecoder;
@@ -291,6 +292,100 @@ impl ProviderAdapter for OpenAiProvider {
     }
 }
 
+impl OpenAiProvider {
+    /// Streaming connectivity probe reusing exact OpenAI framing, SafeDialer, and SSE decoder.
+    pub(crate) async fn probe(&self, request: ProviderRequest) -> RawProbeOutcome {
+        use openmybot_contracts::model_connections::ModelConnectionProbeOutcome;
+        if validate_request(&request).is_err()
+            || openmybot_domain::content_governance::contains_known_secret(&self.config.model)
+        {
+            return RawProbeOutcome {
+                outcome: ModelConnectionProbeOutcome::InvalidResponse,
+                http_status: None,
+            };
+        }
+        let Ok(body) = build_request_body(self.config.protocol, &self.config.model, &request)
+        else {
+            return RawProbeOutcome {
+                outcome: ModelConnectionProbeOutcome::InvalidResponse,
+                http_status: None,
+            };
+        };
+        let api_key = match self.credentials.resolve().await {
+            Ok(value) => value,
+            Err(OpenAiCredentialError::Missing | OpenAiCredentialError::Corrupt) => {
+                return RawProbeOutcome {
+                    outcome: ModelConnectionProbeOutcome::AuthFailed,
+                    http_status: None,
+                };
+            }
+            Err(OpenAiCredentialError::Unavailable) => {
+                return RawProbeOutcome {
+                    outcome: ModelConnectionProbeOutcome::UpstreamError,
+                    http_status: None,
+                };
+            }
+        };
+        let Ok(key_str) = core::str::from_utf8(api_key.0.expose()) else {
+            return RawProbeOutcome {
+                outcome: ModelConnectionProbeOutcome::AuthFailed,
+                http_status: None,
+            };
+        };
+        let mut bearer = Zeroizing::new(String::from("Bearer "));
+        bearer.push_str(key_str);
+        let Ok(authorization) = AuthorizationValue::parse(&bearer) else {
+            return RawProbeOutcome {
+                outcome: ModelConnectionProbeOutcome::AuthFailed,
+                http_status: None,
+            };
+        };
+        let Ok(http_request) = SafeHttpRequest::post_json_with_scheme(
+            self.config.endpoint.clone(),
+            self.config.scheme_policy,
+            body,
+            Some(authorization),
+            self.config.connect_budget,
+        ) else {
+            return RawProbeOutcome {
+                outcome: ModelConnectionProbeOutcome::NetworkBlocked,
+                http_status: None,
+            };
+        };
+        let response = match self.dialer.execute_stream(http_request).await {
+            Ok(response) => response,
+            Err(error) => return classify_safe_http_error(error),
+        };
+        if !response.status().is_success() {
+            return classify_non_success_response(response).await;
+        }
+        let status = response.status();
+        let content_type = response
+            .header(&CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if !content_type.eq_ignore_ascii_case(EVENT_STREAM_CONTENT_TYPE) {
+            return RawProbeOutcome {
+                outcome: ModelConnectionProbeOutcome::InvalidResponse,
+                http_status: Some(status.as_u16()),
+            };
+        }
+        let session: Box<dyn ProviderSession> = Box::new(OpenAiSession {
+            response,
+            sse: SseDecoder::default(),
+            decoder: Decoder::new(self.config.protocol),
+            pending: VecDeque::new(),
+            stall_timeout: self.config.stall_timeout,
+            ended: false,
+        });
+        classify_stream_session(status, session).await
+    }
+}
+
 pub(super) fn build_request_body(
     protocol: OpenAiProtocol,
     model: &str,
@@ -354,6 +449,14 @@ pub(super) fn build_request_body(
             if let Some(limit) = request.max_output_tokens {
                 body["max_output_tokens"] = json!(limit);
             }
+            if let Some(effort) = request.thinking_effort {
+                let wire = match effort {
+                    openmybot_contracts::thinking_effort::ThinkingEffort::Off => "none",
+                    openmybot_contracts::thinking_effort::ThinkingEffort::Max => "high",
+                    other => other.as_str(),
+                };
+                body["reasoning"] = json!({"effort": wire});
+            }
             body
         }
         OpenAiProtocol::ChatCompletions => {
@@ -416,7 +519,17 @@ pub(super) fn build_request_body(
             if !tools.is_empty() {
                 body["tools"] = Value::Array(tools);
             }
-            if let Some(limit) = request.max_output_tokens {
+            if let Some(effort) = request.thinking_effort {
+                let wire = match effort {
+                    openmybot_contracts::thinking_effort::ThinkingEffort::Off => "none",
+                    openmybot_contracts::thinking_effort::ThinkingEffort::Max => "high",
+                    other => other.as_str(),
+                };
+                body["reasoning_effort"] = json!(wire);
+                if let Some(limit) = request.max_output_tokens {
+                    body["max_completion_tokens"] = json!(limit);
+                }
+            } else if let Some(limit) = request.max_output_tokens {
                 body["max_tokens"] = json!(limit);
             }
             body
@@ -1363,6 +1476,7 @@ mod tests {
                     tool_call_id: None,
                     tool_name: None,
                     tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
                 },
                 openmybot_application::ProviderMessage {
                     role: ProviderMessageRole::Assistant,
@@ -1374,6 +1488,7 @@ mod tests {
                         name: "remember".to_owned(),
                         arguments: json!({"content":"tea"}),
                     }],
+                    reasoning_blocks: Vec::new(),
                 },
                 openmybot_application::ProviderMessage {
                     role: ProviderMessageRole::Tool,
@@ -1381,12 +1496,14 @@ mod tests {
                     tool_call_id: Some("call-1".to_owned()),
                     tool_name: Some("remember".to_owned()),
                     tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
                 },
             ],
             tools: Vec::new(),
             max_output_tokens: Some(32),
             rate_card: None,
             cost_cap: None,
+            thinking_effort: None,
         };
         let responses: Value = serde_json::from_slice(
             &build_request_body(OpenAiProtocol::Responses, "model", &request).unwrap(),
@@ -1406,6 +1523,32 @@ mod tests {
         assert_eq!(chat["max_tokens"], 32);
         assert_eq!(responses["stream"], true);
         assert_eq!(chat["stream_options"]["include_usage"], true);
+        assert!(chat.get("max_completion_tokens").is_none());
+
+        let mut effort_req = request.clone();
+        effort_req.thinking_effort =
+            Some(openmybot_contracts::thinking_effort::ThinkingEffort::Max);
+        let eff_resp: Value = serde_json::from_slice(
+            &build_request_body(OpenAiProtocol::Responses, "model", &effort_req).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(eff_resp["reasoning"], json!({"effort": "high"}));
+        let eff_chat: Value = serde_json::from_slice(
+            &build_request_body(OpenAiProtocol::ChatCompletions, "model", &effort_req).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(eff_chat["reasoning_effort"], "high");
+        assert_eq!(eff_chat["max_completion_tokens"], 32);
+        assert!(eff_chat.get("max_tokens").is_none());
+
+        effort_req.thinking_effort =
+            Some(openmybot_contracts::thinking_effort::ThinkingEffort::Off);
+        let off_chat: Value = serde_json::from_slice(
+            &build_request_body(OpenAiProtocol::ChatCompletions, "model", &effort_req).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(off_chat["reasoning_effort"], "none");
+        assert_eq!(off_chat["max_completion_tokens"], 32);
     }
 
     #[tokio::test]
@@ -1462,11 +1605,13 @@ mod tests {
                     tool_call_id: None,
                     tool_name: None,
                     tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
                 }],
                 tools: Vec::new(),
                 max_output_tokens: Some(16),
                 rate_card: None,
                 cost_cap: None,
+                thinking_effort: None,
             })
             .await
             .unwrap();

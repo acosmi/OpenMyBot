@@ -20,8 +20,8 @@ use openmybot_contracts::{
     auth::{AuthContext, AuthContextBuilder, AuthGeneration, Role},
     ids::{ActorId, DeploymentId, TenantId},
     model_connections::{
-        CreateModelConnection, CustomModelProtocol, DeleteModelConnection, ModelApiKey,
-        ModelConnection, ModelConnectionPageRequest, UpdateModelConnection,
+        CreateModelConnection, CustomModelProtocol, DeleteModelConnection, MetadataPatch,
+        ModelApiKey, ModelConnection, ModelConnectionPageRequest, UpdateModelConnection,
     },
 };
 use openmybot_domain::vault::{KeyVersion, SecretBytes, WrappingKey};
@@ -89,6 +89,10 @@ fn create_input() -> CreateModelConnection {
         model: "catalog-model-one".to_owned(),
         enabled: true,
         api_key: key("OWNED_CATALOGUE_CANARY_ONE"),
+        image_input: None,
+        supported_thinking_efforts: None,
+        default_thinking_effort: None,
+        vendor_brand: None,
     }
 }
 
@@ -105,6 +109,10 @@ fn edit(row: &ModelConnection) -> UpdateModelConnection {
         model: row.model.clone(),
         enabled: row.enabled,
         api_key: None,
+        image_input: MetadataPatch::Preserve,
+        supported_thinking_efforts: MetadataPatch::Preserve,
+        default_thinking_effort: MetadataPatch::Preserve,
+        vendor_brand: MetadataPatch::Preserve,
     }
 }
 
@@ -262,7 +270,7 @@ async fn registered_legacy_identity(p: &pool::DatabasePool) -> TestResult {
 async fn assert_current(p: &pool::DatabasePool) -> TestResult {
     let mut c = p.get().await.map_err(|e| e.to_string())?;
     let expected: schema_facts::SchemaFacts =
-        serde_json::from_str(include_str!("../../../fixtures/db/schema-0059.json"))
+        serde_json::from_str(include_str!("../../../fixtures/db/schema-0061.json"))
             .map_err(|e| e.to_string())?;
     let actual_public = schema_facts::fetch(&c).await.map_err(|e| e.to_string())?;
     require(

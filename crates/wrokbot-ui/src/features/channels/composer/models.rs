@@ -6,6 +6,7 @@ use openmybot_contracts::model_connections::{
     ModelConnection, ModelConnectionSource, RunModelSelection,
 };
 
+use super::model_preference::{ThinkingEffort, ThinkingEffortControl, thinking_effort_label};
 use super::status::SlotNotice;
 use crate::api::ApiError;
 #[cfg(target_arch = "wasm32")]
@@ -15,7 +16,7 @@ use crate::i18n::{Locale, t, t_string, use_i18n};
 use crate::icons::Icon;
 use crate::primitives::{
     IconSize, IconView, Notice, NoticePresentation, NoticeTone, Select, SelectContent, SelectItem,
-    SelectTrigger,
+    SelectTrigger, VendorBrandLogo,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,6 +230,25 @@ impl ModelComposer {
             self.directory.current(value)?;
         }
         Ok(selection)
+    }
+
+    pub(crate) fn freeze_thinking_effort(
+        self,
+        selection: Option<&RunModelSelection>,
+    ) -> Option<ThinkingEffort> {
+        let sel = selection?;
+        let effort_control = use_context::<ThinkingEffortControl>()?;
+        self.directory.rows.with_untracked(|rows| {
+            let row = rows.iter().find(|r| r.id == sel.connection_id)?;
+            let list = row
+                .supported_thinking_efforts
+                .as_deref()
+                .filter(|l| !l.is_empty())?;
+            let key = effort_key_for_row(row.source, &row.id, &row.model);
+            effort_control
+                .get_saved_untracked(&key)
+                .filter(|effort| list.contains(effort))
+        })
     }
 
     pub(crate) fn selection_status(self) -> ModelSelectionStatus {
@@ -547,31 +567,109 @@ pub(crate) fn ModelPicker(state: ModelComposer, disabled: Signal<bool>) -> impl 
             ));
         }
     });
+    // D7: 1:1 Stitch v2-model-picker parity on v1 picker too.
+    #[derive(Clone, PartialEq, Eq)]
+    struct HoveredV1 {
+        value: String,
+        effort_key: String,
+        supported_efforts: Vec<ThinkingEffort>,
+    }
+    let effort_control = use_context::<ThinkingEffortControl>();
+    let modality_tab = RwSignal::new(0_u8); // 0=All, 1=Vision, 2=Text
+    let hovered_model = RwSignal::new(None::<HoveredV1>);
+    Effect::new(move |_| {
+        if !state.open.get() {
+            hovered_model.set(None);
+        }
+    });
+    let selected_row = Memo::new(move |_| {
+        if selection_status.get() != ModelSelectionStatus::Ready {
+            return None;
+        }
+        let selected_id = state.selected.get()?.connection_id;
+        state
+            .directory
+            .rows
+            .with(|list| list.iter().find(|r| r.id == selected_id).cloned())
+    });
+    let filtered_rows = Memo::new(move |_| {
+        let mod_filter = modality_tab.get();
+        rows.get()
+            .into_iter()
+            .filter(|row| match mod_filter {
+                1 => row.image_input == Some(true),
+                2 => row.image_input == Some(false),
+                _ => true,
+            })
+            .collect::<Vec<_>>()
+    });
+    let on_refresh = UnsyncCallback::new(move |()| state.directory_reload());
+    let on_modality = UnsyncCallback::new(move |next: u8| modality_tab.set(next));
+    let on_manage_models = UnsyncCallback::new(move |()| state.open.set(false));
     let picker_header = view! {
-        <div class="ob-picker-header">
-            <span>{move || t!(i18n, models.picker_heading)}</span>
-            <button
-                type="button"
-                class="ob-picker-refresh"
-                aria-label=move || t_string!(i18n, models.picker_refresh).to_owned()
-                title=move || t_string!(i18n, models.picker_refresh).to_owned()
-                on:click=move |_| state.directory_reload()
-            >
-                <IconView icon=Icon::RefreshCw size=IconSize::Inline />
-            </button>
+        <div class="ob-picker-header-stack">
+            {super::model_preference::render_picker_header_bar(i18n, on_refresh)}
+            {super::model_preference::render_picker_modality_bar(i18n, modality_tab.into(), on_modality)}
         </div>
     }
     .into_any();
+    let picker_side = view! {
+        <Show when=move || hovered_model.get().is_some()>
+            {move || {
+                let target = hovered_model.get()?;
+                if target.supported_efforts.is_empty() {
+                    return None;
+                }
+                let current_effort = super::model_preference::active_thinking_effort(
+                    effort_control.and_then(|ctrl| ctrl.get_saved(&target.effort_key)),
+                    &target.supported_efforts,
+                );
+                let effort_key = target.effort_key.clone();
+                let pick_val = target.value.clone();
+                let on_select = UnsyncCallback::new(move |level: ThinkingEffort| {
+                    if let Some(ctrl) = effort_control {
+                        ctrl.set(effort_key.clone(), level);
+                    }
+                    choose.run(Some(pick_val.clone()));
+                    hovered_model.set(None);
+                    state.open.set(false);
+                });
+                Some(super::model_preference::render_thinking_effort_flyout(
+                    i18n,
+                    target.supported_efforts,
+                    current_effort,
+                    on_select,
+                ))
+            }}
+        </Show>
+    }
+    .into_any();
     let picker_footer = view! {
-        <a
-            class="ob-picker-footer"
-            href="/settings/models"
-            on:click=move |_| state.open.set(false)
-        >
-            <IconView icon=Icon::Box size=IconSize::Inline />
-            <span>{move || t!(i18n, models.picker_manage_usage)}</span>
-            <IconView icon=Icon::ChevronRight size=IconSize::Inline />
-        </a>
+        <div class="ob-picker-footer-wrap">
+            {super::model_preference::render_picker_footer_link(i18n, on_manage_models)}
+        </div>
+    }
+    .into_any();
+    let trigger_leading = view! {
+        {move || match selected_row.get() {
+            Some(row) => view! { <VendorBrandLogo model=row.model name=row.name brand=row.vendor_brand /> }.into_any(),
+            None => view! { <IconView icon=Icon::Bot size=IconSize::Inline /> }.into_any(),
+        }}
+    }
+    .into_any();
+    let trigger_suffix = view! {
+        {move || {
+            let row = selected_row.get()?;
+            let supported = row.supported_thinking_efforts.filter(|l| !l.is_empty())?;
+            let key = effort_key_for_row(row.source, &row.id, &row.model);
+            let effort = super::model_preference::active_thinking_effort(
+                effort_control.and_then(|ctrl| ctrl.get_saved(&key)),
+                &supported,
+            )?;
+            Some(view! {
+                <span class="ob-picker-trigger-effort">{move || thinking_effort_label(effort, i18n.get_locale())}</span>
+            })
+        }}
     }
     .into_any();
     view! {
@@ -585,24 +683,20 @@ pub(crate) fn ModelPicker(state: ModelComposer, disabled: Signal<bool>) -> impl 
             >
                 <SelectTrigger
                     aria_label=move || t_string!(i18n, models.choose_for_next).to_owned()
+                    leading=trigger_leading
+                    suffix=trigger_suffix
+                    chevron_down=true
                     placeholder=move || {
                         match selection_status.get() {
                             ModelSelectionStatus::AgentDefault =>
                                 t_string!(i18n, models.use_agent_default).to_owned(),
                             ModelSelectionStatus::Ready => {
-                                let selected_id = state
-                                    .selected
+                                selected_row
                                     .get()
-                                    .map(|selection| selection.connection_id);
-                                state
-                                    .directory
-                                    .rows
-                                    .with(|rows| {
-                                        selected_id.as_deref().and_then(|id| {
-                                            rows.iter().find(|row| row.id == id).map(|row| row.name.clone())
-                                        })
-                                    })
-                                    .unwrap_or_else(|| t_string!(i18n, models.use_agent_default).to_owned())
+                                    .map_or_else(
+                                        || t_string!(i18n, models.use_agent_default).to_owned(),
+                                        |row| row.name,
+                                    )
                             }
                             ModelSelectionStatus::Loading =>
                                 t_string!(i18n, common.loading).to_owned(),
@@ -613,51 +707,71 @@ pub(crate) fn ModelPicker(state: ModelComposer, disabled: Signal<bool>) -> impl 
                         }
                     }
                 />
-                <SelectContent header=picker_header footer=picker_footer>
-                    <SelectItem
-                        id="run-model-agent-default"
-                        value="agent-default"
-                        label=move || t_string!(i18n, models.use_agent_default).to_owned()
-                    >
-                        <span class="ob-picker-row">
-                            <IconView icon=Icon::Bot size=IconSize::Inline />
-                            <span>{move || t!(i18n, models.use_agent_default)}</span>
-                        </span>
-                    </SelectItem>
-                    <For each=move || rows.get() key=|row| (row.id.clone(), row.revision) children=move |row| {
+                <SelectContent header=picker_header footer=picker_footer side=picker_side>
+                    <Show when=move || modality_tab.get() == 0>
+                        <div class="ob-picker-default-wrap" on:mouseenter=move |_| hovered_model.set(None)>
+                            <SelectItem
+                                id="run-model-agent-default"
+                                value="agent-default"
+                                label=move || t_string!(i18n, models.use_agent_default).to_owned()
+                            >
+                                <span class="ob-picker-row">
+                                    <span class="ob-picker-row-left">
+                                        <IconView icon=Icon::Bot size=IconSize::Inline />
+                                        <span class="ob-picker-name">{move || t!(i18n, models.use_agent_default)}</span>
+                                    </span>
+                                </span>
+                            </SelectItem>
+                        </div>
+                    </Show>
+                    <For each=move || filtered_rows.get() key=|row| (row.id.clone(), row.revision) children=move |row| {
                         let selection = RunModelSelection {
                             connection_id: row.id.clone(),
                             expected_revision: row.revision,
                         };
                         let value = selection_key(Some(&selection)).expect("selection key");
                         let option_id = format!("run-model-{}-{}", row.id, row.revision);
-                        let source_icon = match row.source {
-                            ModelConnectionSource::Custom => Icon::Key,
-                            ModelConnectionSource::SdkGateway => Icon::Sparkles,
-                            ModelConnectionSource::AccountBridge => Icon::Plug,
-                        };
-                        let presentation = StoredValue::new((row.source, row.model, row.name.clone()));
+                        let logo_model = row.model.clone();
+                        let logo_name = row.name.clone();
+                        let logo_brand = row.vendor_brand;
+                        let sub_model = (row.model != row.name).then(|| format!("({})", row.model));
+                        let effort_key = effort_key_for_row(row.source, &row.id, &row.model);
+                        let supported_efforts = row
+                            .supported_thinking_efforts
+                            .clone()
+                            .filter(|l| !l.is_empty());
                         let enabled = row.enabled;
                         let has_credential = row.has_credential;
-                        let quiet_tag = move || presentation.with_value(|(source, _, _)| {
+                        let usable = enabled && has_credential;
+                        let has_effort_menu = usable && supported_efforts.is_some();
+                        let hover_target = supported_efforts
+                            .as_ref()
+                            .filter(|_| usable)
+                            .map(|list| HoveredV1 {
+                                value: value.clone(),
+                                effort_key: effort_key.clone(),
+                                supported_efforts: list.clone(),
+                            });
+                        let protocol_label = match row.protocol {
+                            openmybot_contracts::model_connections::CustomModelProtocol::AnthropicMessages => "Anthropic",
+                            _ => "OpenAI",
+                        };
+                        let presentation = StoredValue::new((row.source, row.model, row.name.clone()));
+                        let status_tag = move || {
                             if !enabled {
-                                t_string!(i18n, models.disabled).to_owned()
+                                Some(t_string!(i18n, models.disabled).to_owned())
                             } else if !has_credential {
-                                t_string!(i18n, models.key_missing).to_owned()
+                                Some(t_string!(i18n, models.key_missing).to_owned())
                             } else {
-                                match source {
-                                    ModelConnectionSource::Custom => t_string!(i18n, models.custom_source).to_owned(),
-                                    ModelConnectionSource::SdkGateway => "SDK".to_owned(),
-                                    ModelConnectionSource::AccountBridge => "Bridge".to_owned(),
-                                }
+                                None
                             }
-                        });
+                        };
                         let label = move || presentation.with_value(|(_, _, name)| name.clone());
                         let tooltip = move || presentation.with_value(|(source, model, _)| {
                             let source_label = match source {
                                 ModelConnectionSource::Custom => t_string!(i18n, models.custom_source).to_owned(),
-                                ModelConnectionSource::SdkGateway => "SDK".to_owned(),
-                                ModelConnectionSource::AccountBridge => "Bridge".to_owned(),
+                                ModelConnectionSource::SdkGateway => t_string!(i18n, models.sdk_gateway_source).to_owned(),
+                                ModelConnectionSource::AccountBridge => t_string!(i18n, models.account_bridge_source).to_owned(),
                             };
                             let availability = if !enabled {
                                 t_string!(i18n, models.disabled).to_owned()
@@ -669,33 +783,83 @@ pub(crate) fn ModelPicker(state: ModelComposer, disabled: Signal<bool>) -> impl 
                             format!("{model} · {source_label} · {availability}")
                         });
                         view! {
-                            <SelectItem
-                                id=option_id
-                                value=value
-                                label=label
-                                disabled=Signal::derive(move || {
-                                    !row.enabled || !row.has_credential || !can_choose_explicit(
-                                        state.directory.status.get(),
-                                        state.supports_explicit.get(),
-                                    )
-                                })
+                            <div
+                                class="ob-picker-item-wrap"
+                                on:mouseenter=move |_| {
+                                    if let Some(target) = &hover_target {
+                                        hovered_model.set(Some(target.clone()));
+                                    } else {
+                                        hovered_model.set(None);
+                                    }
+                                }
                             >
-                                <span class="ob-picker-row" title=tooltip>
-                                    <IconView icon=source_icon size=IconSize::Inline />
-                                    <span>{row.name}</span>
-                                    <span class="ob-picker-tag">{quiet_tag}</span>
-                                </span>
-                            </SelectItem>
+                                <SelectItem
+                                    id=option_id
+                                    value=value
+                                    label=label
+                                    disabled=Signal::derive(move || {
+                                        !row.enabled || !row.has_credential || !can_choose_explicit(
+                                            state.directory.status.get(),
+                                            state.supports_explicit.get(),
+                                        )
+                                    })
+                                >
+                                    <span class="ob-picker-row" title=tooltip>
+                                        <span class="ob-picker-row-left">
+                                            <VendorBrandLogo model=logo_model name=logo_name brand=logo_brand />
+                                            <span class="ob-picker-name">{row.name}</span>
+                                            {sub_model.map(|s| view! { <span class="ob-picker-subid">{s}</span> })}
+                                        </span>
+                                        <span class="ob-picker-row-right">
+                                            {supported_efforts.filter(|_| usable).map(|list| {
+                                                let ek = effort_key.clone();
+                                                view! {
+                                                    {move || {
+                                                        let eff = super::model_preference::active_thinking_effort(
+                                                            effort_control.and_then(|ctrl| ctrl.get_saved(&ek)),
+                                                            &list,
+                                                        )?;
+                                                        Some(view! {
+                                                            <span class="ob-picker-effort-tag">
+                                                                {move || thinking_effort_label(eff, i18n.get_locale())}
+                                                            </span>
+                                                        })
+                                                    }}
+                                                }
+                                            })}
+                                            {usable.then(|| view! {
+                                                <span class="ob-picker-type-pill">{protocol_label}</span>
+                                            })}
+                                            {move || status_tag().map(|tag| view! {
+                                                <span class="ob-picker-tag">{tag}</span>
+                                            })}
+                                            {has_effort_menu.then(|| view! {
+                                                <span class="ob-picker-row-chevron" aria-hidden="true">
+                                                    <IconView icon=Icon::ChevronRight size=IconSize::Inline />
+                                                </span>
+                                            })}
+                                        </span>
+                                    </span>
+                                </SelectItem>
+                            </div>
                         }
                     }/>
                     <Show when=move || state.directory.status.get()==DirectoryStatus::Loading><p class="ob-picker-empty" role="status">{move || t!(i18n, common.loading)}</p></Show>
                     <Show when=move || state.directory.status.get()==DirectoryStatus::Failed><Notice tone=NoticeTone::Error presentation=NoticePresentation::Inline>{move || t!(i18n, models.load_failed)}</Notice></Show>
-                    <Show when=move || state.directory.status.get()==DirectoryStatus::Ready && rows.get().is_empty()><p class="ob-picker-empty">{move || t!(i18n, models.none_available)}</p></Show>
+                    <Show when=move || state.directory.status.get()==DirectoryStatus::Ready && filtered_rows.with(Vec::is_empty)><p class="ob-picker-empty">{move || t!(i18n, models.none_available)}</p></Show>
                 </SelectContent>
             </Select>
         </div>
     }
     .into_any()
+}
+
+fn effort_key_for_row(source: ModelConnectionSource, id: &str, model: &str) -> String {
+    match source {
+        ModelConnectionSource::Custom => format!("custom:{id}"),
+        ModelConnectionSource::SdkGateway => format!("sdk_gateway:{id}:{model}"),
+        ModelConnectionSource::AccountBridge => format!("account_bridge:{id}:{model}"),
+    }
 }
 
 fn selection_key(selection: Option<&RunModelSelection>) -> Option<String> {
@@ -731,6 +895,11 @@ mod tests {
             has_credential: true,
             created_at: time::OffsetDateTime::UNIX_EPOCH,
             updated_at: time::OffsetDateTime::UNIX_EPOCH,
+            last_probe: None,
+            image_input: None,
+            supported_thinking_efforts: None,
+            default_thinking_effort: None,
+            vendor_brand: None,
         }
     }
 

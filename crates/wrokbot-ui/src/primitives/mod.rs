@@ -22,7 +22,7 @@ mod locale_switch;
 mod menu;
 mod message;
 mod message_scroller;
-mod modal;
+pub(crate) mod modal;
 mod notice;
 mod secret_input;
 mod select;
@@ -38,6 +38,7 @@ pub(crate) mod timestamp;
 pub(crate) mod timing;
 mod toast;
 mod tooltip;
+pub(crate) mod vendor_logo;
 
 #[cfg(feature = "design-gallery")]
 pub(crate) use avatar::BOT_MASCOTS;
@@ -95,5 +96,7 @@ pub use technical_details::TechnicalDetails;
 pub use textarea::{Textarea, TextareaPreviewState};
 pub use theme_toggle::{Theme, ThemeToggle};
 pub use timestamp::Timestamp;
+pub(crate) use toast::ToastClearControl;
 pub use toast::{TOAST_TIMEOUT_MS, Toast, ToastPreviewState, ToastViewport};
 pub use tooltip::{TOOLTIP_DELAY_MS, Tooltip, TooltipTrigger, TooltipTriggerAction};
+pub(crate) use vendor_logo::VendorBrandLogo;

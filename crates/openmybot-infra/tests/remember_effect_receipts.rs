@@ -84,6 +84,7 @@ impl Fixture {
                 message: "synthetic source".into(),
                 selected_skill_slugs: vec![],
                 model_selection: None,
+                thinking_effort: None,
             },
         };
         let directory = PostgresThreadDirectory::with_runtime(

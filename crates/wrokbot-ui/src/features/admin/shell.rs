@@ -36,12 +36,14 @@ pub fn AdminShell(children: ChildrenFn) -> impl IntoView {
     gate.set(AdminGateState::Failed);
 
     view! {
-        <Show
-            when=move || gate.get() == AdminGateState::Authorized
-            fallback=move || admin_gate_fallback(i18n, gate.get())
-        >
-            {move || admin_shell_view(children.get_value())}
-        </Show>
+        <crate::features::settings::modal_shell::SettingsModalShell>
+            <Show
+                when=move || gate.get() == AdminGateState::Authorized
+                fallback=move || admin_gate_fallback(i18n, gate.get())
+            >
+                {move || admin_shell_view(children.get_value())}
+            </Show>
+        </crate::features::settings::modal_shell::SettingsModalShell>
     }
     .into_any()
 }

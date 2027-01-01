@@ -4,6 +4,7 @@ use leptos::prelude::*;
 use openmybot_contracts::command::{ChannelDetail, ThreadRunAnchor};
 use openmybot_contracts::ids::{BotId, RunId, ThreadId};
 use openmybot_contracts::model_connections::RunModelSelection;
+use openmybot_contracts::thinking_effort::ThinkingEffort;
 use openmybot_contracts::versioned_model_selection::RunModelSelectionV2;
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -44,6 +45,7 @@ pub(crate) struct CreateIntent {
     pub(crate) selected_skill_slugs: Vec<String>,
     pub(crate) model_selection: Option<RunModelSelection>,
     pub(crate) model_selection_v2: Option<RunModelSelectionV2>,
+    pub(crate) thinking_effort: Option<ThinkingEffort>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +60,8 @@ pub(crate) struct RunIntent {
     /// The frozen multi-source v2 model selection carried by a run submission when explicit v2
     /// selection is active (`SubmitThreadInput` on direct-Bot or `BeginThreadRun` v2 on channel).
     pub(crate) model_selection_v2: Option<RunModelSelectionV2>,
+    /// Frozen explicitly saved thinking effort matching the model's declared whitelist.
+    pub(crate) thinking_effort: Option<ThinkingEffort>,
 }
 
 impl RunIntent {
@@ -424,6 +428,7 @@ mod tests {
                 expected_revision: revision,
             }),
             model_selection_v2: None,
+            thinking_effort: None,
         }
     }
 
@@ -444,6 +449,7 @@ mod tests {
             selected_skill_slugs: vec!["review".into()],
             model_selection: None,
             model_selection_v2: None,
+            thinking_effort: None,
         }
     }
 

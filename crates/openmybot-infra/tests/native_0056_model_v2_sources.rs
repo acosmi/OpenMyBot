@@ -549,6 +549,8 @@ async fn native_0056_enforces_snapshot_pairing_and_catalog_constraints_on_pg17()
                 created_at: now,
                 updated_at: now,
                 free_pool_eligible: None,
+                thinking_levels: None,
+                vendor_provider: None,
             }
         };
 

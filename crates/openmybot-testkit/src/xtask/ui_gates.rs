@@ -26,6 +26,18 @@ const LANGUAGE_AUTONYMS: [(&str, &str); 4] = [
     ("shell.language_japanese", "日本語"),
     ("shell.language_korean", "한국어"),
 ];
+/// Legacy internal model-source terms prohibited in user-facing UI locales (`D4`).
+const FORBIDDEN_UI_TERMS: [&str; 9] = [
+    "SDK 网关",
+    "账户桥",
+    "Custom API",
+    "SDK gateway",
+    "Account bridge",
+    "SDK ゲートウェイ",
+    "アカウントブリッジ",
+    "SDK 게이트웨이",
+    "계정 브리지",
+];
 
 pub(crate) fn i18n_check(root: &Path) -> Result<()> {
     let locales_dir = root.join(UI_DIR).join("locales");
@@ -83,6 +95,13 @@ fn validate_locale_maps(locales: &[(&str, BTreeMap<String, String>)]) -> Result<
                 bail!(
                     "i18n placeholder drift at `{key}`: {base_code}={expected:?}, {code}={placeholders:?}"
                 );
+            }
+            for forbidden in FORBIDDEN_UI_TERMS {
+                if value.contains(forbidden) {
+                    bail!(
+                        "i18n forbidden legacy term `{forbidden}` found at `{code}.json` `{key}`"
+                    );
+                }
             }
         }
         for (autonym_key, expected) in LANGUAGE_AUTONYMS {
@@ -182,7 +201,22 @@ pub(crate) fn css_check(root: &Path, args: &[String]) -> Result<()> {
         .map_or_else(|| unique_file_with_extension(&ui.join("dist"), "css"), Ok)?;
     let css = fs::read_to_string(&css_path)
         .with_context(|| format!("read compiled CSS {}", css_path.display()))?;
-    let sources = rust_sources(&ui.join("src"))?;
+    let include_gallery = matches!(
+        std::env::var("WROKBOT_DESIGN_GALLERY")
+            .or_else(|_| std::env::var("OPENMYBOT_DESIGN_GALLERY"))
+            .as_deref(),
+        Ok("1" | "true" | "TRUE")
+    );
+    let sources = rust_sources(&ui.join("src"))?
+        .into_iter()
+        .filter(|(_, source)| {
+            include_gallery
+                || !source
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line == "#![cfg(feature = \"design-gallery\")]")
+        })
+        .collect::<Vec<_>>();
     let source_classes = source_class_literals(&sources)?;
     let compiled_classes = compiled_css_classes(&css)?;
     let missing = source_classes

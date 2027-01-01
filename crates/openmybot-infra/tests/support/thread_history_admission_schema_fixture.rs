@@ -234,6 +234,7 @@ fn request(actor: &str, index: u64) -> BeginThreadRunRequest {
             message: "Owned finite origin words".to_owned(),
             selected_skill_slugs: vec![],
             model_selection: None,
+            thinking_effort: None,
         },
     }
 }
@@ -436,6 +437,10 @@ impl ModelFixture {
                     enabled: true,
                     api_key: ModelApiKey::new(Zeroizing::new("OWNED_V2_SYNTHETIC_KEY".into()))
                         .unwrap(),
+                    image_input: None,
+                    supported_thinking_efforts: None,
+                    default_thinking_effort: None,
+                    vendor_brand: None,
                 },
             )
             .await
@@ -476,6 +481,7 @@ impl ModelFixture {
                     1,
                 )
                 .unwrap(),
+                thinking_effort: None,
             },
         }
     }

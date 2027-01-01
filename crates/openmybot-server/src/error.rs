@@ -149,6 +149,7 @@ impl IntoResponse for HttpError {
             | AppError::AutomationCapacityExceeded
             | AppError::AutomationReceiverFull
             | AppError::AutomationRateLimited
+            | AppError::ModelConnectionRateLimited
             | AppError::Unauthenticated
             | AppError::ForbiddenRole { .. }
             | AppError::NotVisible
@@ -182,6 +183,7 @@ impl IntoResponse for HttpError {
             AppError::AutomationCapacityExceeded
                 | AppError::AutomationReceiverFull
                 | AppError::AutomationRateLimited
+                | AppError::ModelConnectionRateLimited
         ) {
             response.headers_mut().insert(
                 http::header::RETRY_AFTER,

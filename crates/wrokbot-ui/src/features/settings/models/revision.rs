@@ -39,8 +39,13 @@ struct ModelDriver {
 
 impl ModelDriver {
     fn snapshot(self) -> Option<MetadataChange> {
+        let base = self.known.try_get_untracked()?;
         let change = MetadataChange {
-            base: self.known.try_get_untracked()?,
+            image_input: base.image_input,
+            supported_thinking_efforts: base.supported_thinking_efforts.clone(),
+            default_thinking_effort: base.default_thinking_effort,
+            vendor_brand: base.vendor_brand,
+            base,
             name: self.name.try_get_untracked()?.trim().to_owned(),
             model: self.model.try_get_untracked()?.trim().to_owned(),
         };
@@ -308,7 +313,7 @@ impl ModelDriver {
                             && core.edit_serial() == confirmed_edit_serial
                             && let Some(mut change) = confirmed_draft
                         {
-                            change.base = row;
+                            reapply_metadata_from_row(&mut change, row);
                             let eligible = change.valid()
                                 && !self
                                     .actions
@@ -329,6 +334,14 @@ impl ModelDriver {
             })
         });
     }
+}
+
+fn reapply_metadata_from_row(change: &mut MetadataChange, row: ModelConnection) {
+    change.image_input = row.image_input;
+    change.supported_thinking_efforts = row.supported_thinking_efforts.clone();
+    change.default_thinking_effort = row.default_thinking_effort;
+    change.vendor_brand = row.vendor_brand;
+    change.base = row;
 }
 
 #[component]
@@ -438,5 +451,63 @@ pub(super) fn ModelRevisionEditor(
             <p class="ob-page-intro">{move ||t!(i18n,revision_editor.sensitive_boundary)}</p>
             <ModelForm base=Some(driver.known.get_untracked()) deleting=false close/>
         </Show>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openmybot_contracts::model_connections::{CustomModelProtocol, ModelConnectionSource};
+    use openmybot_contracts::thinking_effort::ThinkingEffort;
+    use openmybot_contracts::vendor_brand::ModelVendorBrand;
+
+    #[test]
+    fn reapply_metadata_from_row_preserves_latest_server_metadata_fields() {
+        let base = ModelConnection {
+            id: "01234567-89ab-4def-8123-456789abcdef".to_owned(),
+            source: ModelConnectionSource::Custom,
+            name: "Old".to_owned(),
+            protocol: CustomModelProtocol::OpenaiChatCompletions,
+            endpoint: "https://example.test/v1".to_owned(),
+            model: "gpt-4o".to_owned(),
+            enabled: true,
+            revision: 1,
+            has_credential: true,
+            created_at: time::OffsetDateTime::UNIX_EPOCH,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+            last_probe: None,
+            image_input: None,
+            supported_thinking_efforts: None,
+            default_thinking_effort: None,
+            vendor_brand: None,
+        };
+        let mut change = MetadataChange {
+            base: base.clone(),
+            name: "Edited".to_owned(),
+            model: "gpt-4o-mini".to_owned(),
+            image_input: None,
+            supported_thinking_efforts: None,
+            default_thinking_effort: None,
+            vendor_brand: None,
+        };
+        let latest = ModelConnection {
+            revision: 2,
+            image_input: Some(true),
+            supported_thinking_efforts: Some(vec![ThinkingEffort::Low, ThinkingEffort::High]),
+            default_thinking_effort: Some(ThinkingEffort::High),
+            vendor_brand: Some(ModelVendorBrand::OpenAi),
+            ..base
+        };
+        reapply_metadata_from_row(&mut change, latest.clone());
+        assert_eq!(change.base, latest);
+        assert_eq!(change.name, "Edited");
+        assert_eq!(change.model, "gpt-4o-mini");
+        assert_eq!(change.image_input, Some(true));
+        assert_eq!(
+            change.supported_thinking_efforts,
+            Some(vec![ThinkingEffort::Low, ThinkingEffort::High])
+        );
+        assert_eq!(change.default_thinking_effort, Some(ThinkingEffort::High));
+        assert_eq!(change.vendor_brand, Some(ModelVendorBrand::OpenAi));
     }
 }

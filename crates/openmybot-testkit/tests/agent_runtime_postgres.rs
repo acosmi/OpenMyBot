@@ -624,6 +624,7 @@ async fn provider_delta_flows_through_agent_host_into_replay_history_and_termina
                         bot_id: BotId::new("bot-1"),
                         anchor: ThreadRunAnchor::DirectBot,
                         message: "hello provider".to_owned(),
+                        thinking_effort: None,
                     },
                 })
                 .await
@@ -688,6 +689,7 @@ async fn provider_delta_flows_through_agent_host_into_replay_history_and_termina
                         tool_call_id: None,
                         tool_name: None,
                         tool_calls: Vec::new(),
+                        reasoning_blocks: Vec::new(),
                     })
             {
                 return Err(format!("provider context projection 漂移：{requests:?}"));
@@ -1773,6 +1775,7 @@ async fn remote_agui_row_routes_through_safe_sse_into_durable_text_reasoning_and
                         bot_id: BotId::new("bot-remote"),
                         anchor: ThreadRunAnchor::DirectBot,
                         message: "Investigate".to_owned(),
+                        thinking_effort: None,
                     },
                 })
                 .await
@@ -2234,6 +2237,7 @@ async fn remote_agui_interrupt_resolves_through_application_and_makes_a_second_s
                         bot_id: BotId::new("bot-interrupt"),
                         anchor: ThreadRunAnchor::DirectBot,
                         message: "Need confirmation".to_owned(),
+                        thinking_effort: None,
                     },
                 })
                 .await
@@ -3371,6 +3375,7 @@ async fn begin_test_run_for_bot(
                 bot_id: BotId::new(bot_id),
                 anchor: ThreadRunAnchor::DirectBot,
                 message: message.to_owned(),
+                thinking_effort: None,
             },
         })
         .await

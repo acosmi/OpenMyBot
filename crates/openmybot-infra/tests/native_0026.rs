@@ -59,6 +59,7 @@ fn request(deployment: &DeploymentId, entropy_tail: u64, run_id: &str) -> BeginT
             bot_id: BotId::new("bot-budget"),
             anchor: ThreadRunAnchor::DirectBot,
             message: "hello budget".to_owned(),
+            thinking_effort: None,
         },
     }
 }

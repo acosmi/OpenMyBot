@@ -5,6 +5,15 @@ use std::{fmt, sync::Arc};
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
+use crate::thinking_effort::ThinkingEffort;
+use crate::vendor_brand::ModelVendorBrand;
+
+fn deserialize_required_option<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    Option::<T>::deserialize(deserializer)
+}
+
 /// New bounded personal inventory page.
 pub const MODEL_CONNECTION_PAGE_SIZE: usize = 100;
 /// Maximum user-authored display name in UTF-8 bytes.
@@ -157,9 +166,95 @@ pub struct CreateModelConnection {
     pub enabled: bool,
     /// Write-only model token.
     pub api_key: ModelApiKey,
+    /// Optional tri-state image input capability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_input: Option<bool>,
+    /// Optional declared selectable thinking effort levels (`None` = unknown, `Some([])` = none selectable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_thinking_efforts: Option<Vec<ThinkingEffort>>,
+    /// Optional default thinking effort level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_thinking_effort: Option<ThinkingEffort>,
+    /// Optional presentation-only vendor brand override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_brand: Option<ModelVendorBrand>,
 }
 
-/// Full metadata replacement under an optimistic revision; omitted key keeps the current one.
+/// Tri-state update patch for optional custom-model metadata fields.
+///
+/// Missing JSON keys deserialize as [`Self::Preserve`], explicit `null` deserializes as
+/// [`Self::Clear`], and any present value deserializes as [`Self::Set`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MetadataPatch<T> {
+    /// Field was omitted on the wire; preserve the currently stored value.
+    #[default]
+    Preserve,
+    /// Field was explicitly set to `null`; clear the stored value.
+    Clear,
+    /// Field was explicitly set to a value; replace the stored value.
+    Set(T),
+}
+
+impl<T> MetadataPatch<T> {
+    /// True when the field should be omitted from serialized JSON.
+    #[must_use]
+    pub const fn is_preserve(&self) -> bool {
+        matches!(self, Self::Preserve)
+    }
+
+    /// Convert a full-replacement optional value into [`Self::Set`] or [`Self::Clear`].
+    #[must_use]
+    pub fn from_option(value: Option<T>) -> Self {
+        match value {
+            Some(v) => Self::Set(v),
+            None => Self::Clear,
+        }
+    }
+
+    /// Apply this patch over the currently stored optional value.
+    #[must_use]
+    pub fn apply(self, current: Option<T>) -> Option<T> {
+        match self {
+            Self::Preserve => current,
+            Self::Clear => None,
+            Self::Set(value) => Some(value),
+        }
+    }
+
+    /// Apply a borrowed patch over the currently stored optional value.
+    #[must_use]
+    pub fn apply_ref(&self, current: Option<T>) -> Option<T>
+    where
+        T: Clone,
+    {
+        match self {
+            Self::Preserve => current,
+            Self::Clear => None,
+            Self::Set(value) => Some(value.clone()),
+        }
+    }
+}
+
+impl<T: Serialize> Serialize for MetadataPatch<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Preserve | Self::Clear => serializer.serialize_none(),
+            Self::Set(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for MetadataPatch<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match Option::<T>::deserialize(deserializer)? {
+            None => Ok(Self::Clear),
+            Some(value) => Ok(Self::Set(value)),
+        }
+    }
+}
+
+/// Update under an optimistic revision; omitted credential keeps the current one and omitted
+/// metadata fields preserve their stored values while explicit `null` clears them.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateModelConnection {
@@ -178,6 +273,18 @@ pub struct UpdateModelConnection {
     /// Required when endpoint/protocol changes; never returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<ModelApiKey>,
+    /// Tri-state patch for optional image input capability.
+    #[serde(default, skip_serializing_if = "MetadataPatch::is_preserve")]
+    pub image_input: MetadataPatch<bool>,
+    /// Tri-state patch for declared selectable thinking effort levels.
+    #[serde(default, skip_serializing_if = "MetadataPatch::is_preserve")]
+    pub supported_thinking_efforts: MetadataPatch<Vec<ThinkingEffort>>,
+    /// Tri-state patch for default thinking effort level.
+    #[serde(default, skip_serializing_if = "MetadataPatch::is_preserve")]
+    pub default_thinking_effort: MetadataPatch<ThinkingEffort>,
+    /// Tri-state patch for presentation-only vendor brand override.
+    #[serde(default, skip_serializing_if = "MetadataPatch::is_preserve")]
+    pub vendor_brand: MetadataPatch<ModelVendorBrand>,
 }
 
 /// Delete under a current revision; no global or vendor revocation is implied.
@@ -186,6 +293,113 @@ pub struct UpdateModelConnection {
 pub struct DeleteModelConnection {
     /// Current owner-visible revision.
     pub expected_revision: i64,
+}
+
+/// Explicit streaming connectivity probe bound to the caller's observed revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TestModelConnection {
+    /// Current owner-visible revision; prevents probing stale configuration.
+    pub expected_revision: i64,
+}
+
+/// Closed streaming probe classification; raw upstream bodies never cross this boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelConnectionProbeOutcome {
+    /// Provider accepted request and emitted at least one valid streaming event.
+    Reachable,
+    /// Upstream returned 401/403 or authentication error.
+    AuthFailed,
+    /// Upstream returned 429 rate-limited response.
+    RateLimited,
+    /// Upstream reported that the configured model identifier does not exist.
+    ModelNotFound,
+    /// Upstream returned 404 for the configured endpoint path.
+    EndpointNotFound,
+    /// TLS handshake or certificate verification failed.
+    TlsError,
+    /// Connect or stream response timed out.
+    Timeout,
+    /// Egress policy or redirect safety blocked the destination.
+    NetworkBlocked,
+    /// Upstream returned another 4xx/5xx or transport failure.
+    UpstreamError,
+    /// Upstream responded with non-SSE or malformed stream payload.
+    InvalidResponse,
+}
+
+impl ModelConnectionProbeOutcome {
+    /// Stable database/wire spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reachable => "reachable",
+            Self::AuthFailed => "auth_failed",
+            Self::RateLimited => "rate_limited",
+            Self::ModelNotFound => "model_not_found",
+            Self::EndpointNotFound => "endpoint_not_found",
+            Self::TlsError => "tls_error",
+            Self::Timeout => "timeout",
+            Self::NetworkBlocked => "network_blocked",
+            Self::UpstreamError => "upstream_error",
+            Self::InvalidResponse => "invalid_response",
+        }
+    }
+
+    /// Parse from exact database spelling.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "reachable" => Some(Self::Reachable),
+            "auth_failed" => Some(Self::AuthFailed),
+            "rate_limited" => Some(Self::RateLimited),
+            "model_not_found" => Some(Self::ModelNotFound),
+            "endpoint_not_found" => Some(Self::EndpointNotFound),
+            "tls_error" => Some(Self::TlsError),
+            "timeout" => Some(Self::Timeout),
+            "network_blocked" => Some(Self::NetworkBlocked),
+            "upstream_error" => Some(Self::UpstreamError),
+            "invalid_response" => Some(Self::InvalidResponse),
+            _ => None,
+        }
+    }
+}
+
+/// Latest persisted probe summary projected onto [`ModelConnection`] when its configuration fingerprint matches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelConnectionProbeSummary {
+    /// Closed probe classification.
+    pub outcome: ModelConnectionProbeOutcome,
+    /// Optional upstream HTTP status code when an HTTP response was received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    /// Measured end-to-end probe latency in milliseconds.
+    pub latency_ms: u32,
+    /// Server timestamp when the probe completed.
+    #[serde(with = "time::serde::rfc3339")]
+    pub tested_at: OffsetDateTime,
+}
+
+/// Result returned by `POST /api/me/model-connections/{connection_id}/test`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelConnectionProbeResult {
+    /// Probed connection identifier.
+    pub id: String,
+    /// Connection revision at probe time (never incremented by probing).
+    pub revision: i64,
+    /// Closed probe classification.
+    pub outcome: ModelConnectionProbeOutcome,
+    /// Optional upstream HTTP status code when an HTTP response was received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    /// Measured end-to-end probe latency in milliseconds.
+    pub latency_ms: u32,
+    /// Server timestamp when the probe completed.
+    #[serde(with = "time::serde::rfc3339")]
+    pub tested_at: OffsetDateTime,
 }
 
 /// Cursor is an ordering position, never an authority token.
@@ -225,6 +439,17 @@ pub struct ModelConnection {
     /// Server last mutation time.
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
+    /// Latest probe result matching the current configuration fingerprint, if tested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_probe: Option<ModelConnectionProbeSummary>,
+    /// Tri-state image input capability (serialized as explicit `null` when unknown).
+    pub image_input: Option<bool>,
+    /// Declared selectable thinking effort levels (`None` = unknown, `Some([])` = none selectable; explicit `null`).
+    pub supported_thinking_efforts: Option<Vec<ThinkingEffort>>,
+    /// Optional default thinking effort level (serialized as explicit `null` when unset).
+    pub default_thinking_effort: Option<ThinkingEffort>,
+    /// Optional presentation-only vendor brand override (serialized as explicit `null` when unset).
+    pub vendor_brand: Option<ModelVendorBrand>,
 }
 
 impl<'de> Deserialize<'de> for ModelConnection {
@@ -245,10 +470,26 @@ impl<'de> Deserialize<'de> for ModelConnection {
             created_at: OffsetDateTime,
             #[serde(with = "time::serde::rfc3339")]
             updated_at: OffsetDateTime,
+            #[serde(default)]
+            last_probe: Option<ModelConnectionProbeSummary>,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            image_input: Option<bool>,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            supported_thinking_efforts: Option<Vec<ThinkingEffort>>,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            default_thinking_effort: Option<ThinkingEffort>,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            vendor_brand: Option<ModelVendorBrand>,
         }
         let wire = Wire::deserialize(deserializer)?;
         if wire.source != ModelConnectionSource::Custom {
             return Err(serde::de::Error::custom("invalid_model_connection_source"));
+        }
+        if !ThinkingEffort::is_valid_effort_config(
+            wire.supported_thinking_efforts.as_deref(),
+            wire.default_thinking_effort,
+        ) {
+            return Err(serde::de::Error::custom("invalid_model_thinking_efforts"));
         }
         Ok(Self {
             id: wire.id,
@@ -262,6 +503,11 @@ impl<'de> Deserialize<'de> for ModelConnection {
             has_credential: wire.has_credential,
             created_at: wire.created_at,
             updated_at: wire.updated_at,
+            last_probe: wire.last_probe,
+            image_input: wire.image_input,
+            supported_thinking_efforts: wire.supported_thinking_efforts,
+            default_thinking_effort: wire.default_thinking_effort,
+            vendor_brand: wire.vendor_brand,
         })
     }
 }
@@ -397,11 +643,20 @@ mod tests {
             "revision": 1,
             "hasCredential": true,
             "createdAt": "2026-11-12T00:00:00Z",
-            "updatedAt": "2026-11-12T00:00:00Z"
+            "updatedAt": "2026-11-12T00:00:00Z",
+            "imageInput": null,
+            "supportedThinkingEfforts": null,
+            "defaultThinkingEffort": null,
+            "vendorBrand": null
         });
         let parsed: ModelConnection = serde_json::from_value(valid.clone()).unwrap();
         assert_eq!(parsed.source, ModelConnectionSource::Custom);
         assert_eq!(serde_json::to_value(&parsed).unwrap(), valid);
+
+        let mut bad_efforts = valid.clone();
+        bad_efforts["supportedThinkingEfforts"] = json!([]);
+        bad_efforts["defaultThinkingEffort"] = json!("high");
+        assert!(serde_json::from_value::<ModelConnection>(bad_efforts).is_err());
 
         let mut sdk_source = valid.clone();
         sdk_source["source"] = json!("sdk_gateway");
@@ -410,5 +665,83 @@ mod tests {
         let mut extra = valid;
         extra["unexpected"] = json!(true);
         assert!(serde_json::from_value::<ModelConnection>(extra).is_err());
+    }
+
+    #[test]
+    fn test_model_connection_and_probe_result_are_closed_and_roundtrip() {
+        let req = json!({"expectedRevision": 3});
+        let parsed_req: TestModelConnection = serde_json::from_value(req.clone()).unwrap();
+        assert_eq!(parsed_req.expected_revision, 3);
+        assert_eq!(serde_json::to_value(&parsed_req).unwrap(), req);
+        assert!(
+            serde_json::from_value::<TestModelConnection>(
+                json!({"expectedRevision": 3, "extra": true})
+            )
+            .is_err()
+        );
+
+        let result = json!({
+            "id": "01234567-89ab-4def-8123-456789abcdef",
+            "revision": 3,
+            "outcome": "reachable",
+            "httpStatus": 200,
+            "latencyMs": 142,
+            "testedAt": "2026-12-29T12:00:00Z"
+        });
+        let parsed_res: ModelConnectionProbeResult =
+            serde_json::from_value(result.clone()).unwrap();
+        assert_eq!(parsed_res.outcome, ModelConnectionProbeOutcome::Reachable);
+        assert_eq!(parsed_res.http_status, Some(200));
+        assert_eq!(serde_json::to_value(&parsed_res).unwrap(), result);
+        assert!(
+            serde_json::from_value::<ModelConnectionProbeResult>(
+                json!({"id":"x","revision":1,"outcome":"unknown_status","latencyMs":1,"testedAt":"2026-12-29T12:00:00Z"})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn update_model_connection_metadata_patch_distinguishes_preserve_clear_and_set() {
+        let base = json!({
+            "expectedRevision": 2,
+            "name": "Custom",
+            "protocol": "openai_chat_completions",
+            "endpoint": "https://example.test/v1",
+            "model": "gpt-4o",
+            "enabled": true
+        });
+        let omitted: UpdateModelConnection = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(omitted.image_input, MetadataPatch::Preserve);
+        assert_eq!(omitted.supported_thinking_efforts, MetadataPatch::Preserve);
+        assert_eq!(omitted.default_thinking_effort, MetadataPatch::Preserve);
+        assert_eq!(omitted.vendor_brand, MetadataPatch::Preserve);
+        assert_eq!(serde_json::to_value(&omitted).unwrap(), base);
+
+        let mut cleared_json = base.clone();
+        cleared_json["imageInput"] = json!(null);
+        cleared_json["supportedThinkingEfforts"] = json!(null);
+        cleared_json["defaultThinkingEffort"] = json!(null);
+        cleared_json["vendorBrand"] = json!(null);
+        let cleared: UpdateModelConnection = serde_json::from_value(cleared_json.clone()).unwrap();
+        assert_eq!(cleared.image_input, MetadataPatch::Clear);
+        assert_eq!(cleared.supported_thinking_efforts, MetadataPatch::Clear);
+        assert_eq!(cleared.default_thinking_effort, MetadataPatch::Clear);
+        assert_eq!(cleared.vendor_brand, MetadataPatch::Clear);
+        assert_eq!(serde_json::to_value(&cleared).unwrap(), cleared_json);
+
+        let mut mixed_json = base;
+        mixed_json["imageInput"] = json!(true);
+        mixed_json["defaultThinkingEffort"] = json!(null);
+        mixed_json["vendorBrand"] = json!("anthropic");
+        let mixed: UpdateModelConnection = serde_json::from_value(mixed_json.clone()).unwrap();
+        assert_eq!(mixed.image_input, MetadataPatch::Set(true));
+        assert_eq!(mixed.supported_thinking_efforts, MetadataPatch::Preserve);
+        assert_eq!(mixed.default_thinking_effort, MetadataPatch::Clear);
+        assert_eq!(
+            mixed.vendor_brand,
+            MetadataPatch::Set(ModelVendorBrand::Anthropic)
+        );
+        assert_eq!(serde_json::to_value(&mixed).unwrap(), mixed_json);
     }
 }

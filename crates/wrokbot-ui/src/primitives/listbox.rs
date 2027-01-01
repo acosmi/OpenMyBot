@@ -167,6 +167,7 @@ pub(crate) fn listbox_popup(children: Children) -> impl IntoView {
 pub(crate) fn listbox_popup_framed(
     header: Option<AnyView>,
     footer: Option<AnyView>,
+    side: Option<AnyView>,
     children: Children,
 ) -> impl IntoView {
     let context = use_listbox_context();
@@ -210,6 +211,7 @@ pub(crate) fn listbox_popup_framed(
                 {children()}
             </div>
             {footer}
+            {side}
         </div>
     }
     .into_any()

@@ -482,6 +482,7 @@ mod tests {
             tool_call_id: None,
             tool_name: None,
             tool_calls: Vec::new(),
+            reasoning_blocks: Vec::new(),
         }];
         let out_read = ReadOnlyUnlessWriteRequested
             .select(DisclosureInput {

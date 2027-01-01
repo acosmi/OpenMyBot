@@ -68,6 +68,7 @@ struct HomeDirectAttempt {
     selected_skill_slugs: Vec<String>,
     model_selection: Option<RunModelSelection>,
     model_selection_v2: Option<RunModelSelectionV2>,
+    thinking_effort: Option<openmybot_contracts::thinking_effort::ThinkingEffort>,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -208,6 +209,7 @@ pub fn HomePage() -> impl IntoView {
                 selected_skill_slugs: intent.selected_skill_slugs,
                 model_selection: intent.model_selection,
                 model_selection_v2: intent.model_selection_v2,
+                thinking_effort: intent.thinking_effort,
             }));
             begin_unknown.set(true);
             notice.set(None);
@@ -333,13 +335,17 @@ pub fn HomePage() -> impl IntoView {
             if !home_has_task(&message, selected_mention.get_untracked().as_ref()) {
                 return;
             }
-            let (model_selection, model_selection_v2) = if use_v2.get_untracked() {
+            let (model_selection, model_selection_v2, thinking_effort) = if use_v2.get_untracked() {
                 if let Some(model_notice) = model_notice(model_composer_v2.selection_status()) {
                     notice.set(Some(model_notice));
                     return;
                 }
                 match model_composer_v2.freeze_channel() {
-                    Ok(selection_v2) => (None, selection_v2),
+                    Ok(selection_v2) => {
+                        let effort =
+                            model_composer_v2.freeze_thinking_effort(selection_v2.as_ref());
+                        (None, selection_v2, effort)
+                    }
                     Err(_) => {
                         notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
                         return;
@@ -351,7 +357,10 @@ pub fn HomePage() -> impl IntoView {
                     return;
                 }
                 match model_composer.freeze() {
-                    Ok(selection) => (selection, None),
+                    Ok(selection) => {
+                        let effort = model_composer.freeze_thinking_effort(selection.as_ref());
+                        (selection, None, effort)
+                    }
                     Err(_) => {
                         notice.set(Some(SubmissionNotice::ModelSelectionUnavailable));
                         return;
@@ -364,6 +373,7 @@ pub fn HomePage() -> impl IntoView {
                 skill_composer.selected.get_untracked(),
                 model_selection,
                 model_selection_v2,
+                thinking_effort,
                 explicit,
                 agents.get_untracked(),
             ))
@@ -387,6 +397,7 @@ pub fn HomePage() -> impl IntoView {
                             selected_skill_slugs,
                             model_selection,
                             model_selection_v2,
+                            thinking_effort,
                             explicit,
                             roster,
                         ) = fresh.expect("fresh attempt");
@@ -439,6 +450,7 @@ pub fn HomePage() -> impl IntoView {
                             selected_skill_slugs,
                             model_selection,
                             model_selection_v2,
+                            thinking_effort,
                         };
                         // Route selection, thread id, and run identity are now fixed. Retries
                         // never reroute or mint a second thread.
@@ -457,6 +469,7 @@ pub fn HomePage() -> impl IntoView {
                         selected_skill_slugs: attempt.selected_skill_slugs.clone(),
                         model_selection: attempt.model_selection.clone(),
                         model_selection_v2: attempt.model_selection_v2.clone(),
+                        thinking_effort: attempt.thinking_effort,
                     },
                     channel: None,
                 };
@@ -486,6 +499,7 @@ pub fn HomePage() -> impl IntoView {
                         &attempt.message,
                         &attempt.selected_skill_slugs,
                         selection_v2,
+                        attempt.thinking_effort,
                     );
                     let outcome = submit_direct_input(
                         submissions,
@@ -590,6 +604,7 @@ pub fn HomePage() -> impl IntoView {
                     &attempt.message,
                     &attempt.selected_skill_slugs,
                     attempt.model_selection.as_ref(),
+                    attempt.thinking_effort,
                 )
                 .await;
                 match result {
@@ -805,7 +820,7 @@ pub fn HomePage() -> impl IntoView {
                     </Show>
                     <ComposerControls model skills=skill_composer disabled=inputs_locked send=send_action>
                         <Select id="home-agent-picker" open=agent_picker_open value=assistant_picker_value disabled=inputs_locked on_value_change=choose_assistant>
-                            <SelectTrigger aria_label=move || t_string!(i18n, home.choose_agent).to_owned() placeholder=move || t_string!(i18n, home.auto_assistant).to_owned()/>
+                            <SelectTrigger aria_label=move || t_string!(i18n, home.choose_agent).to_owned() placeholder=move || t_string!(i18n, home.choose_agent).to_owned()/>
                             <SelectContent>
                                 <For each=move || { agents.get().into_iter().filter(valid_home_agent).collect::<Vec<_>>() } key=|agent| agent.id.clone() children=move |agent| {
                                     let option_id = home_assistant_option_id(agent.id.as_str());
@@ -822,15 +837,7 @@ pub fn HomePage() -> impl IntoView {
                     </ComposerControls>
                 </ComposerFrame>
                 {move || match caps.map_or(HomeModelReadiness::Hidden, RuntimeCapabilitiesDirectory::home_readiness) {
-                    HomeModelReadiness::Hidden => ().into_any(),
-                    HomeModelReadiness::Ready => view! {
-                        <div class="ob-home-status-row">
-                            <a class="ob-status-pill" data-state="ready" href="/settings/models">
-                                <span class="ob-status-dot" aria-hidden="true" />
-                                <span>{move || t!(i18n, home.status_connected)}</span>
-                            </a>
-                        </div>
-                    }.into_any(),
+                    HomeModelReadiness::Hidden | HomeModelReadiness::Ready => ().into_any(),
                     HomeModelReadiness::Unconfigured => view! {
                         <div class="ob-home-status-row">
                             <a class="ob-status-pill" data-state="unconfigured" href="/settings/models">

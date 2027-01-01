@@ -821,6 +821,10 @@ mod physical_lineage_tests {
                             "OWNED_LINEAGE_SYNTHETIC_KEY".into(),
                         ))
                         .unwrap(),
+                        image_input: None,
+                        supported_thinking_efforts: None,
+                        default_thinking_effort: None,
+                        vendor_brand: None,
                     },
                 )
                 .await
@@ -878,6 +882,7 @@ mod physical_lineage_tests {
                         1,
                     )
                     .unwrap(),
+                    thinking_effort: None,
                 },
             }
         }

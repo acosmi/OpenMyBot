@@ -106,6 +106,11 @@ fn row() -> ModelConnection {
         has_credential: true,
         created_at: time::OffsetDateTime::UNIX_EPOCH,
         updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        last_probe: None,
+        image_input: None,
+        supported_thinking_efforts: None,
+        default_thinking_effort: None,
+        vendor_brand: None,
     }
 }
 
@@ -145,6 +150,10 @@ impl ModelConnectionAdministration for Connections {
             endpoint: normalize_model_endpoint(input.protocol, &input.endpoint)?,
             model: input.model.clone(),
             enabled: input.enabled,
+            image_input: input.image_input,
+            supported_thinking_efforts: input.supported_thinking_efforts.clone(),
+            default_thinking_effort: input.default_thinking_effort,
+            vendor_brand: input.vendor_brand,
             ..row()
         })
     }
@@ -164,6 +173,10 @@ impl ModelConnectionAdministration for Connections {
             model: input.model.clone(),
             enabled: input.enabled,
             revision: input.expected_revision + 1,
+            image_input: input.image_input.apply(None),
+            supported_thinking_efforts: input.supported_thinking_efforts.apply_ref(None),
+            default_thinking_effort: input.default_thinking_effort.apply(None),
+            vendor_brand: input.vendor_brand.apply(None),
             ..row()
         })
     }

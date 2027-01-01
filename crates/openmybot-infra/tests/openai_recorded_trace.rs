@@ -324,6 +324,7 @@ async fn replay(body: &[u8], chunk_sizes: &[usize]) -> Vec<ProviderEvent> {
                 tool_call_id: None,
                 tool_name: None,
                 tool_calls: Vec::new(),
+                reasoning_blocks: Vec::new(),
             }],
             tools: vec![ProviderToolDefinition {
                 name: TOOL_NAME.to_owned(),
@@ -341,6 +342,7 @@ async fn replay(body: &[u8], chunk_sizes: &[usize]) -> Vec<ProviderEvent> {
             max_output_tokens: Some(128),
             rate_card: None,
             cost_cap: None,
+            thinking_effort: None,
         })
         .await
         .expect("start production OpenAI adapter");

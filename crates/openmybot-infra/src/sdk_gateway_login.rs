@@ -2163,6 +2163,7 @@ print(json.dumps({'stopped':True}),flush=True)
                             1,
                         )
                         .unwrap(),
+                        thinking_effort: None,
                     },
                 };
                 assert!(directory.begin_thread_run_v2(old_req).await.is_err());
@@ -2190,6 +2191,7 @@ print(json.dumps({'stopped':True}),flush=True)
                             1,
                         )
                         .unwrap(),
+                        thinking_effort: None,
                     },
                 };
                 let accepted = directory.begin_thread_run_v2(new_req).await.unwrap();

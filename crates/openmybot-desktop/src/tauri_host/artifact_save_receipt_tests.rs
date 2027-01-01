@@ -423,6 +423,7 @@ impl LocalFixture {
                 message: payload.clone(),
                 selected_skill_slugs: Vec::new(),
                 model_selection: None,
+                thinking_effort: None,
             };
             require(
                 matches!(

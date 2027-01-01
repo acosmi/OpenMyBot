@@ -228,6 +228,7 @@ impl Fixture {
                 message: EXACT_TEXT.to_owned(),
                 selected_skill_slugs: Vec::new(),
                 model_selection: None,
+                thinking_effort: None,
             },
         };
         let directory = PostgresThreadDirectory::with_runtime(

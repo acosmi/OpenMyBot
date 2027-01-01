@@ -483,6 +483,7 @@ impl Fixture {
                 message: "owned synthetic dispatch ACK source".into(),
                 selected_skill_slugs: vec![],
                 model_selection: None,
+                thinking_effort: None,
             },
         };
         let directory = PostgresThreadDirectory::with_runtime(

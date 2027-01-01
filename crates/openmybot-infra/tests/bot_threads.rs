@@ -107,6 +107,7 @@ async fn begin(
             model_selection: None,
             selected_skill_slugs: Vec::new(),
             artifact_refs: Vec::new(),
+            thinking_effort: None,
         },
     };
     directory.begin_thread_run(request.clone()).await.unwrap();

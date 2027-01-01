@@ -60,6 +60,7 @@ impl ModalPresentation {
 struct ModalContext {
     id: String,
     open: RwSignal<bool>,
+    stacked: RwSignal<bool>,
     trigger_ref: NodeRef<html::Button>,
     panel_ref: NodeRef<html::Div>,
     presentation: ModalPresentation,
@@ -98,6 +99,7 @@ pub(crate) fn modal_root_with_inline(
     let context = ModalContext {
         id,
         open,
+        stacked: RwSignal::new(false),
         trigger_ref: NodeRef::new(),
         panel_ref: NodeRef::new(),
         presentation,
@@ -122,8 +124,7 @@ pub(crate) fn modal_trigger(
     let controls = format!("{}-panel", context.id);
     let open = context.open;
     let trigger_ref = context.trigger_ref;
-    let click_context = context.clone();
-    let key_context = context.clone();
+    let click_context = context;
     view! {
         <button
             id=id
@@ -140,11 +141,8 @@ pub(crate) fn modal_trigger(
                 }
             }
             on:keydown=move |event: KeyboardEvent| {
-                if matches!(event.key().as_str(), "Enter" | " ")
-                    && !disabled.get().unwrap_or(false)
-                {
+                if event.repeat() && matches!(event.key().as_str(), "Enter" | " ") {
                     event.prevent_default();
-                    key_context.open.set(true);
                 }
             }
         >
@@ -168,6 +166,7 @@ pub(crate) fn modal_content(
     let description_aria_id = description_id.clone();
     let close_id = format!("{}-close", context.id);
     let open = context.open;
+    let stacked = context.stacked;
     let inline = context.inline;
     let panel_ref = context.panel_ref;
     let presentation = context.presentation;
@@ -182,6 +181,7 @@ pub(crate) fn modal_content(
                 class="ob-modal-layer"
                 hidden=move || !inline.get() && !open.get()
                 data-inline=move || inline.get().then_some("true")
+                data-stacked=move || stacked.get().then_some("true")
                 data-presentation=presentation.kind()
                 data-side=presentation.side()
             >
@@ -253,8 +253,7 @@ pub(crate) fn modal_close(id: Option<String>, children: Children) -> impl IntoVi
         assert_dom_id(id);
     }
     let context = modal_context();
-    let click_context = context.clone();
-    let key_context = context;
+    let click_context = context;
     view! {
         <button
             id=id
@@ -264,9 +263,8 @@ pub(crate) fn modal_close(id: Option<String>, children: Children) -> impl IntoVi
             data-size="md"
             on:click=move |_| close(click_context.clone())
             on:keydown=move |event: KeyboardEvent| {
-                if matches!(event.key().as_str(), "Enter" | " ") {
+                if event.repeat() && matches!(event.key().as_str(), "Enter" | " ") {
                     event.prevent_default();
-                    close(key_context.clone());
                 }
             }
         >{children()}</button>
@@ -310,7 +308,8 @@ fn install_modal_lifecycle(context: ModalContext) {
                         .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok()),
                 );
             }
-            push_open_modal(&effect_context.id);
+            let stacked_above_existing = push_open_modal(&effect_context.id);
+            effect_context.stacked.set(stacked_above_existing);
             let focus_context = effect_context.clone();
             leptos::task::spawn_local_scoped_with_cancellation(async move {
                 leptos::task::tick().await;
@@ -319,6 +318,7 @@ fn install_modal_lifecycle(context: ModalContext) {
                 }
             });
         } else {
+            effect_context.stacked.set(false);
             remove_open_modal(&effect_context.id);
             let trigger_ref = effect_context.trigger_ref;
             leptos::task::spawn_local_scoped_with_cancellation(async move {
@@ -376,6 +376,7 @@ fn install_outside_focus_keys(context: ModalContext) {
                 || !matches!(event.key().as_str(), "Escape" | "Tab")
                 || context.open.try_get_untracked() != Some(true)
                 || context.inline.try_get_untracked() != Some(false)
+                || !is_top_open_modal(&context.id)
             {
                 return;
             }
@@ -423,7 +424,11 @@ fn install_outside_focus_keys(context: ModalContext) {
 }
 
 fn handle_panel_key(event: KeyboardEvent, context: ModalContext) {
-    if event.default_prevented() || event.is_composing() || context.composing.get_value() {
+    if event.default_prevented()
+        || event.is_composing()
+        || context.composing.get_value()
+        || !is_top_open_modal(&context.id)
+    {
         return;
     }
     match event.key().as_str() {
@@ -587,15 +592,17 @@ thread_local! {
     static OPEN_MODALS: RefCell<ModalStack> = RefCell::new(ModalStack::default());
 }
 
-fn push_open_modal(modal_id: &str) {
+pub(crate) fn push_open_modal(modal_id: &str) -> bool {
     OPEN_MODALS.with(|stack| {
         let mut stack = stack.borrow_mut();
+        let stacked = stack.open.iter().any(|existing| existing != modal_id);
         stack.open_modal(modal_id);
         sync_modal_dom(&mut stack);
-    });
+        stacked
+    })
 }
 
-fn remove_open_modal(modal_id: &str) {
+pub(crate) fn remove_open_modal(modal_id: &str) {
     OPEN_MODALS.with(|stack| {
         let mut stack = stack.borrow_mut();
         if stack.close_modal(modal_id) {
@@ -604,7 +611,7 @@ fn remove_open_modal(modal_id: &str) {
     });
 }
 
-fn is_top_open_modal(modal_id: &str) -> bool {
+pub(crate) fn is_top_open_modal(modal_id: &str) -> bool {
     OPEN_MODALS.with(|stack| stack.borrow().top() == Some(modal_id))
 }
 

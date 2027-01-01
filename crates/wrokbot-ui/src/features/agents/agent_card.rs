@@ -3,11 +3,14 @@
 use core::fmt::Write as _;
 
 use leptos::prelude::*;
-use openmybot_contracts::agent::AgentProfile;
+use openmybot_contracts::agent::{AgentProfile, AgentVisibility};
 use sha2::{Digest, Sha256};
 
 use crate::api::agent_profile_href;
-use crate::primitives::{Avatar, AvatarSize, bot_mascot_src};
+use crate::i18n::{t, use_i18n};
+use crate::icons::Icon;
+use crate::locale_policy::detect_cjk_lang;
+use crate::primitives::{Avatar, AvatarSize, IconSize, IconView, bot_mascot_src};
 
 /// Render one navigable coworker card using only fields already authorized by the Server.
 #[component]
@@ -18,6 +21,7 @@ pub fn AgentCard(
     #[prop(optional, into)]
     href: Option<String>,
 ) -> impl IntoView {
+    let i18n = use_i18n();
     let href = href.unwrap_or_else(|| {
         agent_profile_href(agent.id.as_str()).expect("server Agent id must be route-safe")
     });
@@ -26,6 +30,10 @@ pub fn AgentCard(
     let avatar_seed = agent.avatar_seed.clone();
     let avatar_name = agent.name.clone();
     let mascot = bot_mascot_src(&avatar_seed, Some(&avatar_name));
+    let is_remote = agent.endpoint.is_some();
+    let is_public = agent.visibility == AgentVisibility::Public;
+    let lang_sample = format!("{} {}", agent.name, agent.role_description);
+    let card_lang = Memo::new(move |_| detect_cjk_lang(&lang_sample, i18n.get_locale()));
     let name = agent.name;
     let role_description = agent.role_description;
     view! {
@@ -38,9 +46,30 @@ pub fn AgentCard(
                     size=AvatarSize::Medium
                 />
             </span>
-            <span class="ob-agent-card-copy">
-                <span class="ob-agent-card-name">{name}</span>
+            <span class="ob-agent-card-copy" lang=move || card_lang.get()>
+                <span class="ob-agent-card-head">
+                    <span class="ob-agent-card-name">{name}</span>
+                    <span class="ob-agent-card-badges">
+                        <span class="ob-agent-card-badge">
+                            {move || if is_remote {
+                                t!(i18n, agents.kind_remote).into_any()
+                            } else {
+                                t!(i18n, agents.kind_builtin).into_any()
+                            }}
+                        </span>
+                        <span class="ob-agent-card-badge">
+                            {move || if is_public {
+                                t!(i18n, agents.visibility_public).into_any()
+                            } else {
+                                t!(i18n, agents.visibility_private).into_any()
+                            }}
+                        </span>
+                    </span>
+                </span>
                 <span class="ob-agent-card-role">{role_description}</span>
+            </span>
+            <span class="ob-agent-card-chevron" aria-hidden="true">
+                <IconView icon=Icon::ChevronRight size=IconSize::Inline />
             </span>
         </a>
     }

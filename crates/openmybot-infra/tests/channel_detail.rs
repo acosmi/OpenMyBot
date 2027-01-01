@@ -171,6 +171,7 @@ async fn detail_is_member_only_and_projects_only_the_matching_native_thread() {
                             channel_id: ChannelId::new("channel-main"),
                         },
                         message: "shared channel message".to_owned(),
+                        thinking_effort: None,
                     },
                 })
                 .await

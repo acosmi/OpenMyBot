@@ -532,6 +532,7 @@ impl Fixture {
             selected_skill_slugs: Vec::new(),
             artifact_refs: refs,
             model_selection: None,
+            thinking_effort: None,
         }
     }
     async fn save(&self, auth: &AuthContext, body: &str) -> Result<Saved> {
@@ -1243,6 +1244,10 @@ async fn artifact_refs_v2_custom_selection_follows_same_rules() {
                 name: "Owned refs V2".into(), protocol: CustomModelProtocol::OpenaiResponses,
                 endpoint: "https://artifact-refs-owned.example.test/v1".into(), model: "owned-model".into(),
                 enabled: true, api_key: ModelApiKey::new(zeroize::Zeroizing::new("OWNED_ARTIFACT_REFS_SYNTHETIC_KEY".into())).map_err(text)?,
+                image_input: None,
+                supported_thinking_efforts: None,
+                default_thinking_effort: None,
+                vendor_brand: None,
             }).await.map_err(text)?;
             let base = f.command(vec![saved.receipt.artifact_id]);
             let command = BeginThreadRunV2 {
@@ -1250,6 +1255,7 @@ async fn artifact_refs_v2_custom_selection_follows_same_rules() {
                 anchor: base.anchor, message: base.message, selected_skill_slugs: Vec::new(),
                 artifact_refs: base.artifact_refs,
                 model_selection: RunModelSelectionV2::new(ModelSelectionIntentSource::Custom, model.id.clone(), model.revision, format!("custom:{}", model.id), 1).map_err(text)?,
+                thinking_effort: None,
             };
             check(matches!(app.execute(a.clone(), AppCommand::BeginThreadRunV2(command.clone())).await.map_err(text)?, AppReply::ThreadRunStarted(_)), "actual V2 Application did not begin")?;
             let lease = RunExecutionLease::new(command.run_id.clone(), command.thread_id.clone(), command.bot_id.clone(), a.actor().clone(), openmybot_domain::thread::FencingToken::new(1).map_err(text)?, 0).map_err(text)?;

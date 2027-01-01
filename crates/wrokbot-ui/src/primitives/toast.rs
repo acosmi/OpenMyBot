@@ -9,6 +9,22 @@ use super::timing::schedule_timeout;
 /// First-source fixed toast lifetime.
 pub const TOAST_TIMEOUT_MS: i32 = 5_000;
 
+/// Broadcast epoch used to dismiss all active toasts when a blocking gate (such as login) mounts.
+#[derive(Clone, Copy)]
+pub(crate) struct ToastClearControl(RwSignal<u64>);
+
+impl ToastClearControl {
+    pub(crate) fn provide() -> Self {
+        let control = Self(RwSignal::new(0));
+        provide_context(control);
+        control
+    }
+
+    pub(crate) fn clear_all(self) {
+        self.0.update(|epoch| *epoch = epoch.saturating_add(1));
+    }
+}
+
 /// Forced compile-gallery state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToastPreviewState {
@@ -42,6 +58,15 @@ pub fn Toast(
     let i18n = use_i18n();
     let generation = RwSignal::new(0_u64);
     let forced = preview_state == Some(ToastPreviewState::Open);
+    if let Some(clear_control) = use_context::<ToastClearControl>() {
+        let initial = clear_control.0.get_untracked();
+        Effect::new(move |_| {
+            let epoch = clear_control.0.get();
+            if !forced && epoch != initial && visible.get_untracked() {
+                dismiss(visible, on_dismiss);
+            }
+        });
+    }
     Effect::new(move |_| {
         if forced || !visible.get() {
             return;

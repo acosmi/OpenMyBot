@@ -1133,6 +1133,27 @@ fn ConversationSurface(
         }
     });
     let draft = RwSignal::new(String::new());
+    let composer_prefill = use_context::<crate::shell::layout::ComposerPrefillControl>();
+    Effect::new(move |_| {
+        let Some(prefill) = composer_prefill else {
+            return;
+        };
+        let Some(bot) = agent_id.get_value() else {
+            return;
+        };
+        if prefill.has_for(bot.as_str())
+            && let Some(text) = prefill.take_for(bot.as_str())
+        {
+            if draft.get_untracked().trim().is_empty() {
+                draft.set(text);
+            } else {
+                draft.update(|existing| {
+                    existing.push('\n');
+                    existing.push_str(&text);
+                });
+            }
+        }
+    });
     let skill_composer = SkillComposer::new(
         draft,
         Signal::derive(move || agent_id.get_value()),
@@ -1596,6 +1617,7 @@ fn ConversationSurface(
                         &attempt.message,
                         &attempt.selected_skill_slugs,
                         selection_v2,
+                        attempt.thinking_effort,
                     )
                     .await
                 }
@@ -1608,6 +1630,7 @@ fn ConversationSurface(
                         &attempt.message,
                         &attempt.selected_skill_slugs,
                         attempt.model_selection.as_ref(),
+                        attempt.thinking_effort,
                     )
                     .await
                 }
@@ -1768,6 +1791,7 @@ fn ConversationSurface(
             &attempt.message,
             &attempt.selected_skill_slugs,
             &selection,
+            attempt.thinking_effort,
         );
         artifact_source.stage_begin(&attempt);
         #[cfg(target_arch = "wasm32")]
@@ -1857,20 +1881,23 @@ fn ConversationSurface(
             DirectRetryRoute::BeginThreadRun => send_now.run(attempt),
         }
     });
-    let freeze_channel_model_for_send = move || -> Option<(Option<openmybot_contracts::model_connections::RunModelSelection>, Option<openmybot_contracts::versioned_model_selection::RunModelSelectionV2>)> {
+    let freeze_channel_model_for_send = move || -> Option<(Option<openmybot_contracts::model_connections::RunModelSelection>, Option<openmybot_contracts::versioned_model_selection::RunModelSelectionV2>, Option<openmybot_contracts::thinking_effort::ThinkingEffort>)> {
         let fail_send = |notice: SubmissionNotice| {
             send_notice.set(Some(notice));
             if direct {
                 direct_notice.set(None);
             }
         };
-        let (model_selection, model_selection_v2) = if use_channel_v2.get_untracked() {
+        let (model_selection, model_selection_v2, thinking_effort) = if use_channel_v2.get_untracked() {
             if let Some(model_notice) = model_notice(channel_model_v2.selection_status()) {
                 fail_send(model_notice);
                 return None;
             }
             match channel_model_v2.freeze_channel() {
-                Ok(selection_v2) => (None, selection_v2),
+                Ok(selection_v2) => {
+                    let effort = channel_model_v2.freeze_thinking_effort(selection_v2.as_ref());
+                    (None, selection_v2, effort)
+                }
                 Err(_) => {
                     fail_send(SubmissionNotice::ModelSelectionUnavailable);
                     return None;
@@ -1882,7 +1909,10 @@ fn ConversationSurface(
                 return None;
             }
             match model_composer.freeze() {
-                Ok(selection) => (selection, None),
+                Ok(selection) => {
+                    let effort = model_composer.freeze_thinking_effort(selection.as_ref());
+                    (selection, None, effort)
+                }
                 Err(_) => {
                     fail_send(SubmissionNotice::ModelSelectionUnavailable);
                     return None;
@@ -1904,14 +1934,15 @@ fn ConversationSurface(
             fail_send(SubmissionNotice::DefaultModelMissing);
             return None;
         }
-        Some((model_selection, model_selection_v2))
+        Some((model_selection, model_selection_v2, thinking_effort))
     };
     let ask_from_component =
         UnsyncCallback::new(move |(component_agent_id, message): (BotId, String)| {
             if component_ask_disabled.get_untracked() || trim_ecmascript(&message).is_empty() {
                 return;
             }
-            let Some((model_selection, model_selection_v2)) = freeze_channel_model_for_send()
+            let Some((model_selection, model_selection_v2, thinking_effort)) =
+                freeze_channel_model_for_send()
             else {
                 return;
             };
@@ -1933,6 +1964,7 @@ fn ConversationSurface(
                 selected_skill_slugs: Vec::new(),
                 model_selection,
                 model_selection_v2,
+                thinking_effort,
             };
             if direct && intent.model_selection_v2.is_some() {
                 direct_local_item.set(Some(intent.clone()));
@@ -1978,7 +2010,9 @@ fn ConversationSurface(
         let Some(requested_agent) = agent_id.get_value() else {
             return;
         };
-        let Some((model_selection, model_selection_v2)) = freeze_channel_model_for_send() else {
+        let Some((model_selection, model_selection_v2, thinking_effort)) =
+            freeze_channel_model_for_send()
+        else {
             return;
         };
         let intent = RunIntent {
@@ -1990,6 +2024,7 @@ fn ConversationSurface(
             selected_skill_slugs: composer_draft.command_ids,
             model_selection,
             model_selection_v2,
+            thinking_effort,
         };
         if direct && intent.model_selection_v2.is_some() {
             // Explicit v2 on `/bot` submits through `SubmitThreadInput` (server-durable queue).
@@ -3406,6 +3441,7 @@ mod tests {
             )
             .expect("catalog selection assembles"),
             artifact_refs: Vec::new(),
+            thinking_effort: None,
         };
         let mut held = pending.clone();
         held.state = PendingInputState::Held;
@@ -3972,6 +4008,7 @@ mod tests {
             selected_skill_slugs: vec!["review".to_owned()],
             model_selection: None,
             model_selection_v2: None,
+            thinking_effort: None,
         };
         assert_eq!(pending.agent_id.as_str(), "bot-from-component");
         assert_eq!(pending.message, "Exact follow-up");
@@ -4618,6 +4655,7 @@ mod tests {
                 )
                 .expect("valid v2 selection"),
             artifact_refs: Vec::new(),
+            thinking_effort: None,
         };
         let mut pending = held.clone();
         pending.run_id = RunId::new("run-pending");
@@ -4640,6 +4678,7 @@ mod tests {
             selected_skill_slugs: Vec::new(),
             model_selection: None,
             model_selection_v2: None,
+            thinking_effort: None,
         };
         assert_eq!(
             direct_retry_route(&intent),
@@ -4692,6 +4731,7 @@ mod tests {
                     )
                     .expect("valid v2 selection"),
                 ),
+                thinking_effort: None,
             };
             let home_recovery = RunRecovery {
                 source: SubmissionSource::Home,

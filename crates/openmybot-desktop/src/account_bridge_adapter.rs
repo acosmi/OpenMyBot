@@ -645,6 +645,69 @@ impl AccountBridgePlugin for AccountBridgeDesktopAdapter {
         }
     }
 
+    async fn fetch_usage(
+        &self,
+        connection_id: Uuid,
+        connector: AccountBridgeConnector,
+        credential_generation: u64,
+        token_set: &SecretBytes,
+    ) -> Result<serde_json::Map<String, serde_json::Value>, AccountBridgePluginError> {
+        if self.is_closed() {
+            return Err(AccountBridgePluginError::Unavailable);
+        }
+        let parsed = secret_bytes_to_token_set(token_set)?;
+        let conn_str = connection_id.to_string();
+        let req_id = Uuid::now_v7().to_string();
+        let load = HostFrame::CredentialLoad {
+            request_id: Uuid::now_v7().to_string(),
+            connection_id: conn_str.clone(),
+            connector: to_protocol_connector(connector),
+            credential_generation,
+            token_set: parsed,
+        };
+        let (_, reply) = self
+            .supervisor
+            .request_usage(
+                &conn_str,
+                load,
+                HostFrame::Usage {
+                    request_id: req_id.clone(),
+                    connection_id: conn_str.clone(),
+                    credential_generation,
+                },
+            )
+            .await
+            .map_err(|err| match err {
+                AccountBridgeError::InvalidRequest("usage_timeout") => {
+                    AccountBridgePluginError::Timeout
+                }
+                AccountBridgeError::InvalidRequest("usage_busy") => {
+                    AccountBridgePluginError::Unavailable
+                }
+                other => map_supervisor_plugin_error(other),
+            })?;
+        match reply {
+            PluginFrame::UsageResult { request_id, usage } => {
+                if request_id == req_id {
+                    Ok(usage)
+                } else {
+                    Err(AccountBridgePluginError::VendorFailure)
+                }
+            }
+            PluginFrame::Error { code, .. } | PluginFrame::CredentialRejected { code, .. } => {
+                Err(map_plugin_error_code(code, false))
+            }
+            PluginFrame::HelloOk { .. }
+            | PluginFrame::LoginProgress { .. }
+            | PluginFrame::LoginResult { .. }
+            | PluginFrame::RefreshResult { .. }
+            | PluginFrame::RevokeResult { .. }
+            | PluginFrame::ModelsResult { .. }
+            | PluginFrame::InferEvent { .. }
+            | PluginFrame::InferEnd { .. } => Err(AccountBridgePluginError::VendorFailure),
+        }
+    }
+
     async fn revoke(
         &self,
         connection_id: Uuid,

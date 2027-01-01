@@ -31,6 +31,8 @@ use openmybot_contracts::sdk_gateway_model_catalog::{
     SetSdkGatewayWindowContinuePreferenceRequest, decode_sdk_gateway_catalog_cursor,
     encode_sdk_gateway_catalog_cursor, valid_sdk_gateway_model_id_shape,
 };
+use openmybot_contracts::thinking_effort::ThinkingEffort;
+use openmybot_contracts::vendor_brand::ModelVendorBrand;
 use time::OffsetDateTime;
 use tokio::sync::Notify;
 use tokio_postgres::Transaction;
@@ -50,6 +52,9 @@ use crate::restore_reconfirmation::{
 
 const MAX_GATEWAY_RAW_CATALOG_ITEMS: usize = 1000;
 const MAX_REQUEST_BETAS_BYTES: usize = 1024;
+const MAX_THINKING_LEVELS_COUNT: usize = 8;
+const MAX_THINKING_LEVEL_BYTES: usize = 32;
+const MAX_VENDOR_PROVIDER_BYTES: usize = 64;
 const MAX_WINDOW_CONTINUE_PREF_RESPONSE_BYTES: usize = 64 * 1024;
 const WINDOW_CONTINUE_PREF_SOURCE: &str = "wrokbot-gui";
 const REFRESH_OPERATION_BUDGET: Duration = Duration::from_secs(60);
@@ -96,6 +101,8 @@ struct NormalizedCatalogItem {
     image_input: Option<bool>,
     request_betas: String,
     free_pool_eligible: Option<bool>,
+    thinking_levels: Option<Vec<String>>,
+    vendor_provider: Option<String>,
 }
 
 struct ExistingCatalogRow {
@@ -104,8 +111,25 @@ struct ExistingCatalogRow {
     image_input: Option<bool>,
     request_betas: String,
     free_pool_eligible: Option<bool>,
+    thinking_levels: Option<Vec<String>>,
+    vendor_provider: Option<String>,
     catalog_revision: i64,
     retired: bool,
+}
+
+/// Project raw gateway `thinking_levels` into deduplicated closed [`ThinkingEffort`] levels.
+/// Preserves `None` (unknown) distinct from `Some(vec![])` (no selectable levels).
+pub(crate) fn parse_sdk_thinking_efforts(raw: Option<&[String]>) -> Option<Vec<ThinkingEffort>> {
+    let levels = raw?;
+    let mut parsed = Vec::with_capacity(levels.len());
+    for item in levels {
+        if let Some(effort) = ThinkingEffort::parse(item)
+            && !parsed.contains(&effort)
+        {
+            parsed.push(effort);
+        }
+    }
+    Some(parsed)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -802,6 +826,42 @@ fn normalize_gateway_items(
             rejected = rejected.checked_add(1).ok_or(Error::Unavailable)?;
             continue;
         }
+        let thinking_levels = match item.thinking_levels {
+            None => None,
+            Some(levels) => {
+                let mut invalid = false;
+                let mut deduped = Vec::with_capacity(levels.len());
+                for level in levels {
+                    if level.is_empty()
+                        || level.trim() != level
+                        || level.len() > MAX_THINKING_LEVEL_BYTES
+                        || level.chars().any(char::is_control)
+                    {
+                        invalid = true;
+                        break;
+                    }
+                    if !deduped.contains(&level) {
+                        deduped.push(level);
+                    }
+                }
+                if invalid || deduped.len() > MAX_THINKING_LEVELS_COUNT {
+                    rejected = rejected.checked_add(1).ok_or(Error::Unavailable)?;
+                    continue;
+                }
+                Some(deduped)
+            }
+        };
+        let vendor_provider = {
+            let trimmed = item.provider.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= MAX_VENDOR_PROVIDER_BYTES
+                && !trimmed.chars().any(char::is_control)
+            {
+                Some(trimmed.to_owned())
+            } else {
+                None
+            }
+        };
         selected.push(NormalizedCatalogItem {
             model_id,
             model: item.id,
@@ -810,6 +870,8 @@ fn normalize_gateway_items(
             image_input,
             request_betas,
             free_pool_eligible: item.free_pool_eligible,
+            thinking_levels,
+            vendor_provider,
         });
     }
     Ok((selected, rejected))
@@ -982,7 +1044,7 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
         let existing_rows = match bounded(
             write_deadline,
             tx.query(
-                "SELECT model_id, protocol, name, image_input, request_betas, free_pool_eligible, catalog_revision, retired
+                "SELECT model_id, protocol, name, image_input, request_betas, free_pool_eligible, thinking_levels, vendor_provider, catalog_revision, retired
                  FROM public.sdk_gateway_model_catalogs
                  WHERE connection_id = $1
                    AND deployment_id = $2
@@ -1019,6 +1081,12 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                 free_pool_eligible: row
                     .try_get("free_pool_eligible")
                     .map_err(|_| Error::Unavailable)?,
+                thinking_levels: row
+                    .try_get("thinking_levels")
+                    .map_err(|_| Error::Unavailable)?,
+                vendor_provider: row
+                    .try_get("vendor_provider")
+                    .map_err(|_| Error::Unavailable)?,
                 catalog_revision: row
                     .try_get("catalog_revision")
                     .map_err(|_| Error::Unavailable)?,
@@ -1042,8 +1110,9 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                             "INSERT INTO public.sdk_gateway_model_catalogs (
                                 model_id, connection_id, deployment_id, tenant_id, owner_user_id,
                                 model, protocol, name, image_input, request_betas, free_pool_eligible,
+                                thinking_levels, vendor_provider,
                                 catalog_revision, retired, refreshed_at, created_at, updated_at
-                             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,1,false,$12,$12,$12)",
+                             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,1,false,$14,$14,$14)",
                             &[
                                 &item.model_id,
                                 &connection_id,
@@ -1056,6 +1125,8 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                                 &item.image_input,
                                 &item.request_betas,
                                 &item.free_pool_eligible,
+                                &item.thinking_levels,
+                                &item.vendor_provider,
                                 &tx_now,
                             ],
                         ),
@@ -1069,11 +1140,12 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                 }
                 Some(old) => {
                     let protocol_str = item.protocol.as_str();
-                    // Display-only `name` and `free_pool_eligible` transitions MUST NOT advance `catalog_revision` (R489/R492).
+                    // Display-only `name`, `free_pool_eligible`, and `vendor_provider` transitions MUST NOT advance `catalog_revision`.
                     let semantic_change = old.retired
                         || old.protocol != protocol_str
                         || old.image_input != item.image_input
-                        || old.request_betas != item.request_betas;
+                        || old.request_betas != item.request_betas
+                        || old.thinking_levels != item.thinking_levels;
                     if semantic_change {
                         let next_rev = old
                             .catalog_revision
@@ -1088,10 +1160,12 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                                      image_input = $4,
                                      request_betas = $5,
                                      free_pool_eligible = $6,
-                                     catalog_revision = $7,
+                                     thinking_levels = $7,
+                                     vendor_provider = $8,
+                                     catalog_revision = $9,
                                      retired = false,
-                                     refreshed_at = $8,
-                                     updated_at = $8
+                                     refreshed_at = $10,
+                                     updated_at = $10
                                  WHERE model_id = $1",
                                 &[
                                     &item.model_id,
@@ -1100,6 +1174,8 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                                     &item.image_input,
                                     &item.request_betas,
                                     &item.free_pool_eligible,
+                                    &item.thinking_levels,
+                                    &item.vendor_provider,
                                     &next_rev,
                                     &tx_now,
                                 ],
@@ -1114,6 +1190,7 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                     } else {
                         let next_updated = if old.name != item.name
                             || old.free_pool_eligible != item.free_pool_eligible
+                            || old.vendor_provider != item.vendor_provider
                         {
                             Some(tx_now)
                         } else {
@@ -1125,13 +1202,15 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                                 "UPDATE public.sdk_gateway_model_catalogs
                                  SET name = $2,
                                      free_pool_eligible = $3,
-                                     refreshed_at = $4,
-                                     updated_at = COALESCE($5, updated_at)
+                                     vendor_provider = $4,
+                                     refreshed_at = $5,
+                                     updated_at = COALESCE($6, updated_at)
                                  WHERE model_id = $1",
                                 &[
                                     &item.model_id,
                                     &item.name,
                                     &item.free_pool_eligible,
+                                    &item.vendor_provider,
                                     &tx_now,
                                     &next_updated,
                                 ],
@@ -1252,6 +1331,8 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                             cat.name,
                             cat.image_input,
                             cat.free_pool_eligible,
+                            cat.thinking_levels,
+                            cat.vendor_provider,
                             cat.catalog_revision,
                             cat.retired,
                             c.revision AS connection_revision,
@@ -1301,6 +1382,12 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                     row.try_get("image_input").map_err(|_| Error::Unavailable)?;
                 let free_pool_eligible: Option<bool> = row
                     .try_get("free_pool_eligible")
+                    .map_err(|_| Error::Unavailable)?;
+                let thinking_levels: Option<Vec<String>> = row
+                    .try_get("thinking_levels")
+                    .map_err(|_| Error::Unavailable)?;
+                let vendor_provider: Option<String> = row
+                    .try_get("vendor_provider")
                     .map_err(|_| Error::Unavailable)?;
                 let catalog_revision: i64 = row
                     .try_get("catalog_revision")
@@ -1361,6 +1448,13 @@ impl SdkGatewayModelCatalog for PostgresSdkGatewayModelCatalog {
                     image_input,
                     enabled: conn_operable && !retired,
                     free_pool_eligible,
+                    supported_thinking_efforts: parse_sdk_thinking_efforts(
+                        thinking_levels.as_deref(),
+                    ),
+                    default_thinking_effort: None,
+                    vendor_brand: vendor_provider
+                        .as_deref()
+                        .and_then(ModelVendorBrand::from_provider_hint),
                 };
                 if !entry.is_valid() {
                     return Err(Error::Unavailable);
@@ -2156,5 +2250,72 @@ mod singleflight_tests {
         ] {
             assert_eq!(parse_window_continue_pref_response(bad), Err(()));
         }
+    }
+
+    #[test]
+    fn normalize_gateway_items_and_parse_thinking_efforts_preserve_tri_state_and_bounds() {
+        let conn = Uuid::from_u128(0x0196_ea23_0000_7000_8000_0000_0000_0001);
+        let mk = |id: &str, provider: &str, levels: Option<Vec<&str>>| acosmi::ManagedModel {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            provider: provider.to_owned(),
+            model_id: id.to_owned(),
+            is_enabled: true,
+            thinking_levels: levels.map(|v| v.into_iter().map(str::to_owned).collect()),
+            ..Default::default()
+        };
+        let (items, rejected) = normalize_gateway_items(
+            conn,
+            vec![
+                mk("m-none", "anthropic", None),
+                mk("m-empty", "openai", Some(vec![])),
+                mk(
+                    "m-dedup",
+                    " DashScope ",
+                    Some(vec!["low", "high", "low", "future_level", "max"]),
+                ),
+                mk("m-long-prov", &"p".repeat(65), Some(vec!["medium"])),
+                mk(
+                    "m-too-many",
+                    "openai",
+                    Some(vec!["1", "2", "3", "4", "5", "6", "7", "8", "9"]),
+                ),
+                mk("m-ctrl", "openai", Some(vec!["hi\n"])),
+                mk("m-ws", "openai", Some(vec![" high"])),
+                mk("m-empty-item", "openai", Some(vec![""])),
+            ],
+        )
+        .unwrap();
+        assert_eq!(rejected, 4);
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].thinking_levels, None);
+        assert_eq!(
+            parse_sdk_thinking_efforts(items[0].thinking_levels.as_deref()),
+            None
+        );
+        assert_eq!(items[1].thinking_levels, Some(vec![]));
+        assert_eq!(
+            parse_sdk_thinking_efforts(items[1].thinking_levels.as_deref()),
+            Some(vec![])
+        );
+        assert_eq!(
+            items[2].thinking_levels,
+            Some(vec![
+                "low".to_owned(),
+                "high".to_owned(),
+                "future_level".to_owned(),
+                "max".to_owned(),
+            ])
+        );
+        assert_eq!(
+            parse_sdk_thinking_efforts(items[2].thinking_levels.as_deref()),
+            Some(vec![
+                ThinkingEffort::Low,
+                ThinkingEffort::High,
+                ThinkingEffort::Max,
+            ])
+        );
+        assert_eq!(items[2].vendor_provider.as_deref(), Some("DashScope"));
+        assert_eq!(items[3].vendor_provider, None);
     }
 }

@@ -353,6 +353,7 @@ impl Fixture {
                 message: TEXT.into(),
                 selected_skill_slugs: vec![],
                 model_selection: None,
+                thinking_effort: None,
             },
         }
     }
@@ -489,6 +490,10 @@ impl Fixture {
                     enabled: true,
                     api_key: ModelApiKey::new(Zeroizing::new("OWNED_HISTORY_SYNTHETIC_KEY".into()))
                         .map_err(|e| e.to_string())?,
+                    image_input: None,
+                    supported_thinking_efforts: None,
+                    default_thinking_effort: None,
+                    vendor_brand: None,
                 },
             )
             .await
@@ -510,6 +515,7 @@ impl Fixture {
                 1,
             )
             .map_err(|e| e.to_string())?,
+            thinking_effort: None,
         };
         self.directory
             .begin_thread_run_v2(BeginThreadRunV2Request {

@@ -157,7 +157,7 @@ fn subscriptions() -> [SubscriptionRequest; 4] {
 }
 
 // Fixed independent expected inventory; no wildcard in the typed projection below.
-const EXPECTED_COMMANDS: [&str; 145] = [
+const EXPECTED_COMMANDS: [&str; 147] = [
     "GetRuntimeCapabilities",
     "SaveRunMessageTextArtifact",
     "GetArtifactMetadata",
@@ -188,6 +188,7 @@ const EXPECTED_COMMANDS: [&str; 145] = [
     "DisconnectAccountBridgeConnection",
     "RefreshAccountBridgeModelCatalog",
     "ListAccountBridgeModelCatalog",
+    "GetAccountBridgeUsageSummary",
     "GetNativeControlState",
     "ListNativeTargetCandidates",
     "GrantNativeTarget",
@@ -197,6 +198,7 @@ const EXPECTED_COMMANDS: [&str; 145] = [
     "CreateModelConnection",
     "UpdateModelConnection",
     "DeleteModelConnection",
+    "TestModelConnection",
     "ListVisibleChannels",
     "GetVisibleChannel",
     "CreateChannel",
@@ -339,6 +341,7 @@ fn variant_name(command: &AppCommand) -> &'static str {
         AppCommand::DisconnectAccountBridgeConnection(..) => "DisconnectAccountBridgeConnection",
         AppCommand::RefreshAccountBridgeModelCatalog(..) => "RefreshAccountBridgeModelCatalog",
         AppCommand::ListAccountBridgeModelCatalog(..) => "ListAccountBridgeModelCatalog",
+        AppCommand::GetAccountBridgeUsageSummary(..) => "GetAccountBridgeUsageSummary",
         AppCommand::GetNativeControlState { .. } => "GetNativeControlState",
         AppCommand::ListNativeTargetCandidates => "ListNativeTargetCandidates",
         AppCommand::GrantNativeTarget { .. } => "GrantNativeTarget",
@@ -348,6 +351,7 @@ fn variant_name(command: &AppCommand) -> &'static str {
         AppCommand::CreateModelConnection(..) => "CreateModelConnection",
         AppCommand::UpdateModelConnection { .. } => "UpdateModelConnection",
         AppCommand::DeleteModelConnection { .. } => "DeleteModelConnection",
+        AppCommand::TestModelConnection { .. } => "TestModelConnection",
         AppCommand::ListVisibleChannels { .. } => "ListVisibleChannels",
         AppCommand::GetVisibleChannel { .. } => "GetVisibleChannel",
         AppCommand::CreateChannel { .. } => "CreateChannel",
@@ -578,6 +582,11 @@ fn commands() -> Vec<AppCommand> {
                 cursor: Some("invalid".into()),
             },
         ),
+        AppCommand::GetAccountBridgeUsageSummary(
+            openmybot_contracts::account_bridge::GetAccountBridgeUsageSummary {
+                connection_id: String::new(),
+            },
+        ),
         AppCommand::GetNativeControlState {
             thread_id: ThreadId::new("550e8400-e29b-81d4-a716-446655440000"),
         },
@@ -602,6 +611,10 @@ fn commands() -> Vec<AppCommand> {
             model: String::new(),
             enabled: true,
             api_key: serde_json::from_value(json!("fixture-only-key")).unwrap(),
+            image_input: None,
+            supported_thinking_efforts: None,
+            default_thinking_effort: None,
+            vendor_brand: None,
         }),
         AppCommand::UpdateModelConnection {
             connection_id: String::new(),
@@ -613,11 +626,21 @@ fn commands() -> Vec<AppCommand> {
                 model: String::new(),
                 enabled: true,
                 api_key: None,
+                image_input: MetadataPatch::Preserve,
+                supported_thinking_efforts: MetadataPatch::Preserve,
+                default_thinking_effort: MetadataPatch::Preserve,
+                vendor_brand: MetadataPatch::Preserve,
             },
         },
         AppCommand::DeleteModelConnection {
             connection_id: String::new(),
             input: DeleteModelConnection {
+                expected_revision: -1,
+            },
+        },
+        AppCommand::TestModelConnection {
+            connection_id: String::new(),
+            input: openmybot_contracts::model_connections::TestModelConnection {
                 expected_revision: -1,
             },
         },
@@ -770,6 +793,7 @@ fn commands() -> Vec<AppCommand> {
             message: String::new(),
             selected_skill_slugs: vec![],
             artifact_refs: vec![],
+            thinking_effort: None,
         }),
         AppCommand::ListPendingInputs {
             thread_id: ThreadId::new(""),
@@ -808,6 +832,7 @@ fn commands() -> Vec<AppCommand> {
             message: String::new(),
             selected_skill_slugs: vec![],
             artifact_refs: vec![],
+            thinking_effort: None,
         }),
         AppCommand::BeginThreadRunV2(BeginThreadRunV2 {
             model_selection: RunModelSelectionV2::new(
@@ -825,6 +850,7 @@ fn commands() -> Vec<AppCommand> {
             message: String::new(),
             selected_skill_slugs: vec![],
             artifact_refs: vec![],
+            thinking_effort: None,
         }),
         AppCommand::CancelThreadRun(CancelThreadRun {
             thread_id: ThreadId::new(""),
@@ -1264,6 +1290,15 @@ impl crate::account_bridge::AccountBridgeAdministration for Poison {
     ) -> Result<openmybot_contracts::account_bridge::AccountBridgeModelCatalogPage, AppError> {
         self.touched()
     }
+
+    async fn get_usage_summary(
+        &self,
+        _auth: &AuthContext,
+        _input: openmybot_contracts::account_bridge::GetAccountBridgeUsageSummary,
+    ) -> Result<openmybot_contracts::account_bridge::AccountBridgeUsageSummaryResponse, AppError>
+    {
+        self.touched()
+    }
 }
 
 #[async_trait]
@@ -1562,7 +1597,7 @@ fn assert_untouched(app: &Guarded, poison: &Poison) {
 async fn every_command_variant_refuses_unbound_delegation_before_dispatch() {
     let (app, poison) = guarded();
     let inventory = commands();
-    assert_eq!(inventory.len(), 145);
+    assert_eq!(inventory.len(), 147);
     assert_eq!(
         inventory.iter().map(variant_name).collect::<Vec<_>>(),
         EXPECTED_COMMANDS
@@ -1633,6 +1668,7 @@ async fn delegated_approval_and_sensitive_requests_refuse_before_validation() {
         "CreateModelConnection",
         "UpdateModelConnection",
         "DeleteModelConnection",
+        "TestModelConnection",
         "BeginMcpOAuth",
         "RegisterMcpOAuthClient",
         "AddCustomMcpServer",

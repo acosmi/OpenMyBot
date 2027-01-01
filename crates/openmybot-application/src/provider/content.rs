@@ -1,6 +1,8 @@
-use openmybot_domain::content_governance::{contains_known_secret, value_contains_known_secret};
+use openmybot_domain::content_governance::{
+    contains_known_secret, reasoning_plaintext_contains_secret, value_contains_known_secret,
+};
 
-use super::{ProviderPortError, ProviderRequest, ProviderRoute};
+use super::{ProviderPortError, ProviderReasoningBlock, ProviderRequest, ProviderRoute};
 
 impl ProviderRequest {
     /// Reject high-confidence secrets in model-visible business input before transport starts.
@@ -22,6 +24,16 @@ impl ProviderRequest {
                         || contains_known_secret(&call.name)
                         || value_contains_known_secret(&call.arguments)
                 })
+                || message
+                    .reasoning_blocks
+                    .iter()
+                    .any(|(_, block)| match block {
+                        ProviderReasoningBlock::Thinking { thinking, .. } => {
+                            reasoning_plaintext_contains_secret(thinking)
+                        }
+                        // Opaque provider signatures and encrypted redacted payloads are exempt.
+                        ProviderReasoningBlock::RedactedThinking { .. } => false,
+                    })
         });
         let tools = self.tools.iter().any(|tool| {
             contains_known_secret(&tool.name)
@@ -79,6 +91,7 @@ mod tests {
                 tool_call_id: None,
                 tool_name: None,
                 tool_calls: vec![],
+                reasoning_blocks: Vec::new(),
             }],
             tools: vec![ProviderToolDefinition {
                 name: "password_help".into(),
@@ -88,6 +101,7 @@ mod tests {
             max_output_tokens: None,
             rate_card: None,
             cost_cap: None,
+            thinking_effort: None,
         }
     }
 
@@ -136,5 +150,49 @@ mod tests {
             arguments: json!({"forwardedProps":{"openbotRun":"SECRET-CANARY-forged"}}),
         });
         assert!(request.validate_business_content().is_err());
+    }
+
+    #[test]
+    fn reasoning_plaintext_rejects_secrets_while_exempting_signatures_and_redacted_blocks() {
+        let source = crate::ProviderReasoningSource::new(
+            crate::ProviderReasoningProtocol::AnthropicMessages,
+            "claude-opus-4-6".into(),
+        )
+        .unwrap();
+
+        let mut safe_req = request();
+        safe_req.messages[0].role = ProviderMessageRole::Assistant;
+        safe_req.messages[0].reasoning_blocks.push((
+            source.clone(),
+            ProviderReasoningBlock::thinking(
+                "compare options without secrets".into(),
+                "SECRET-CANARY-opaque-signature-exempt".into(),
+            )
+            .unwrap(),
+        ));
+        safe_req.messages[0].reasoning_blocks.push((
+            source.clone(),
+            ProviderReasoningBlock::redacted_thinking("SECRET-CANARY-redacted-exempt".into())
+                .unwrap(),
+        ));
+        assert!(safe_req.validate_business_content().is_ok());
+
+        let mut secret_req = request();
+        secret_req.messages[0].role = ProviderMessageRole::Assistant;
+        secret_req.messages[0].reasoning_blocks.push((
+            source,
+            ProviderReasoningBlock::thinking(
+                "leaked SECRET-CANARY-thinking-plaintext".into(),
+                "sig_ok".into(),
+            )
+            .unwrap(),
+        ));
+        let err = secret_req.validate_business_content().unwrap_err();
+        assert_eq!(
+            err,
+            ProviderPortError::InvalidRequest {
+                field: "content_secret"
+            }
+        );
     }
 }

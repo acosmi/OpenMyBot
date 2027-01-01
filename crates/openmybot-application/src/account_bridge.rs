@@ -6,10 +6,10 @@
 //! rules.
 
 use std::any::Any;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use openmybot_contracts::account_bridge::{
@@ -18,13 +18,14 @@ use openmybot_contracts::account_bridge::{
     AccountBridgeConnector, AccountBridgeLoginAttempt, AccountBridgeLoginAttemptState,
     AccountBridgeLoginChallenge, AccountBridgeModelCatalogEntry, AccountBridgeModelCatalogPage,
     AccountBridgeModelCatalogPageRequest, AccountBridgeModelCatalogRefresh,
-    AccountBridgeRemoteRevocation, BeginAccountBridgeLogin, DisconnectAccountBridgeConnection,
+    AccountBridgeRemoteRevocation, AccountBridgeUsageState, AccountBridgeUsageSummaryResponse,
+    BeginAccountBridgeLogin, DisconnectAccountBridgeConnection, GetAccountBridgeUsageSummary,
     MAX_ACCOUNT_BRIDGE_ACCOUNT_ID_BYTES, MAX_ACCOUNT_BRIDGE_CONNECTION_NAME_BYTES,
     MAX_ACCOUNT_BRIDGE_CONNECTIONS, MAX_ACCOUNT_BRIDGE_MODEL_BYTES,
     MAX_ACCOUNT_BRIDGE_MODEL_ID_BYTES, MAX_ACCOUNT_BRIDGE_MODEL_NAME_BYTES,
     MAX_ACCOUNT_BRIDGE_USER_CODE_BYTES, MAX_ACCOUNT_BRIDGE_VERIFICATION_URL_BYTES,
     RefreshAccountBridgeModelCatalog, decode_account_bridge_catalog_cursor,
-    encode_account_bridge_catalog_cursor,
+    encode_account_bridge_catalog_cursor, parse_account_bridge_usage_payload,
 };
 use openmybot_contracts::auth::{AuthContext, Role};
 use openmybot_contracts::error::AppError;
@@ -195,6 +196,15 @@ pub trait AccountBridgePlugin: Send + Sync {
         credential_generation: u64,
         token_set: &SecretBytes,
     ) -> Result<Vec<AccountBridgeFetchedModel>, AccountBridgePluginError>;
+
+    /// Load `token_set` at `credential_generation` and execute a read-only `usage` query.
+    async fn fetch_usage(
+        &self,
+        connection_id: Uuid,
+        connector: AccountBridgeConnector,
+        credential_generation: u64,
+        token_set: &SecretBytes,
+    ) -> Result<serde_json::Map<String, serde_json::Value>, AccountBridgePluginError>;
 
     /// Send a single, non-retried post-disconnect `revoke` call and report its independent outcome.
     async fn revoke(
@@ -731,6 +741,85 @@ pub trait AccountBridgeAdministration: Send + Sync {
         auth: &AuthContext,
         request: AccountBridgeModelCatalogPageRequest,
     ) -> Result<AccountBridgeModelCatalogPage, AppError>;
+
+    /// Handle [`openmybot_contracts::command::AppCommand::GetAccountBridgeUsageSummary`].
+    async fn get_usage_summary(
+        &self,
+        auth: &AuthContext,
+        input: GetAccountBridgeUsageSummary,
+    ) -> Result<AccountBridgeUsageSummaryResponse, AppError>;
+}
+
+const USAGE_CACHE_TTL: Duration = Duration::from_secs(45);
+const USAGE_CACHE_MAX_ENTRIES: usize = 256;
+const USAGE_FLIGHT_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+
+type UsageFlightOutcome = Result<AccountBridgeUsageSummaryResponse, AppError>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct UsageCacheKey {
+    deployment_id: String,
+    tenant_id: String,
+    owner_user_id: String,
+    connection_id: Uuid,
+    credential_generation: i64,
+    revision: i64,
+}
+
+struct InFlightUsage {
+    connection_id: Uuid,
+    epoch: u64,
+    rx: tokio::sync::watch::Receiver<Option<UsageFlightOutcome>>,
+}
+
+#[derive(Default)]
+struct UsageCacheState {
+    entries: HashMap<UsageCacheKey, (Instant, AccountBridgeUsageSummaryResponse)>,
+    in_flight: HashMap<UsageCacheKey, InFlightUsage>,
+    invalidation_epoch: BTreeMap<Uuid, u64>,
+}
+
+struct UsageFlightGuard {
+    cache: Arc<Mutex<UsageCacheState>>,
+    key: UsageCacheKey,
+    epoch: u64,
+    tx: Option<tokio::sync::watch::Sender<Option<UsageFlightOutcome>>>,
+}
+
+impl UsageFlightGuard {
+    fn finish(mut self, outcome: UsageFlightOutcome) {
+        {
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .in_flight
+                .get(&self.key)
+                .is_some_and(|entry| entry.epoch == self.epoch)
+            {
+                guard.in_flight.remove(&self.key);
+            }
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(outcome));
+        }
+    }
+}
+
+impl Drop for UsageFlightGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            {
+                let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .in_flight
+                    .get(&self.key)
+                    .is_some_and(|entry| entry.epoch == self.epoch)
+                {
+                    guard.in_flight.remove(&self.key);
+                }
+            }
+            let _ = tx.send(Some(Err(unavailable())));
+        }
+    }
 }
 
 struct InFlightAttempt {
@@ -749,6 +838,7 @@ pub struct AccountBridgeCoordinator {
     plugin: Arc<dyn AccountBridgePlugin>,
     browser_opener: Arc<dyn AccountBridgeBrowserOpener>,
     slots: Mutex<BTreeMap<Uuid, AttemptSlot>>,
+    usage_cache: Arc<Mutex<UsageCacheState>>,
 }
 
 impl AccountBridgeCoordinator {
@@ -764,7 +854,20 @@ impl AccountBridgeCoordinator {
             plugin,
             browser_opener,
             slots: Mutex::new(BTreeMap::new()),
+            usage_cache: Arc::new(Mutex::new(UsageCacheState::default())),
         }
+    }
+
+    fn invalidate_usage_cache(&self, connection_id: Uuid) {
+        let mut guard = self.usage_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = guard.invalidation_epoch.entry(connection_id).or_insert(0);
+        *epoch = epoch.wrapping_add(1);
+        guard
+            .entries
+            .retain(|key, _| key.connection_id != connection_id);
+        guard
+            .in_flight
+            .retain(|_, flight| flight.connection_id != connection_id);
     }
 
     fn insert_slot(&self, attempt_id: Uuid, in_flight: InFlightAttempt) {
@@ -793,6 +896,7 @@ impl AccountBridgeCoordinator {
         expected_revision: i64,
         connector: AccountBridgeConnector,
     ) -> Result<(i64, SecretBytes), AppError> {
+        self.invalidate_usage_cache(connection_id);
         let mut start = self
             .authority
             .begin_refresh(auth, connection_id, expected_revision)
@@ -816,6 +920,7 @@ impl AccountBridgeCoordinator {
                     .commit_refresh(&refreshed.token_set, refreshed.expires_at)
                     .await
                     .map_err(map_authority_error)?;
+                self.invalidate_usage_cache(connection_id);
                 Ok((updated.credential_generation, refreshed.token_set))
             }
             Err(error) => {
@@ -1151,6 +1256,7 @@ impl AccountBridgeAdministration for AccountBridgeCoordinator {
                     .await
                 {
                     Ok(conn) => {
+                        self.invalidate_usage_cache(conn.id);
                         self.sync_initial_catalog_best_effort(auth, &conn, &token_set)
                             .await;
                         drop(guard);
@@ -1281,11 +1387,13 @@ impl AccountBridgeAdministration for AccountBridgeCoordinator {
             });
         }
         let connection_id = parse_uuid(&input.connection_id, "connection_id")?;
+        self.invalidate_usage_cache(connection_id);
         let local = self
             .authority
             .disconnect_local(auth, connection_id, input.expected_connection_revision)
             .await
             .map_err(map_authority_error)?;
+        self.invalidate_usage_cache(connection_id);
         let remote_revocation = match local.revoke_token_set.as_ref() {
             Some(tokens) => {
                 self.plugin
@@ -1461,6 +1569,9 @@ impl AccountBridgeAdministration for AccountBridgeCoordinator {
                 image_input: None,
                 retired: row.retired,
                 enabled: row.enabled,
+                supported_thinking_efforts: None,
+                default_thinking_effort: None,
+                vendor_brand: Some(row.connector.vendor_brand()),
             })
             .collect();
         let next_cursor = if has_more {
@@ -1478,6 +1589,212 @@ impl AccountBridgeAdministration for AccountBridgeCoordinator {
             return Err(unavailable());
         }
         Ok(page)
+    }
+
+    async fn get_usage_summary(
+        &self,
+        auth: &AuthContext,
+        input: GetAccountBridgeUsageSummary,
+    ) -> Result<AccountBridgeUsageSummaryResponse, AppError> {
+        require_actor(auth)?;
+        if !input.is_valid() {
+            return Err(AppError::MalformedPayload {
+                field: "connection_id",
+            });
+        }
+        let connection_id = parse_uuid(&input.connection_id, "connection_id")?;
+        // Capture the invalidation epoch BEFORE awaiting credential load so a concurrent
+        // disconnect/refresh/re-login in that window can never slip stale tokens into fetch_usage.
+        let start_epoch = {
+            let guard = self.usage_cache.lock().unwrap_or_else(|e| e.into_inner());
+            *guard.invalidation_epoch.get(&connection_id).unwrap_or(&0)
+        };
+        // Strict order: authenticate and load current ready credentials FIRST (never begin_refresh).
+        let ready = self
+            .authority
+            .load_ready_credentials(auth, connection_id, None)
+            .await
+            .map_err(map_authority_error)?;
+        {
+            let guard = self.usage_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard.invalidation_epoch.get(&connection_id).unwrap_or(&0) != start_epoch {
+                return Err(unavailable());
+            }
+        }
+        let connector = ready.connection.connector;
+        let now_dt = OffsetDateTime::now_utc();
+        let observed_at = now_dt
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|_| unavailable())?;
+        if matches!(
+            connector,
+            AccountBridgeConnector::Qwen
+                | AccountBridgeConnector::Kimi
+                | AccountBridgeConnector::Zai
+        ) {
+            return Ok(AccountBridgeUsageSummaryResponse::unsupported(
+                connection_id.to_string(),
+                connector,
+                observed_at,
+            ));
+        }
+        let now_unix = u64::try_from(now_dt.unix_timestamp()).unwrap_or(0);
+        if now_unix >= ready.expires_at {
+            return Ok(AccountBridgeUsageSummaryResponse::unknown(
+                connection_id.to_string(),
+                connector,
+                "credential_refresh_required",
+                observed_at,
+            ));
+        }
+        let key = UsageCacheKey {
+            deployment_id: auth.deployment().as_str().to_owned(),
+            tenant_id: auth.tenant().as_str().to_owned(),
+            owner_user_id: auth.actor().as_str().to_owned(),
+            connection_id,
+            credential_generation: ready.connection.credential_generation,
+            revision: ready.connection.revision,
+        };
+        let (flight, epoch) = {
+            let waiter = {
+                let mut guard = self.usage_cache.lock().unwrap_or_else(|e| e.into_inner());
+                let current_epoch = *guard.invalidation_epoch.get(&connection_id).unwrap_or(&0);
+                if current_epoch != start_epoch {
+                    return Err(unavailable());
+                }
+                let now = Instant::now();
+                guard.entries.retain(|_, (expires_at, _)| *expires_at > now);
+                if let Some((_, cached)) = guard.entries.get(&key) {
+                    return Ok(cached.clone());
+                }
+                let epoch = start_epoch;
+                if let Some(existing) = guard
+                    .in_flight
+                    .get(&key)
+                    .filter(|entry| entry.epoch == epoch)
+                {
+                    Err((existing.rx.clone(), epoch))
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    guard.in_flight.insert(
+                        key.clone(),
+                        InFlightUsage {
+                            connection_id,
+                            epoch,
+                            rx,
+                        },
+                    );
+                    Ok((
+                        UsageFlightGuard {
+                            cache: Arc::clone(&self.usage_cache),
+                            key: key.clone(),
+                            epoch,
+                            tx: Some(tx),
+                        },
+                        epoch,
+                    ))
+                }
+            };
+            match waiter {
+                Ok(acquired) => acquired,
+                Err((mut rx, wait_epoch)) => {
+                    let waited = tokio::time::timeout(
+                        USAGE_FLIGHT_WAIT_TIMEOUT,
+                        rx.wait_for(Option::is_some),
+                    )
+                    .await;
+                    let outcome = match waited {
+                        Ok(Ok(value)) => value
+                            .as_ref()
+                            .cloned()
+                            .unwrap_or_else(|| Err(unavailable())),
+                        Ok(Err(_)) | Err(_) => Err(unavailable()),
+                    };
+                    let current_epoch = {
+                        let guard = self.usage_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard.invalidation_epoch.get(&connection_id).unwrap_or(&0)
+                    };
+                    if current_epoch != wait_epoch {
+                        return Err(unavailable());
+                    }
+                    return outcome;
+                }
+            }
+        };
+        let still_current_before_send = {
+            let guard = self.usage_cache.lock().unwrap_or_else(|e| e.into_inner());
+            *guard.invalidation_epoch.get(&connection_id).unwrap_or(&0) == epoch
+        };
+        if !still_current_before_send {
+            flight.finish(Err(unavailable()));
+            return Err(unavailable());
+        }
+        let cred_gen_u64 = match u64::try_from(ready.connection.credential_generation) {
+            Ok(value) => value,
+            Err(_) => {
+                let err = unavailable();
+                flight.finish(Err(err.clone()));
+                return Err(err);
+            }
+        };
+        let mut outcome: UsageFlightOutcome = match self
+            .plugin
+            .fetch_usage(connection_id, connector, cred_gen_u64, &ready.token_set)
+            .await
+        {
+            Ok(raw) => parse_account_bridge_usage_payload(
+                &raw,
+                connection_id.to_string(),
+                connector,
+                observed_at,
+            )
+            .map_err(|_| vendor_failure()),
+            Err(
+                AccountBridgePluginError::CredentialExpired | AccountBridgePluginError::AuthInvalid,
+            ) => Ok(AccountBridgeUsageSummaryResponse::unknown(
+                connection_id.to_string(),
+                connector,
+                "credential_refresh_required",
+                observed_at,
+            )),
+            Err(err) => Err(map_plugin_error(err)),
+        };
+        {
+            let mut guard = self.usage_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let current_epoch = *guard.invalidation_epoch.get(&connection_id).unwrap_or(&0);
+            if current_epoch != epoch {
+                outcome = Err(unavailable());
+            } else if let Ok(ref summary) = outcome
+                && matches!(
+                    summary.state,
+                    AccountBridgeUsageState::Available
+                        | AccountBridgeUsageState::Cooldown
+                        | AccountBridgeUsageState::Exhausted
+                        | AccountBridgeUsageState::Unsupported
+                )
+            {
+                if guard.entries.len() >= USAGE_CACHE_MAX_ENTRIES {
+                    let now = Instant::now();
+                    guard.entries.retain(|_, (expires_at, _)| *expires_at > now);
+                    if guard.entries.len() >= USAGE_CACHE_MAX_ENTRIES {
+                        guard.entries.clear();
+                    }
+                }
+                guard.entries.insert(
+                    key.clone(),
+                    (Instant::now() + USAGE_CACHE_TTL, summary.clone()),
+                );
+            }
+            if guard
+                .in_flight
+                .get(&key)
+                .is_some_and(|entry| entry.epoch == epoch)
+            {
+                guard.in_flight.remove(&key);
+            }
+        }
+        flight.finish(outcome.clone());
+        outcome
     }
 }
 
@@ -1754,6 +2071,16 @@ pub async fn list_account_bridge_model_catalog(
     service.list_model_catalog(auth, request).await
 }
 
+/// Dispatch helper: read one built-in account bridge connection's usage summary without refreshing or fail closed (503).
+pub async fn get_account_bridge_usage_summary(
+    service: Option<&dyn AccountBridgeAdministration>,
+    auth: &AuthContext,
+    input: GetAccountBridgeUsageSummary,
+) -> Result<AccountBridgeUsageSummaryResponse, AppError> {
+    let service = service.ok_or_else(unavailable)?;
+    service.get_usage_summary(auth, input).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1809,6 +2136,10 @@ mod tests {
             Mutex<VecDeque<Result<Vec<AccountBridgeFetchedModel>, AccountBridgePluginError>>>,
         fetch_models_calls: Mutex<usize>,
         fetch_models_gate: Mutex<Option<Arc<AsyncGate>>>,
+        usage_results: Mutex<
+            VecDeque<Result<serde_json::Map<String, serde_json::Value>, AccountBridgePluginError>>,
+        >,
+        fetch_usage_calls: Mutex<usize>,
         revoke_outcome: AccountBridgeRemoteRevocation,
         revoked_calls: Mutex<usize>,
     }
@@ -1826,6 +2157,8 @@ mod tests {
                 models_results: Mutex::new(VecDeque::new()),
                 fetch_models_calls: Mutex::new(0),
                 fetch_models_gate: Mutex::new(None),
+                usage_results: Mutex::new(VecDeque::new()),
+                fetch_usage_calls: Mutex::new(0),
                 revoke_outcome: AccountBridgeRemoteRevocation::Failed,
                 revoked_calls: Mutex::new(0),
             }
@@ -1897,6 +2230,21 @@ mod tests {
                 .unwrap_or(Ok(Vec::new()))
         }
 
+        async fn fetch_usage(
+            &self,
+            _connection_id: Uuid,
+            _connector: AccountBridgeConnector,
+            _credential_generation: u64,
+            _token_set: &SecretBytes,
+        ) -> Result<serde_json::Map<String, serde_json::Value>, AccountBridgePluginError> {
+            *self.fetch_usage_calls.lock().unwrap() += 1;
+            self.usage_results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(serde_json::Map::new()))
+        }
+
         async fn revoke(
             &self,
             _connection_id: Uuid,
@@ -1926,6 +2274,7 @@ mod tests {
         attempts: BTreeMap<Uuid, StoredAttempt>,
         catalog: Vec<AccountBridgeCatalogRow>,
         complete_gate: Option<Arc<AsyncGate>>,
+        load_ready_gate: Option<Arc<AsyncGate>>,
     }
 
     struct FakeAuthority {
@@ -2217,6 +2566,11 @@ mod tests {
             connection_id: Uuid,
             expected_revision: Option<i64>,
         ) -> Result<AccountBridgeReadyCredentials, AccountBridgeAuthorityPortError> {
+            let gate = self.state.lock().unwrap().load_ready_gate.take();
+            if let Some(gate) = gate {
+                gate.entered.notify_waiters();
+                gate.release.notified().await;
+            }
             let state = self.state.lock().unwrap();
             let stored = state
                 .connections
@@ -2897,5 +3251,435 @@ mod tests {
             .unwrap();
         assert_eq!(page.models.len(), 1);
         assert_eq!(page.models[0].model, "gpt-5-conc");
+    }
+
+    #[tokio::test]
+    async fn usage_summary_never_refreshes_caches_and_invalidates_on_disconnect() {
+        let authority = Arc::new(FakeAuthority::new());
+        let plugin = Arc::new(FakePlugin::new());
+        let browser = Arc::new(FakeBrowser {
+            fail: false,
+            opened: Mutex::new(Vec::new()),
+        });
+        let coord = AccountBridgeCoordinator::new(authority.clone(), plugin.clone(), browser);
+        let owner = auth("alice", &[Role::User], 7);
+
+        let complete_with =
+            |connector: AccountBridgeConnector, acct: &str, expires_at: u64| {
+                let authority = authority.clone();
+                let plugin = plugin.clone();
+                let coord = &coord;
+                let owner = owner.clone();
+                let acct = acct.to_owned();
+                async move {
+                    plugin.start_challenge.lock().unwrap().replace(Ok(
+                        AccountBridgePluginChallenge::Browser {
+                            authorization_url: "https://vendor.example/oauth?state=s".to_owned(),
+                        },
+                    ));
+                    plugin.polls.lock().unwrap().push_back(Ok(
+                        AccountBridgePluginPoll::Completed {
+                            account_id: acct,
+                            token_set: SecretBytes::new(br#"{"access":"tok"}"#.to_vec()),
+                            expires_at,
+                        },
+                    ));
+                    let started = coord
+                        .begin_login(
+                            &owner,
+                            BeginAccountBridgeLogin {
+                                connector,
+                                connection_id: None,
+                                name: None,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    let done = coord.get_login(&owner, started.attempt_id).await.unwrap();
+                    assert_eq!(done.state, AccountBridgeLoginAttemptState::Completed);
+                    let _ = authority;
+                    done.connection.unwrap()
+                }
+            };
+
+        // 1) Unsupported connector (Qwen) skips plugin usage call and never refreshes.
+        let qwen_conn =
+            complete_with(AccountBridgeConnector::Qwen, "acct-qwen", 4_102_444_800).await;
+        let qwen_usage = coord
+            .get_usage_summary(
+                &owner,
+                GetAccountBridgeUsageSummary {
+                    connection_id: qwen_conn.id,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(qwen_usage.state, AccountBridgeUsageState::Unsupported);
+        assert_eq!(*plugin.fetch_usage_calls.lock().unwrap(), 0);
+        assert_eq!(*plugin.refresh_calls.lock().unwrap(), 0);
+
+        // 2) Expired OpenAI credentials return Unknown + credential_refresh_required without refresh.
+        let expired_conn = complete_with(AccountBridgeConnector::Openai, "acct-exp", 1).await;
+        let exp_usage = coord
+            .get_usage_summary(
+                &owner,
+                GetAccountBridgeUsageSummary {
+                    connection_id: expired_conn.id,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(exp_usage.state, AccountBridgeUsageState::Unknown);
+        assert_eq!(
+            exp_usage.reason_code.as_deref(),
+            Some("credential_refresh_required")
+        );
+        assert_eq!(*plugin.fetch_usage_calls.lock().unwrap(), 0);
+        assert_eq!(*plugin.refresh_calls.lock().unwrap(), 0);
+
+        // 3) Valid OpenAI response hits 6-tuple cache on second call, then invalidates on disconnect.
+        let live_conn =
+            complete_with(AccountBridgeConnector::Openai, "acct-live", 4_102_444_800).await;
+        let raw = serde_json::json!({
+            "supported": true,
+            "state": "available",
+            "remainingPercent": 80.5,
+            "windows": [{ "name": "five_hour", "remainingPercent": 80.5, "usedPercent": 19.5 }]
+        });
+        plugin
+            .usage_results
+            .lock()
+            .unwrap()
+            .push_back(Ok(raw.as_object().unwrap().clone()));
+        let u1 = coord
+            .get_usage_summary(
+                &owner,
+                GetAccountBridgeUsageSummary {
+                    connection_id: live_conn.id.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        let u2 = coord
+            .get_usage_summary(
+                &owner,
+                GetAccountBridgeUsageSummary {
+                    connection_id: live_conn.id.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(u1, u2);
+        assert_eq!(u1.state, AccountBridgeUsageState::Available);
+        assert_eq!(u1.remaining_bps, Some(8050));
+        assert_eq!(*plugin.fetch_usage_calls.lock().unwrap(), 1);
+        assert_eq!(*plugin.refresh_calls.lock().unwrap(), 0);
+
+        coord
+            .disconnect_connection(
+                &owner,
+                DisconnectAccountBridgeConnection {
+                    connection_id: live_conn.id.clone(),
+                    expected_connection_revision: live_conn.revision,
+                },
+            )
+            .await
+            .unwrap();
+        // After disconnect, cache is cleared and DB auth check fails before plugin is touched.
+        assert!(
+            coord
+                .get_usage_summary(
+                    &owner,
+                    GetAccountBridgeUsageSummary {
+                        connection_id: live_conn.id,
+                    },
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(*plugin.fetch_usage_calls.lock().unwrap(), 1);
+        assert_eq!(*plugin.refresh_calls.lock().unwrap(), 0);
+    }
+
+    struct ControlledUsagePlugin {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        calls: std::sync::atomic::AtomicUsize,
+        result: Mutex<Result<serde_json::Map<String, serde_json::Value>, AccountBridgePluginError>>,
+    }
+
+    #[async_trait]
+    impl AccountBridgePlugin for ControlledUsagePlugin {
+        async fn login_start(
+            &self,
+            _: Uuid,
+            _: AccountBridgeConnector,
+        ) -> Result<AccountBridgePluginChallenge, AccountBridgePluginError> {
+            Err(AccountBridgePluginError::Unavailable)
+        }
+        async fn login_poll(
+            &self,
+            _: Uuid,
+        ) -> Result<AccountBridgePluginPoll, AccountBridgePluginError> {
+            Err(AccountBridgePluginError::Unavailable)
+        }
+        async fn login_cancel(&self, _: Uuid) -> Result<(), AccountBridgePluginError> {
+            Ok(())
+        }
+        async fn refresh(
+            &self,
+            _: Uuid,
+            _: AccountBridgeConnector,
+            _: u64,
+            _: &SecretBytes,
+        ) -> Result<AccountBridgePluginRefreshed, AccountBridgePluginError> {
+            Err(AccountBridgePluginError::Unavailable)
+        }
+        async fn fetch_models(
+            &self,
+            _: Uuid,
+            _: AccountBridgeConnector,
+            _: u64,
+            _: &SecretBytes,
+        ) -> Result<Vec<AccountBridgeFetchedModel>, AccountBridgePluginError> {
+            Ok(Vec::new())
+        }
+        async fn fetch_usage(
+            &self,
+            _: Uuid,
+            _: AccountBridgeConnector,
+            _: u64,
+            _: &SecretBytes,
+        ) -> Result<serde_json::Map<String, serde_json::Value>, AccountBridgePluginError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            self.result.lock().unwrap().clone()
+        }
+        async fn revoke(
+            &self,
+            _: Uuid,
+            _: AccountBridgeConnector,
+            _: &SecretBytes,
+        ) -> AccountBridgeRemoteRevocation {
+            AccountBridgeRemoteRevocation::NotAttempted
+        }
+    }
+
+    async fn seed_ready_openai_conn(
+        authority: &FakeAuthority,
+        owner: &AuthContext,
+    ) -> AccountBridgeConnectionRecord {
+        let permit = authority
+            .begin_login_attempt(owner, AccountBridgeConnector::Openai, None)
+            .await
+            .unwrap();
+        let token_set = SecretBytes::new(br#"{"access":"tok"}"#.to_vec());
+        authority
+            .complete_login_attempt(
+                owner,
+                permit,
+                AccountBridgeLoginCompletion {
+                    connection_name: "OpenAI",
+                    account_id: "acct-sync",
+                    token_set: &token_set,
+                    expires_at: 4_102_444_800,
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn usage_singleflight_coalesces_available_unknown_and_error_without_lost_wakeup() {
+        let owner = auth("alice", &[Role::User], 7);
+        let cases = [
+            (
+                Ok(serde_json::json!({
+                    "supported": true,
+                    "state": "available",
+                    "remainingPercent": 50
+                })
+                .as_object()
+                .unwrap()
+                .clone()),
+                "available",
+            ),
+            (
+                Ok(serde_json::json!({
+                    "supported": true,
+                    "state": "unknown",
+                    "windows": [{ "name": "five_hour", "remainingPercent": 50 }]
+                })
+                .as_object()
+                .unwrap()
+                .clone()),
+                "unknown",
+            ),
+            (Err(AccountBridgePluginError::Unavailable), "error"),
+        ];
+        for (plugin_result, kind) in cases {
+            let authority = Arc::new(FakeAuthority::new());
+            let plugin = Arc::new(ControlledUsagePlugin {
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                result: Mutex::new(plugin_result),
+            });
+            let browser = Arc::new(FakeBrowser {
+                fail: false,
+                opened: Mutex::new(Vec::new()),
+            });
+            let coord = Arc::new(AccountBridgeCoordinator::new(
+                authority.clone(),
+                plugin.clone(),
+                browser,
+            ));
+            let conn = seed_ready_openai_conn(&authority, &owner).await;
+            let c1 = coord.clone();
+            let c2 = coord.clone();
+            let o1 = owner.clone();
+            let o2 = owner.clone();
+            let id1 = conn.id.to_string();
+            let id2 = conn.id.to_string();
+            let entered = plugin.entered.notified();
+            let h1 = tokio::spawn(async move {
+                c1.get_usage_summary(&o1, GetAccountBridgeUsageSummary { connection_id: id1 })
+                    .await
+            });
+            entered.await;
+            let h2 = tokio::spawn(async move {
+                c2.get_usage_summary(&o2, GetAccountBridgeUsageSummary { connection_id: id2 })
+                    .await
+            });
+            tokio::task::yield_now().await;
+            plugin.release.notify_waiters();
+            let (r1, r2) = tokio::time::timeout(Duration::from_secs(3), async {
+                (h1.await.unwrap(), h2.await.unwrap())
+            })
+            .await
+            .expect("followers must not hang");
+            assert_eq!(
+                plugin.calls.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "kind={kind}"
+            );
+            match kind {
+                "available" => {
+                    assert_eq!(r1.unwrap().state, AccountBridgeUsageState::Available);
+                    assert_eq!(r2.unwrap().state, AccountBridgeUsageState::Available);
+                }
+                "unknown" => {
+                    assert_eq!(r1.unwrap().state, AccountBridgeUsageState::Unknown);
+                    assert_eq!(r2.unwrap().state, AccountBridgeUsageState::Unknown);
+                }
+                _ => {
+                    assert!(r1.is_err());
+                    assert!(r2.is_err());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_singleflight_cancel_wakes_follower_and_invalidation_discards_inflight() {
+        let owner = auth("alice", &[Role::User], 7);
+        // 1) Leader cancellation wakes follower with DependencyUnavailable.
+        let authority = Arc::new(FakeAuthority::new());
+        let plugin = Arc::new(ControlledUsagePlugin {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            result: Mutex::new(Ok(serde_json::json!({
+                "supported": true,
+                "state": "available"
+            })
+            .as_object()
+            .unwrap()
+            .clone())),
+        });
+        let browser = Arc::new(FakeBrowser {
+            fail: false,
+            opened: Mutex::new(Vec::new()),
+        });
+        let coord = Arc::new(AccountBridgeCoordinator::new(
+            authority.clone(),
+            plugin.clone(),
+            browser,
+        ));
+        let conn = seed_ready_openai_conn(&authority, &owner).await;
+        let c1 = coord.clone();
+        let c2 = coord.clone();
+        let o1 = owner.clone();
+        let o2 = owner.clone();
+        let id1 = conn.id.to_string();
+        let id2 = conn.id.to_string();
+        let entered = plugin.entered.notified();
+        let h1 = tokio::spawn(async move {
+            c1.get_usage_summary(&o1, GetAccountBridgeUsageSummary { connection_id: id1 })
+                .await
+        });
+        entered.await;
+        let h2 = tokio::spawn(async move {
+            c2.get_usage_summary(&o2, GetAccountBridgeUsageSummary { connection_id: id2 })
+                .await
+        });
+        tokio::task::yield_now().await;
+        h1.abort();
+        let _ = h1.await;
+        let r2 = tokio::time::timeout(Duration::from_secs(3), h2)
+            .await
+            .expect("follower must wake on leader abort")
+            .unwrap();
+        assert_eq!(r2, Err(unavailable()));
+
+        // 2) Invalidation while plugin fetch is in flight discards result and skips cache write.
+        let entered2 = plugin.entered.notified();
+        let c3 = coord.clone();
+        let o3 = owner.clone();
+        let id3 = conn.id.to_string();
+        let h3 = tokio::spawn(async move {
+            c3.get_usage_summary(&o3, GetAccountBridgeUsageSummary { connection_id: id3 })
+                .await
+        });
+        entered2.await;
+        coord.invalidate_usage_cache(conn.id);
+        plugin.release.notify_waiters();
+        let r3 = tokio::time::timeout(Duration::from_secs(3), h3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r3, Err(unavailable()));
+        assert!(coord.usage_cache.lock().unwrap().entries.is_empty());
+
+        // 3) Invalidation during load_ready_credentials aborts before plugin.fetch_usage and skips cache write.
+        let plugin_calls_before = plugin.calls.load(std::sync::atomic::Ordering::SeqCst);
+        let load_gate = Arc::new(AsyncGate {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        authority.state.lock().unwrap().load_ready_gate = Some(load_gate.clone());
+        let load_entered = load_gate.entered.notified();
+        let c4 = coord.clone();
+        let o4 = owner.clone();
+        let id4 = conn.id.to_string();
+        let h4 = tokio::spawn(async move {
+            c4.get_usage_summary(&o4, GetAccountBridgeUsageSummary { connection_id: id4 })
+                .await
+        });
+        load_entered.await;
+        coord.invalidate_usage_cache(conn.id);
+        load_gate.release.notify_waiters();
+        let r4 = tokio::time::timeout(Duration::from_secs(3), h4)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r4, Err(unavailable()));
+        assert_eq!(
+            plugin.calls.load(std::sync::atomic::Ordering::SeqCst),
+            plugin_calls_before,
+            "stale credentials loaded across invalidation must never reach plugin.fetch_usage"
+        );
+        assert!(coord.usage_cache.lock().unwrap().entries.is_empty());
     }
 }

@@ -86,6 +86,19 @@ impl AccountBridgeConnector {
             _ => None,
         }
     }
+
+    /// Deterministically project this connector to its closed presentation vendor brand.
+    #[must_use]
+    pub const fn vendor_brand(self) -> crate::vendor_brand::ModelVendorBrand {
+        match self {
+            Self::Openai => crate::vendor_brand::ModelVendorBrand::OpenAi,
+            Self::Anthropic => crate::vendor_brand::ModelVendorBrand::Anthropic,
+            Self::Xai => crate::vendor_brand::ModelVendorBrand::Xai,
+            Self::Qwen => crate::vendor_brand::ModelVendorBrand::Qwen,
+            Self::Kimi => crate::vendor_brand::ModelVendorBrand::Moonshot,
+            Self::Zai => crate::vendor_brand::ModelVendorBrand::Zhipu,
+        }
+    }
 }
 
 /// Authoritative persisted state of one account bridge connection.
@@ -919,6 +932,12 @@ pub struct AccountBridgeModelCatalogEntry {
     pub retired: bool,
     /// True iff `!retired` and the owning connection is enabled, `ready`, and aligned with the current actor generation.
     pub enabled: bool,
+    /// Declared selectable thinking effort levels (`None` in Phase 1; serialized as `null`).
+    pub supported_thinking_efforts: Option<Vec<crate::thinking_effort::ThinkingEffort>>,
+    /// Optional default thinking effort level (`None` in Phase 1; serialized as `null`).
+    pub default_thinking_effort: Option<crate::thinking_effort::ThinkingEffort>,
+    /// Presentation-only vendor brand derived from `connector` (serialized as `null` when unknown).
+    pub vendor_brand: Option<crate::vendor_brand::ModelVendorBrand>,
 }
 
 impl AccountBridgeModelCatalogEntry {
@@ -939,6 +958,10 @@ impl AccountBridgeModelCatalogEntry {
                 .and_then(|rest| rest.strip_prefix(self.connection_id.as_str()))
                 .and_then(|rest| rest.strip_prefix(':'))
                 == Some(self.model.as_str())
+            && crate::thinking_effort::ThinkingEffort::is_valid_effort_config(
+                self.supported_thinking_efforts.as_deref(),
+                self.default_thinking_effort,
+            )
     }
 }
 
@@ -959,6 +982,12 @@ impl<'de> Deserialize<'de> for AccountBridgeModelCatalogEntry {
             image_input: Option<bool>,
             retired: bool,
             enabled: bool,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            supported_thinking_efforts: Option<Vec<crate::thinking_effort::ThinkingEffort>>,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            default_thinking_effort: Option<crate::thinking_effort::ThinkingEffort>,
+            #[serde(deserialize_with = "deserialize_required_option")]
+            vendor_brand: Option<crate::vendor_brand::ModelVendorBrand>,
         }
         let wire = Wire::deserialize(deserializer)?;
         let value = Self {
@@ -973,6 +1002,9 @@ impl<'de> Deserialize<'de> for AccountBridgeModelCatalogEntry {
             image_input: wire.image_input,
             retired: wire.retired,
             enabled: wire.enabled,
+            supported_thinking_efforts: wire.supported_thinking_efforts,
+            default_thinking_effort: wire.default_thinking_effort,
+            vendor_brand: wire.vendor_brand,
         };
         if !value.is_valid() {
             return Err(serde::de::Error::custom(
@@ -1037,6 +1069,450 @@ impl<'de> Deserialize<'de> for AccountBridgeModelCatalogPage {
         }
         Ok(value)
     }
+}
+
+/// Maximum serialized response bytes for one read-only account bridge usage summary (`Gap #6`).
+pub const MAX_ACCOUNT_BRIDGE_USAGE_SUMMARY_RESPONSE_BYTES: usize = 64 * 1024;
+/// Fixed schema version for [`AccountBridgeUsageSummaryResponse`].
+pub const ACCOUNT_BRIDGE_USAGE_SUMMARY_SCHEMA_VERSION: u32 = 1;
+/// Maximum quota windows retained in one usage summary response.
+pub const MAX_USAGE_SUMMARY_WINDOWS: usize = 32;
+/// Maximum UTF-8 bytes in a usage window label.
+pub const MAX_USAGE_SUMMARY_LABEL_BYTES: usize = 128;
+/// Maximum UTF-8 bytes in a canonical decimal `limit`/`used` string.
+pub const MAX_USAGE_SUMMARY_DECIMAL_BYTES: usize = 32;
+/// Maximum UTF-8 bytes in a usage summary reason code.
+pub const MAX_USAGE_SUMMARY_REASON_BYTES: usize = 64;
+
+/// Request payload for `GET /api/me/account-bridge-connections/{connection_id}/usage-summary`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetAccountBridgeUsageSummary {
+    /// Canonical lowercase UUID of an actor-owned account bridge connection.
+    pub connection_id: String,
+}
+
+impl GetAccountBridgeUsageSummary {
+    /// Validate that `connection_id` is a canonical lowercase UUID.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        canonical_uuid(&self.connection_id)
+    }
+}
+
+impl<'de> Deserialize<'de> for GetAccountBridgeUsageSummary {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Wire {
+            connection_id: String,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let value = Self {
+            connection_id: wire.connection_id,
+        };
+        if !value.is_valid() {
+            return Err(serde::de::Error::custom(
+                "invalid_account_bridge_usage_summary_request",
+            ));
+        }
+        Ok(value)
+    }
+}
+
+/// Closed availability state projected from a read-only account bridge usage report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountBridgeUsageState {
+    /// Usage data is available and within quota.
+    Available,
+    /// Account is temporarily cooling down / rate-limited.
+    Cooldown,
+    /// Quota window is exhausted.
+    Exhausted,
+    /// Usage status could not be determined (e.g., refresh required).
+    Unknown,
+    /// Connector does not support usage reporting.
+    Unsupported,
+}
+
+/// One normalized quota window in [`AccountBridgeUsageSummaryResponse`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccountBridgeUsageWindow {
+    /// Provider-supplied window label (`1..=128` UTF-8 bytes, trimmed, no control chars).
+    pub label: String,
+    /// Optional canonical decimal limit (`<= 32` bytes, no trailing zeros or exponent).
+    pub limit_decimal: Option<String>,
+    /// Optional canonical decimal usage (`<= 32` bytes, no trailing zeros or exponent).
+    pub used_decimal: Option<String>,
+    /// Remaining ratio in basis points (`0..=10_000`).
+    pub remaining_bps: Option<u32>,
+    /// Optional RFC3339 reset timestamp.
+    pub resets_at: Option<String>,
+}
+
+impl AccountBridgeUsageWindow {
+    /// Verify closed invariants for one projected usage window.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        bounded_text(&self.label, MAX_USAGE_SUMMARY_LABEL_BYTES)
+            && self
+                .limit_decimal
+                .as_deref()
+                .is_none_or(valid_canonical_decimal)
+            && self
+                .used_decimal
+                .as_deref()
+                .is_none_or(valid_canonical_decimal)
+            && self.remaining_bps.is_none_or(|bps| bps <= 10_000)
+            && self.resets_at.as_deref().is_none_or(valid_rfc3339)
+    }
+}
+
+/// Read-only account bridge usage summary projection (never mutates tokens or triggers refresh).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccountBridgeUsageSummaryResponse {
+    /// Fixed schema version (`1`).
+    pub schema_version: u32,
+    /// Owning connection UUID.
+    pub connection_id: String,
+    /// Connector identifier.
+    pub connector: AccountBridgeConnector,
+    /// Closed usage projection state.
+    pub state: AccountBridgeUsageState,
+    /// Optional closed diagnostic code (e.g., `credential_refresh_required`).
+    pub reason_code: Option<String>,
+    /// Overall remaining ratio in basis points (`0..=10_000`).
+    pub remaining_bps: Option<u32>,
+    /// Label of the most constrained window, if reported.
+    pub limiting_window_label: Option<String>,
+    /// Optional RFC3339 reset timestamp.
+    pub resets_at: Option<String>,
+    /// Bounded list of projected windows (`<= 32`).
+    pub windows: Vec<AccountBridgeUsageWindow>,
+    /// Host-injected RFC3339 observation timestamp.
+    pub observed_at: String,
+}
+
+impl AccountBridgeUsageSummaryResponse {
+    /// Verify closed invariants before emitting or accepting a usage summary response.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.schema_version == ACCOUNT_BRIDGE_USAGE_SUMMARY_SCHEMA_VERSION
+            && canonical_uuid(&self.connection_id)
+            && self
+                .reason_code
+                .as_deref()
+                .is_none_or(|code| bounded_text(code, MAX_USAGE_SUMMARY_REASON_BYTES))
+            && self.remaining_bps.is_none_or(|bps| bps <= 10_000)
+            && self
+                .limiting_window_label
+                .as_deref()
+                .is_none_or(|label| bounded_text(label, MAX_USAGE_SUMMARY_LABEL_BYTES))
+            && self.resets_at.as_deref().is_none_or(valid_rfc3339)
+            && self.windows.len() <= MAX_USAGE_SUMMARY_WINDOWS
+            && self.windows.iter().all(AccountBridgeUsageWindow::is_valid)
+            && valid_rfc3339(&self.observed_at)
+    }
+
+    /// Construct an `unsupported` response with empty windows and host timestamp.
+    #[must_use]
+    pub fn unsupported(
+        connection_id: String,
+        connector: AccountBridgeConnector,
+        observed_at: String,
+    ) -> Self {
+        Self {
+            schema_version: ACCOUNT_BRIDGE_USAGE_SUMMARY_SCHEMA_VERSION,
+            connection_id,
+            connector,
+            state: AccountBridgeUsageState::Unsupported,
+            reason_code: None,
+            remaining_bps: None,
+            limiting_window_label: None,
+            resets_at: None,
+            windows: Vec::new(),
+            observed_at,
+        }
+    }
+
+    /// Construct an `unknown` response with a closed reason code and empty windows.
+    #[must_use]
+    pub fn unknown(
+        connection_id: String,
+        connector: AccountBridgeConnector,
+        reason_code: &str,
+        observed_at: String,
+    ) -> Self {
+        Self {
+            schema_version: ACCOUNT_BRIDGE_USAGE_SUMMARY_SCHEMA_VERSION,
+            connection_id,
+            connector,
+            state: AccountBridgeUsageState::Unknown,
+            reason_code: Some(reason_code.to_owned()),
+            remaining_bps: None,
+            limiting_window_label: None,
+            resets_at: None,
+            windows: Vec::new(),
+            observed_at,
+        }
+    }
+}
+
+/// Leniently parse raw plugin `usage_result.usage` JSON (`*float64` semantics, ignoring extra fields
+/// such as `usedPercent`) into a validated [`AccountBridgeUsageSummaryResponse`].
+pub fn parse_account_bridge_usage_payload(
+    raw: &serde_json::Map<String, serde_json::Value>,
+    connection_id: String,
+    connector: AccountBridgeConnector,
+    observed_at: String,
+) -> Result<AccountBridgeUsageSummaryResponse, &'static str> {
+    if !canonical_uuid(&connection_id) || !valid_rfc3339(&observed_at) {
+        return Err("invalid_usage_envelope");
+    }
+    if raw.get("supported").and_then(serde_json::Value::as_bool) == Some(false) {
+        return Ok(AccountBridgeUsageSummaryResponse::unsupported(
+            connection_id,
+            connector,
+            observed_at,
+        ));
+    }
+    let state = match raw.get("state").and_then(serde_json::Value::as_str) {
+        Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "available" | "ok" | "active" => AccountBridgeUsageState::Available,
+            "cooldown" | "rate_limited" => AccountBridgeUsageState::Cooldown,
+            "exhausted" | "limit_reached" => AccountBridgeUsageState::Exhausted,
+            "unsupported" => AccountBridgeUsageState::Unsupported,
+            _ => AccountBridgeUsageState::Unknown,
+        },
+        None => AccountBridgeUsageState::Unknown,
+    };
+    let remaining_bps = parse_remaining_bps(raw.get("remainingPercent"))?;
+    let limiting_window_label = raw
+        .get("limitingWindowLabel")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| bounded_text(s, MAX_USAGE_SUMMARY_LABEL_BYTES))
+        .map(str::to_owned);
+    let resets_at = raw
+        .get("resetsAt")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| valid_rfc3339(s))
+        .map(str::to_owned);
+    let mut windows = Vec::new();
+    if let Some(items) = raw.get("windows").and_then(serde_json::Value::as_array) {
+        if items.len() > MAX_USAGE_SUMMARY_WINDOWS {
+            return Err("too_many_usage_windows");
+        }
+        for item in items {
+            let Some(obj) = item.as_object() else {
+                return Err("invalid_usage_window");
+            };
+            let label = obj
+                .get("name")
+                .or_else(|| obj.get("label"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| bounded_text(s, MAX_USAGE_SUMMARY_LABEL_BYTES))
+                .ok_or("invalid_usage_window_label")?
+                .to_owned();
+            let window_remaining_bps = match parse_remaining_bps(obj.get("remainingPercent"))? {
+                Some(bps) => Some(bps),
+                None => parse_used_to_remaining_bps(obj.get("usedPercent"))?,
+            };
+            let limit_decimal = parse_canonical_decimal_value(obj.get("limit"))?;
+            let used_decimal = parse_canonical_decimal_value(obj.get("used"))?;
+            let window_resets_at = obj
+                .get("resetsAt")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| valid_rfc3339(s))
+                .map(str::to_owned);
+            windows.push(AccountBridgeUsageWindow {
+                label,
+                limit_decimal,
+                used_decimal,
+                remaining_bps: window_remaining_bps,
+                resets_at: window_resets_at,
+            });
+        }
+    }
+    let response = AccountBridgeUsageSummaryResponse {
+        schema_version: ACCOUNT_BRIDGE_USAGE_SUMMARY_SCHEMA_VERSION,
+        connection_id,
+        connector,
+        state,
+        reason_code: None,
+        remaining_bps,
+        limiting_window_label,
+        resets_at,
+        windows,
+        observed_at,
+    };
+    if !response.is_valid() {
+        return Err("invalid_usage_summary");
+    }
+    Ok(response)
+}
+
+fn parse_non_negative_finite_f64(
+    value: Option<&serde_json::Value>,
+) -> Result<Option<f64>, &'static str> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v.as_f64().ok_or("invalid_usage_number")?;
+            if !n.is_finite() || n < 0.0 {
+                return Err("invalid_usage_number");
+            }
+            Ok(Some(n))
+        }
+    }
+}
+
+fn parse_remaining_bps(value: Option<&serde_json::Value>) -> Result<Option<u32>, &'static str> {
+    let Some(pct) = parse_non_negative_finite_f64(value)? else {
+        return Ok(None);
+    };
+    Ok(Some((pct * 100.0).round().clamp(0.0, 10_000.0) as u32))
+}
+
+fn parse_used_to_remaining_bps(
+    value: Option<&serde_json::Value>,
+) -> Result<Option<u32>, &'static str> {
+    let Some(used) = parse_non_negative_finite_f64(value)? else {
+        return Ok(None);
+    };
+    let remaining = (100.0 - used).clamp(0.0, 100.0);
+    Ok(Some((remaining * 100.0).round().clamp(0.0, 10_000.0) as u32))
+}
+
+fn parse_canonical_decimal_value(
+    value: Option<&serde_json::Value>,
+) -> Result<Option<String>, &'static str> {
+    let formatted = match value {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::Number(num)) => {
+            if let Some(u) = num.as_u64() {
+                u.to_string()
+            } else if let Some(i) = num.as_i64() {
+                if i < 0 {
+                    return Err("invalid_usage_number");
+                }
+                i.to_string()
+            } else {
+                let n = num.as_f64().ok_or("invalid_usage_number")?;
+                if !n.is_finite() || n < 0.0 {
+                    return Err("invalid_usage_number");
+                }
+                if n == 0.0 {
+                    "0".to_owned()
+                } else {
+                    expand_non_negative_f64_decimal(n)?
+                }
+            }
+        }
+        Some(_) => return Err("invalid_usage_number"),
+    };
+    if !valid_canonical_decimal(&formatted) {
+        return Err("invalid_usage_decimal");
+    }
+    Ok(Some(formatted))
+}
+
+fn expand_non_negative_f64_decimal(n: f64) -> Result<String, &'static str> {
+    let sci = format!("{n:e}");
+    let (mantissa, exp_str) = sci.split_once('e').ok_or("invalid_usage_decimal")?;
+    let exp: i32 = exp_str.parse().map_err(|_| "invalid_usage_decimal")?;
+    if exp.saturating_abs() > MAX_USAGE_SUMMARY_DECIMAL_BYTES as i32 {
+        return Err("invalid_usage_decimal");
+    }
+    let mut digits = String::with_capacity(mantissa.len());
+    for ch in mantissa.chars() {
+        if ch != '.' {
+            digits.push(ch);
+        }
+    }
+    while digits.ends_with('0') {
+        digits.pop();
+    }
+    if digits.is_empty() {
+        return Ok("0".to_owned());
+    }
+    let decimal_pos = 1_i32.checked_add(exp).ok_or("invalid_usage_decimal")?;
+    if decimal_pos <= 0 {
+        let leading_zeros = usize::try_from(-decimal_pos).map_err(|_| "invalid_usage_decimal")?;
+        if 2_usize
+            .saturating_add(leading_zeros)
+            .saturating_add(digits.len())
+            > MAX_USAGE_SUMMARY_DECIMAL_BYTES
+        {
+            return Err("invalid_usage_decimal");
+        }
+        let mut out = String::with_capacity(2 + leading_zeros + digits.len());
+        out.push_str("0.");
+        for _ in 0..leading_zeros {
+            out.push('0');
+        }
+        out.push_str(&digits);
+        Ok(out)
+    } else {
+        let split = usize::try_from(decimal_pos).map_err(|_| "invalid_usage_decimal")?;
+        if split >= digits.len() {
+            let trailing_zeros = split - digits.len();
+            if digits.len().saturating_add(trailing_zeros) > MAX_USAGE_SUMMARY_DECIMAL_BYTES {
+                return Err("invalid_usage_decimal");
+            }
+            let mut out = String::with_capacity(digits.len() + trailing_zeros);
+            out.push_str(&digits);
+            for _ in 0..trailing_zeros {
+                out.push('0');
+            }
+            Ok(out)
+        } else {
+            if digits.len().saturating_add(1) > MAX_USAGE_SUMMARY_DECIMAL_BYTES {
+                return Err("invalid_usage_decimal");
+            }
+            let mut out = String::with_capacity(digits.len() + 1);
+            out.push_str(&digits[..split]);
+            out.push('.');
+            out.push_str(&digits[split..]);
+            Ok(out)
+        }
+    }
+}
+
+fn valid_canonical_decimal(s: &str) -> bool {
+    if s.is_empty() || s.len() > MAX_USAGE_SUMMARY_DECIMAL_BYTES {
+        return false;
+    }
+    let Some((int_part, frac_opt)) = s
+        .split_once('.')
+        .map_or(Some((s, None)), |(a, b)| Some((a, Some(b))))
+    else {
+        return false;
+    };
+    if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if int_part.len() > 1 && int_part.starts_with('0') {
+        return false;
+    }
+    match frac_opt {
+        None => true,
+        Some(frac) => {
+            !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()) && !frac.ends_with('0')
+        }
+    }
+}
+
+fn valid_rfc3339(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).is_ok()
 }
 
 /// Encode a `model_id`'s UTF-8 bytes as lowercase hexadecimal cursor text.
@@ -1332,12 +1808,42 @@ mod tests {
             image_input: None,
             retired: false,
             enabled: true,
+            supported_thinking_efforts: None,
+            default_thinking_effort: None,
+            vendor_brand: Some(AccountBridgeConnector::Openai.vendor_brand()),
         };
         let wire = serde_json::to_value(&entry).unwrap();
         assert_eq!(wire["imageInput"], serde_json::Value::Null);
+        assert_eq!(wire["supportedThinkingEfforts"], serde_json::Value::Null);
+        assert_eq!(wire["defaultThinkingEffort"], serde_json::Value::Null);
+        assert_eq!(wire["vendorBrand"], json!("openai"));
         assert_eq!(
             serde_json::from_value::<AccountBridgeModelCatalogEntry>(wire.clone()).unwrap(),
             entry
+        );
+        assert_eq!(
+            AccountBridgeConnector::Openai.vendor_brand(),
+            crate::vendor_brand::ModelVendorBrand::OpenAi
+        );
+        assert_eq!(
+            AccountBridgeConnector::Anthropic.vendor_brand(),
+            crate::vendor_brand::ModelVendorBrand::Anthropic
+        );
+        assert_eq!(
+            AccountBridgeConnector::Xai.vendor_brand(),
+            crate::vendor_brand::ModelVendorBrand::Xai
+        );
+        assert_eq!(
+            AccountBridgeConnector::Qwen.vendor_brand(),
+            crate::vendor_brand::ModelVendorBrand::Qwen
+        );
+        assert_eq!(
+            AccountBridgeConnector::Kimi.vendor_brand(),
+            crate::vendor_brand::ModelVendorBrand::Moonshot
+        );
+        assert_eq!(
+            AccountBridgeConnector::Zai.vendor_brand(),
+            crate::vendor_brand::ModelVendorBrand::Zhipu
         );
 
         let mut retired_enabled = wire;
@@ -1390,6 +1896,158 @@ mod tests {
                 "remoteRevocation": "failed"
             }))
             .is_err()
+        );
+    }
+
+    #[test]
+    fn usage_summary_parser_handles_go_plugin_payload_and_rejects_invalid_floats() {
+        let raw = json!({
+            "supported": true,
+            "state": "available",
+            "remainingPercent": 72.346,
+            "limitingWindowLabel": "five_hour",
+            "resetsAt": "2026-12-30T16:00:00Z",
+            "windows": [
+                {
+                    "name": "five_hour",
+                    "remainingPercent": 72.346,
+                    "usedPercent": 27.654,
+                    "limit": 100.0,
+                    "used": 27.65,
+                    "resetsAt": "2026-12-30T16:00:00Z"
+                },
+                {
+                    "name": "fixture-window",
+                    "usedPercent": 12
+                }
+            ]
+        });
+        let parsed = parse_account_bridge_usage_payload(
+            raw.as_object().unwrap(),
+            CONN_ID.to_owned(),
+            AccountBridgeConnector::Anthropic,
+            "2026-12-30T15:00:00Z".to_owned(),
+        )
+        .unwrap();
+        assert_eq!(parsed.state, AccountBridgeUsageState::Available);
+        assert_eq!(parsed.remaining_bps, Some(7235));
+        assert_eq!(parsed.windows.len(), 2);
+        assert_eq!(parsed.windows[0].limit_decimal.as_deref(), Some("100"));
+        assert_eq!(parsed.windows[0].used_decimal.as_deref(), Some("27.65"));
+        assert_eq!(parsed.windows[0].remaining_bps, Some(7235));
+        assert_eq!(parsed.windows[1].remaining_bps, Some(8800));
+        let wire = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(
+            serde_json::from_value::<AccountBridgeUsageSummaryResponse>(wire).unwrap(),
+            parsed
+        );
+
+        let unsupported = parse_account_bridge_usage_payload(
+            json!({"supported": false, "windows": []})
+                .as_object()
+                .unwrap(),
+            CONN_ID.to_owned(),
+            AccountBridgeConnector::Qwen,
+            "2026-12-30T15:00:00Z".to_owned(),
+        )
+        .unwrap();
+        assert_eq!(unsupported.state, AccountBridgeUsageState::Unsupported);
+        assert!(unsupported.windows.is_empty());
+
+        assert!(
+            parse_account_bridge_usage_payload(
+                json!({"remainingPercent": -1.0}).as_object().unwrap(),
+                CONN_ID.to_owned(),
+                AccountBridgeConnector::Openai,
+                "2026-12-30T15:00:00Z".to_owned(),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_account_bridge_usage_payload(
+                json!({"windows": [{"name": "w", "limit": -5}]})
+                    .as_object()
+                    .unwrap(),
+                CONN_ID.to_owned(),
+                AccountBridgeConnector::Openai,
+                "2026-12-30T15:00:00Z".to_owned(),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn usage_summary_never_upgrades_unknown_missing_null_or_unrecognized_state() {
+        let windows = json!([{ "name": "five_hour", "remainingPercent": 80 }]);
+        for raw in [
+            json!({ "supported": true, "state": "unknown", "remainingPercent": 80, "windows": windows }),
+            json!({ "supported": true, "state": null, "remainingPercent": 80, "windows": windows }),
+            json!({ "supported": true, "remainingPercent": 80, "windows": windows }),
+            json!({ "supported": true, "state": "weird", "remainingPercent": 80, "windows": windows }),
+        ] {
+            let parsed = parse_account_bridge_usage_payload(
+                raw.as_object().unwrap(),
+                CONN_ID.to_owned(),
+                AccountBridgeConnector::Openai,
+                "2026-12-30T15:00:00Z".to_owned(),
+            )
+            .unwrap();
+            assert_eq!(parsed.state, AccountBridgeUsageState::Unknown, "{raw}");
+            assert_eq!(parsed.remaining_bps, Some(8000));
+            assert_eq!(parsed.windows.len(), 1);
+        }
+
+        let exhausted = parse_account_bridge_usage_payload(
+            json!({ "supported": true, "state": "exhausted", "remainingPercent": 10 })
+                .as_object()
+                .unwrap(),
+            CONN_ID.to_owned(),
+            AccountBridgeConnector::Anthropic,
+            "2026-12-30T15:00:00Z".to_owned(),
+        )
+        .unwrap();
+        assert_eq!(exhausted.state, AccountBridgeUsageState::Exhausted);
+
+        let cooldown = parse_account_bridge_usage_payload(
+            json!({ "supported": true, "state": "cooldown" })
+                .as_object()
+                .unwrap(),
+            CONN_ID.to_owned(),
+            AccountBridgeConnector::Anthropic,
+            "2026-12-30T15:00:00Z".to_owned(),
+        )
+        .unwrap();
+        assert_eq!(cooldown.state, AccountBridgeUsageState::Cooldown);
+    }
+
+    #[test]
+    fn usage_summary_canonical_decimal_preserves_precision_and_bounds() {
+        let cases = [
+            (json!(0.0000004), "0.0000004"),
+            (json!(1.23456789), "1.23456789"),
+            (json!(9_007_199_254_740_993_u64), "9007199254740993"),
+            (json!(100.0), "100"),
+            (json!(0.0), "0"),
+            (json!(-0.0), "0"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                parse_canonical_decimal_value(Some(&input)).unwrap(),
+                Some(expected.to_owned()),
+                "input={input}"
+            );
+        }
+        assert_eq!(
+            parse_canonical_decimal_value(Some(&json!(1e-35))),
+            Err("invalid_usage_decimal")
+        );
+        assert_eq!(
+            parse_canonical_decimal_value(Some(&json!(1e35))),
+            Err("invalid_usage_decimal")
+        );
+        assert_eq!(
+            parse_canonical_decimal_value(Some(&json!(-1))),
+            Err("invalid_usage_number")
         );
     }
 }

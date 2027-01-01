@@ -843,7 +843,8 @@ async fn assemble_with_automation(
             tenant.clone(),
             SecretBytes::new(audit_key.to_vec()),
         )
-        .map_err(|_| fail("model_connections"))?,
+        .map_err(|_| fail("model_connections"))?
+        .with_probe_dialer(SafeDialer::new(default_egress())),
     );
     let thread_history_authority = Arc::new(
         PostgresThreadHistoryAuthority::new(pool.clone(), deployment.clone(), tenant.clone())

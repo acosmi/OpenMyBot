@@ -16,7 +16,7 @@ use crate::icons::Icon;
 use crate::preferences::provide_ui_preferences;
 use crate::primitives::{
     Button, ButtonSize, ButtonVariant, Dialog, DialogBody, DialogContent, DialogFooter, IconSize,
-    IconView, Sidebar, SidebarProvider, SidebarTrigger, use_sidebar,
+    IconView, Sidebar, SidebarProvider, SidebarTrigger, ToastClearControl, use_sidebar,
 };
 use crate::shell::AppSidebar;
 use crate::shell::app_sidebar::{AccountMenu, ShellAccount, use_shell_account};
@@ -495,6 +495,42 @@ fn RailShortcutsDialog() -> impl IntoView {
     }
 }
 
+/// Mount-scoped one-shot composer prefill used by expired approval Re-request actions (`D2`).
+/// Never auto-sends: fills the destination assistant's composer draft so the user confirms before sending.
+#[derive(Clone, Copy)]
+pub(crate) struct ComposerPrefillControl {
+    pending: RwSignal<Option<(String, String)>>,
+}
+
+impl ComposerPrefillControl {
+    pub(crate) fn provide() -> Self {
+        let control = Self {
+            pending: RwSignal::new(None),
+        };
+        provide_context(control);
+        control
+    }
+
+    pub(crate) fn request(self, bot_id: String, text: String) {
+        let _ = self.pending.try_set(Some((bot_id, text)));
+    }
+
+    pub(crate) fn has_for(self, bot_id: &str) -> bool {
+        self.pending
+            .with(|entry| entry.as_ref().is_some_and(|(id, _)| id == bot_id))
+    }
+
+    pub(crate) fn take_for(self, bot_id: &str) -> Option<String> {
+        let current = self.pending.try_get_untracked().flatten()?;
+        if current.0 == bot_id {
+            let _ = self.pending.try_set(None);
+            Some(current.1)
+        } else {
+            None
+        }
+    }
+}
+
 /// The mounted page's title for the top bar, as segments read left to right
 /// (for example the assistant, then the conversation).
 #[derive(Clone, Copy)]
@@ -528,6 +564,10 @@ pub fn AppLayout(children: Children) -> impl IntoView {
     crate::features::channels::thread_history_deletion::ThreadHistoryDeletionControl::provide();
     ShellAccount::provide();
     crate::features::channels::composer::model_preference::ModelPreferenceControl::provide();
+    crate::features::channels::composer::model_preference::ThinkingEffortControl::provide();
+    let toast_clear = ToastClearControl::provide();
+    ComposerPrefillControl::provide();
+    crate::features::settings::modal_shell::SettingsModalControl::provide();
     RailShortcutsControl::provide();
     OnboardingControl::provide();
     let login_gate = WorkspaceLoginGateControl::provide();
@@ -547,7 +587,7 @@ pub fn AppLayout(children: Children) -> impl IntoView {
     install_workbench_route_policy(controls, has_existing_bot_thread);
 
     let location = use_location();
-    install_gate_background_inert(login_gate, location.clone(), caps);
+    install_gate_background_inert(login_gate, location.clone(), caps, toast_clear);
     let workbench_route = Signal::derive(move || is_workbench_route(&location.pathname.get()));
     let collapsed = RwSignal::new(false);
     crate::shell::layout_widths::LayoutWidthsControl::provide(
@@ -628,46 +668,73 @@ fn install_gate_background_inert(
     login_gate: WorkspaceLoginGateControl,
     location: leptos_router::location::Location,
     caps: Option<crate::runtime_capabilities::RuntimeCapabilitiesDirectory>,
+    toast_clear: ToastClearControl,
 ) {
-    #[cfg(target_arch = "wasm32")]
+    let new_bot_modal = use_context::<crate::features::agents::NewBotModalControl>();
+    let rail_shortcuts = use_context::<RailShortcutsControl>();
+    let onboarding = use_context::<OnboardingControl>();
+    let local_confirmation = use_context::<crate::local_confirmation::LocalConfirmationControl>();
     if is_tauri_host() {
-        Effect::new(move |_| {
+        Effect::new(move |was_blocking: Option<bool>| {
             let blocking = login_gate
                 .current_state(&location.pathname.get(), caps)
                 .is_blocking();
-            let Some(document) = web_sys::window().and_then(|w| w.document()) else {
-                return;
-            };
-            if let Ok(Some(skip)) = document.query_selector(".ob-skip-link") {
-                if blocking {
-                    _ = skip.set_attribute("hidden", "");
-                } else {
-                    _ = skip.remove_attribute("hidden");
+            if blocking && was_blocking != Some(true) {
+                // H2: clear transient toasts and close competing overlays whenever the login gate blocks.
+                toast_clear.clear_all();
+                if let Some(modal) = new_bot_modal {
+                    modal.close();
+                }
+                if let Some(shortcuts) = rail_shortcuts {
+                    shortcuts.customize_open.try_set(false);
+                }
+                if let Some(guide) = onboarding {
+                    guide.dismiss();
+                }
+                if let Some(confirm) = local_confirmation {
+                    confirm.close();
                 }
             }
-            if let Ok(nodes) =
-                document.query_selector_all(".ob-icon-rail, .ob-sidebar-nav, .ob-workbench-body")
-            {
-                use wasm_bindgen::JsCast as _;
-                for idx in 0..nodes.length() {
-                    if let Some(el) = nodes
-                        .item(idx)
-                        .and_then(|node| node.dyn_into::<web_sys::Element>().ok())
-                    {
-                        if blocking {
-                            _ = el.set_attribute("inert", "");
-                            _ = el.set_attribute("aria-hidden", "true");
-                        } else {
-                            _ = el.remove_attribute("inert");
-                            _ = el.remove_attribute("aria-hidden");
+            #[cfg(target_arch = "wasm32")]
+            if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+                if let Ok(Some(skip)) = document.query_selector(".ob-skip-link") {
+                    if blocking {
+                        _ = skip.set_attribute("hidden", "");
+                    } else {
+                        _ = skip.remove_attribute("hidden");
+                    }
+                }
+                if let Ok(nodes) = document
+                    .query_selector_all(".ob-icon-rail, .ob-sidebar-nav, .ob-workbench-body")
+                {
+                    use wasm_bindgen::JsCast as _;
+                    for idx in 0..nodes.length() {
+                        if let Some(el) = nodes
+                            .item(idx)
+                            .and_then(|node| node.dyn_into::<web_sys::Element>().ok())
+                        {
+                            if blocking {
+                                _ = el.set_attribute("inert", "");
+                                _ = el.set_attribute("aria-hidden", "true");
+                            } else {
+                                _ = el.remove_attribute("inert");
+                                _ = el.remove_attribute("aria-hidden");
+                            }
                         }
                     }
                 }
             }
+            blocking
         });
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = (login_gate, location, caps);
+    let _ = (
+        toast_clear,
+        new_bot_modal,
+        rail_shortcuts,
+        onboarding,
+        local_confirmation,
+    );
 }
 
 /// Zone 1 primary function rail: fixed `/` anchor, 8-choose-6 customizable shortcuts,
@@ -804,6 +871,13 @@ fn IconRail() -> impl IntoView {
 #[component]
 fn ShellContext() -> impl IntoView {
     let title = expect_context::<ShellTitle>().0;
+    let location = use_location();
+    let hide_top_title = Signal::derive(move || {
+        matches!(
+            location.pathname.get().as_str(),
+            "/" | "/approvals" | "/agents" | "/skills"
+        )
+    });
     view! {
         <Title text=move || title.with(|segments| {
             if segments.is_empty() {
@@ -813,7 +887,9 @@ fn ShellContext() -> impl IntoView {
             }
         }) />
         <div class="ob-shell-identity">
-            <span class="ob-shell-breadcrumb">{move || title.get().join(" / ")}</span>
+            <Show when=move || !hide_top_title.get()>
+                <span class="ob-shell-breadcrumb">{move || title.get().join(" / ")}</span>
+            </Show>
         </div>
     }
 }

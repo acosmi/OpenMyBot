@@ -89,6 +89,7 @@ async fn durable_cancel_is_scoped_idempotent_and_poll_terminalizes_when_no_child
                             channel_id: ChannelId::new("channel-1"),
                         },
                         message: "please stop later".to_owned(),
+                        thinking_effort: None,
                     },
                 })
                 .await

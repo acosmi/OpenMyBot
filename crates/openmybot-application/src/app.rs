@@ -960,6 +960,16 @@ where
                     .await?,
                 ))
             }
+            AppCommand::GetAccountBridgeUsageSummary(input) => {
+                Ok(AppReply::AccountBridgeUsageSummary(
+                    crate::account_bridge::get_account_bridge_usage_summary(
+                        self.account_bridge.as_deref(),
+                        auth,
+                        input,
+                    )
+                    .await?,
+                ))
+            }
             AppCommand::GetNativeControlState { thread_id } => Ok(AppReply::NativeControlState(
                 crate::use_cases::native::get_native_control_state(
                     self.native_computer.as_deref(),
@@ -1659,6 +1669,23 @@ where
                         .map_err(crate::model_connections::ModelConnectionError::into_app_error)?,
                 ))
             }
+            AppCommand::TestModelConnection {
+                connection_id,
+                input,
+            } => {
+                crate::model_connections::require_model_connection_actor(auth)?;
+                if input.expected_revision <= 0 {
+                    return Err(AppError::MalformedPayload {
+                        field: "expectedRevision",
+                    });
+                }
+                Ok(AppReply::ModelConnectionProbe(
+                    self.model_connections
+                        .test_connection(auth, &connection_id, &input)
+                        .await
+                        .map_err(crate::model_connections::ModelConnectionError::into_app_error)?,
+                ))
+            }
             AppCommand::ListCredentials(request) => Ok(AppReply::Credentials(
                 crate::credential_admin::list_credentials(
                     self.credentials.as_ref(),
@@ -2237,6 +2264,7 @@ mod tests {
                 bot_id: BotId::new("bot-1"),
                 anchor: ThreadRunAnchor::DirectBot,
                 message: "hello".to_owned(),
+                thinking_effort: None,
             }),
             AppCommand::GetThreadHistory {
                 thread_id: ThreadId::new("550e8400-e29b-41d4-a716-446655440000"),
@@ -2594,6 +2622,7 @@ mod tests {
                 bot_id: BotId::new("bot-1"),
                 anchor: ThreadRunAnchor::DirectBot,
                 message: "hello".to_owned(),
+                thinking_effort: None,
             }),
         ));
         assert_eq!(
@@ -2746,7 +2775,8 @@ mod tests {
     fn unassembled_account_bridge_commands_return_503_dependency_unavailable() {
         use openmybot_contracts::account_bridge::{
             AccountBridgeConnector, AccountBridgeModelCatalogPageRequest, BeginAccountBridgeLogin,
-            DisconnectAccountBridgeConnection, RefreshAccountBridgeModelCatalog,
+            DisconnectAccountBridgeConnection, GetAccountBridgeUsageSummary,
+            RefreshAccountBridgeModelCatalog,
         };
         let service = OpenMyBotApplication::new(FakeChannelReader::empty());
         let id = "01234567-89ab-7def-8123-456789abcdef".to_owned();
@@ -2794,6 +2824,12 @@ mod tests {
                     AccountBridgeModelCatalogPageRequest::default(),
                 ),
                 "list_account_bridge_model_catalog",
+            ),
+            (
+                AppCommand::GetAccountBridgeUsageSummary(GetAccountBridgeUsageSummary {
+                    connection_id: "01234567-89ab-7def-8123-456789abcdef".to_owned(),
+                }),
+                "get_account_bridge_usage_summary",
             ),
         ];
         for (command, expected_op) in cases {

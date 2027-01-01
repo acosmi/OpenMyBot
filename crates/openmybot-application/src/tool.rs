@@ -1713,6 +1713,9 @@ fn approval_refusal(reason: &RefusalReason) -> (PolicyRuleId, &'static str) {
             PolicyRuleId::new("approval.human_denied"),
             "approval_denied",
         ),
+        RefusalReason::ApprovalExpired => {
+            (PolicyRuleId::new("approval.expired"), "approval_expired")
+        }
         RefusalReason::ApprovalMissing => {
             (PolicyRuleId::new("approval.missing"), "approval_missing")
         }
@@ -1875,7 +1878,9 @@ mod tests {
             self.trace.lock().unwrap().push("metadata");
             Ok(metadata(match self.approval {
                 ApprovalOutcome::NotRequired => ApprovalClass::NotRequired,
-                ApprovalOutcome::Granted(_) | ApprovalOutcome::Denied => ApprovalClass::EveryCall,
+                ApprovalOutcome::Granted(_)
+                | ApprovalOutcome::Denied
+                | ApprovalOutcome::Expired => ApprovalClass::EveryCall,
             }))
         }
 

@@ -151,6 +151,7 @@ async fn sdk_gateway_free_pool_eligible_tri_state_does_not_bump_revision_or_brea
                     1,
                 )
                 .unwrap(),
+                thinking_effort: None,
             },
         )
         .await
@@ -228,6 +229,7 @@ async fn sdk_gateway_free_pool_eligible_tri_state_does_not_bump_revision_or_brea
                     1,
                 )
                 .unwrap(),
+                thinking_effort: None,
             },
         )
         .await

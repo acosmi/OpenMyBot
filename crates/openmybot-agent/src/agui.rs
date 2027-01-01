@@ -1885,6 +1885,7 @@ mod tests {
                     tool_call_id: None,
                     tool_name: None,
                     tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
                 },
                 ProviderMessage {
                     role: ProviderMessageRole::Assistant,
@@ -1896,6 +1897,7 @@ mod tests {
                         name: "remember".to_owned(),
                         arguments: json!({"content":"tea"}),
                     }],
+                    reasoning_blocks: Vec::new(),
                 },
                 ProviderMessage {
                     role: ProviderMessageRole::Tool,
@@ -1903,6 +1905,7 @@ mod tests {
                     tool_call_id: Some("call-1".to_owned()),
                     tool_name: Some("remember".to_owned()),
                     tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
                 },
             ],
             &[ProviderToolDefinition {
@@ -1950,6 +1953,7 @@ mod tests {
             tool_call_id: None,
             tool_name: None,
             tool_calls: Vec::new(),
+            reasoning_blocks: Vec::new(),
         }];
         let encoded = encode_run_agent_input_with_resume(
             "thread-1",

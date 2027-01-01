@@ -10,7 +10,8 @@ use openmybot_application::account_bridge::{
 use openmybot_contracts::account_bridge::{
     AccountBridgeModelCatalogPageRequest, BeginAccountBridgeLogin,
     DisconnectAccountBridgeConnection, DisconnectAccountBridgeConnectionBody,
-    MAX_ACCOUNT_BRIDGE_MODEL_CATALOG_RESPONSE_BYTES, RefreshAccountBridgeModelCatalog,
+    GetAccountBridgeUsageSummary, MAX_ACCOUNT_BRIDGE_MODEL_CATALOG_RESPONSE_BYTES,
+    MAX_ACCOUNT_BRIDGE_USAGE_SUMMARY_RESPONSE_BYTES, RefreshAccountBridgeModelCatalog,
     RefreshAccountBridgeModelCatalogBody, valid_account_bridge_catalog_cursor,
 };
 use openmybot_contracts::auth::Role;
@@ -58,6 +59,7 @@ enum MatchedRoute<'a> {
     ListConnections,
     DisconnectConnection { raw_id: &'a str },
     RefreshCatalog { raw_id: &'a str },
+    UsageSummary { raw_id: &'a str },
     BeginLogin,
     GetLogin { raw_attempt_id: &'a str },
     CancelLogin { raw_attempt_id: &'a str },
@@ -74,6 +76,12 @@ fn match_route(path: &str) -> Option<MatchedRoute<'_>> {
             .filter(|id| !id.is_empty() && !id.contains('/'))
         {
             return Some(MatchedRoute::RefreshCatalog { raw_id });
+        }
+        if let Some(raw_id) = rest
+            .strip_suffix("/usage-summary")
+            .filter(|id| !id.is_empty() && !id.contains('/'))
+        {
+            return Some(MatchedRoute::UsageSummary { raw_id });
         }
         if !rest.is_empty() && !rest.contains('/') {
             return Some(MatchedRoute::DisconnectConnection { raw_id: rest });
@@ -126,7 +134,8 @@ impl DesktopTauriProtocol {
         let expected_method = match route {
             MatchedRoute::ListConnections
             | MatchedRoute::GetLogin { .. }
-            | MatchedRoute::ListCatalog => Method::GET,
+            | MatchedRoute::ListCatalog
+            | MatchedRoute::UsageSummary { .. } => Method::GET,
             MatchedRoute::DisconnectConnection { .. } => Method::DELETE,
             MatchedRoute::RefreshCatalog { .. }
             | MatchedRoute::BeginLogin
@@ -138,8 +147,8 @@ impl DesktopTauriProtocol {
         }
         let write = request.method() != Method::GET;
         // All 4 write routes enforce fresh native window authority BEFORE any JSON parsing;
-        // the 3 GET read/polling routes deliberately do not require freshness so long-running
-        // browser 2FA polls never fail mid-login.
+        // the 4 GET read/polling routes deliberately do not require freshness so long-running
+        // browser 2FA polls and read-only usage queries never fail mid-session.
         if write && !authority.is_fresh() {
             request.body_mut().fill(0);
             return error_response(AppError::SensitiveWriteRefused {
@@ -262,6 +271,28 @@ impl DesktopTauriProtocol {
                 };
                 AppCommand::ListAccountBridgeModelCatalog(input)
             }
+            MatchedRoute::UsageSummary { raw_id } => {
+                if request.uri().query().is_some() {
+                    request.body_mut().fill(0);
+                    return error_response(AppError::MalformedPayload { field: "query" });
+                }
+                if !request.body().is_empty() {
+                    request.body_mut().fill(0);
+                    return error_response(AppError::MalformedPayload { field: "body" });
+                }
+                let Some(connection_id) = percent_decode_segment(raw_id) else {
+                    return error_response(AppError::MalformedPayload {
+                        field: "connection_id",
+                    });
+                };
+                let input = GetAccountBridgeUsageSummary { connection_id };
+                if !input.is_valid() {
+                    return error_response(AppError::MalformedPayload {
+                        field: "connection_id",
+                    });
+                }
+                AppCommand::GetAccountBridgeUsageSummary(input)
+            }
         };
 
         if let Err(error) = self.account_bridge_binding_current(label, &authority) {
@@ -300,7 +331,30 @@ impl DesktopTauriProtocol {
             Ok(AppReply::AccountBridgeModelCatalogRefresh(receipt)) => json_response(&receipt),
             Ok(AppReply::AccountBridgeModelCatalog(page)) if is_list_catalog => {
                 let mut encoded = Vec::new();
-                if serde_json::to_writer(BoundedWriter(&mut encoded), &page).is_err() {
+                if serde_json::to_writer(
+                    BoundedWriter {
+                        buf: &mut encoded,
+                        max: MAX_ACCOUNT_BRIDGE_MODEL_CATALOG_RESPONSE_BYTES,
+                    },
+                    &page,
+                )
+                .is_err()
+                {
+                    return error_response(unavailable());
+                }
+                response(StatusCode::OK, "application/json", encoded, true)
+            }
+            Ok(AppReply::AccountBridgeUsageSummary(summary)) => {
+                let mut encoded = Vec::new();
+                if serde_json::to_writer(
+                    BoundedWriter {
+                        buf: &mut encoded,
+                        max: MAX_ACCOUNT_BRIDGE_USAGE_SUMMARY_RESPONSE_BYTES,
+                    },
+                    &summary,
+                )
+                .is_err()
+                {
                     return error_response(unavailable());
                 }
                 response(StatusCode::OK, "application/json", encoded, true)
@@ -382,18 +436,17 @@ fn parse_catalog_query(
     Ok(request)
 }
 
-struct BoundedWriter<'a>(&'a mut Vec<u8>);
+struct BoundedWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    max: usize,
+}
 
 impl Write for BoundedWriter<'_> {
     fn write(&mut self, input: &[u8]) -> io::Result<usize> {
-        if input.len()
-            > MAX_ACCOUNT_BRIDGE_MODEL_CATALOG_RESPONSE_BYTES.saturating_sub(self.0.len())
-        {
-            return Err(io::Error::other(
-                "account_bridge_model_catalog_response_too_large",
-            ));
+        if input.len() > self.max.saturating_sub(self.buf.len()) {
+            return Err(io::Error::other("account_bridge_response_too_large"));
         }
-        self.0.extend_from_slice(input);
+        self.buf.extend_from_slice(input);
         Ok(input.len())
     }
 
@@ -427,7 +480,7 @@ mod tests {
         AccountBridgeLoginAttemptState, AccountBridgeLoginChallenge,
         AccountBridgeModelCatalogEntry, AccountBridgeModelCatalogPage,
         AccountBridgeModelCatalogRefresh, AccountBridgeRemoteRevocation,
-        encode_account_bridge_catalog_cursor,
+        AccountBridgeUsageSummaryResponse, encode_account_bridge_catalog_cursor,
     };
     use openmybot_contracts::auth::{AuthContext, AuthContextBuilder, AuthGeneration};
     use openmybot_contracts::command::ChannelSummary;
@@ -459,6 +512,7 @@ mod tests {
     struct StubBridge {
         calls: Arc<Mutex<Vec<String>>>,
         oversized_catalog: bool,
+        oversized_usage: bool,
     }
 
     #[async_trait]
@@ -623,6 +677,9 @@ mod tests {
                     image_input: None,
                     retired: false,
                     enabled: true,
+                    supported_thinking_efforts: None,
+                    default_thinking_effort: None,
+                    vendor_brand: Some(AccountBridgeConnector::Openai.vendor_brand()),
                 });
             }
             let next_cursor = if self.oversized_catalog {
@@ -637,6 +694,36 @@ mod tests {
                 next_cursor,
             })
         }
+
+        async fn get_usage_summary(
+            &self,
+            _auth: &AuthContext,
+            input: GetAccountBridgeUsageSummary,
+        ) -> Result<AccountBridgeUsageSummaryResponse, AppError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("usage_summary:{}", input.connection_id));
+            if uuid::Uuid::parse_str(&input.connection_id).is_err() {
+                return Err(AppError::MalformedPayload {
+                    field: "connection_id",
+                });
+            }
+            if self.oversized_usage {
+                let mut oversized = AccountBridgeUsageSummaryResponse::unsupported(
+                    input.connection_id,
+                    AccountBridgeConnector::Qwen,
+                    "2026-12-30T15:00:00Z".to_owned(),
+                );
+                oversized.limiting_window_label = Some("L".repeat(70_000));
+                return Ok(oversized);
+            }
+            Ok(AccountBridgeUsageSummaryResponse::unsupported(
+                input.connection_id,
+                AccountBridgeConnector::Qwen,
+                "2026-12-30T15:00:00Z".to_owned(),
+            ))
+        }
     }
 
     struct HostFixture {
@@ -647,14 +734,35 @@ mod tests {
 
     impl HostFixture {
         fn new(fresh: Option<Duration>, roles: &[Role], oversized_catalog: bool) -> Self {
+            Self::build(fresh, roles, oversized_catalog, false, true)
+        }
+
+        fn new_oversized_usage() -> Self {
+            Self::build(None, &[Role::User], false, true, true)
+        }
+
+        fn new_without_bridge() -> Self {
+            Self::build(None, &[Role::User], false, false, false)
+        }
+
+        fn build(
+            fresh: Option<Duration>,
+            roles: &[Role],
+            oversized_catalog: bool,
+            oversized_usage: bool,
+            with_bridge: bool,
+        ) -> Self {
             let stub = StubBridge {
                 calls: Arc::new(Mutex::new(Vec::new())),
                 oversized_catalog,
+                oversized_usage,
             };
-            let app: Arc<dyn ApplicationService> = Arc::new(
-                OpenMyBotApplication::new(EmptyChannels)
-                    .with_account_bridge(Arc::new(stub.clone())),
-            );
+            let base = OpenMyBotApplication::new(EmptyChannels);
+            let app: Arc<dyn ApplicationService> = if with_bridge {
+                Arc::new(base.with_account_bridge(Arc::new(stub.clone())))
+            } else {
+                Arc::new(base)
+            };
             let root = std::env::temp_dir().join(format!(
                 "wrok-account-bridge-framing-{}",
                 uuid::Uuid::now_v7()
@@ -870,5 +978,86 @@ mod tests {
             opener.open_https_url("-a https://example.test").await,
             Err(AccountBridgeBrowserOpenError::Unavailable)
         );
+    }
+
+    #[tokio::test]
+    async fn desktop_account_bridge_usage_summary_route_boundaries() {
+        let non_fresh = HostFixture::new(None, &[Role::User], false);
+        let usage_path = format!("/api/me/account-bridge-connections/{CONN}/usage-summary");
+
+        // 1. GET succeeds without fresh write authority and disables caching.
+        let ok = non_fresh.send(Method::GET, &usage_path, Vec::new()).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.headers()[CACHE_CONTROL], "no-store");
+        let ok_json: Value = serde_json::from_slice(ok.body()).unwrap();
+        assert_eq!(ok_json["connectionId"], CONN);
+        assert_eq!(
+            non_fresh.stub.calls.lock().unwrap().as_slice(),
+            &[format!("usage_summary:{CONN}")]
+        );
+
+        // 2-5. Invalid percent-encoding, query string, body, and wrong HTTP methods fail BEFORE StubBridge.
+        let calls_before = non_fresh.stub.calls.lock().unwrap().len();
+        for (method, uri, body, expected_status) in [
+            (
+                Method::GET,
+                "/api/me/account-bridge-connections/%ZZ/usage-summary",
+                Vec::new(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Method::GET,
+                &format!("{usage_path}?foo=1"),
+                Vec::new(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Method::GET,
+                &usage_path,
+                b"{}".to_vec(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Method::POST,
+                &usage_path,
+                Vec::new(),
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (
+                Method::DELETE,
+                &usage_path,
+                Vec::new(),
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+        ] {
+            let resp = non_fresh.send(method, uri, body).await;
+            assert_eq!(resp.status(), expected_status, "uri={uri}");
+        }
+        assert_eq!(non_fresh.stub.calls.lock().unwrap().len(), calls_before);
+
+        // Non-UUID connection_id returns 400.
+        let bad_uuid = non_fresh
+            .send(
+                Method::GET,
+                "/api/me/account-bridge-connections/not-a-uuid/usage-summary",
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(bad_uuid.status(), StatusCode::BAD_REQUEST);
+
+        // Roleless actor receives 404.
+        let roleless = HostFixture::new(None, &[], false);
+        let denied = roleless.send(Method::GET, &usage_path, Vec::new()).await;
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+
+        // Unassembled account bridge port returns 503.
+        let unassembled = HostFixture::new_without_bridge();
+        let unavail = unassembled.send(Method::GET, &usage_path, Vec::new()).await;
+        assert_eq!(unavail.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Oversized response (> 64 KiB) fails closed with 503.
+        let huge = HostFixture::new_oversized_usage();
+        let huge_resp = huge.send(Method::GET, &usage_path, Vec::new()).await;
+        assert_eq!(huge_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

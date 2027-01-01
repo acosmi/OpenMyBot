@@ -882,6 +882,10 @@ pub fn router(state: ServerState) -> Router {
                 .put(model_connections::update)
                 .delete(model_connections::delete),
         )
+        .route(
+            "/api/me/model-connections/{connection_id}/test",
+            post(model_connections::test_connection),
+        )
         .route("/api/me/session", get(session::status))
         .route("/api/auth/sign-out", post(session::sign_out))
         .route(

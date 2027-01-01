@@ -76,6 +76,8 @@ impl ErrorCode {
     pub const AUTOMATION_RECEIVER_FULL: Self = Self("automation_receiver_full");
     /// The existing input rate or in-flight budget is exhausted.
     pub const AUTOMATION_RATE_LIMITED: Self = Self("automation_rate_limited");
+    /// Custom model connection probe rate or concurrency limit reached (429).
+    pub const MODEL_CONNECTION_RATE_LIMITED: Self = Self("model_connection_rate_limited");
     /// 未登录（401）。
     pub const UNAUTHENTICATED: Self = Self("unauthenticated");
     /// 已登录但角色不足（403）。
@@ -386,6 +388,9 @@ pub enum AppError {
     /// The existing input rate or in-flight budget is exhausted.
     #[error("automation_rate_limited")]
     AutomationRateLimited,
+    /// Custom model connection probe rate or concurrency limit reached (429).
+    #[error("model_connection_rate_limited")]
+    ModelConnectionRateLimited,
     /// The visible conversation has an unsupported channel anchor (400).
     #[error("anchor_unsupported")]
     AnchorUnsupported,
@@ -538,6 +543,7 @@ impl AppError {
             Self::AutomationCapacityExceeded => ErrorCode::AUTOMATION_CAPACITY_EXCEEDED,
             Self::AutomationReceiverFull => ErrorCode::AUTOMATION_RECEIVER_FULL,
             Self::AutomationRateLimited => ErrorCode::AUTOMATION_RATE_LIMITED,
+            Self::ModelConnectionRateLimited => ErrorCode::MODEL_CONNECTION_RATE_LIMITED,
             Self::Unauthenticated => ErrorCode::UNAUTHENTICATED,
             Self::ForbiddenRole { .. } => ErrorCode::FORBIDDEN_ROLE,
             Self::NotVisible => ErrorCode::NOT_VISIBLE,
@@ -582,6 +588,7 @@ impl AppError {
             Self::AutomationCapacityExceeded => 429,
             Self::AutomationReceiverFull => 429,
             Self::AutomationRateLimited => 429,
+            Self::ModelConnectionRateLimited => 429,
             Self::Unauthenticated
             | Self::SensitiveWriteRefused {
                 reason: SensitiveWriteReason::SessionNotFresh,
@@ -632,6 +639,7 @@ impl AppError {
             Self::AutomationCapacityExceeded => AuditKind::InputRejected,
             Self::AutomationReceiverFull => AuditKind::InputRejected,
             Self::AutomationRateLimited => AuditKind::InputRejected,
+            Self::ModelConnectionRateLimited => AuditKind::InputRejected,
             Self::Unauthenticated => AuditKind::AuthFailure,
             Self::ForbiddenRole { .. } => AuditKind::AuthorizationDenied,
             Self::NotVisible => AuditKind::ResourceNotVisible,
@@ -729,7 +737,7 @@ mod tests {
 
     /// 变体总数。新增变体必须同 PR 改这里 —— 它与 [`variant_index`] 和
     /// [`all_variants_for_test`] 三者互相咬合，见下方三条测试。
-    const VARIANT_COUNT: usize = 35;
+    const VARIANT_COUNT: usize = 36;
 
     /// 无通配 `_` 的穷举 match：**新增变体在这里编译失败**，逼作者同 PR 更新下面的变体台账。
     ///
@@ -755,6 +763,7 @@ mod tests {
             AppError::AutomationCapacityExceeded => 32,
             AppError::AutomationReceiverFull => 33,
             AppError::AutomationRateLimited => 34,
+            AppError::ModelConnectionRateLimited => 35,
             AppError::Unauthenticated => 0,
             AppError::ForbiddenRole { .. } => 1,
             AppError::NotVisible => 2,
@@ -803,6 +812,7 @@ mod tests {
             AppError::AutomationCapacityExceeded,
             AppError::AutomationReceiverFull,
             AppError::AutomationRateLimited,
+            AppError::ModelConnectionRateLimited,
             AppError::AnchorUnsupported,
             AppError::PendingInputLimit,
             AppError::PendingInputState,
@@ -929,6 +939,7 @@ mod tests {
             (AppError::AutomationCapacityExceeded, 429),
             (AppError::AutomationReceiverFull, 429),
             (AppError::AutomationRateLimited, 429),
+            (AppError::ModelConnectionRateLimited, 429),
             (AppError::AnchorUnsupported, 400),
             (AppError::PendingInputLimit, 429),
             (AppError::PendingInputState, 409),

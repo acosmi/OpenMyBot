@@ -32,6 +32,8 @@ const PUBLIC_0056: &str = include_str!("../../../../fixtures/db/schema-0056.json
 const PUBLIC_0057: &str = include_str!("../../../../fixtures/db/schema-0057.json");
 const PUBLIC_0058: &str = include_str!("../../../../fixtures/db/schema-0058.json");
 const PUBLIC_0059: &str = include_str!("../../../../fixtures/db/schema-0059.json");
+const PUBLIC_0060: &str = include_str!("../../../../fixtures/db/schema-0060.json");
+const PUBLIC_0061: &str = include_str!("../../../../fixtures/db/schema-0061.json");
 const PUBLIC_0038: &str = include_str!("../../../../fixtures/db/schema-0038.json");
 
 #[derive(Debug, thiserror::Error)]
@@ -707,9 +709,11 @@ pub(crate) async fn verify_pre_upgrade_layout_on(
         || ledger.latest_version() == native::NATIVE_0056_VERSION
         || ledger.latest_version() == native::NATIVE_0057_VERSION
         || ledger.latest_version() == native::NATIVE_0058_VERSION
+        || ledger.latest_version() == native::NATIVE_0059_VERSION
+        || ledger.latest_version() == native::NATIVE_0060_VERSION
     {
         super::thread_origin_schema::verify_pre_restore(client, ledger.latest_version()).await?;
-    } else if ledger.latest_version() == native::NATIVE_0059_VERSION {
+    } else if ledger.latest_version() == native::NATIVE_0061_VERSION {
         super::thread_origin_schema::verify(client).await?;
     }
     Ok(ValidatedDesktopVaultLayout {
@@ -775,6 +779,10 @@ fn registered_public_schema(native_version: i32) -> Result<SchemaFacts, InfraErr
         native::NATIVE_0058_VERSION => PUBLIC_0058,
         //0059 adds nullable read-only free_pool_eligible on public.sdk_gateway_model_catalogs.
         native::NATIVE_0059_VERSION => PUBLIC_0059,
+        //0060 adds public.model_connection_probes side table for custom model probe status.
+        native::NATIVE_0060_VERSION => PUBLIC_0060,
+        //0061 adds model metadata, run thinking efforts, reasoning block scratch table, and catalog thinking/vendor columns.
+        native::NATIVE_0061_VERSION => PUBLIC_0061,
         _ => {
             return Err(InfraError::repository_invariant(
                 "desktop_vault_native_schema_unregistered",

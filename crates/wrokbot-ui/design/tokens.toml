@@ -172,7 +172,7 @@ bg_sidebar = "#141417"
 bg_popover = "#18181B"
 bg_inverse = "#F4F4F5"
 fg = "#F4F4F5"
-fg_secondary = "#A1A1AA"
+fg_secondary = "#C4C4CC"
 fg_muted = "#A1A1AA"
 fg_inverse = "#18181B"
 border = "#27272A"
@@ -202,10 +202,10 @@ bg_pane = "#141417"
 bg_input = "#18181B"
 bg_modal = "#18181B"
 fg_assistant = "#ECECEF"
-fg_weak = "#A1A1AA"
+fg_weak = "#8E8E98"
 fg_nav_group = "#A1A1AA"
 fg_agent_row = "#ECECEF"
-fg_breadcrumb = "#A1A1AA"
+fg_breadcrumb = "#C4C4CC"
 input_border = "#27272A"
 input_border_focus = "#3F3F46"
 menu_border = "#27272A"
@@ -217,7 +217,7 @@ fg_user_bubble = "#F4F4F5"
 bg_review_positive = "#F4F4F5"
 fg_review_positive = "#18181B"
 shadow_composer = "0 4px 20px #00000038"
-fg_rail = "#A1A1AA"
+fg_rail = "#C4C4CC"
 transcript_scrollbar = "#27272A"
 bg_code = "#18181B"
 tool_border = "#27272A"
@@ -229,8 +229,8 @@ fg_review_header = "#ECECEF"
 bg_review_footer = "#18181B"
 fg_library_title = "#F4F4F5"
 fg_library_muted = "#A1A1AA"
-fg_library_copy = "#A1A1AA"
-fg_library_icon = "#A1A1AA"
+fg_library_copy = "#C4C4CC"
+fg_library_icon = "#C4C4CC"
 bg_library_icon = "#232327"
 library_icon_border = "#27272A"
 library_border = "#27272A"
@@ -351,9 +351,6 @@ outline_offset = "2px"
 # 控件高度与固定尺寸（单位 px）。
 [size]
 css_prefix = "size"
-brand_mark = 30
-brand_mark_small = 19
-brand_sign = 64
 composer_radius = 18
 control_sm = 32
 control_md = 36          # 默认
@@ -425,18 +422,25 @@ lg = "1101px"
 # z-index 阶。禁止其它值。
 [z_index]
 css_prefix = "z"
+raise = 1
 sticky = 10
-sidebar = 30
 detail_panel = 15
-menu = 35
-combobox = 35
 sheet = 25
-dialog = 100
+sidebar = 30
+combobox = 35
+menu = 40
 tooltip = 60
-toast = 100
+skip_link = 70
+resize_backdrop = 95
+dialog = 100
+sub_dialog = 105
+toast = 110
+login_gate = 120
 
 # Control state opacity. disabled takes the .55 of the UI spec v5.2 §2.6 review card, the one
 # value used everywhere; loading keeps full opacity (only cursor: progress changes).
+# Exception (M2): disabled circular composer send button keeps opacity 1 on bg_chip with fg_weak
+# so the icon retains ≥4.5:1 AA contrast in both light and dark themes.
 [opacity]
 css_prefix = "opacity"
 disabled = "0.55"

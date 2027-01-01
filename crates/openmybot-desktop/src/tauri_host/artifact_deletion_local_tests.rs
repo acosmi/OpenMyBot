@@ -314,6 +314,7 @@ async fn save(prepared: &PreparedDesktopLocalRuntime) -> TestResult<ArtifactRegi
         message: PAYLOAD.to_owned(),
         selected_skill_slugs: Vec::new(),
         model_selection: None,
+        thinking_effort: None,
     };
     let AppReply::ThreadRunStarted(started) = prepared
         .application()

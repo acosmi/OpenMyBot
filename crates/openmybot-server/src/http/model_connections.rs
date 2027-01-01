@@ -129,6 +129,32 @@ pub async fn delete(
     }
 }
 
+/// `POST /api/me/model-connections/{id}/test` with a closed expectedRevision body.
+pub async fn test_connection(
+    State(state): State<ServerState>,
+    FreshOriginAuthenticated(auth): FreshOriginAuthenticated,
+    RawQuery(query): RawQuery,
+    Path(connection_id): Path<String>,
+    body: Result<Json<TestModelConnection>, JsonRejection>,
+) -> Result<(HeaderMap, Json<ModelConnectionProbeResult>), HttpError> {
+    reject_query(query)?;
+    let Json(input) = body.map_err(|_| AppError::MalformedPayload { field: "body" })?;
+    match state
+        .application()
+        .execute(
+            auth,
+            AppCommand::TestModelConnection {
+                connection_id,
+                input,
+            },
+        )
+        .await?
+    {
+        AppReply::ModelConnectionProbe(result) => Ok((headers(), Json(result))),
+        _ => Err(contract_error()),
+    }
+}
+
 fn connection_reply(reply: AppReply) -> Result<ModelConnection, HttpError> {
     match reply {
         AppReply::ModelConnection(row) => Ok(row),

@@ -48,6 +48,10 @@ fn input(protocol: CustomModelProtocol) -> CreateModelConnection {
         model: "chosen-model-中文".into(),
         enabled: true,
         api_key: ModelApiKey::new(Zeroizing::new("PRIVATE_MODEL_KEY_CANARY".into())).unwrap(),
+        image_input: None,
+        supported_thinking_efforts: None,
+        default_thinking_effort: None,
+        vendor_brand: None,
     }
 }
 fn update(row: &ModelConnection) -> UpdateModelConnection {
@@ -59,6 +63,10 @@ fn update(row: &ModelConnection) -> UpdateModelConnection {
         model: row.model.clone(),
         enabled: row.enabled,
         api_key: None,
+        image_input: MetadataPatch::Preserve,
+        supported_thinking_efforts: MetadataPatch::Preserve,
+        default_thinking_effort: MetadataPatch::Preserve,
+        vendor_brand: MetadataPatch::Preserve,
     }
 }
 fn request(index: u64, channel: bool, row: Option<&ModelConnection>) -> BeginThreadRunRequest {
@@ -87,6 +95,7 @@ fn request(index: u64, channel: bool, row: Option<&ModelConnection>) -> BeginThr
                 connection_id: r.id.clone(),
                 expected_revision: r.revision,
             }),
+            thinking_effort: None,
         },
     }
 }

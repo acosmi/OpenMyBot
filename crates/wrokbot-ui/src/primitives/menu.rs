@@ -187,8 +187,7 @@ pub fn MenuItem(
         assert_dom_id(id);
     }
     let context = menu_context();
-    let click_root = context.root.clone();
-    let key_root = context.root;
+    let click_root = context.root;
     view! {
         <button
             id=id
@@ -206,12 +205,8 @@ pub fn MenuItem(
                 }
             }
             on:keydown=move |event: KeyboardEvent| {
-                if matches!(event.key().as_str(), "Enter" | " ")
-                    && !disabled.get().unwrap_or(false)
-                {
+                if event.repeat() && matches!(event.key().as_str(), "Enter" | " ") {
                     event.prevent_default();
-                    on_select.run(());
-                    close_root(key_root.clone(), true);
                 }
             }
         >{children()}</button>

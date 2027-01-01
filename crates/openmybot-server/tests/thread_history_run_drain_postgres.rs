@@ -407,6 +407,7 @@ impl Fixture {
                 message: TEXT.into(),
                 selected_skill_slugs: vec![],
                 model_selection: None,
+                thinking_effort: None,
             },
         }
     }
@@ -1764,6 +1765,10 @@ async fn thread_history_run_drain_streaming_and_custom_v2_start_window_terminate
                     enabled: true,
                     api_key: ModelApiKey::new(Zeroizing::new("OWNED_DRAIN_SYNTHETIC_KEY".into()))
                         .map_err(text)?,
+                    image_input: None,
+                    supported_thinking_efforts: None,
+                    default_thinking_effort: None,
+                    vendor_brand: None,
                 },
             )
             .await
@@ -1795,6 +1800,7 @@ async fn thread_history_run_drain_streaming_and_custom_v2_start_window_terminate
                         1,
                     )
                     .map_err(text)?,
+                    thinking_effort: None,
                 },
             })
             .await

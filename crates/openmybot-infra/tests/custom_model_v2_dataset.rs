@@ -26,8 +26,8 @@ use openmybot_contracts::{
     ids::thread::ThreadIdentity,
     ids::{ActorId, BotId, ChannelId, DeploymentId, RunId, TenantId},
     model_connections::{
-        CreateModelConnection, CustomModelProtocol, DeleteModelConnection, ModelApiKey,
-        ModelConnection, UpdateModelConnection,
+        CreateModelConnection, CustomModelProtocol, DeleteModelConnection, MetadataPatch,
+        ModelApiKey, ModelConnection, UpdateModelConnection,
     },
     versioned_model_selection::{ModelSelectionIntentSource, RunModelSelectionV2},
 };
@@ -268,6 +268,10 @@ impl Fixture {
                     enabled: true,
                     api_key: ModelApiKey::new(Zeroizing::new("OWNED_V2_SYNTHETIC_KEY".into()))
                         .unwrap(),
+                    image_input: None,
+                    supported_thinking_efforts: None,
+                    default_thinking_effort: None,
+                    vendor_brand: None,
                 },
             )
             .await
@@ -308,6 +312,7 @@ impl Fixture {
                     1,
                 )
                 .unwrap(),
+                thinking_effort: None,
             },
         }
     }
@@ -481,6 +486,10 @@ fn update(model: &ModelConnection) -> UpdateModelConnection {
         model: model.model.clone(),
         enabled: model.enabled,
         api_key: None,
+        image_input: MetadataPatch::Preserve,
+        supported_thinking_efforts: MetadataPatch::Preserve,
+        default_thinking_effort: MetadataPatch::Preserve,
+        vendor_brand: MetadataPatch::Preserve,
     }
 }
 
@@ -561,6 +570,7 @@ async fn durable_receipt_keeps_original_definition_and_rejects_complete_intent_d
                     connection_id:r.command.model_selection.connection_id().to_owned(),
                     expected_revision:r.command.model_selection.expected_connection_revision(),
                 }),
+                thinking_effort: None,
             },
         };
         assert_eq!(f.directory.begin_thread_run(legacy_request(&req)).await,Err(ThreadDirectoryError::RequestConflict));

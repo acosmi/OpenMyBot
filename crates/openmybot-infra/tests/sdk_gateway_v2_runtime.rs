@@ -714,6 +714,7 @@ fn v2_command(
         message: message.to_owned(),
         selected_skill_slugs: Vec::new(),
         model_selection: selection,
+        thinking_effort: None,
     }
 }
 
@@ -939,6 +940,10 @@ async fn sdk_gateway_v2_accept_snapshot_replay_context_and_error_matrix_with_enr
                     model: "custom-seed".into(),
                     enabled: true,
                     api_key: ModelApiKey::new(Zeroizing::new("CUSTOM_SEED_KEY".into())).unwrap(),
+                    image_input: None,
+                    supported_thinking_efforts: None,
+                    default_thinking_effort: None,
+                    vendor_brand: None,
                 },
             )
             .await

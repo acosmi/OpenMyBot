@@ -124,11 +124,13 @@ fn request(route: ProviderRoute) -> ProviderRequest {
             tool_call_id: None,
             tool_name: None,
             tool_calls: vec![],
+            reasoning_blocks: Vec::new(),
         }],
         tools: vec![],
         max_output_tokens: None,
         rate_card: None,
         cost_cap: None,
+        thinking_effort: None,
     }
 }
 #[tokio::test]

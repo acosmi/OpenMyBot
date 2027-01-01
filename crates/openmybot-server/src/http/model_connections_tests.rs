@@ -55,6 +55,11 @@ fn row() -> ModelConnection {
         has_credential: true,
         created_at: OffsetDateTime::UNIX_EPOCH,
         updated_at: OffsetDateTime::UNIX_EPOCH,
+        last_probe: None,
+        image_input: None,
+        supported_thinking_efforts: None,
+        default_thinking_effort: None,
+        vendor_brand: None,
     }
 }
 #[async_trait]
@@ -357,6 +362,11 @@ async fn server_exposes_no_account_bridge_http_routes_and_returns_503_for_all_se
             json!({"expectedConnectionRevision": 1}).to_string(),
         ),
         ("GET", "/api/me/account-bridge-model-catalog", String::new()),
+        (
+            "GET",
+            &format!("/api/me/account-bridge-connections/{id}/usage-summary"),
+            String::new(),
+        ),
     ] {
         let resp = app_router
             .clone()
@@ -409,6 +419,11 @@ async fn server_exposes_no_account_bridge_http_routes_and_returns_503_for_all_se
             expected_connection_revision: 1,
         }),
         AppCommand::ListAccountBridgeModelCatalog(AccountBridgeModelCatalogPageRequest::default()),
+        AppCommand::GetAccountBridgeUsageSummary(
+            openmybot_contracts::account_bridge::GetAccountBridgeUsageSummary {
+                connection_id: id.to_owned(),
+            },
+        ),
     ] {
         assert_eq!(
             service.execute(auth.clone(), command).await,

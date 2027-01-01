@@ -458,6 +458,7 @@ impl LocalFixture {
                 message: TEXT.to_owned(),
                 selected_skill_slugs: Vec::new(),
                 model_selection: None,
+                thinking_effort: None,
             },
         };
         let listener =

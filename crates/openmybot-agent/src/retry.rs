@@ -242,11 +242,13 @@ mod tests {
                 tool_call_id: None,
                 tool_name: None,
                 tool_calls: Vec::new(),
+                reasoning_blocks: Vec::new(),
             }],
             tools: Vec::new(),
             max_output_tokens: None,
             rate_card: None,
             cost_cap: None,
+            thinking_effort: None,
         }
     }
 

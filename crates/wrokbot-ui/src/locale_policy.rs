@@ -61,6 +61,38 @@ pub(crate) const fn contract_locale(locale: UiLocale) -> Locale {
     }
 }
 
+/// Lightweight cross-script CJK language detector (`M12` / `S-P2-12`).
+///
+/// - Hiragana / Katakana → `"ja"`
+/// - Hangul → `"ko"`
+/// - Han ideographs only → follows current CJK UI locale (`None`), else `"zh"`
+/// - Returns `None` whenever detected script matches `<html lang>` so redundant `lang` attributes
+///   are never emitted.
+#[must_use]
+pub(crate) fn detect_cjk_lang(text: &str, ui_locale: Locale) -> Option<&'static str> {
+    let mut has_han = false;
+    for ch in text.chars() {
+        let code = ch as u32;
+        if (0x3040..=0x30FF).contains(&code) || (0x31F0..=0x31FF).contains(&code) {
+            return (ui_locale != Locale::ja).then_some("ja");
+        }
+        if (0xAC00..=0xD7AF).contains(&code)
+            || (0x1100..=0x11FF).contains(&code)
+            || (0x3130..=0x318F).contains(&code)
+        {
+            return (ui_locale != Locale::ko).then_some("ko");
+        }
+        if (0x4E00..=0x9FFF).contains(&code) || (0x3400..=0x4DBF).contains(&code) {
+            has_han = true;
+        }
+    }
+    if has_han && ui_locale == Locale::en {
+        Some("zh")
+    } else {
+        None
+    }
+}
+
 #[cfg(any(test, target_arch = "wasm32"))]
 fn resolve_host_locales(
     is_tauri_host: bool,
@@ -202,5 +234,26 @@ mod tests {
         ] {
             assert_eq!(projected_locale(tag), None);
         }
+    }
+
+    #[test]
+    fn cjk_lang_detector_handles_kana_hangul_han_and_suppresses_matching_ui_locale() {
+        assert_eq!(detect_cjk_lang("Research Bot", Locale::en), None);
+        assert_eq!(
+            detect_cjk_lang("日本語アシスタント", Locale::en),
+            Some("ja")
+        );
+        assert_eq!(
+            detect_cjk_lang("日本語アシスタント", Locale::zh_CN),
+            Some("ja")
+        );
+        assert_eq!(detect_cjk_lang("日本語アシスタント", Locale::ja), None);
+        assert_eq!(detect_cjk_lang("한국어 비서", Locale::en), Some("ko"));
+        assert_eq!(detect_cjk_lang("한국어 비서", Locale::zh_CN), Some("ko"));
+        assert_eq!(detect_cjk_lang("한국어 비서", Locale::ko), None);
+        assert_eq!(detect_cjk_lang("财务助手", Locale::en), Some("zh"));
+        assert_eq!(detect_cjk_lang("财务助手", Locale::zh_CN), None);
+        assert_eq!(detect_cjk_lang("財務助手", Locale::ja), None);
+        assert_eq!(detect_cjk_lang("財務助手", Locale::ko), None);
     }
 }

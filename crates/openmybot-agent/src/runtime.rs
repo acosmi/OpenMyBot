@@ -10,13 +10,15 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use openmybot_application::automation::AutomationExecutionBudgets;
 use openmybot_application::{
-    AgentAudit, AgentAuditKind, AgentContextError, AgentContextSource, AgentSamplingContext,
-    DurableTextRun, NoRemoteInterruptCoordinator, ProviderAdapter, ProviderEvent, ProviderFailure,
-    ProviderPortError, ProviderRateCard, ProviderRemoteInterruptBatch, ProviderRemoteResume,
-    ProviderRoute, ProviderSession, RemoteInterruptCoordinator, RemoteInterruptError,
-    RunCancellationDisposition, RunCostCap, RunDispatchConsumer, RunDispatchDecision,
-    RunExecutionLease, RunFailureCode, RunRuntime, RunRuntimeError, RunTerminal,
-    RunTokenUsageReceipt, RunToolExchange, StopOutcome, ToolCancellationHandle,
+    AccountBridgeRunBinding, AgentAudit, AgentAuditKind, AgentContextError, AgentContextSource,
+    AgentSamplingContext, DurableTextRun, MAX_PROVIDER_REASONING_BLOCKS_PER_SAMPLING,
+    NoRemoteInterruptCoordinator, ProviderAdapter, ProviderEvent, ProviderFailure,
+    ProviderPortError, ProviderRateCard, ProviderReasoningBlock, ProviderReasoningSource,
+    ProviderRemoteInterruptBatch, ProviderRemoteResume, ProviderRoute, ProviderSession,
+    RemoteInterruptCoordinator, RemoteInterruptError, RunCancellationDisposition, RunCostCap,
+    RunDispatchConsumer, RunDispatchDecision, RunExecutionLease, RunFailureCode, RunModelBinding,
+    RunRuntime, RunRuntimeError, RunSamplingReasoning, RunTerminal, RunTokenUsageReceipt,
+    RunToolExchange, SdkGatewayRunBinding, StopOutcome, ToolCancellationHandle,
     ToolCancellationReason, tool_execution_cancellation,
 };
 use openmybot_contracts::{components::is_component_human_decision_name, error::AppError};
@@ -626,7 +628,7 @@ enum ControlledChild<T> {
 }
 
 enum SamplingOutcome {
-    Tools(Vec<AgentToolCall>),
+    Tools(Vec<AgentToolCall>, Option<RunSamplingReasoning>),
     Interrupted(ProviderRemoteInterruptBatch),
 }
 
@@ -820,7 +822,7 @@ async fn execute_run(inner: &Inner, activation: &mut Activation) {
     let mut bound_remote_endpoint = None::<String>;
     // The outer option distinguishes the first sampling from a marker-free run. Once a run
     // starts custom, no later load may change its identity/configuration or return a legacy route.
-    let mut bound_custom_model = None::<Option<openmybot_application::RunModelBinding>>;
+    let mut bound_controlled_route = None::<BoundControlledSampling>;
     if inner
         .audit
         .record(lease, AgentAuditKind::Invoked)
@@ -913,7 +915,7 @@ async fn execute_run(inner: &Inner, activation: &mut Activation) {
                 return;
             }
         };
-        if !bind_custom_model(&mut bound_custom_model, &request, lease) {
+        if !bind_controlled_route(&mut bound_controlled_route, &request, lease) {
             drive_terminal_event(
                 &mut state,
                 &mut journal,
@@ -1164,6 +1166,8 @@ async fn execute_run(inner: &Inner, activation: &mut Activation) {
         // Context, reasoning and earlier provider invocations cannot supply this answer.
         let mut current_text_seen = false;
         let mut pending_tools = BTreeMap::<u32, AgentToolCall>::new();
+        let mut pending_reasoning =
+            BTreeMap::<u32, (ProviderReasoningSource, ProviderReasoningBlock)>::new();
         let calls = loop {
             let chunk_deadline = journal.next_deadline().map(tokio::time::Instant::from_std);
             tokio::select! {
@@ -1226,6 +1230,30 @@ async fn execute_run(inner: &Inner, activation: &mut Activation) {
                     }
                 }
                 event = session.next_event() => match event {
+                    Ok(Some(ProviderEvent::ReasoningBlockCompleted {
+                        index,
+                        source,
+                        block,
+                    })) => {
+                        let plaintext_secret = matches!(
+                            &block,
+                            ProviderReasoningBlock::Thinking { thinking, .. }
+                                if openmybot_domain::content_governance::reasoning_plaintext_contains_secret(thinking)
+                        );
+                        if plaintext_secret
+                            || pending_reasoning.len() >= MAX_PROVIDER_REASONING_BLOCKS_PER_SAMPLING
+                            || pending_reasoning.values().any(|(prev, _)| prev != &source)
+                            || pending_reasoning.insert(index, (source, block)).is_some()
+                        {
+                            drive_terminal_event(
+                                &mut state,
+                                &mut journal,
+                                AgentEvent::ProviderFailed(AgentFailure::ProviderInvalidResponse),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
                     Ok(Some(ProviderEvent::ToolCallCompleted {
                         index,
                         call_id,
@@ -1254,8 +1282,20 @@ async fn execute_run(inner: &Inner, activation: &mut Activation) {
                             ).await;
                             return;
                         }
+                        let sampling_reasoning = match collect_sampling_reasoning(pending_reasoning) {
+                            Ok(value) => value,
+                            Err(()) => {
+                                drive_terminal_event(
+                                    &mut state,
+                                    &mut journal,
+                                    AgentEvent::ProviderFailed(AgentFailure::ProviderInvalidResponse),
+                                ).await;
+                                return;
+                            }
+                        };
                         break SamplingOutcome::Tools(
                             pending_tools.into_values().collect::<Vec<_>>(),
+                            sampling_reasoning,
                         );
                     }
                     Ok(Some(ProviderEvent::Interrupted(batch))) => {
@@ -1340,8 +1380,8 @@ async fn execute_run(inner: &Inner, activation: &mut Activation) {
             }
         };
         drop(session);
-        let calls = match calls {
-            SamplingOutcome::Tools(calls) => calls,
+        let (calls, mut sampling_reasoning) = match calls {
+            SamplingOutcome::Tools(calls, reasoning) => (calls, reasoning),
             SamplingOutcome::Interrupted(batch) => {
                 let Ok((next, effects)) = reduce(&state, AgentEvent::HumanRequired) else {
                     return;
@@ -1462,7 +1502,17 @@ async fn execute_run(inner: &Inner, activation: &mut Activation) {
                 tool_owners: &activation.tool_owners,
             };
             for wave in schedule_tool_waves(inner.tools.as_ref(), calls) {
-                if !execute_tool_wave(inner, &mut state, &mut journal, &mut control, wave).await {
+                if !execute_tool_wave(
+                    inner,
+                    &mut state,
+                    &mut journal,
+                    &mut control,
+                    wave,
+                    sampling_index,
+                    &mut sampling_reasoning,
+                )
+                .await
+                {
                     return;
                 }
             }
@@ -1493,6 +1543,8 @@ async fn execute_tool_wave(
     journal: &mut DurableTextRun,
     control: &mut ToolRunControl<'_>,
     wave: ToolWave,
+    sampling_index: u32,
+    sampling_reasoning: &mut Option<RunSamplingReasoning>,
 ) -> bool {
     if !wave.parallel {
         for scheduled in wave.calls {
@@ -1501,7 +1553,16 @@ async fn execute_tool_wave(
             else {
                 return false;
             };
-            if !append_tool_reply(state, journal, call, reply).await {
+            if !append_tool_reply(
+                state,
+                journal,
+                call,
+                reply,
+                sampling_index,
+                sampling_reasoning,
+            )
+            .await
+            {
                 return false;
             }
         }
@@ -1514,7 +1575,15 @@ async fn execute_tool_wave(
         else {
             return false;
         };
-        return append_tool_reply(state, journal, call, reply).await;
+        return append_tool_reply(
+            state,
+            journal,
+            call,
+            reply,
+            sampling_index,
+            sampling_reasoning,
+        )
+        .await;
     }
 
     let Some(outputs) = invoke_parallel_tool_wave(inner, state, journal, control, wave.calls).await
@@ -1551,7 +1620,16 @@ async fn execute_tool_wave(
                 return false;
             }
         };
-        if !append_tool_reply(state, journal, call, reply).await {
+        if !append_tool_reply(
+            state,
+            journal,
+            call,
+            reply,
+            sampling_index,
+            sampling_reasoning,
+        )
+        .await
+        {
             return false;
         }
     }
@@ -1894,13 +1972,38 @@ async fn abort_tool_tasks(tasks: &mut JoinSet<ParallelToolOutcome>, owners: &Act
     owners.release_joined_parallel_aborts();
 }
 
+fn collect_sampling_reasoning(
+    pending: BTreeMap<u32, (ProviderReasoningSource, ProviderReasoningBlock)>,
+) -> Result<Option<RunSamplingReasoning>, ()> {
+    if pending.is_empty() {
+        return Ok(None);
+    }
+    let mut iter = pending.into_values();
+    let Some((source, first_block)) = iter.next() else {
+        return Ok(None);
+    };
+    let mut blocks = Vec::with_capacity(iter.len() + 1);
+    blocks.push(first_block);
+    for (block_source, block) in iter {
+        if block_source != source {
+            return Err(());
+        }
+        blocks.push(block);
+    }
+    RunSamplingReasoning::new(source, blocks)
+        .map(Some)
+        .map_err(|_| ())
+}
+
 async fn append_tool_reply(
     state: &mut AgentState,
     journal: &mut DurableTextRun,
     call: AgentToolCall,
     reply: AgentToolReply,
+    sampling_index: u32,
+    sampling_reasoning: &mut Option<RunSamplingReasoning>,
 ) -> bool {
-    let exchange = match RunToolExchange::new(
+    let mut exchange = match RunToolExchange::new(
         reply.call_id().clone(),
         call.call_id,
         call.name,
@@ -1908,12 +2011,15 @@ async fn append_tool_reply(
         reply.content().to_owned(),
         reply.error_code().map(str::to_owned),
     ) {
-        Ok(exchange) => exchange,
+        Ok(exchange) => exchange.with_sampling_index(sampling_index),
         Err(error) => {
             journal_failure(state, journal, error).await;
             return false;
         }
     };
+    if let Some(reasoning) = sampling_reasoning.take() {
+        exchange = exchange.with_sampling_reasoning(reasoning);
+    }
     if let Err(error) = journal.append_tool_exchange(&exchange).await {
         journal_failure(state, journal, error).await;
         return false;
@@ -2049,6 +2155,7 @@ async fn handle_provider_event(
     match event {
         ProviderEvent::ResponseStarted { .. }
         | ProviderEvent::OutputItemAdded { .. }
+        | ProviderEvent::ReasoningBlockCompleted { .. }
         | ProviderEvent::ToolCallStarted { .. }
         | ProviderEvent::ToolArgumentsDelta { .. } => false,
         ProviderEvent::TextDelta { delta, .. } => {
@@ -2543,27 +2650,56 @@ const fn failure_code(failure: AgentFailure) -> RunFailureCode {
     }
 }
 
-// Bind the first sampling route, including absence. No later context may promote, remove or
-// mutate a custom binding; journal sequence alone is allowed to advance after a tool exchange.
-fn bind_custom_model(
-    bound: &mut Option<Option<openmybot_application::RunModelBinding>>,
+#[derive(Clone, PartialEq, Eq)]
+enum BoundControlledRoute {
+    None,
+    CustomModel(RunModelBinding),
+    SdkGatewayModel(SdkGatewayRunBinding),
+    AccountBridgeModel(AccountBridgeRunBinding),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct BoundControlledSampling {
+    route: BoundControlledRoute,
+    thinking_effort: Option<openmybot_contracts::thinking_effort::ThinkingEffort>,
+}
+
+// Bind the first sampling route and thinking effort across all controlled routes, including
+// absence. No later context may promote, remove, swap, or mutate a controlled binding or effort;
+// journal sequence alone is allowed to advance after a tool exchange.
+fn bind_controlled_route(
+    bound: &mut Option<BoundControlledSampling>,
     request: &openmybot_application::ProviderRequest,
     lease: &RunExecutionLease,
 ) -> bool {
-    let current = match &request.route {
-        ProviderRoute::CustomModel(binding) => Some(binding),
-        _ => None,
+    let (route, matches_lease) = match &request.route {
+        ProviderRoute::CustomModel(binding) => (
+            BoundControlledRoute::CustomModel(binding.clone()),
+            binding.matches_lease(lease),
+        ),
+        ProviderRoute::SdkGatewayModel(binding) => (
+            BoundControlledRoute::SdkGatewayModel(binding.clone()),
+            binding.matches_lease(lease),
+        ),
+        ProviderRoute::AccountBridgeModel(binding) => (
+            BoundControlledRoute::AccountBridgeModel(binding.clone()),
+            binding.matches_lease(lease),
+        ),
+        _ => (BoundControlledRoute::None, true),
     };
-    if current.is_some_and(|binding| !binding.matches_lease(lease))
-        || (current.is_some() && request.rate_card.is_some())
-        || bound
-            .as_ref()
-            .is_some_and(|value| value.as_ref() != current)
+    let is_controlled = !matches!(route, BoundControlledRoute::None);
+    let current = BoundControlledSampling {
+        route,
+        thinking_effort: request.thinking_effort,
+    };
+    if !matches_lease
+        || (is_controlled && request.rate_card.is_some())
+        || bound.as_ref().is_some_and(|value| value != &current)
     {
         return false;
     }
     if bound.is_none() {
-        *bound = Some(current.cloned());
+        *bound = Some(current);
     }
     true
 }
@@ -2596,6 +2732,7 @@ mod tests {
 
     struct FakeRuntime {
         calls: StdMutex<Vec<RuntimeCall>>,
+        exchanges: StdMutex<Vec<(Option<u32>, Option<usize>)>>,
         usage: StdMutex<FakeUsage>,
         force_budget_exceeded: bool,
         force_cost_budget_exceeded: bool,
@@ -2650,6 +2787,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 calls: StdMutex::new(Vec::new()),
+                exchanges: StdMutex::new(Vec::new()),
                 usage: StdMutex::new(FakeUsage::default()),
                 force_budget_exceeded: false,
                 force_cost_budget_exceeded: false,
@@ -2738,6 +2876,12 @@ mod tests {
             expected_sequence: u64,
             exchange: &RunToolExchange,
         ) -> Result<RunWriteReceipt, RunRuntimeError> {
+            self.exchanges.lock().expect("exchanges lock").push((
+                exchange.sampling_index(),
+                exchange
+                    .sampling_reasoning()
+                    .map(|reasoning| reasoning.blocks().len()),
+            ));
             self.calls
                 .lock()
                 .expect("fake lock")
@@ -2889,11 +3033,13 @@ mod tests {
                     tool_call_id: None,
                     tool_name: None,
                     tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
                 }],
                 tools: Vec::new(),
                 max_output_tokens: Some(32),
                 rate_card: None,
                 cost_cap: None,
+                thinking_effort: None,
             })
         }
     }
@@ -3050,11 +3196,13 @@ mod tests {
                     tool_call_id: None,
                     tool_name: None,
                     tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
                 }],
                 tools: Vec::new(),
                 max_output_tokens: None,
                 rate_card: None,
                 cost_cap: None,
+                thinking_effort: None,
             })
         }
     }
@@ -3083,6 +3231,7 @@ mod tests {
                 max_output_tokens: None,
                 rate_card: None,
                 cost_cap: None,
+                thinking_effort: None,
             })
         }
     }
@@ -3699,6 +3848,7 @@ mod tests {
                     tool_call_id: None,
                     tool_name: None,
                     tool_calls: Vec::new(),
+                    reasoning_blocks: Vec::new(),
                 },
             );
             Ok(request)
@@ -5950,7 +6100,7 @@ mod tests {
         let legacy = request.clone();
         request.route = ProviderRoute::CustomModel(custom(1, 7, "one"));
         let mut bound = None;
-        assert!(bind_custom_model(&mut bound, &request, &run));
+        assert!(bind_controlled_route(&mut bound, &request, &run));
         let later = RunExecutionLease::new(
             run.run_id().clone(),
             run.thread_id().clone(),
@@ -5960,8 +6110,8 @@ mod tests {
             42,
         )
         .unwrap();
-        assert!(bind_custom_model(&mut bound, &request, &later));
-        assert!(!bind_custom_model(&mut bound, &legacy, &run));
+        assert!(bind_controlled_route(&mut bound, &request, &later));
+        assert!(!bind_controlled_route(&mut bound, &legacy, &run));
         for changed in [
             custom(2, 7, "one"),
             custom(1, 8, "one"),
@@ -5969,16 +6119,16 @@ mod tests {
         ] {
             let mut drift = request.clone();
             drift.route = ProviderRoute::CustomModel(changed);
-            assert!(!bind_custom_model(&mut bound, &drift, &run));
+            assert!(!bind_controlled_route(&mut bound, &drift, &run));
         }
-        assert!(!bind_custom_model(
+        assert!(!bind_controlled_route(
             &mut bound,
             &request,
             &lease("another-run")
         ));
         let mut first_legacy = None;
-        assert!(bind_custom_model(&mut first_legacy, &legacy, &run));
-        assert!(!bind_custom_model(&mut first_legacy, &request, &run));
+        assert!(bind_controlled_route(&mut first_legacy, &legacy, &run));
+        assert!(!bind_controlled_route(&mut first_legacy, &request, &run));
     }
 
     #[tokio::test]
@@ -6041,8 +6191,8 @@ mod tests {
         let mut request = FakeContext.load(&run).await.unwrap();
         request.route = ProviderRoute::CustomModel(original.clone());
         let mut bound = None;
-        assert!(bind_custom_model(&mut bound, &request, &run));
-        assert!(bind_custom_model(&mut bound, &request, &run));
+        assert!(bind_controlled_route(&mut bound, &request, &run));
+        assert!(bind_controlled_route(&mut bound, &request, &run));
         let legacy = RunModelBinding::from_verified_snapshot(
             &run,
             DeploymentId::new("deployment"),
@@ -6116,7 +6266,7 @@ mod tests {
             assert_eq!(original.connection_revision(), drift.connection_revision());
             let mut changed = request.clone();
             changed.route = ProviderRoute::CustomModel(drift);
-            assert!(!bind_custom_model(&mut bound, &changed, &run));
+            assert!(!bind_controlled_route(&mut bound, &changed, &run));
         }
         request.rate_card = Some(
             openmybot_application::ProviderRateCard::new(
@@ -6133,7 +6283,7 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(!bind_custom_model(&mut bound, &request, &run));
+        assert!(!bind_controlled_route(&mut bound, &request, &run));
     }
 
     #[tokio::test]
@@ -6199,6 +6349,280 @@ mod tests {
                 RunTerminal::Failed(RunFailureCode::ToolStepLimit),
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn bind_controlled_route_freezes_sdk_gateway_and_account_bridge() {
+        use openmybot_application::{
+            RunModelCredentialPolicy, RunModelDatasetInitialOrigin, RunModelDatasetSnapshot,
+            RunModelV2Snapshot,
+        };
+        use openmybot_contracts::{
+            account_bridge::AccountBridgeConnector,
+            auth::AuthGeneration,
+            ids::{DeploymentId, TenantId},
+            sdk_gateway_model_catalog::SdkGatewayModelProtocol,
+            versioned_model_selection::{ModelSelectionIntentSource, RunModelSelectionV2},
+        };
+        let run = lease("controlled-route-freeze");
+        let conn = "abcdef12-abcd-4bcd-8abc-abcdef123456";
+        let ds = RunModelDatasetSnapshot::new(
+            "ds-1".to_owned(),
+            1,
+            RunModelDatasetInitialOrigin::DesktopCanary,
+            time::OffsetDateTime::UNIX_EPOCH,
+        )
+        .unwrap();
+        let sdk = |cat_rev, model: &str| {
+            let model_id = format!("sdk_gateway:{conn}:{model}");
+            let snap = RunModelV2Snapshot::new(
+                RunModelSelectionV2::new(
+                    ModelSelectionIntentSource::SdkGateway,
+                    conn.to_owned(),
+                    1,
+                    model_id,
+                    cat_rev,
+                )
+                .unwrap(),
+                ds.clone(),
+                RunModelCredentialPolicy::SdkGatewayStrictTokenV1,
+            )
+            .unwrap();
+            SdkGatewayRunBinding::from_verified_v2_snapshot(
+                &run,
+                DeploymentId::new("dep"),
+                TenantId::new("ten"),
+                AuthGeneration::new(4),
+                snap,
+                "acct-1".to_owned(),
+                SdkGatewayModelProtocol::AnthropicMessages,
+                "https://gw.example.test".to_owned(),
+                model.to_owned(),
+            )
+            .unwrap()
+        };
+        let bridge = |cat_rev, model: &str| {
+            let model_id = format!("account_bridge:{conn}:{model}");
+            let snap = RunModelV2Snapshot::new(
+                RunModelSelectionV2::new(
+                    ModelSelectionIntentSource::AccountBridge,
+                    conn.to_owned(),
+                    1,
+                    model_id,
+                    cat_rev,
+                )
+                .unwrap(),
+                ds.clone(),
+                RunModelCredentialPolicy::AccountBridgeStrictTokenV1,
+            )
+            .unwrap();
+            AccountBridgeRunBinding::from_verified_v2_snapshot(
+                &run,
+                DeploymentId::new("dep"),
+                TenantId::new("ten"),
+                AuthGeneration::new(4),
+                snap,
+                "acct-1".to_owned(),
+                AccountBridgeConnector::Openai,
+                model.to_owned(),
+            )
+            .unwrap()
+        };
+        let mut req_sdk = FakeContext.load(&run).await.unwrap();
+        let req_uncontrolled = req_sdk.clone();
+        req_sdk.route = ProviderRoute::SdkGatewayModel(sdk(1, "claude-a"));
+        let mut bound = None;
+        assert!(bind_controlled_route(&mut bound, &req_sdk, &run));
+        assert!(bind_controlled_route(&mut bound, &req_sdk, &run));
+        assert!(!bind_controlled_route(&mut bound, &req_uncontrolled, &run));
+        let mut req_sdk_drift = req_sdk.clone();
+        req_sdk_drift.route = ProviderRoute::SdkGatewayModel(sdk(2, "claude-a"));
+        assert!(!bind_controlled_route(&mut bound, &req_sdk_drift, &run));
+        let mut req_bridge = req_sdk.clone();
+        req_bridge.route = ProviderRoute::AccountBridgeModel(bridge(1, "gpt-5"));
+        assert!(!bind_controlled_route(&mut bound, &req_bridge, &run));
+
+        let mut bound_bridge = None;
+        assert!(bind_controlled_route(&mut bound_bridge, &req_bridge, &run));
+        let mut req_bridge_drift = req_bridge.clone();
+        req_bridge_drift.route = ProviderRoute::AccountBridgeModel(bridge(1, "gpt-5-mini"));
+        assert!(!bind_controlled_route(
+            &mut bound_bridge,
+            &req_bridge_drift,
+            &run
+        ));
+        assert!(!bind_controlled_route(&mut bound_bridge, &req_sdk, &run));
+
+        // Cross-sampling thinking_effort drift is also rejected.
+        let mut req_effort = req_sdk.clone();
+        req_effort.thinking_effort =
+            Some(openmybot_contracts::thinking_effort::ThinkingEffort::High);
+        let mut bound_effort = None;
+        assert!(bind_controlled_route(&mut bound_effort, &req_effort, &run));
+        let mut req_effort_lower = req_effort.clone();
+        req_effort_lower.thinking_effort =
+            Some(openmybot_contracts::thinking_effort::ThinkingEffort::Low);
+        assert!(!bind_controlled_route(
+            &mut bound_effort,
+            &req_effort_lower,
+            &run
+        ));
+        let mut req_effort_none = req_effort.clone();
+        req_effort_none.thinking_effort = None;
+        assert!(!bind_controlled_route(
+            &mut bound_effort,
+            &req_effort_none,
+            &run
+        ));
+    }
+
+    #[tokio::test]
+    async fn parallel_wave_attaches_reasoning_only_to_first_pair_and_rejects_secret_plaintext() {
+        use openmybot_application::ProviderReasoningProtocol;
+        let source = ProviderReasoningSource::new(
+            ProviderReasoningProtocol::AnthropicMessages,
+            "claude-sonnet-4-5".to_owned(),
+        )
+        .unwrap();
+        let runtime = Arc::new(FakeRuntime::new());
+        let provider = Arc::new(SequencedProvider {
+            sessions: StdMutex::new(
+                vec![
+                    vec![
+                        ProviderEvent::ReasoningBlockCompleted {
+                            index: 0,
+                            source: source.clone(),
+                            block: ProviderReasoningBlock::thinking(
+                                "step one".to_owned(),
+                                "sig-1".to_owned(),
+                            )
+                            .unwrap(),
+                        },
+                        ProviderEvent::ReasoningBlockCompleted {
+                            index: 1,
+                            source: source.clone(),
+                            block: ProviderReasoningBlock::redacted_thinking("opaque".to_owned())
+                                .unwrap(),
+                        },
+                        ProviderEvent::ToolCallCompleted {
+                            index: 2,
+                            call_id: "p-0".to_owned(),
+                            name: "parallel".to_owned(),
+                            arguments: serde_json::json!({"order": 0}),
+                        },
+                        ProviderEvent::ToolCallCompleted {
+                            index: 3,
+                            call_id: "p-1".to_owned(),
+                            name: "parallel".to_owned(),
+                            arguments: serde_json::json!({"order": 1}),
+                        },
+                        ProviderEvent::Usage(ProviderUsage {
+                            input_tokens: 4,
+                            output_tokens: 4,
+                            total_tokens: 8,
+                            cached_input_tokens: None,
+                            cache_creation_input_tokens: None,
+                        }),
+                        ProviderEvent::Completed,
+                    ],
+                    vec![
+                        ProviderEvent::TextDelta {
+                            index: 0,
+                            delta: "done".to_owned(),
+                        },
+                        ProviderEvent::Usage(ProviderUsage {
+                            input_tokens: 2,
+                            output_tokens: 1,
+                            total_tokens: 3,
+                            cached_input_tokens: None,
+                            cache_creation_input_tokens: None,
+                        }),
+                        ProviderEvent::Completed,
+                    ],
+                ]
+                .into(),
+            ),
+            starts: AtomicUsize::new(0),
+        });
+        let agent = BuiltInAgentRuntime::start(
+            runtime.clone(),
+            Arc::new(FakeContext),
+            provider,
+            Arc::new(ParallelToolInvoker::new()),
+            Arc::new(NoAgentAudit),
+            BuiltInAgentConfig {
+                max_tool_concurrency: 2,
+                ..test_config()
+            },
+        )
+        .unwrap();
+        let consumer = agent.consumer();
+        let l = lease("run-reasoning-first-pair");
+        assert_eq!(
+            consumer.dispatch(l.clone()).await,
+            RunDispatchDecision::Accepted
+        );
+        consumer.activate(&l).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), runtime.terminal.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            *runtime.exchanges.lock().expect("exchanges"),
+            vec![(Some(0), Some(2)), (Some(0), None)]
+        );
+        agent.stop().await;
+
+        // Plaintext thinking containing a known secret rejects the run without committing tool pairs.
+        let secret_runtime = Arc::new(FakeRuntime::new());
+        let secret_provider = Arc::new(SequencedProvider {
+            sessions: StdMutex::new(
+                vec![vec![
+                    ProviderEvent::ReasoningBlockCompleted {
+                        index: 0,
+                        source,
+                        block: ProviderReasoningBlock::thinking(
+                            "oops OPENBOT_SECRET_CANARY".to_owned(),
+                            "sig-untouched".to_owned(),
+                        )
+                        .unwrap(),
+                    },
+                    ProviderEvent::Completed,
+                ]]
+                .into(),
+            ),
+            starts: AtomicUsize::new(0),
+        });
+        let secret_agent = BuiltInAgentRuntime::start(
+            secret_runtime.clone(),
+            Arc::new(FakeContext),
+            secret_provider,
+            Arc::new(NoAgentToolInvoker),
+            Arc::new(NoAgentAudit),
+            test_config(),
+        )
+        .unwrap();
+        let sc = secret_agent.consumer();
+        let sl = lease("run-secret-thinking");
+        assert_eq!(sc.dispatch(sl.clone()).await, RunDispatchDecision::Accepted);
+        sc.activate(&sl).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), secret_runtime.terminal.notified())
+            .await
+            .unwrap();
+        assert!(
+            secret_runtime
+                .exchanges
+                .lock()
+                .expect("exchanges")
+                .is_empty()
+        );
+        assert!(matches!(
+            secret_runtime.calls().last(),
+            Some(RuntimeCall::Finish(
+                _,
+                RunTerminal::Failed(RunFailureCode::ProviderInvalidResponse)
+            ))
+        ));
+        secret_agent.stop().await;
     }
 }
 
